@@ -38,6 +38,17 @@ KX_TEST(api_copy_file_with_japanese_path)
 	KX_CHECK_EQ(written, std::string("<?xml version=\"1.0\" encoding=\"UTF-8\"?><a>\xE6\x97\xA5</a>"));
 }
 
+KX_TEST(api_copy_xml_in_memory)
+{
+	std::string out;
+	std::string error;
+	// Shift_JIS in, UTF-8 out: the host decoder is used as for files.
+	KX_CHECK(kx::CopyXml("<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>\x93\xFA</a>", "mem.xml", out, error));
+	KX_CHECK_EQ(out, std::string("<?xml version=\"1.0\" encoding=\"UTF-8\"?><a>\xE6\x97\xA5</a>"));
+	KX_CHECK(!kx::CopyXml("<a>", "mem.xml", out, error));
+	KX_CHECK(error.find("mem.xml:1:4: ") != std::string::npos);
+}
+
 KX_TEST(api_copy_file_reports_where_the_input_is_wrong)
 {
 	const std::string folder = ScratchFolder();

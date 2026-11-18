@@ -19,4 +19,8 @@ bool CopyXmlFile(const std::string& inUtf8Path, const std::string& outUtf8Path, 
 // it cannot be read or is not well-formed. Never throws.
 bool CheckXmlFile(const std::string& utf8Path, std::string& error);
 
+// CopyXmlFile in memory: inBytes (any encoding the parser knows) written back out as UTF-8 XML into
+// outUtf8. baseUri names the document in error messages. Never throws.
+bool CopyXml(const std::string& inBytes, const std::string& baseUri, std::string& outUtf8, std::string& error);
+
 }	// namespace kx

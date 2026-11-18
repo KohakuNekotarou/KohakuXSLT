@@ -80,4 +80,19 @@ bool CheckXmlFile(const std::string& utf8Path, std::string& error)
 	});
 }
 
+bool CopyXml(const std::string& inBytes, const std::string& baseUri, std::string& outUtf8, std::string& error)
+{
+	return Guarded(error, [&]() {
+		NamePool pool;
+		ParseOptions options;
+		options.baseUri = baseUri;
+		options.decoder = host::WindowsDecodeHook();
+		const std::shared_ptr<Document> doc = ParseDocument(inBytes, options, pool);
+		std::string text;
+		SerializeNode(doc->Root(), pool, SerializeOptions(), text);
+		outUtf8 = std::move(text);
+		return true;
+	});
+}
+
 }	// namespace kx
