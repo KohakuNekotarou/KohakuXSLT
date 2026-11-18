@@ -2,6 +2,7 @@
 #include "kx/kx.h"
 
 #include "core/Error.h"
+#include "host/FileResolver.h"
 #include "host/Files.h"
 #include "host/WinDecoder.h"
 #include "serialize/XmlSerializer.h"
@@ -54,6 +55,7 @@ std::shared_ptr<Document> ReadDocument(const std::string& path, NamePool& pool, 
 	ParseOptions options;
 	options.baseUri = path;
 	options.decoder = host::WindowsDecodeHook();
+	options.resolver = host::FileEntityResolver();
 	return ParseDocument(bytes, options, pool);
 }
 
@@ -87,6 +89,7 @@ bool CopyXml(const std::string& inBytes, const std::string& baseUri, std::string
 		ParseOptions options;
 		options.baseUri = baseUri;
 		options.decoder = host::WindowsDecodeHook();
+		options.resolver = host::FileEntityResolver();
 		const std::shared_ptr<Document> doc = ParseDocument(inBytes, options, pool);
 		std::string text;
 		SerializeNode(doc->Root(), pool, SerializeOptions(), text);

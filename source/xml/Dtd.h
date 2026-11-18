@@ -1,4 +1,4 @@
-// What the parser keeps from a document's internal DTD subset: entity declarations and
+// What the parser keeps from a document's DTD (internal and external subsets): entity declarations and
 // attribute-list declarations. (Element and notation declarations are read and dropped: a
 // non-validating parser needs nothing from them.)
 #pragma once
@@ -19,6 +19,7 @@ struct EntityDecl
 	std::string systemId;
 	std::string publicId;
 	std::string notation;
+	std::string baseUri;  // the URI of the document or external text it was declared in
 };
 
 enum class AttributeType

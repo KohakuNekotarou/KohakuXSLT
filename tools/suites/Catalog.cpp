@@ -1,6 +1,7 @@
 #include "suites/Catalog.h"
 
 #include "core/Error.h"
+#include "host/FileResolver.h"
 #include "host/Files.h"
 #include "host/WinDecoder.h"
 #include "kx/kx.h"
@@ -30,6 +31,7 @@ std::shared_ptr<Document> Load(const std::string& path, NamePool& pool, std::str
 	ParseOptions options;
 	options.baseUri = path;
 	options.decoder = host::WindowsDecodeHook();
+	options.resolver = host::FileEntityResolver();
 	try
 	{
 		return ParseDocument(bytes, options, pool);
