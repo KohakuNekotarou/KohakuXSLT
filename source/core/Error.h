@@ -26,4 +26,19 @@ struct XmlError : std::runtime_error
 	std::string Describe() const;
 };
 
+// An error in an XPath expression, found reading it or evaluating it. code: the error's name in the
+// specifications ("XPST0003", "FOAR0001", ...). line and column (1-based, the column counting code points)
+// place it in the expression; 0 when there is no place to name.
+struct XPathError : std::runtime_error
+{
+	XPathError(std::string code, std::string message, uint32_t line, uint32_t column);
+
+	std::string code;
+	uint32_t line;
+	uint32_t column;
+
+	// "<line>:<column>: <code>: <message>" (the place left out when there is none).
+	std::string Describe() const;
+};
+
 }	// namespace kx

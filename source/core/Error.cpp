@@ -19,4 +19,18 @@ std::string XmlError::Describe() const
 	return s;
 }
 
+XPathError::XPathError(std::string code_, std::string message, uint32_t line_, uint32_t column_)
+	: std::runtime_error(std::move(message)), code(std::move(code_)), line(line_), column(column_)
+{
+}
+
+std::string XPathError::Describe() const
+{
+	std::string s;
+	if (line != 0)
+		s += std::to_string(line) + ":" + std::to_string(column) + ": ";
+	s += code + ": " + what();
+	return s;
+}
+
 }	// namespace kx
