@@ -15,4 +15,8 @@ const char* Version();
 // when the input is not well-formed, otherwise what went wrong. Never throws.
 bool CopyXmlFile(const std::string& inUtf8Path, const std::string& outUtf8Path, std::string& error);
 
+// Parses an XML file (any encoding the parser knows); false with error set as CopyXmlFile says when
+// it cannot be read or is not well-formed. Never throws.
+bool CheckXmlFile(const std::string& utf8Path, std::string& error);
+
 }	// namespace kx

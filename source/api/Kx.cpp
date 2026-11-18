@@ -17,21 +17,16 @@ const char* Version()
 	return "Kohaku XSLT 0.0.1";
 }
 
-bool CopyXmlFile(const std::string& inUtf8Path, const std::string& outUtf8Path, std::string& error)
+namespace
+{
+
+// Runs work, turning anything it throws into error. True when it returned true.
+template <typename Work>
+bool Guarded(std::string& error, Work work)
 {
 	try
 	{
-		std::string bytes;
-		if (!host::ReadFile(inUtf8Path, bytes, error))
-			return false;
-		NamePool pool;
-		ParseOptions options;
-		options.baseUri = inUtf8Path;
-		options.decoder = host::WindowsDecodeHook();
-		const std::shared_ptr<Document> doc = ParseDocument(bytes, options, pool);
-		std::string text;
-		SerializeNode(doc->Root(), pool, SerializeOptions(), text);
-		if (!host::WriteFile(outUtf8Path, text, error))
+		if (!work())
 			return false;
 		error.clear();
 		return true;
@@ -49,6 +44,40 @@ bool CopyXmlFile(const std::string& inUtf8Path, const std::string& outUtf8Path, 
 		error = "an error of an unknown kind";
 	}
 	return false;
+}
+
+std::shared_ptr<Document> ReadDocument(const std::string& path, NamePool& pool, std::string& error)
+{
+	std::string bytes;
+	if (!host::ReadFile(path, bytes, error))
+		return nullptr;
+	ParseOptions options;
+	options.baseUri = path;
+	options.decoder = host::WindowsDecodeHook();
+	return ParseDocument(bytes, options, pool);
+}
+
+}	// namespace
+
+bool CopyXmlFile(const std::string& inUtf8Path, const std::string& outUtf8Path, std::string& error)
+{
+	return Guarded(error, [&]() {
+		NamePool pool;
+		const std::shared_ptr<Document> doc = ReadDocument(inUtf8Path, pool, error);
+		if (!doc)
+			return false;
+		std::string text;
+		SerializeNode(doc->Root(), pool, SerializeOptions(), text);
+		return host::WriteFile(outUtf8Path, text, error);
+	});
+}
+
+bool CheckXmlFile(const std::string& utf8Path, std::string& error)
+{
+	return Guarded(error, [&]() {
+		NamePool pool;
+		return ReadDocument(utf8Path, pool, error) != nullptr;
+	});
 }
 
 }	// namespace kx

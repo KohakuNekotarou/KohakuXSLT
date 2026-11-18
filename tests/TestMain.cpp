@@ -1,6 +1,9 @@
 // kxtest: runs the unit tests. "kxtest [--filter <substring>]" runs the tests whose name contains the
-// substring; the exit code is 1 when any test failed.
+// substring; the exit code is 1 when any test failed. "kxtest census <suite root>" counts a W3C test
+// suite's cases by dependency and lists the files the parser rejects (tools/suites/Catalog.h).
 #include "Test.h"
+
+#include "suites/Catalog.h"
 
 #include <cstdio>
 #include <cstring>
@@ -87,6 +90,8 @@ int RunTests(const char* filter)
 
 int main(int argc, char** argv)
 {
+	if (argc == 3 && std::strcmp(argv[1], "census") == 0)
+		return kx::suites::RunCensus(argv[2]);
 	const char* filter = nullptr;
 	for (int i = 1; i < argc; ++i)
 	{

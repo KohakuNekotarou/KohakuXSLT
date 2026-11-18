@@ -4,15 +4,9 @@
 //   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 #include "kx/kx.h"
 
-#include "core/Error.h"
-#include "host/Files.h"
-#include "host/WinDecoder.h"
-#include "tree/TreeBuilder.h"
-
 #include <windows.h>
 
 #include <cstdio>
-#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -42,32 +36,6 @@ int Usage()
 	return 2;
 }
 
-// One file: "" when it is well-formed, else what is wrong.
-std::string CheckWellFormed(const std::string& path)
-{
-	try
-	{
-		std::string bytes;
-		std::string error;
-		if (!kx::host::ReadFile(path, bytes, error))
-			return error;
-		kx::NamePool pool;
-		kx::ParseOptions options;
-		options.baseUri = path;
-		options.decoder = kx::host::WindowsDecodeHook();
-		kx::ParseDocument(bytes, options, pool);
-		return std::string();
-	}
-	catch (const kx::XmlError& e)
-	{
-		return e.Describe();
-	}
-	catch (const std::exception& e)
-	{
-		return path + ": " + e.what();
-	}
-}
-
 int WellFormed(const std::string& target)
 {
 	std::vector<std::string> files;
@@ -93,8 +61,8 @@ int WellFormed(const std::string& target)
 	size_t bad = 0;
 	for (const std::string& f : files)
 	{
-		const std::string problem = CheckWellFormed(f);
-		if (!problem.empty())
+		std::string problem;
+		if (!kx::CheckXmlFile(f, problem))
 		{
 			++bad;
 			Print(problem);
