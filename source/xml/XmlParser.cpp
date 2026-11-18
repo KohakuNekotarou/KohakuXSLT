@@ -1,14 +1,18 @@
 // The XML 1.0 parser (well-formedness only - it does not validate).
 //
 // It reads the whole document from memory with one loop and an explicit stack of open elements, so
-// a deep document costs heap, not stack. Every error is thrown as XmlError naming the first
-// character of what is wrong; the line and column are worked out only when an error is thrown.
+// a deep document costs heap, not stack. The replacement text of an entity is read by pushing an
+// input frame, not by recursion. Every error is thrown as XmlError naming the first character of
+// what is wrong (for an error inside an entity's replacement text: the reference that brought it
+// in); the line and column are worked out only when an error is thrown.
 #include "xml/XmlParser.h"
 
 #include "core/Error.h"
 #include "core/Utf8.h"
 #include "core/XmlChars.h"
+#include "xml/Dtd.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,12 +25,17 @@ namespace
 
 constexpr const char* kWF = "XML-WF";
 constexpr const char* kENC = "XML-ENC";
+constexpr const char* kLIMIT = "XML-LIMIT";
+
+// How deeply entity references may nest inside each other's replacement text.
+constexpr size_t kMaxEntityDepth = 64;
 
 struct PendingAttribute
 {
 	std::string qname;
 	std::string value;
 	size_t at;	// where the attribute's name starts, for error positions
+	uint8_t flags = 0;
 };
 
 NodeName SplitQName(std::string_view qname)
@@ -63,10 +72,76 @@ bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b)
 	return true;
 }
 
+// The replacement of a predefined entity, or nullptr.
+const char* PredefinedEntity(std::string_view name)
+{
+	if (name == "lt")
+		return "<";
+	if (name == "gt")
+		return ">";
+	if (name == "amp")
+		return "&";
+	if (name == "apos")
+		return "'";
+	if (name == "quot")
+		return "\"";
+	return nullptr;
+}
+
+// A character reference "&#...;" starting at p in text. On success moves p past it.
+// False for a malformed reference or one to a character XML does not allow.
+bool ReadCharRef(std::string_view text, size_t& p, char32_t& out)
+{
+	size_t q = p + 2;	// "&#"
+	bool hex = false;
+	if (q < text.size() && text[q] == 'x')
+	{
+		hex = true;
+		++q;
+	}
+	uint32_t value = 0;
+	size_t digits = 0;
+	while (q < text.size() && text[q] != ';')
+	{
+		const char c = text[q];
+		uint32_t d = 0;
+		if (c >= '0' && c <= '9')
+			d = static_cast<uint32_t>(c - '0');
+		else if (hex && c >= 'a' && c <= 'f')
+			d = static_cast<uint32_t>(c - 'a' + 10);
+		else if (hex && c >= 'A' && c <= 'F')
+			d = static_cast<uint32_t>(c - 'A' + 10);
+		else
+			return false;
+		value = value * (hex ? 16 : 10) + d;
+		if (value > 0x10FFFF)
+			value = 0x110000;	// stays out of range however many digits follow
+		++digits;
+		++q;
+	}
+	if (q >= text.size() || digits == 0)
+		return false;
+	if (!xmlchars::IsChar(static_cast<char32_t>(value)))
+		return false;
+	out = static_cast<char32_t>(value);
+	p = q + 1;
+	return true;
+}
+
+bool IsPubidChar(char c)
+{
+	if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+		return true;
+	return std::string_view(" \r\n-'()+,./:=?;!*#@$_%").find(c) != std::string_view::npos;
+}
+
 class Parser
 {
 public:
-	Parser(std::string_view text, const ParseOptions& options, Receiver& out) : s_(text), opt_(options), out_(out) {}
+	Parser(std::string_view text, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut)
+		: doc_(text), s_(text), opt_(options), out_(out), dtdOut_(dtdOut)
+	{
+	}
 
 	void Run()
 	{
@@ -75,40 +150,70 @@ public:
 			pos_ += 3;
 		if (StartsWith("<?xml") && pos_ + 5 < s_.size() && IsWhitespaceByte(s_[pos_ + 5]))
 			ParseXmlDeclaration();
-		ParseMisc();
+		ParseMisc(true);
 		if (AtEnd() || !StartsWith("<") || StartsWith("<!") || StartsWith("<?") || StartsWith("</"))
 			Fail(pos_, kWF, "the document has no root element");
 		ParseRootElement();
-		ParseMisc();
+		ParseMisc(false);
 		if (!AtEnd())
 		{
 			if (StartsWith("<"))
 				Fail(pos_, kWF, "a document has only one root element");
 			Fail(pos_, kWF, "text is not allowed after the root element");
 		}
+		if (dtdOut_ != nullptr)
+			*dtdOut_ = info_;
 		out_.EndDocument();
 	}
 
 private:
-	std::string_view s_;
+	// An input the parser left to read an entity's replacement text.
+	struct Frame
+	{
+		std::string_view s;
+		size_t pos;
+		size_t openDepth;  // open_.size() when the entity began
+		size_t refAt;	   // where the reference is in the input that made it
+		std::string name;  // "e" for &e;, "%p" for %p;
+	};
+
+	std::string_view doc_;	// the whole document
+	std::string_view s_;	// what is being read now: the document, or a replacement text
 	size_t pos_ = 0;
 	const ParseOptions& opt_;
 	Receiver& out_;
+	DtdInfo* dtdOut_;
 	std::vector<std::string> open_;	 // the qualified names of the open elements
 	std::string text_;				 // character data not yet delivered
 	std::vector<PendingAttribute> attributes_;
 
+	DtdModel dtd_;
+	DtdInfo info_;
+	bool sawDoctype_ = false;
+	bool skippedExternal_ = false;	 // an external subset or external parameter entity was not read
+	bool stopDeclarations_ = false;	 // after an unread external parameter entity (XML 1.0 section 5.1)
+	std::vector<Frame> frames_;
+	std::vector<std::string> expanding_;  // every entity being expanded, frames and attribute values alike
+	uint64_t expanded_ = 0;
+
 	// ---- errors and positions
 
-	[[noreturn]] void Fail(size_t at, const char* code, const std::string& message) const
+	[[noreturn]] void Fail(size_t at, const char* code, std::string message) const
 	{
+		size_t docAt = at;
+		if (!frames_.empty())
+		{
+			docAt = frames_.front().refAt;
+			const std::string& name = frames_.back().name;
+			message += name[0] == '%' ? " (in the replacement text of " + name + ";)" : " (in the replacement text of &" + name + ";)";
+		}
 		uint32_t line = 1;
 		uint32_t column = 1;
-		const size_t end = at < s_.size() ? at : s_.size();
+		const size_t end = docAt < doc_.size() ? docAt : doc_.size();
 		for (size_t i = 0; i < end; ++i)
 		{
-			const unsigned char c = static_cast<unsigned char>(s_[i]);
-			if (c == '\n' || (c == '\r' && !(i + 1 < end && s_[i + 1] == '\n')))
+			const unsigned char c = static_cast<unsigned char>(doc_[i]);
+			if (c == '\n' || (c == '\r' && !(i + 1 < end && doc_[i + 1] == '\n')))
 			{
 				++line;
 				column = 1;
@@ -122,7 +227,7 @@ private:
 				++column;
 			}
 		}
-		throw XmlError(code, message, opt_.baseUri, line, column);
+		throw XmlError(code, std::move(message), opt_.baseUri, line, column);
 	}
 
 	// ---- low-level reading
@@ -140,6 +245,12 @@ private:
 		while (!AtEnd() && IsWhitespaceByte(s_[pos_]))
 			++pos_;
 		return pos_ != start;
+	}
+
+	void RequireWhitespace(const char* after)
+	{
+		if (!SkipWhitespace())
+			Fail(pos_, kWF, std::string("white space must follow ") + after);
 	}
 
 	void Expect(char c, const char* what)
@@ -171,14 +282,29 @@ private:
 		if (!xmlchars::IsNameStartChar(cp))
 			Fail(pos_, kWF, "a name was expected");
 		pos_ += length;
+		ReadNameChars();
+		return s_.substr(start, pos_ - start);
+	}
+
+	// Nmtoken (production [7]).
+	void ReadNmtoken()
+	{
+		const size_t start = pos_;
+		ReadNameChars();
+		if (pos_ == start)
+			Fail(pos_, kWF, "a name token was expected");
+	}
+
+	void ReadNameChars()
+	{
 		while (!AtEnd())
 		{
-			cp = PeekCodepoint(length);
+			size_t length = 0;
+			const char32_t cp = PeekCodepoint(length);
 			if (!xmlchars::IsNameChar(cp))
 				break;
 			pos_ += length;
 		}
-		return s_.substr(start, pos_ - start);
 	}
 
 	// Appends the character at pos_ to out after checking it is a Char; CRLF and CR become LF.
@@ -207,81 +333,193 @@ private:
 		pos_ += length;
 	}
 
-	// ---- references
+	// A quoted string with no references in it (system and public literals).
+	std::string ReadQuotedLiteral()
+	{
+		if (AtEnd() || (s_[pos_] != '"' && s_[pos_] != '\''))
+			Fail(pos_, kWF, "a quoted literal was expected");
+		const char quote = s_[pos_++];
+		std::string value;
+		for (;;)
+		{
+			if (AtEnd())
+				Fail(pos_, kWF, "the quoted literal is not closed");
+			if (s_[pos_] == quote)
+			{
+				++pos_;
+				return value;
+			}
+			TakeChar(value);
+		}
+	}
 
-	// A character reference "&#...;" at pos_; returns the character.
-	char32_t ReadCharacterReference()
+	// ExternalID: SYSTEM "sys" | PUBLIC "pub" "sys". publicIdAlone: a NOTATION may name a public ID only.
+	void ReadExternalId(std::string& systemId, std::string& publicId, bool publicIdAlone)
+	{
+		if (StartsWith("SYSTEM"))
+		{
+			pos_ += 6;
+			RequireWhitespace("SYSTEM");
+			systemId = ReadQuotedLiteral();
+			return;
+		}
+		pos_ += 6;	// "PUBLIC"
+		RequireWhitespace("PUBLIC");
+		const size_t at = pos_;
+		publicId = ReadQuotedLiteral();
+		for (const char c : publicId)
+		{
+			if (!IsPubidChar(c))
+				Fail(at, kWF, "this character is not allowed in a public identifier");
+		}
+		const bool space = SkipWhitespace();
+		if (publicIdAlone && (AtEnd() || (s_[pos_] != '"' && s_[pos_] != '\'')))
+			return;
+		if (!space)
+			Fail(pos_, kWF, "white space must follow the public identifier");
+		systemId = ReadQuotedLiteral();
+	}
+
+	// ---- entities
+
+	void CountExpansion(size_t at, size_t length)
+	{
+		expanded_ += length;
+		if (expanded_ > opt_.maxEntityExpansion)
+			Fail(at, kLIMIT, "entity references expand to more than " + std::to_string(opt_.maxEntityExpansion) + " characters");
+	}
+
+	void CheckNotExpanding(size_t at, const std::string& key)
+	{
+		if (std::find(expanding_.begin(), expanding_.end(), key) != expanding_.end())
+		{
+			const std::string shown = key[0] == '%' ? key + ";" : "&" + key + ";";
+			Fail(at, kWF, "the entity " + shown + " refers to itself");
+		}
+		if (expanding_.size() >= kMaxEntityDepth)
+			Fail(at, kLIMIT, "entity references are nested too deeply");
+	}
+
+	// Starts reading replacement text in place of the current input.
+	void PushFrame(size_t refAt, std::string key, std::string_view replacement)
+	{
+		frames_.push_back(Frame{s_, pos_, open_.size(), refAt, key});
+		expanding_.push_back(std::move(key));
+		s_ = replacement;
+		pos_ = 0;
+	}
+
+	void PopFrame()
+	{
+		s_ = frames_.back().s;
+		pos_ = frames_.back().pos;
+		frames_.pop_back();
+		expanding_.pop_back();
+	}
+
+	const EntityDecl& FindGeneralEntity(size_t at, const std::string& name) const
+	{
+		const auto it = dtd_.generalEntities.find(name);
+		if (it != dtd_.generalEntities.end())
+			return it->second;
+		std::string message = "the entity &" + name + "; is not declared";
+		if (skippedExternal_)
+			message += " (it may be declared in the external DTD, which is not read)";
+		Fail(at, kWF, message);
+	}
+
+	// A reference at pos_ ("&..."): its name, with pos_ moved past the ';'.
+	std::string ReadEntityReferenceName(size_t at)
+	{
+		++pos_;	 // '&'
+		std::string name(ReadName());
+		if (AtEnd() || s_[pos_] != ';')
+			Fail(at, kWF, "an entity reference must end with ';'");
+		++pos_;
+		return name;
+	}
+
+	char32_t TakeCharacterReference()
 	{
 		const size_t at = pos_;
-		pos_ += 2;	// "&#"
-		bool hex = false;
-		if (!AtEnd() && s_[pos_] == 'x')
-		{
-			hex = true;
-			++pos_;
-		}
-		uint32_t value = 0;
-		size_t digits = 0;
-		while (!AtEnd() && s_[pos_] != ';')
-		{
-			const char c = s_[pos_];
-			uint32_t d = 0;
-			if (c >= '0' && c <= '9')
-				d = static_cast<uint32_t>(c - '0');
-			else if (hex && c >= 'a' && c <= 'f')
-				d = static_cast<uint32_t>(c - 'a' + 10);
-			else if (hex && c >= 'A' && c <= 'F')
-				d = static_cast<uint32_t>(c - 'A' + 10);
-			else
-				Fail(at, kWF, "a malformed character reference");
-			value = value * (hex ? 16 : 10) + d;
-			if (value > 0x10FFFF)
-				value = 0x110000;	// stays out of range however many digits follow
-			++digits;
-			++pos_;
-		}
-		if (AtEnd() || digits == 0)
-			Fail(at, kWF, "a malformed character reference");
-		++pos_;	 // ';'
-		if (!xmlchars::IsChar(static_cast<char32_t>(value)))
-			Fail(at, kWF, "a reference to a character that is not allowed in XML");
-		return static_cast<char32_t>(value);
+		char32_t cp = 0;
+		if (!ReadCharRef(s_, pos_, cp))
+			Fail(at, kWF, "a malformed character reference, or one to a character that is not allowed in XML");
+		return cp;
 	}
 
-	// The replacement of a predefined entity, or nullptr.
-	static const char* PredefinedEntity(std::string_view name)
-	{
-		if (name == "lt")
-			return "<";
-		if (name == "gt")
-			return ">";
-		if (name == "amp")
-			return "&";
-		if (name == "apos")
-			return "'";
-		if (name == "quot")
-			return "\"";
-		return nullptr;
-	}
-
-	// A reference at pos_ ("&..."), appended to out as the characters it stands for.
-	void TakeReference(std::string& out)
+	// A reference in content: characters go to text_; an internal entity's replacement is read next.
+	void TakeContentReference()
 	{
 		const size_t at = pos_;
 		if (pos_ + 1 < s_.size() && s_[pos_ + 1] == '#')
 		{
-			utf8::Append(out, ReadCharacterReference());
+			utf8::Append(text_, TakeCharacterReference());
 			return;
 		}
-		++pos_;	 // '&'
-		const std::string_view name = ReadName();
-		if (AtEnd() || s_[pos_] != ';')
-			Fail(at, kWF, "an entity reference must end with ';'");
-		++pos_;
-		const char* predefined = PredefinedEntity(name);
-		if (predefined == nullptr)
-			Fail(at, kWF, "the entity &" + std::string(name) + "; is not declared");
-		out += predefined;
+		const std::string name = ReadEntityReferenceName(at);
+		if (const char* predefined = PredefinedEntity(name))
+		{
+			text_ += predefined;
+			return;
+		}
+		const EntityDecl& entity = FindGeneralEntity(at, name);
+		if (entity.unparsed)
+			Fail(at, kWF, "the unparsed entity &" + name + "; cannot be referenced in content");
+		if (entity.external)
+			Fail(at, kWF, "the external entity &" + name + "; is not read");
+		CheckNotExpanding(at, name);
+		CountExpansion(at, entity.value.size());
+		PushFrame(at, name, entity.value);
+	}
+
+	// The replacement text of an entity referenced from an attribute value, normalized as CDATA.
+	void ExpandInAttribute(size_t at, const std::string& name, const EntityDecl& entity, std::string& out)
+	{
+		if (entity.external || entity.unparsed)
+			Fail(at, kWF, "an attribute value cannot refer to the external entity &" + name + ";");
+		CheckNotExpanding(at, name);
+		CountExpansion(at, entity.value.size());
+		expanding_.push_back(name);
+		const std::string_view r = entity.value;
+		size_t p = 0;
+		while (p < r.size())
+		{
+			const char c = r[p];
+			if (c == '<')
+				Fail(at, kWF, "'<' is not allowed in an attribute value (it comes from the entity &" + name + ";)");
+			if (c == '&')
+			{
+				if (p + 1 < r.size() && r[p + 1] == '#')
+				{
+					char32_t cp = 0;
+					if (!ReadCharRef(r, p, cp))
+						Fail(at, kWF, "a malformed character reference in the entity &" + name + ";");
+					utf8::Append(out, cp);
+					continue;
+				}
+				// A general entity reference: its syntax was checked when the entity was declared.
+				const size_t semi = r.find(';', p);
+				const std::string inner(r.substr(p + 1, semi - p - 1));
+				p = semi + 1;
+				if (const char* predefined = PredefinedEntity(inner))
+				{
+					out += predefined;
+					continue;
+				}
+				ExpandInAttribute(at, inner, FindGeneralEntity(at, inner), out);
+				continue;
+			}
+			if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+			{
+				out += ' ';
+				++p;
+				continue;
+			}
+			out += c;
+			++p;
+		}
+		expanding_.pop_back();
 	}
 
 	// ---- prolog and epilog
@@ -342,8 +580,8 @@ private:
 		return value;
 	}
 
-	// Misc*: comments, processing instructions and white space.
-	void ParseMisc()
+	// Misc*: comments, processing instructions and white space - and, in the prolog, the DOCTYPE.
+	void ParseMisc(bool prolog)
 	{
 		for (;;)
 		{
@@ -351,21 +589,338 @@ private:
 			if (AtEnd())
 				return;
 			if (StartsWith("<!--"))
-				ParseComment();
+			{
+				ParseComment(true);
+			}
 			else if (StartsWith("<?"))
-				ParseProcessingInstruction();
+			{
+				ParseProcessingInstruction(true);
+			}
 			else if (StartsWith("<!DOCTYPE"))
-				Fail(pos_, kWF, "a document type declaration is not supported yet");
+			{
+				if (!prolog)
+					Fail(pos_, kWF, "the document type declaration must come before the root element");
+				if (sawDoctype_)
+					Fail(pos_, kWF, "a document has only one document type declaration");
+				ParseDoctype();
+			}
 			else if (StartsWith("<"))
+			{
 				return;
+			}
 			else
+			{
 				Fail(pos_, kWF, "text is not allowed outside the root element");
+			}
+		}
+	}
+
+	// ---- the document type declaration
+
+	void ParseDoctype()
+	{
+		pos_ += 9;	// "<!DOCTYPE"
+		RequireWhitespace("<!DOCTYPE");
+		sawDoctype_ = true;
+		info_.hasDoctype = true;
+		info_.rootName = std::string(ReadName());
+		const bool space = SkipWhitespace();
+		if (space && (StartsWith("SYSTEM") || StartsWith("PUBLIC")))
+		{
+			ReadExternalId(info_.systemId, info_.publicId, false);
+			info_.hasExternalSubset = true;
+			skippedExternal_ = true;
+			SkipWhitespace();
+		}
+		if (!AtEnd() && s_[pos_] == '[')
+		{
+			++pos_;
+			ParseInternalSubset();
+			SkipWhitespace();
+		}
+		Expect('>', "'>' at the end of the document type declaration");
+	}
+
+	void ParseInternalSubset()
+	{
+		for (;;)
+		{
+			if (AtEnd())
+			{
+				if (!frames_.empty())
+				{
+					PopFrame();
+					continue;
+				}
+				Fail(pos_, kWF, "the internal DTD subset is not closed");
+			}
+			if (SkipWhitespace())
+				continue;
+			const char c = s_[pos_];
+			if (c == ']')
+			{
+				if (!frames_.empty())
+					Fail(pos_, kWF, "']' is not allowed in the replacement text of a parameter entity");
+				++pos_;
+				return;
+			}
+			if (c == '%')
+				TakeDeclarationSeparatorReference();
+			else if (StartsWith("<!--"))
+				ParseComment(false);
+			else if (StartsWith("<?"))
+				ParseProcessingInstruction(false);
+			else if (StartsWith("<!ENTITY"))
+				ParseEntityDeclaration();
+			else if (StartsWith("<!ATTLIST"))
+				ParseAttributeListDeclaration();
+			else if (StartsWith("<!ELEMENT") || StartsWith("<!NOTATION"))
+				SkipDeclaration();
+			else
+				Fail(pos_, kWF, "a markup declaration was expected in the DTD");
+		}
+	}
+
+	// A parameter-entity reference between declarations: its replacement text is read as declarations.
+	void TakeDeclarationSeparatorReference()
+	{
+		const size_t at = pos_;
+		++pos_;	 // '%'
+		const std::string name(ReadName());
+		Expect(';', "';' at the end of the parameter-entity reference");
+		const auto it = dtd_.parameterEntities.find(name);
+		if (it == dtd_.parameterEntities.end())
+			Fail(at, kWF, "the parameter entity %" + name + "; is not declared");
+		if (it->second.external)
+		{
+			// Not read: and so no later entity or attribute-list declaration may be used (XML 1.0 section 5.1).
+			skippedExternal_ = true;
+			stopDeclarations_ = true;
+			return;
+		}
+		const std::string key = "%" + name;
+		CheckNotExpanding(at, key);
+		CountExpansion(at, it->second.value.size());
+		PushFrame(at, key, it->second.value);
+	}
+
+	// EntityValue: character references are expanded now, general entity references are kept as written.
+	std::string ReadEntityValue()
+	{
+		const char quote = s_[pos_++];
+		std::string value;
+		for (;;)
+		{
+			if (AtEnd())
+				Fail(pos_, kWF, "the entity value is not closed");
+			const char c = s_[pos_];
+			if (c == quote)
+			{
+				++pos_;
+				return value;
+			}
+			if (c == '%')
+				Fail(pos_, kWF, "a parameter-entity reference is not allowed inside a declaration in the internal DTD subset");
+			if (c == '&')
+			{
+				if (pos_ + 1 < s_.size() && s_[pos_ + 1] == '#')
+				{
+					utf8::Append(value, TakeCharacterReference());
+					continue;
+				}
+				const size_t start = pos_;
+				ReadEntityReferenceName(start);
+				value.append(s_.data() + start, pos_ - start);
+				continue;
+			}
+			TakeChar(value);
+		}
+	}
+
+	void ParseEntityDeclaration()
+	{
+		pos_ += 8;	// "<!ENTITY"
+		RequireWhitespace("<!ENTITY");
+		bool parameter = false;
+		if (!AtEnd() && s_[pos_] == '%')
+		{
+			++pos_;
+			RequireWhitespace("'%'");
+			parameter = true;
+		}
+		const std::string name(ReadName());
+		RequireWhitespace("the entity name");
+		EntityDecl decl;
+		if (!AtEnd() && (s_[pos_] == '"' || s_[pos_] == '\''))
+		{
+			decl.value = ReadEntityValue();
+		}
+		else if (StartsWith("SYSTEM") || StartsWith("PUBLIC"))
+		{
+			ReadExternalId(decl.systemId, decl.publicId, false);
+			decl.external = true;
+			const bool space = SkipWhitespace();
+			if (space && StartsWith("NDATA"))
+			{
+				if (parameter)
+					Fail(pos_, kWF, "a parameter entity cannot be unparsed (NDATA)");
+				pos_ += 5;
+				RequireWhitespace("NDATA");
+				decl.notation = std::string(ReadName());
+				decl.unparsed = true;
+			}
+		}
+		else
+		{
+			Fail(pos_, kWF, "an entity value or an external identifier was expected");
+		}
+		SkipWhitespace();
+		Expect('>', "'>' at the end of the entity declaration");
+		if (stopDeclarations_ || (!parameter && PredefinedEntity(name) != nullptr))
+			return;
+		auto& table = parameter ? dtd_.parameterEntities : dtd_.generalEntities;
+		if (table.find(name) != table.end())
+			return;	 // the first declaration binds
+		if (!parameter && decl.unparsed)
+			info_.unparsedEntities.push_back(DtdInfo::UnparsedEntity{name, decl.systemId, decl.publicId, decl.notation});
+		table.emplace(name, std::move(decl));
+	}
+
+	// '(' token ('|' token)* ')' with optional white space; names (NOTATION) or name tokens.
+	void ReadEnumeration(bool names)
+	{
+		Expect('(', "'('");
+		for (;;)
+		{
+			SkipWhitespace();
+			if (names)
+				ReadName();
+			else
+				ReadNmtoken();
+			SkipWhitespace();
+			if (!AtEnd() && s_[pos_] == ')')
+			{
+				++pos_;
+				return;
+			}
+			Expect('|', "'|' or ')'");
+		}
+	}
+
+	AttributeType ReadAttributeType()
+	{
+		struct Keyword
+		{
+			const char* text;
+			AttributeType type;
+		};
+		// Longest first, so ID does not match the start of IDREFS.
+		static const Keyword keywords[] = {
+			{"CDATA", AttributeType::CData},		 {"IDREFS", AttributeType::IdRefs},	   {"IDREF", AttributeType::IdRef},
+			{"ID", AttributeType::Id},				 {"ENTITIES", AttributeType::Tokenized}, {"ENTITY", AttributeType::Tokenized},
+			{"NMTOKENS", AttributeType::Tokenized}, {"NMTOKEN", AttributeType::Tokenized},
+		};
+		for (const Keyword& k : keywords)
+		{
+			const std::string_view text(k.text);
+			if (StartsWith(text) && pos_ + text.size() < s_.size() && IsWhitespaceByte(s_[pos_ + text.size()]))
+			{
+				pos_ += text.size();
+				return k.type;
+			}
+		}
+		if (StartsWith("NOTATION"))
+		{
+			pos_ += 8;
+			RequireWhitespace("NOTATION");
+			ReadEnumeration(true);
+			return AttributeType::Tokenized;
+		}
+		if (!AtEnd() && s_[pos_] == '(')
+		{
+			ReadEnumeration(false);
+			return AttributeType::Tokenized;
+		}
+		Fail(pos_, kWF, "an attribute type was expected");
+	}
+
+	void ParseAttributeListDeclaration()
+	{
+		pos_ += 9;	// "<!ATTLIST"
+		RequireWhitespace("<!ATTLIST");
+		const std::string element(ReadName());
+		for (;;)
+		{
+			const bool space = SkipWhitespace();
+			if (AtEnd())
+				Fail(pos_, kWF, "the attribute-list declaration is not closed");
+			if (s_[pos_] == '>')
+			{
+				++pos_;
+				return;
+			}
+			if (!space)
+				Fail(pos_, kWF, "white space must separate attribute definitions");
+			AttributeDecl decl;
+			decl.name = std::string(ReadName());
+			RequireWhitespace("the attribute name");
+			decl.type = ReadAttributeType();
+			RequireWhitespace("the attribute type");
+			if (StartsWith("#REQUIRED"))
+			{
+				pos_ += 9;
+			}
+			else if (StartsWith("#IMPLIED"))
+			{
+				pos_ += 8;
+			}
+			else
+			{
+				if (StartsWith("#FIXED"))
+				{
+					pos_ += 6;
+					RequireWhitespace("#FIXED");
+				}
+				decl.defaultValue = ReadAttributeValue();
+				decl.hasDefault = true;
+			}
+			if (stopDeclarations_)
+				continue;
+			std::vector<AttributeDecl>& list = dtd_.attributeLists[element];
+			const bool known = std::any_of(list.begin(), list.end(), [&](const AttributeDecl& d) { return d.name == decl.name; });
+			if (!known)
+				list.push_back(std::move(decl));  // the first declaration binds
+		}
+	}
+
+	// An element or notation declaration: read to its '>' and dropped.
+	void SkipDeclaration()
+	{
+		const size_t at = pos_;
+		pos_ += 2;	// "<!"
+		std::string scratch;
+		for (;;)
+		{
+			if (AtEnd())
+				Fail(at, kWF, "the declaration is not closed");
+			const char c = s_[pos_];
+			if (c == '>')
+			{
+				++pos_;
+				return;
+			}
+			if (c == '"' || c == '\'')
+			{
+				ReadQuotedLiteral();
+				continue;
+			}
+			TakeChar(scratch);
 		}
 	}
 
 	// ---- markup
 
-	void ParseComment()
+	void ParseComment(bool report)
 	{
 		pos_ += 4;	// "<!--"
 		std::string text;
@@ -384,11 +939,14 @@ private:
 			}
 			TakeChar(text);
 		}
-		FlushText();
-		out_.Comment(text);
+		if (report)
+		{
+			FlushText();
+			out_.Comment(text);
+		}
 	}
 
-	void ParseProcessingInstruction()
+	void ParseProcessingInstruction(bool report)
 	{
 		const size_t at = pos_;
 		pos_ += 2;	// "<?"
@@ -410,8 +968,11 @@ private:
 			}
 		}
 		pos_ += 2;	// "?>"
-		FlushText();
-		out_.ProcessingInstruction(target, data);
+		if (report)
+		{
+			FlushText();
+			out_.ProcessingInstruction(target, data);
+		}
 	}
 
 	void ParseCData()
@@ -463,7 +1024,17 @@ private:
 				Fail(pos_, kWF, "'<' is not allowed in an attribute value");
 			if (c == '&')
 			{
-				TakeReference(value);
+				const size_t at = pos_;
+				if (pos_ + 1 < s_.size() && s_[pos_ + 1] == '#')
+				{
+					utf8::Append(value, TakeCharacterReference());
+					continue;
+				}
+				const std::string name = ReadEntityReferenceName(at);
+				if (const char* predefined = PredefinedEntity(name))
+					value += predefined;
+				else
+					ExpandInAttribute(at, name, FindGeneralEntity(at, name), value);
 				continue;
 			}
 			if (c == '\t' || c == '\n' || c == '\r')
@@ -474,6 +1045,52 @@ private:
 				continue;
 			}
 			TakeChar(value);
+		}
+	}
+
+	static uint8_t FlagsOf(AttributeType type)
+	{
+		if (type == AttributeType::Id)
+			return kAttrIsId;
+		if (type == AttributeType::IdRef || type == AttributeType::IdRefs)
+			return kAttrIsIdrefs;
+		return 0;
+	}
+
+	// Applies the DTD to the attributes just read: declared types (normalization, ID flags) and defaults.
+	void ApplyAttributeDeclarations(const std::string& element)
+	{
+		for (PendingAttribute& a : attributes_)
+		{
+			if (a.qname == "xml:id")
+			{
+				a.value = NormalizeTokenized(a.value);
+				a.flags = kAttrIsId;
+				continue;
+			}
+			const AttributeDecl* decl = dtd_.FindAttribute(element, a.qname);
+			if (decl != nullptr && decl->type != AttributeType::CData)
+			{
+				a.value = NormalizeTokenized(a.value);
+				a.flags = FlagsOf(decl->type);
+			}
+		}
+		const auto list = dtd_.attributeLists.find(element);
+		if (list == dtd_.attributeLists.end())
+			return;
+		for (const AttributeDecl& decl : list->second)
+		{
+			if (!decl.hasDefault)
+				continue;
+			const bool given = std::any_of(attributes_.begin(), attributes_.end(), [&](const PendingAttribute& a) { return a.qname == decl.name; });
+			if (given)
+				continue;
+			PendingAttribute a;
+			a.qname = decl.name;
+			a.value = decl.type == AttributeType::CData ? decl.defaultValue : NormalizeTokenized(decl.defaultValue);
+			a.at = pos_;
+			a.flags = FlagsOf(decl.type);
+			attributes_.push_back(std::move(a));
 		}
 	}
 
@@ -512,11 +1129,12 @@ private:
 				if (a.qname == name)
 					Fail(at, kWF, "the attribute " + name + " appears twice");
 			}
-			attributes_.push_back(PendingAttribute{std::move(name), std::move(value), at});
+			attributes_.push_back(PendingAttribute{std::move(name), std::move(value), at, 0});
 		}
+		ApplyAttributeDeclarations(qname);
 		out_.StartElement(SplitQName(qname), NamespaceList());
 		for (const PendingAttribute& a : attributes_)
-			out_.Attribute(SplitQName(a.qname), a.value, 0);
+			out_.Attribute(SplitQName(a.qname), a.value, a.flags);
 		out_.EndStartTag();
 		if (empty)
 			out_.EndElement();
@@ -531,6 +1149,8 @@ private:
 		const std::string_view name = ReadName();
 		SkipWhitespace();
 		Expect('>', "'>' at the end of the end tag");
+		if (!frames_.empty() && open_.size() <= frames_.back().openDepth)
+			Fail(at, kWF, "an end tag in an entity's replacement text cannot close an element started outside it");
 		if (name != open_.back())
 			Fail(at, kWF, "the end tag </" + std::string(name) + "> does not match <" + open_.back() + ">");
 		open_.pop_back();
@@ -557,7 +1177,16 @@ private:
 		while (!open_.empty())
 		{
 			if (AtEnd())
+			{
+				if (!frames_.empty())
+				{
+					if (open_.size() != frames_.back().openDepth)
+						Fail(pos_, kWF, "an element started in an entity's replacement text must end there");
+					PopFrame();
+					continue;
+				}
 				Fail(pos_, kWF, "the element <" + open_.back() + "> is not closed");
+			}
 			const char c = s_[pos_];
 			if (c == '<')
 			{
@@ -568,7 +1197,7 @@ private:
 				}
 				else if (StartsWith("<!--"))
 				{
-					ParseComment();
+					ParseComment(true);
 				}
 				else if (StartsWith("<![CDATA["))
 				{
@@ -576,7 +1205,7 @@ private:
 				}
 				else if (StartsWith("<?"))
 				{
-					ParseProcessingInstruction();
+					ParseProcessingInstruction(true);
 				}
 				else if (StartsWith("<!"))
 				{
@@ -590,21 +1219,23 @@ private:
 			}
 			else if (c == '&')
 			{
-				TakeReference(text_);
+				TakeContentReference();
 			}
 			else
 			{
 				ParseCharData();
 			}
 		}
+		if (!frames_.empty())
+			Fail(pos_, kWF, "the root element ended inside an entity's replacement text");
 	}
 };
 
 }	// namespace
 
-void ParseXml(std::string_view utf8, const ParseOptions& options, Receiver& out)
+void ParseXml(std::string_view utf8, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut)
 {
-	Parser parser(utf8, options, out);
+	Parser parser(utf8, options, out, dtdOut);
 	parser.Run();
 }
 
