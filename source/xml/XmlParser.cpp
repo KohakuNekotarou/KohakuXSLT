@@ -83,8 +83,8 @@ const char* PredefinedEntity(std::string_view name)
 }
 
 // A character reference "&#...;" starting at p in text. On success moves p past it.
-// False for a malformed reference or one to a character XML does not allow.
-bool ReadCharRef(std::string_view text, size_t& p, char32_t& out)
+// False for a malformed reference or one to a character XML does not allow (XML 1.1 allows the control characters).
+bool ReadCharRef(std::string_view text, size_t& p, char32_t& out, bool xml11)
 {
 	size_t q = p + 2;	// "&#"
 	bool hex = false;
@@ -115,7 +115,7 @@ bool ReadCharRef(std::string_view text, size_t& p, char32_t& out)
 	}
 	if (q >= text.size() || digits == 0)
 		return false;
-	if (!xmlchars::IsChar(static_cast<char32_t>(value)))
+	if (xml11 ? !xmlchars::IsChar11(static_cast<char32_t>(value)) : !xmlchars::IsChar(static_cast<char32_t>(value)))
 		return false;
 	out = static_cast<char32_t>(value);
 	p = q + 1;
@@ -186,6 +186,7 @@ private:
 
 	DtdModel dtd_;
 	DtdInfo info_;
+	bool xml11_ = false;  // the XML declaration said version="1.1"
 	bool sawDoctype_ = false;
 	bool skippedExternal_ = false;	 // an external subset or external parameter entity was not read
 	bool stopDeclarations_ = false;	 // after an unread external parameter entity (XML 1.0 section 5.1)
@@ -304,26 +305,44 @@ private:
 		}
 	}
 
-	// Appends the character at pos_ to out after checking it is a Char; CRLF and CR become LF.
+	// Appends the character at pos_ to out after checking it is a Char. Line ends become LF: CRLF and CR, and in
+	// XML 1.1 also NEL, CR NEL and LSEP (XML 1.1 section 2.11).
 	void TakeChar(std::string& out)
 	{
 		const unsigned char c = static_cast<unsigned char>(s_[pos_]);
 		if (c == '\r')
 		{
 			out += '\n';
-			pos_ += (pos_ + 1 < s_.size() && s_[pos_ + 1] == '\n') ? 2 : 1;
+			++pos_;
+			if (pos_ < s_.size() && s_[pos_] == '\n')
+				++pos_;
+			else if (xml11_ && StartsWith("\xC2\x85"))
+				pos_ += 2;
 			return;
 		}
 		if (c < 0x80)
 		{
 			if (c < 0x20 && c != '\t' && c != '\n')
 				Fail(pos_, kWF, "this character is not allowed in XML");
+			if (xml11_ && c == 0x7F)
+				Fail(pos_, kWF, "in XML 1.1 this character may only be written as a character reference");
 			out += static_cast<char>(c);
 			++pos_;
 			return;
 		}
 		size_t length = 0;
 		const char32_t cp = PeekCodepoint(length);
+		if (xml11_)
+		{
+			if (cp == 0x85 || cp == 0x2028)
+			{
+				out += '\n';
+				pos_ += length;
+				return;
+			}
+			if (xmlchars::IsRestrictedChar11(cp))
+				Fail(pos_, kWF, "in XML 1.1 this character may only be written as a character reference");
+		}
 		if (!xmlchars::IsChar(cp))
 			Fail(pos_, kWF, "this character is not allowed in XML");
 		out.append(s_.data() + pos_, length);
@@ -440,7 +459,7 @@ private:
 	{
 		const size_t at = pos_;
 		char32_t cp = 0;
-		if (!ReadCharRef(s_, pos_, cp))
+		if (!ReadCharRef(s_, pos_, cp, xml11_))
 			Fail(at, kWF, "a malformed character reference, or one to a character that is not allowed in XML");
 		return cp;
 	}
@@ -490,7 +509,7 @@ private:
 				if (p + 1 < r.size() && r[p + 1] == '#')
 				{
 					char32_t cp = 0;
-					if (!ReadCharRef(r, p, cp))
+					if (!ReadCharRef(r, p, cp, xml11_))
 						Fail(at, kWF, "a malformed character reference in the entity &" + name + ";");
 					utf8::Append(out, cp);
 					continue;
@@ -536,6 +555,7 @@ private:
 			if (version[i] < '0' || version[i] > '9')
 				Fail(pos_, kWF, "the XML version must be 1.x");
 		}
+		xml11_ = version == "1.1";	// any other 1.x is read as 1.0 (XML 1.0 Fifth Edition, section 2.8)
 		bool space = SkipWhitespace();
 		if (space && StartsWith("encoding"))
 		{
@@ -1041,7 +1061,10 @@ private:
 				value += ' ';
 				continue;
 			}
+			const size_t before = value.size();
 			TakeChar(value);
+			if (xml11_ && value.size() == before + 1 && value.back() == '\n')
+				value.back() = ' ';	 // NEL or LSEP: a line end, so a space (XML 1.1 section 3.3.3)
 		}
 	}
 
@@ -1103,6 +1126,8 @@ private:
 		{
 			if (it->prefix == prefix)
 			{
+				if (!prefix.empty() && it->uri.empty())
+					return false;  // undeclared (Namespaces in XML 1.1)
 				uri = it->uri;
 				return true;
 			}
@@ -1154,7 +1179,7 @@ private:
 				Fail(a.at, kNS, "only the prefix xml can be bound to " + std::string(kXmlNamespace));
 			if (a.value == kXmlnsNamespace)
 				Fail(a.at, kNS, "no prefix can be bound to " + std::string(kXmlnsNamespace));
-			if (!prefix.empty() && a.value.empty())
+			if (!prefix.empty() && a.value.empty() && !xml11_)
 				Fail(a.at, kNS, "a prefix cannot be undeclared in XML 1.0");
 			bindings_.push_back(ScopedBinding{prefix, a.value});
 			declared.push_back(NamespaceBinding{pool_.AllocatePrefix(prefix), pool_.AllocateUri(a.value)});

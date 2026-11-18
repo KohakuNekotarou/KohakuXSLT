@@ -12,6 +12,11 @@ bool IsChar(char32_t c);
 // S: #x20 | #x9 | #xD | #xA
 bool IsWhitespace(char32_t c);
 
+// XML 1.1: Char ([#x1-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]) and RestrictedChar
+// ([#x1-#x8] | [#xB-#xC] | [#xE-#x1F] | [#x7F-#x84] | [#x86-#x9F]) - a RestrictedChar may only be written as a reference.
+bool IsChar11(char32_t c);
+bool IsRestrictedChar11(char32_t c);
+
 // NameStartChar and NameChar (XML 1.0 Fifth Edition, productions [4] and [4a]).
 bool IsNameStartChar(char32_t c);
 bool IsNameChar(char32_t c);

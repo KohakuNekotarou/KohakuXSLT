@@ -16,6 +16,17 @@ bool IsWhitespace(char32_t c)
 	return c == 0x20 || c == 0x9 || c == 0xD || c == 0xA;
 }
 
+bool IsChar11(char32_t c)
+{
+	return (c >= 0x1 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0x10FFFF);
+}
+
+bool IsRestrictedChar11(char32_t c)
+{
+	return (c >= 0x1 && c <= 0x8) || c == 0xB || c == 0xC || (c >= 0xE && c <= 0x1F) || (c >= 0x7F && c <= 0x84) ||
+		   (c >= 0x86 && c <= 0x9F);
+}
+
 bool IsNameStartChar(char32_t c)
 {
 	if (c < 0x80)
