@@ -14,12 +14,21 @@ bool IsContainer(NodeKind kind)
 	return kind == NodeKind::Document || kind == NodeKind::Element;
 }
 
-// The namespace nodes of element e: every prefix bound in scope (the innermost declaration wins),
-// always including xml, without the default namespace once it is undeclared. Ordered by prefix code.
+// The namespace nodes of element e (see InScopeBindings).
 std::vector<NodeRef> InScopeNamespaces(const Document& doc, uint32_t e)
 {
+	std::vector<NodeRef> nodes;
+	for (const NamespaceBinding& b : InScopeBindings(doc, e))
+		nodes.push_back(NodeRef{&doc, e, -2 - static_cast<int32_t>(b.prefix)});
+	return nodes;
+}
+
+}	// namespace
+
+std::vector<NamespaceBinding> InScopeBindings(const Document& doc, uint32_t element)
+{
 	std::vector<std::pair<PrefixCode, UriCode>> seen;
-	for (uint32_t x = e; x != Document::kNone; x = doc.ParentOf(x))
+	for (uint32_t x = element; x != Document::kNone; x = doc.ParentOf(x))
 	{
 		if (doc.KindOf(x) != NodeKind::Element)
 			continue;
@@ -36,17 +45,15 @@ std::vector<NodeRef> InScopeNamespaces(const Document& doc, uint32_t e)
 	if (!std::any_of(seen.begin(), seen.end(), [&](const auto& s) { return s.first == xml; }))
 		seen.emplace_back(xml, doc.Pool().XmlUri());
 	std::sort(seen.begin(), seen.end());
-	std::vector<NodeRef> nodes;
+	std::vector<NamespaceBinding> bindings;
 	for (const auto& s : seen)
 	{
 		if (s.second == 0)
 			continue;  // xmlns="": no default namespace here
-		nodes.push_back(NodeRef{&doc, e, -2 - static_cast<int32_t>(s.first)});
+		bindings.push_back(NamespaceBinding{s.first, s.second});
 	}
-	return nodes;
+	return bindings;
 }
-
-}	// namespace
 
 AxisIterator IterateAxis(const NodeRef& origin, Axis axis)
 {

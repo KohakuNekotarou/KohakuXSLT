@@ -67,4 +67,8 @@ private:
 
 AxisIterator IterateAxis(const NodeRef& origin, Axis axis);
 
+// The namespace bindings in scope at an element - what its namespace axis holds: every prefix bound
+// (the innermost declaration wins), always xml, never an undeclared default. Ordered by prefix code.
+std::vector<NamespaceBinding> InScopeBindings(const Document& doc, uint32_t element);
+
 }	// namespace kx

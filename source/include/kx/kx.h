@@ -2,10 +2,17 @@
 // from the InDesign SDK and defines no macros, so it can be included after any other header.
 #pragma once
 
+#include <string>
+
 namespace kx
 {
 
 // The library's name and version: "Kohaku XSLT <major>.<minor>.<patch>".
 const char* Version();
+
+// Reads an XML file (any encoding the parser knows) and writes it back out as UTF-8 XML.
+// Paths are UTF-8. On failure returns false with error set: "<path>:<line>:<column>: <message>"
+// when the input is not well-formed, otherwise what went wrong. Never throws.
+bool CopyXmlFile(const std::string& inUtf8Path, const std::string& outUtf8Path, std::string& error);
 
 }	// namespace kx
