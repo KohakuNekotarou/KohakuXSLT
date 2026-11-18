@@ -119,12 +119,92 @@ bool AsPath(const std::string& reference, std::filesystem::path& path, std::stri
 	return false;
 }
 
+bool IsSeparator(wchar_t c)
+{
+	return c == L'\\' || c == L'/';
+}
+
+void LowerAscii(std::wstring& s)
+{
+	for (wchar_t& c : s)
+	{
+		if (c >= L'A' && c <= L'Z')
+			c = static_cast<wchar_t>(c - L'A' + L'a');
+	}
+}
+
+// \\.\... or \\?\... (either slash): a device or the raw namespace.
+bool IsDevicePath(const std::wstring& p)
+{
+	return p.size() >= 4 && IsSeparator(p[0]) && IsSeparator(p[1]) && (p[2] == L'.' || p[2] == L'?') && IsSeparator(p[3]);
+}
+
+// The server of \\server\share\... (either slash), lower-cased; "" for a path on this machine.
+std::wstring ServerOf(const std::wstring& p)
+{
+	if (p.size() < 3 || !IsSeparator(p[0]) || !IsSeparator(p[1]) || IsDevicePath(p))
+		return std::wstring();
+	size_t end = 2;
+	while (end < p.size() && !IsSeparator(p[end]))
+		++end;
+	std::wstring server = p.substr(2, end - 2);
+	LowerAscii(server);
+	return server;
+}
+
+// A name Windows takes for a device in every folder, whatever extension follows it.
+bool IsReservedDeviceName(std::wstring name)
+{
+	const size_t dot = name.find(L'.');
+	if (dot != std::wstring::npos)
+		name.resize(dot);
+	while (!name.empty() && name.back() == L' ')
+		name.pop_back();
+	LowerAscii(name);
+	if (name == L"con" || name == L"prn" || name == L"aux" || name == L"nul" || name == L"conin$" || name == L"conout$")
+		return true;
+	if (name.size() == 4 && (name.compare(0, 3, L"com") == 0 || name.compare(0, 3, L"lpt") == 0))
+	{
+		const wchar_t d = name[3];
+		return (d >= L'1' && d <= L'9') || d == L'\x00B9' || d == L'\x00B2' || d == L'\x00B3';	// also COM followed by superscript 1, 2, 3
+	}
+	return false;
+}
+
+std::string Utf8(const std::wstring& s)
+{
+	return std::filesystem::path(s).u8string();
+}
+
 }	// namespace
 
-EntityResolver FileEntityResolver()
+bool MayReadEntityFile(const std::string& target, const std::string& base, std::string& why)
 {
-	return [](const std::string& systemId, const std::string& baseUri, std::string& bytes, std::string& resolvedUri,
-			  std::string& error) -> FetchResult {
+	const std::filesystem::path path = std::filesystem::u8path(target);
+	const std::wstring& p = path.native();
+	if (IsDevicePath(p))
+	{
+		why = target + " names a device, not a file";
+		return false;
+	}
+	const std::wstring server = ServerOf(p);
+	if (!server.empty() && server != ServerOf(std::filesystem::u8path(base).native()))
+	{
+		why = target + " is on another machine (" + Utf8(server) + "), and the document is not from there";
+		return false;
+	}
+	if (IsReservedDeviceName(path.filename().native()))
+	{
+		why = target + " names a device, not a file";
+		return false;
+	}
+	return true;
+}
+
+EntityResolver FileEntityResolver(uint64_t maxBytes)
+{
+	return [maxBytes](const std::string& systemId, const std::string& baseUri, std::string& bytes, std::string& resolvedUri,
+					  std::string& error) -> FetchResult {
 		if (systemId.find('#') != std::string::npos)
 		{
 			error = "a system identifier cannot have a fragment identifier (#)";
@@ -133,6 +213,8 @@ EntityResolver FileEntityResolver()
 		std::filesystem::path target;
 		if (!AsPath(systemId, target, error))
 			return FetchResult::Refused;
+		std::filesystem::path base;
+		const bool haveBase = !baseUri.empty() && AsPath(baseUri, base, error);
 		if (!target.is_absolute())
 		{
 			if (baseUri.empty())
@@ -140,8 +222,7 @@ EntityResolver FileEntityResolver()
 				error = "there is no base URI to resolve it against";
 				return FetchResult::Refused;
 			}
-			std::filesystem::path base;
-			if (!AsPath(baseUri, base, error))
+			if (!haveBase)
 			{
 				error = "it is relative to " + baseUri + ", and " + error;
 				return FetchResult::Refused;
@@ -149,6 +230,22 @@ EntityResolver FileEntityResolver()
 			target = base.parent_path() / target;  // a path with a root directory but no drive keeps the base's drive
 		}
 		resolvedUri = target.lexically_normal().u8string();
+		// Before anything touches the path: no other machine, no device.
+		if (!MayReadEntityFile(resolvedUri, haveBase ? base.u8string() : std::string(), error))
+			return FetchResult::Refused;
+		std::error_code ec;
+		const std::filesystem::path file = std::filesystem::u8path(resolvedUri);
+		if (!std::filesystem::is_regular_file(file, ec))
+		{
+			error = "cannot open " + resolvedUri + (std::filesystem::exists(file, ec) ? " (it is not a file)" : "");
+			return FetchResult::Failed;
+		}
+		const uintmax_t size = std::filesystem::file_size(file, ec);
+		if (ec || size > maxBytes)
+		{
+			error = resolvedUri + " is larger than " + std::to_string(maxBytes) + " bytes";
+			return FetchResult::Failed;
+		}
 		if (!ReadFile(resolvedUri, bytes, error))
 			return FetchResult::Failed;
 		return FetchResult::Read;

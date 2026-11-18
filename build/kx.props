@@ -6,6 +6,9 @@
   <PropertyGroup>
     <OutDir>$(MSBuildThisFileDirectory)x64\$(Configuration)\</OutDir>
     <IntDir>$(MSBuildThisFileDirectory)obj\$(ProjectName)\$(Configuration)\</IntDir>
+    <!-- No incremental linking: it once updated kxtest.exe's time but kept an old function from the library,
+         so the tests ran code that was no longer in the source. -->
+    <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>

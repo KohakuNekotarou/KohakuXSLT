@@ -916,6 +916,7 @@ private:
 			NoteNotRead(what, notRead);
 			return;
 		}
+		CountExpansion(at, text->text.size());	// a DTD read from elsewhere counts like any external text
 		PushInput(at, "[dtd]", text->text, &text->uri, Role::ExternalSubset);
 		SkipTextDeclaration();
 		ParseSubset(false);

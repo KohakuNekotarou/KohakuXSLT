@@ -209,6 +209,84 @@ KX_TEST(ext_error_inside_external_dtd_names_it)
 	}
 }
 
+KX_TEST(ext_resolver_refuses_other_machines_and_devices)
+{
+	// An external DTD on another machine or naming a device is not read: nothing is fetched, nothing is opened...
+	KX_CHECK_EQ(Events("<!DOCTYPE a SYSTEM \"\\\\kx.invalid\\share\\x.dtd\"><a/>"), std::string("startdoc|<a|>|</|enddoc"));
+	KX_CHECK_EQ(Events("<!DOCTYPE a SYSTEM \"//kx.invalid/share/x.dtd\"><a/>"), std::string("startdoc|<a|>|</|enddoc"));
+	KX_CHECK_EQ(Events("<!DOCTYPE a SYSTEM \"file://kx.invalid/share/x.dtd\"><a/>"), std::string("startdoc|<a|>|</|enddoc"));
+	// ...and an entity referenced in content is an error that says it was not read (not that it failed).
+	const std::string pipe = Rejection("<!DOCTYPE a [<!ENTITY e SYSTEM \"\\\\.\\pipe\\kx\">]><a>&e;</a>");
+	KX_CHECK(StartsWith(pipe, "XML-IO"));
+	KX_CHECK(pipe.find("is not read") != std::string::npos);
+	const std::string nul = Rejection("<!DOCTYPE a [<!ENTITY e SYSTEM \"NUL\">]><a>&e;</a>");
+	KX_CHECK(StartsWith(nul, "XML-IO"));
+	KX_CHECK(nul.find("is not read") != std::string::npos);
+	KX_CHECK(StartsWith(Rejection("<!DOCTYPE a [<!ENTITY e SYSTEM \"Nul.txt\">]><a>&e;</a>"), "XML-IO"));
+	KX_CHECK(StartsWith(Rejection("<!DOCTYPE a [<!ENTITY e SYSTEM \"sub\">]><a>&e;</a>"), "XML-IO"));	// a folder
+}
+
+KX_TEST(ext_may_read_entity_file)
+{
+	using kx::host::MayReadEntityFile;
+	std::string why;
+	KX_CHECK(MayReadEntityFile("C:\\dir\\x.dtd", "C:\\dir\\doc.xml", why));
+	KX_CHECK(MayReadEntityFile("C:\\dir\\console.xml", "C:\\dir\\doc.xml", why));
+	KX_CHECK(MayReadEntityFile("C:\\dir\\com10.xml", "C:\\dir\\doc.xml", why));
+	// A share is read when the document itself came from that server.
+	KX_CHECK(MayReadEntityFile("\\\\nas\\books\\b.dtd", "\\\\NAS\\books\\b.xml", why));
+	KX_CHECK(MayReadEntityFile("//nas/books/b.dtd", "\\\\nas\\other\\b.xml", why));
+	KX_CHECK(!MayReadEntityFile("\\\\evil\\x\\b.dtd", "\\\\nas\\books\\b.xml", why));
+	KX_CHECK(!MayReadEntityFile("\\\\nas\\books\\b.dtd", "C:\\dir\\doc.xml", why));
+	KX_CHECK(why.find("nas") != std::string::npos);
+	KX_CHECK(!MayReadEntityFile("\\\\?\\C:\\dir\\x.dtd", "C:\\dir\\doc.xml", why));
+	KX_CHECK(!MayReadEntityFile("\\\\.\\pipe\\x", "C:\\dir\\doc.xml", why));
+	KX_CHECK(!MayReadEntityFile("C:\\dir\\NUL", "C:\\dir\\doc.xml", why));
+	KX_CHECK(!MayReadEntityFile("C:\\dir\\nul.txt", "C:\\dir\\doc.xml", why));
+	KX_CHECK(!MayReadEntityFile("C:\\dir\\com1.xml", "C:\\dir\\doc.xml", why));
+	KX_CHECK(!MayReadEntityFile("C:\\dir\\LPT9", "C:\\dir\\doc.xml", why));
+	KX_CHECK(!MayReadEntityFile("C:\\dir\\conout$", "C:\\dir\\doc.xml", why));
+}
+
+KX_TEST(ext_resolver_size_limit)
+{
+	Put("big.ent", std::string(300, 'x'));
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
+	kx::ParseOptions options = Options();
+	options.resolver = kx::host::FileEntityResolver(200);
+	std::string message;
+	try
+	{
+		kx::ParseXmlBytes("<!DOCTYPE a [<!ENTITY e SYSTEM \"big.ent\">]><a>&e;</a>", options, pool, r);
+	}
+	catch (const kx::XmlError& e)
+	{
+		message = e.code + ": " + e.what();
+	}
+	KX_CHECK(StartsWith(message, "XML-IO"));
+	KX_CHECK(message.find("larger") != std::string::npos);
+}
+
+KX_TEST(ext_external_subset_counts_toward_the_expansion_limit)
+{
+	Put("x4.dtd", "<!-- " + std::string(200, 'x') + " -->");
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
+	kx::ParseOptions options = Options();
+	options.maxEntityExpansion = 100;
+	std::string code;
+	try
+	{
+		kx::ParseXmlBytes("<!DOCTYPE a SYSTEM \"x4.dtd\"><a/>", options, pool, r);
+	}
+	catch (const kx::XmlError& e)
+	{
+		code = e.code;
+	}
+	KX_CHECK_EQ(code, std::string("XML-LIMIT"));
+}
+
 KX_TEST(ext_without_resolver_keeps_m0_behaviour)
 {
 	Put("x.dtd", "<!ENTITY e \"x\">");
