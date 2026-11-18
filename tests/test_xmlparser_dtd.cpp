@@ -11,18 +11,20 @@ namespace
 
 std::string Events(const std::string& xml)
 {
-	kxtest::RecordingReceiver r;
-	kx::ParseXml(xml, kx::ParseOptions(), r);
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
+	kx::ParseXml(xml, kx::ParseOptions(), pool, r);
 	return r.Joined();
 }
 
 // "<code>: <message>" of the error, or "accepted".
 std::string Rejection(const std::string& xml)
 {
-	kxtest::RecordingReceiver r;
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
 	try
 	{
-		kx::ParseXml(xml, kx::ParseOptions(), r);
+		kx::ParseXml(xml, kx::ParseOptions(), pool, r);
 	}
 	catch (const kx::XmlError& e)
 	{
@@ -65,7 +67,7 @@ KX_TEST(dtd_id_attribute_flagged)
 
 KX_TEST(dtd_xml_id_is_always_an_id)
 {
-	KX_CHECK_EQ(Events("<a xml:id=\" k \"/>"), std::string("startdoc|<a|@xml:id=k#id|>|</|enddoc"));
+	KX_CHECK_EQ(Events("<a xml:id=\" k \"/>"), std::string("startdoc|<a|@{http://www.w3.org/XML/1998/namespace}xml:id=k#id|>|</|enddoc"));
 }
 
 KX_TEST(dtd_nmtokens_value_normalized)
@@ -98,10 +100,11 @@ KX_TEST(dtd_comments_and_pis_in_the_subset_are_not_reported)
 
 KX_TEST(dtd_info_reports_the_external_subset_and_unparsed_entities)
 {
-	kxtest::RecordingReceiver r;
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
 	kx::DtdInfo dtd;
 	kx::ParseXml("<!DOCTYPE a PUBLIC \"-//X//EN\" \"a.dtd\" [<!NOTATION gif SYSTEM 'gif'><!ENTITY pic SYSTEM 'p.gif' NDATA gif>]><a/>",
-				 kx::ParseOptions(), r, &dtd);
+				 kx::ParseOptions(), pool, r, &dtd);
 	KX_CHECK(dtd.hasDoctype);
 	KX_CHECK(dtd.hasExternalSubset);
 	KX_CHECK_EQ(dtd.rootName, std::string("a"));

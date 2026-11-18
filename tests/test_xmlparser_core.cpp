@@ -11,18 +11,20 @@ namespace
 
 std::string Events(const std::string& xml)
 {
-	kxtest::RecordingReceiver r;
-	kx::ParseXml(xml, kx::ParseOptions(), r);
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
+	kx::ParseXml(xml, kx::ParseOptions(), pool, r);
 	return r.Joined();
 }
 
 // Parses xml, expecting it to be rejected; gives "code line:column" of the error, or "accepted".
 std::string ErrorAt(const std::string& xml)
 {
-	kxtest::RecordingReceiver r;
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
 	try
 	{
-		kx::ParseXml(xml, kx::ParseOptions(), r);
+		kx::ParseXml(xml, kx::ParseOptions(), pool, r);
 	}
 	catch (const kx::XmlError& e)
 	{
@@ -45,9 +47,9 @@ KX_TEST(parse_prolog_and_epilog_misc)
 				std::string("startdoc|c:c|<a|>|</|pi:p |enddoc"));
 }
 
-KX_TEST(parse_qualified_names_split_lexically)
+KX_TEST(parse_qualified_names_resolve)
 {
-	KX_CHECK_EQ(Events("<p:a q:x='1'/>"), std::string("startdoc|<p:a|@q:x=1|>|</|enddoc"));
+	KX_CHECK_EQ(Events("<p:a xmlns:p='u' xmlns:q='v' q:x='1'/>"), std::string("startdoc|<{u}p:a xmlns:p=u xmlns:q=v|@{v}q:x=1|>|</|enddoc"));
 }
 
 KX_TEST(parse_normalizes_newlines)
@@ -88,11 +90,12 @@ KX_TEST(parse_truncated_inputs_never_crash)
 	int notRejected = 0;
 	for (size_t n = 0; n < doc.size(); ++n)
 	{
-		kxtest::RecordingReceiver r;
+		kx::NamePool pool;
+		kxtest::RecordingReceiver r(pool);
 		bool rejected = false;
 		try
 		{
-			kx::ParseXml(doc.substr(0, n), kx::ParseOptions(), r);
+			kx::ParseXml(doc.substr(0, n), kx::ParseOptions(), pool, r);
 		}
 		catch (const kx::XmlError&)
 		{
@@ -114,7 +117,8 @@ KX_TEST(parse_100k_deep_nesting)
 		doc += "<a>";
 	for (size_t i = 0; i < depth; ++i)
 		doc += "</a>";
+	kx::NamePool pool;
 	kxtest::CountingReceiver r;
-	kx::ParseXml(doc, kx::ParseOptions(), r);
+	kx::ParseXml(doc, kx::ParseOptions(), pool, r);
 	KX_CHECK_EQ(r.starts + r.ends + r.documents, size_t(2 * depth + 2));
 }

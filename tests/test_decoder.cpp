@@ -15,8 +15,9 @@ std::string Events(const std::string& bytes, bool withHost = false)
 	kx::ParseOptions options;
 	if (withHost)
 		options.decoder = kx::host::WindowsDecodeHook();
-	kxtest::RecordingReceiver r;
-	kx::ParseXmlBytes(bytes, options, r);
+	kx::NamePool pool;
+	kxtest::RecordingReceiver r(pool);
+	kx::ParseXmlBytes(bytes, options, pool, r);
 	return r.Joined();
 }
 

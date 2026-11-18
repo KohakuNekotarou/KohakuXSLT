@@ -190,10 +190,10 @@ std::string DecodeXmlBytes(std::string_view bytes, const ParseOptions& options)
 	Fail(options, "the encoding " + declared + " is not supported");
 }
 
-void ParseXmlBytes(std::string_view bytes, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut)
+void ParseXmlBytes(std::string_view bytes, const ParseOptions& options, NamePool& pool, Receiver& out, DtdInfo* dtdOut)
 {
 	const std::string utf8 = DecodeXmlBytes(bytes, options);
-	ParseXml(utf8, options, out, dtdOut);
+	ParseXml(utf8, options, pool, out, dtdOut);
 }
 
 }	// namespace kx

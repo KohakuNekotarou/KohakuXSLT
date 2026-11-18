@@ -46,12 +46,13 @@ struct DtdInfo
 	std::vector<UnparsedEntity> unparsedEntities;
 };
 
-// Parses a whole document that is already UTF-8 and delivers it to out.
-// Throws XmlError when the document is not well-formed. dtdOut, when given, receives the DTD's facts.
-void ParseXml(std::string_view utf8, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut = nullptr);
+// Parses a whole document that is already UTF-8 and delivers it to out, its names interned in pool
+// (Namespaces in XML 1.0 applied). Throws XmlError when the document is not well-formed or not
+// namespace-well-formed. dtdOut, when given, receives the DTD's facts.
+void ParseXml(std::string_view utf8, const ParseOptions& options, NamePool& pool, Receiver& out, DtdInfo* dtdOut = nullptr);
 
 // Parses a whole document as bytes: the encoding comes from the byte-order mark, the first four
 // bytes and the XML declaration (XML 1.0 Appendix F). Throws XmlError (XML-ENC) when it cannot be decoded.
-void ParseXmlBytes(std::string_view bytes, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut = nullptr);
+void ParseXmlBytes(std::string_view bytes, const ParseOptions& options, NamePool& pool, Receiver& out, DtdInfo* dtdOut = nullptr);
 
 }	// namespace kx

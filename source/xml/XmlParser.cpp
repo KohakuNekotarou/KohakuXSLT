@@ -25,6 +25,7 @@ namespace
 
 constexpr const char* kWF = "XML-WF";
 constexpr const char* kENC = "XML-ENC";
+constexpr const char* kNS = "XML-NS";
 constexpr const char* kLIMIT = "XML-LIMIT";
 
 // How deeply entity references may nest inside each other's replacement text.
@@ -36,23 +37,16 @@ struct PendingAttribute
 	std::string value;
 	size_t at;	// where the attribute's name starts, for error positions
 	uint8_t flags = 0;
+	bool declaration = false;  // xmlns or xmlns:prefix
+	NodeName name;			   // once resolved
 };
 
-NodeName SplitQName(std::string_view qname)
+// A namespace binding in scope.
+struct ScopedBinding
 {
-	NodeName n;
-	const size_t colon = qname.find(':');
-	if (colon == std::string_view::npos)
-	{
-		n.local = std::string(qname);
-	}
-	else
-	{
-		n.prefix = std::string(qname.substr(0, colon));
-		n.local = std::string(qname.substr(colon + 1));
-	}
-	return n;
-}
+	std::string prefix;
+	std::string uri;
+};
 
 bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b)
 {
@@ -138,8 +132,8 @@ bool IsPubidChar(char c)
 class Parser
 {
 public:
-	Parser(std::string_view text, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut)
-		: doc_(text), s_(text), opt_(options), out_(out), dtdOut_(dtdOut)
+	Parser(std::string_view text, const ParseOptions& options, NamePool& pool, Receiver& out, DtdInfo* dtdOut)
+		: doc_(text), s_(text), opt_(options), pool_(pool), out_(out), dtdOut_(dtdOut)
 	{
 	}
 
@@ -181,11 +175,14 @@ private:
 	std::string_view s_;	// what is being read now: the document, or a replacement text
 	size_t pos_ = 0;
 	const ParseOptions& opt_;
+	NamePool& pool_;
 	Receiver& out_;
 	DtdInfo* dtdOut_;
 	std::vector<std::string> open_;	 // the qualified names of the open elements
 	std::string text_;				 // character data not yet delivered
 	std::vector<PendingAttribute> attributes_;
+	std::vector<ScopedBinding> bindings_;  // the namespace declarations in scope, innermost last
+	std::vector<size_t> scopeStarts_;	   // bindings_.size() when each open element started
 
 	DtdModel dtd_;
 	DtdInfo info_;
@@ -1094,9 +1091,81 @@ private:
 		}
 	}
 
+	// The URI a prefix is bound to in scope ("" is the default namespace); false when it is not declared.
+	bool LookUp(std::string_view prefix, std::string& uri) const
+	{
+		if (prefix == "xml")
+		{
+			uri = kXmlNamespace;
+			return true;
+		}
+		for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
+		{
+			if (it->prefix == prefix)
+			{
+				uri = it->uri;
+				return true;
+			}
+		}
+		uri.clear();
+		return prefix.empty();	// no default namespace means "no namespace"
+	}
+
+	// An element's or attribute's QName as an interned name (Namespaces in XML 1.0).
+	NodeName Resolve(std::string_view qname, size_t at, bool isElement)
+	{
+		const size_t colon = qname.find(':');
+		const std::string_view prefix = colon == std::string_view::npos ? std::string_view() : qname.substr(0, colon);
+		const std::string_view local = colon == std::string_view::npos ? qname : qname.substr(colon + 1);
+		if (!xmlchars::IsNCName(local) || (colon != std::string_view::npos && !xmlchars::IsNCName(prefix)))
+			Fail(at, kNS, std::string(qname) + " is not a qualified name");
+		if (prefix == "xmlns")
+			Fail(at, kNS, "the prefix xmlns is reserved for namespace declarations");
+		std::string uri;
+		if (!prefix.empty() || isElement)
+		{
+			if (!LookUp(prefix, uri))
+				Fail(at, kNS, "the prefix " + std::string(prefix) + " is not declared");
+		}
+		return NodeName{pool_.Allocate(uri, local), pool_.AllocatePrefix(prefix)};
+	}
+
+	// The xmlns and xmlns:prefix attributes among attributes_ become bindings in scope.
+	NamespaceList TakeNamespaceDeclarations()
+	{
+		NamespaceList declared;
+		for (PendingAttribute& a : attributes_)
+		{
+			if (a.qname != "xmlns" && a.qname.compare(0, 6, "xmlns:") != 0)
+				continue;
+			a.declaration = true;
+			const std::string prefix = a.qname == "xmlns" ? std::string() : a.qname.substr(6);
+			if (!prefix.empty() && !xmlchars::IsNCName(prefix))
+				Fail(a.at, kNS, a.qname + " is not a valid namespace declaration");
+			if (prefix == "xmlns")
+				Fail(a.at, kNS, "the prefix xmlns cannot be declared");
+			if (prefix == "xml")
+			{
+				if (a.value != kXmlNamespace)
+					Fail(a.at, kNS, "the prefix xml can only be bound to " + std::string(kXmlNamespace));
+				continue;  // it always is: nothing changes
+			}
+			if (a.value == kXmlNamespace)
+				Fail(a.at, kNS, "only the prefix xml can be bound to " + std::string(kXmlNamespace));
+			if (a.value == kXmlnsNamespace)
+				Fail(a.at, kNS, "no prefix can be bound to " + std::string(kXmlnsNamespace));
+			if (!prefix.empty() && a.value.empty())
+				Fail(a.at, kNS, "a prefix cannot be undeclared in XML 1.0");
+			bindings_.push_back(ScopedBinding{prefix, a.value});
+			declared.push_back(NamespaceBinding{pool_.AllocatePrefix(prefix), pool_.AllocateUri(a.value)});
+		}
+		return declared;
+	}
+
 	void ParseStartTag()
 	{
 		++pos_;	 // '<'
+		const size_t elementAt = pos_;
 		std::string qname(ReadName());
 		attributes_.clear();
 		bool empty = false;
@@ -1132,14 +1201,38 @@ private:
 			attributes_.push_back(PendingAttribute{std::move(name), std::move(value), at, 0});
 		}
 		ApplyAttributeDeclarations(qname);
-		out_.StartElement(SplitQName(qname), NamespaceList());
+		const size_t scopeStart = bindings_.size();
+		const NamespaceList declared = TakeNamespaceDeclarations();
+		const NodeName elementName = Resolve(qname, elementAt, true);
+		for (size_t i = 0; i < attributes_.size(); ++i)
+		{
+			PendingAttribute& a = attributes_[i];
+			if (a.declaration)
+				continue;
+			a.name = Resolve(a.qname, a.at, false);
+			for (size_t j = 0; j < i; ++j)
+			{
+				if (!attributes_[j].declaration && attributes_[j].name.fp == a.name.fp)
+					Fail(a.at, kNS, "the attributes " + attributes_[j].qname + " and " + a.qname + " have the same expanded name");
+			}
+		}
+		out_.StartElement(elementName, declared);
 		for (const PendingAttribute& a : attributes_)
-			out_.Attribute(SplitQName(a.qname), a.value, a.flags);
+		{
+			if (!a.declaration)
+				out_.Attribute(a.name, a.value, a.flags);
+		}
 		out_.EndStartTag();
 		if (empty)
+		{
 			out_.EndElement();
+			bindings_.resize(scopeStart);
+		}
 		else
+		{
 			open_.push_back(std::move(qname));
+			scopeStarts_.push_back(scopeStart);
+		}
 	}
 
 	void ParseEndTag()
@@ -1154,6 +1247,8 @@ private:
 		if (name != open_.back())
 			Fail(at, kWF, "the end tag </" + std::string(name) + "> does not match <" + open_.back() + ">");
 		open_.pop_back();
+		bindings_.resize(scopeStarts_.back());
+		scopeStarts_.pop_back();
 		out_.EndElement();
 	}
 
@@ -1233,9 +1328,9 @@ private:
 
 }	// namespace
 
-void ParseXml(std::string_view utf8, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut)
+void ParseXml(std::string_view utf8, const ParseOptions& options, NamePool& pool, Receiver& out, DtdInfo* dtdOut)
 {
-	Parser parser(utf8, options, out, dtdOut);
+	Parser parser(utf8, options, pool, out, dtdOut);
 	parser.Run();
 }
 

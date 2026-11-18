@@ -1,31 +1,25 @@
 // The events a parsed document (or, later, a transformation's result) is delivered as.
 #pragma once
 
+#include "xml/NamePool.h"
+
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <vector>
 
 namespace kx
 {
 
-// Provisional name types: the name pool (M0 Task 6) replaces them with interned codes.
-struct NodeName
-{
-	std::string uri;
-	std::string local;
-	std::string prefix;
-};
-
+// A namespace declaration: prefix code 0 with a URI code is a default namespace; URI code 0 undeclares it.
 struct NamespaceBinding
 {
-	std::string prefix;
-	std::string uri;
+	PrefixCode prefix = 0;
+	UriCode uri = 0;
 };
 
 using NamespaceList = std::vector<NamespaceBinding>;
 
-// Attribute flags, from the DTD.
+// Attribute flags, from the DTD (and xml:id).
 constexpr uint8_t kAttrIsId = 1;
 constexpr uint8_t kAttrIsIdrefs = 2;
 

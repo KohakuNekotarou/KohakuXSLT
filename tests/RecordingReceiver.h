@@ -4,6 +4,7 @@
 // A name prints as local, prefix:local, and with "{uri}" in front when it has a namespace.
 #pragma once
 
+#include "xml/NamePool.h"
 #include "xml/Receiver.h"
 
 #include <string>
@@ -15,16 +16,20 @@ namespace kxtest
 class RecordingReceiver : public kx::Receiver
 {
 public:
+	explicit RecordingReceiver(const kx::NamePool& pool) : pool_(pool) {}
+
 	std::vector<std::string> events;
 
-	static std::string Name(const kx::NodeName& n)
+	std::string Name(const kx::NodeName& n) const
 	{
 		std::string s;
-		if (!n.uri.empty())
-			s += "{" + n.uri + "}";
-		if (!n.prefix.empty())
-			s += n.prefix + ":";
-		s += n.local;
+		const std::string_view uri = pool_.Uri(n.fp);
+		if (!uri.empty())
+			s += "{" + std::string(uri) + "}";
+		const std::string_view prefix = pool_.Prefix(n.prefix);
+		if (!prefix.empty())
+			s += std::string(prefix) + ":";
+		s += std::string(pool_.Local(n.fp));
 		return s;
 	}
 
@@ -34,7 +39,10 @@ public:
 	{
 		std::string s = "<" + Name(name);
 		for (const kx::NamespaceBinding& b : declaredHere)
-			s += (b.prefix.empty() ? std::string(" xmlns") : " xmlns:" + b.prefix) + "=" + b.uri;
+		{
+			const std::string_view prefix = pool_.Prefix(b.prefix);
+			s += (prefix.empty() ? std::string(" xmlns") : " xmlns:" + std::string(prefix)) + "=" + std::string(pool_.UriText(b.uri));
+		}
 		events.push_back(s);
 	}
 	void Attribute(const kx::NodeName& name, std::string_view value, uint8_t flags) override
@@ -62,6 +70,9 @@ public:
 			s += (s.empty() ? "" : "|") + e;
 		return s;
 	}
+
+private:
+	const kx::NamePool& pool_;
 };
 
 // Counts events without keeping them (for very large inputs).
