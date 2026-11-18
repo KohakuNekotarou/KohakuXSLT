@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Settings shared by KohakuXSLT.lib, kxtest.exe and kxrun.exe. The library is linked into the
      KohakuTest plug-in, so what decides the ABI stays as the InDesign SDK builds plug-ins: C++17,
-     /EHsc, the DLL runtime (/MD), x64, no whole-program optimization. -->
+     /EHsc, the DLL runtime (/MD), x64, /vmg, no whole-program optimization. -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <OutDir>$(MSBuildThisFileDirectory)x64\$(Configuration)\</OutDir>
@@ -17,7 +17,8 @@
       <SDLCheck>false</SDLCheck>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\source;$(MSBuildThisFileDirectory)..\source\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalOptions>/utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
+      <!-- /vmg: KohakuTest compiles with it (its .rsp), so pointers to members look the same on both sides. -->
+      <AdditionalOptions>/utf-8 /Zc:__cplusplus /vmg %(AdditionalOptions)</AdditionalOptions>
       <MultiProcessorCompilation>false</MultiProcessorCompilation>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
