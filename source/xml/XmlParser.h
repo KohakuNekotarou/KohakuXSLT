@@ -4,6 +4,7 @@
 #include "xml/Receiver.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,9 +12,15 @@
 namespace kx
 {
 
+// Turns a whole document in a named encoding into UTF-8. Returns false when it does not know the
+// encoding or the bytes are not valid in it. UTF-8, UTF-16, ISO-8859-1 and US-ASCII never reach it.
+using DecodeHook = std::function<bool(const std::string& encodingName, std::string_view bytes, std::string& utf8Out)>;
+
 struct ParseOptions
 {
 	std::string baseUri;
+	// For encodings other than UTF-8, UTF-16, ISO-8859-1 and US-ASCII; without it they are refused (XML-ENC).
+	DecodeHook decoder;
 	// The most characters entity references may expand to in one document (XML-LIMIT beyond it).
 	uint64_t maxEntityExpansion = 10'000'000;
 	// Not yet used: the external DTD subset is never read (a reference to an entity it may declare is an error).
@@ -42,5 +49,9 @@ struct DtdInfo
 // Parses a whole document that is already UTF-8 and delivers it to out.
 // Throws XmlError when the document is not well-formed. dtdOut, when given, receives the DTD's facts.
 void ParseXml(std::string_view utf8, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut = nullptr);
+
+// Parses a whole document as bytes: the encoding comes from the byte-order mark, the first four
+// bytes and the XML declaration (XML 1.0 Appendix F). Throws XmlError (XML-ENC) when it cannot be decoded.
+void ParseXmlBytes(std::string_view bytes, const ParseOptions& options, Receiver& out, DtdInfo* dtdOut = nullptr);
 
 }	// namespace kx
