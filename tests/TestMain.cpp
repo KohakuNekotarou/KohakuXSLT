@@ -4,6 +4,7 @@
 #include "Test.h"
 
 #include "suites/Catalog.h"
+#include "suites/Qt3.h"
 
 #include <cstdio>
 #include <cstring>
@@ -92,6 +93,8 @@ int main(int argc, char** argv)
 {
 	if (argc == 3 && std::strcmp(argv[1], "census") == 0)
 		return kx::suites::RunCensus(argv[2]);
+	if (argc == 4 && std::strcmp(argv[1], "qt3parse") == 0)
+		return kx::suites::RunQt3Parse(argv[2], argv[3]);
 	const char* filter = nullptr;
 	for (int i = 1; i < argc; ++i)
 	{
@@ -99,7 +102,7 @@ int main(int argc, char** argv)
 			filter = argv[++i];
 		else
 		{
-			std::printf("usage: kxtest [--filter <substring>]\n");
+			std::printf("usage: kxtest [--filter <substring>] | census <suite root> | qt3parse <qt3tests root> <out.tsv>\n");
 			return 2;
 		}
 	}
