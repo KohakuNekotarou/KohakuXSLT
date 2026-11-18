@@ -66,16 +66,6 @@ bool IsEQName(const Token& t)
 	return t.kind == TokenKind::Name || t.kind == TokenKind::BracedName;
 }
 
-QName NameOf(const Token& t)
-{
-	QName q;
-	q.prefix = t.prefix;
-	q.uri = t.uri;
-	q.local = t.local;
-	q.braced = t.kind == TokenKind::BracedName;
-	return q;
-}
-
 std::unique_ptr<Ast> Make(AstKind kind, const Token& at)
 {
 	auto node = std::make_unique<Ast>(kind);
@@ -116,6 +106,80 @@ AstKind CompareKind(const Token& op)
 	if (op.kind == TokenKind::Name)
 		return op.text == "is" ? AstKind::NodeCompare : AstKind::ValueCompare;
 	return op.text == "<<" || op.text == ">>" ? AstKind::NodeCompare : AstKind::GeneralCompare;
+}
+
+// The lists are static: one built in the caller (an initializer_list) would sit in the frame of the recursive
+// functions that ask.
+template <size_t N>
+bool IsOneOf(const std::string& name, const char* const (&names)[N])
+{
+	for (const char* n : names)
+	{
+		if (name == n)
+			return true;
+	}
+	return false;
+}
+
+// Names no function may have unprefixed, since the syntax takes them (XPath 3.1 A.3).
+bool IsReservedFunctionName(const std::string& name)
+{
+	static const char* const names[] = {"array",		  "attribute", "comment", "document-node", "element",
+										"empty-sequence", "function",  "if",	  "item",		   "map",
+										"namespace-node", "node",	   "processing-instruction",   "schema-attribute",
+										"schema-element", "switch",	   "text",	  "typeswitch"};
+	return IsOneOf(name, names);
+}
+
+// The names a KindTest starts with.
+bool IsKindTestName(const std::string& name)
+{
+	static const char* const names[] = {"attribute", "comment", "document-node", "element", "namespace-node",
+										"node", "processing-instruction", "schema-attribute", "schema-element", "text"};
+	return IsOneOf(name, names);
+}
+
+// The axis called name (XPath 3.1 section 3.3.2.1); false when there is none.
+bool AxisNamed(const std::string& name, Axis& axis)
+{
+	static const struct
+	{
+		const char* name;
+		Axis axis;
+	} axes[] = {
+		{"child", Axis::Child},
+		{"descendant", Axis::Descendant},
+		{"attribute", Axis::Attribute},
+		{"self", Axis::Self},
+		{"descendant-or-self", Axis::DescendantOrSelf},
+		{"following-sibling", Axis::FollowingSibling},
+		{"following", Axis::Following},
+		{"namespace", Axis::Namespace},
+		{"parent", Axis::Parent},
+		{"ancestor", Axis::Ancestor},
+		{"preceding-sibling", Axis::PrecedingSibling},
+		{"preceding", Axis::Preceding},
+		{"ancestor-or-self", Axis::AncestorOrSelf},
+	};
+	for (const auto& a : axes)
+	{
+		if (name == a.name)
+		{
+			axis = a.axis;
+			return true;
+		}
+	}
+	return false;
+}
+
+// descendant-or-self::node(), what "//" stands for.
+std::unique_ptr<Ast> DescendantOrSelfStep(const Token& at)
+{
+	std::unique_ptr<Ast> step = Make(AstKind::Step, at);
+	step->axis = Axis::DescendantOrSelf;
+	step->test = std::make_unique<NodeTest>();
+	step->test->kind = NodeTest::Kind::AnyKind;
+	return step;
 }
 
 class Parser
@@ -184,6 +248,12 @@ private:
 		throw XPathError(kSyntax, Describe(t) + " is not expected here", t.line, t.column);
 	}
 
+	// "'<the token>' <what>".
+	[[noreturn]] __declspec(noinline) void FailAbout(const Token& t, const char* what) const
+	{
+		throw XPathError(kSyntax, "'" + t.text + "' " + what, t.line, t.column);
+	}
+
 	// "expected <what> but found <the token>"; quoted puts what in quotes (a symbol or a keyword).
 	[[noreturn]] __declspec(noinline) void FailExpected(const Token& found, std::string_view what, bool quoted) const
 	{
@@ -208,11 +278,18 @@ private:
 		return Take();
 	}
 
-	QName TakeEQName(const char* what)
+	// Takes the current token, an EQName, into out (a QName returned by value would be a temporary in the
+	// frame of every recursive function that takes a name).
+	__declspec(noinline) void TakeEQName(QName& out, const char* what)
 	{
-		if (!IsEQName(Peek()))
-			FailExpected(Peek(), what, false);
-		return NameOf(Take());
+		const Token& t = Peek();
+		if (!IsEQName(t))
+			FailExpected(t, what, false);
+		out.prefix = t.prefix;
+		out.uri = t.uri;
+		out.local = t.local;
+		out.braced = t.kind == TokenKind::BracedName;
+		Take();
 	}
 
 	// ---- Expr and ExprSingle
@@ -257,7 +334,7 @@ private:
 		{
 			const Token& dollar = ExpectSymbol("$");
 			std::unique_ptr<Ast> binding = Make(kind, dollar);
-			binding->name = TakeEQName("a variable name");
+			TakeEQName(binding->name, "a variable name");
 			if (kind == AstKind::Let)
 				ExpectSymbol(":=");
 			else
@@ -407,6 +484,12 @@ private:
 		std::unique_ptr<Ast> operand = ParseUnary();
 		if (!AtSymbol("=>"))
 			return operand;
+		return ParseArrowChain(std::move(operand));
+	}
+
+	// The "=>" calls after an arrow expression's operand.
+	__declspec(noinline) std::unique_ptr<Ast> ParseArrowChain(std::unique_ptr<Ast> operand)
+	{
 		std::unique_ptr<Ast> arrow = Make(AstKind::Arrow, Peek());
 		arrow->children.push_back(std::move(operand));
 		while (AtSymbol("=>"))
@@ -417,7 +500,7 @@ private:
 			if (IsEQName(at))
 			{
 				call = Make(AstKind::FunctionCall, at);
-				call->name = NameOf(Take());
+				TakeEQName(call->name, "a name");
 			}
 			else if (IsSymbol(at, "$") || IsSymbol(at, "("))
 			{
@@ -474,21 +557,56 @@ private:
 
 	// ---- paths
 
-	// RelativePathExpr: StepExpr ("/" StepExpr)*
+	// PathExpr: "/" RelativePathExpr? | "//" RelativePathExpr | RelativePathExpr, a RelativePathExpr being
+	// StepExpr (("/" | "//") StepExpr)*. After a leading '/', whatever can start a relative path belongs to
+	// it (XPath 3.1 A.1.2, leading-lone-slash): "/ * 5" is "/*" and then a stray 5.
 	std::unique_ptr<Ast> ParsePath()
 	{
+		if (AtSymbol("/") || AtSymbol("//"))
+			return ParseRootedPath();
 		const Token& start = Peek();
 		std::unique_ptr<Ast> first = ParseStepExpr();
-		if (!AtSymbol("/"))
+		if (!AtSymbol("/") && !AtSymbol("//"))
 			return first;
 		std::unique_ptr<Ast> path = Make(AstKind::Path, start);
 		path->children.push_back(std::move(first));
-		while (AtSymbol("/"))
-		{
-			Take();
-			path->children.push_back(ParseStepExpr());
-		}
+		ParseMoreSteps(*path);
 		return path;
+	}
+
+	// A path that starts with '/' or '//'.
+	__declspec(noinline) std::unique_ptr<Ast> ParseRootedPath()
+	{
+		const Token& start = Take();
+		std::unique_ptr<Ast> root = Make(AstKind::Root, start);
+		if (IsSymbol(start, "/") && !AtRelativePathStart())
+			return root;
+		std::unique_ptr<Ast> path = Make(AstKind::Path, start);
+		path->children.push_back(std::move(root));
+		if (IsSymbol(start, "//"))
+			path->children.push_back(DescendantOrSelfStep(start));
+		path->children.push_back(ParseStepExpr());
+		ParseMoreSteps(*path);
+		return path;
+	}
+
+	// ("/" StepExpr | "//" StepExpr)*, appended to path.
+	__declspec(noinline) void ParseMoreSteps(Ast& path)
+	{
+		while (AtSymbol("/") || AtSymbol("//"))
+		{
+			const Token& slash = Take();
+			if (IsSymbol(slash, "//"))
+				path.children.push_back(DescendantOrSelfStep(slash));
+			path.children.push_back(ParseStepExpr());
+		}
+	}
+
+	// An unprefixed kind-test name and "(".
+	bool AtKindTest() const
+	{
+		const Token& t = Peek();
+		return t.kind == TokenKind::Name && t.prefix.empty() && AtSymbol("(", 1) && IsKindTestName(t.text);
 	}
 
 	// True when the current token begins a PrimaryExpr (and so a PostfixExpr), not an AxisStep.
@@ -506,12 +624,23 @@ private:
 			return t.text == "$" || t.text == "(" || t.text == "." || t.text == "[" || t.text == "?";
 		case TokenKind::Name:
 		case TokenKind::BracedName:
-			if (AtSymbol("(", 1) || AtSymbol("#", 1))
+			if (AtSymbol("#", 1))
 				return true;
+			if (AtSymbol("(", 1))
+				return !AtKindTest();
 			return AtSymbol("{", 1) && (IsKeyword(t, "map") || IsKeyword(t, "array"));
 		default:
 			return false;
 		}
+	}
+
+	// True when the current token can begin a StepExpr.
+	bool AtRelativePathStart() const
+	{
+		if (AtPrimary())
+			return true;
+		const Token& t = Peek();
+		return IsEQName(t) || t.kind == TokenKind::Wildcard || IsSymbol(t, "*") || IsSymbol(t, "@") || IsSymbol(t, "..");
 	}
 
 	// StepExpr: PostfixExpr | AxisStep
@@ -522,19 +651,158 @@ private:
 		return ParseAxisStep();
 	}
 
-	// AxisStep: a name test on the child axis, then predicates.
+	// AxisStep: (axis "::" | "@")? NodeTest, or "..", then predicates. With no axis written it is the child axis -
+	// the attribute axis for an attribute test, the namespace axis for a namespace-node test (XPath 3.1 3.3.5).
 	std::unique_ptr<Ast> ParseAxisStep()
 	{
-		const Token& t = Peek();
-		if (!IsEQName(t))
-			Unexpected(t);
-		std::unique_ptr<Ast> step = Make(AstKind::Step, t);
-		step->axis = Axis::Child;
-		step->test = std::make_unique<NodeTest>();
-		step->test->name = NameOf(Take());
+		std::unique_ptr<Ast> step = ParseStepHead();
 		while (AtSymbol("["))
 			step->children.push_back(ParsePredicate());
 		return step;
+	}
+
+	// An axis step without its predicates.
+	__declspec(noinline) std::unique_ptr<Ast> ParseStepHead()
+	{
+		const Token& t = Peek();
+		std::unique_ptr<Ast> step = Make(AstKind::Step, t);
+		if (IsSymbol(t, ".."))
+		{
+			Take();
+			step->axis = Axis::Parent;
+			step->test = std::make_unique<NodeTest>();
+			step->test->kind = NodeTest::Kind::AnyKind;
+		}
+		else if (IsSymbol(t, "@"))
+		{
+			Take();
+			step->axis = Axis::Attribute;
+			step->test = ParseNodeTest();
+		}
+		else if (t.kind == TokenKind::Name && t.prefix.empty() && AtSymbol("::", 1))
+		{
+			if (!AxisNamed(t.text, step->axis))
+				FailAbout(t, "is not the name of an axis");
+			Take();
+			Take();	 // "::"
+			step->test = ParseNodeTest();
+		}
+		else
+		{
+			step->test = ParseNodeTest();
+			const NodeTest::Kind kind = step->test->kind;
+			step->axis = kind == NodeTest::Kind::Attribute || kind == NodeTest::Kind::SchemaAttribute ? Axis::Attribute
+						 : kind == NodeTest::Kind::NamespaceNode									   ? Axis::Namespace
+																									   : Axis::Child;
+		}
+		return step;
+	}
+
+	// NodeTest: KindTest | EQName | Wildcard ("*", "p:*", "*:l", "Q{u}*").
+	__declspec(noinline) std::unique_ptr<NodeTest> ParseNodeTest()
+	{
+		if (AtKindTest())
+			return ParseKindTest();
+		const Token& t = Peek();
+		auto test = std::make_unique<NodeTest>();
+		if (IsSymbol(t, "*") || t.kind == TokenKind::Wildcard)
+		{
+			test->kind = NodeTest::Kind::Wildcard;
+			test->name.prefix = t.prefix;
+			test->name.local = t.local;
+			test->name.uri = t.uri;
+			test->name.braced = t.kind == TokenKind::Wildcard && t.text.compare(0, 2, "Q{") == 0;
+			Take();
+			return test;
+		}
+		if (!IsEQName(t))
+			FailExpected(t, "a name test or a kind test", false);
+		test->kind = NodeTest::Kind::Name;
+		TakeEQName(test->name, "a name");
+		return test;
+	}
+
+	// KindTest (XPath 3.1 section 2.5.5), its name and "(" at the current token.
+	__declspec(noinline) std::unique_ptr<NodeTest> ParseKindTest()
+	{
+		using Kind = NodeTest::Kind;
+		const std::string& k = Take().text;
+		Take();	 // '('
+		auto test = std::make_unique<NodeTest>();
+		if (k == "node")
+		{
+			test->kind = Kind::AnyKind;
+		}
+		else if (k == "text")
+		{
+			test->kind = Kind::Text;
+		}
+		else if (k == "comment")
+		{
+			test->kind = Kind::Comment;
+		}
+		else if (k == "namespace-node")
+		{
+			test->kind = Kind::NamespaceNode;
+		}
+		else if (k == "processing-instruction")
+		{
+			// PITest: "processing-instruction" "(" (NCName | StringLiteral)? ")"
+			test->kind = Kind::PI;
+			const Token& target = Peek();
+			if ((target.kind == TokenKind::Name && target.prefix.empty()) || target.kind == TokenKind::String)
+				test->piTarget = Take().text;
+			else if (!IsSymbol(target, ")"))
+				FailExpected(target, "a name, a string literal or ')'", false);
+		}
+		else if (k == "element" || k == "attribute")
+		{
+			// "(" ((Name | "*") ("," TypeName)?)? ")", an element's type name possibly followed by "?"
+			test->kind = k == "element" ? Kind::Element : Kind::Attribute;
+			if (!AtSymbol(")"))
+			{
+				test->hasName = true;
+				if (AtSymbol("*"))
+				{
+					Take();
+					test->wildcardName = true;
+				}
+				else
+				{
+					TakeEQName(test->name, k == "element" ? "an element name or '*'" : "an attribute name or '*'");
+				}
+				if (AtSymbol(","))
+				{
+					Take();
+					test->hasType = true;
+					TakeEQName(test->typeName, "a type name");
+					if (test->kind == Kind::Element && AtSymbol("?"))
+					{
+						Take();
+						test->nillable = true;
+					}
+				}
+			}
+		}
+		else if (k == "schema-element" || k == "schema-attribute")
+		{
+			test->kind = k == "schema-element" ? Kind::SchemaElement : Kind::SchemaAttribute;
+			test->hasName = true;
+			TakeEQName(test->name, k == "schema-element" ? "an element name" : "an attribute name");
+		}
+		else
+		{
+			// DocumentTest: "document-node" "(" (ElementTest | SchemaElementTest)? ")"
+			test->kind = Kind::Document;
+			if (!AtSymbol(")"))
+			{
+				if (!(AtKeyword("element") || AtKeyword("schema-element")) || !AtSymbol("(", 1))
+					FailExpected(Peek(), "element(...), schema-element(...) or ')'", false);
+				test->documentElement = ParseKindTest();
+			}
+		}
+		ExpectSymbol(")");
+		return test;
 	}
 
 	// Predicate: "[" Expr "]"
@@ -553,6 +821,12 @@ private:
 		std::unique_ptr<Ast> primary = ParsePrimary();
 		if (!AtSymbol("[") && !AtSymbol("(") && !AtSymbol("?"))
 			return primary;
+		return ParsePostfixChain(std::move(primary), start);
+	}
+
+	// The predicates, argument lists and lookups after a primary expression that starts at start.
+	__declspec(noinline) std::unique_ptr<Ast> ParsePostfixChain(std::unique_ptr<Ast> primary, const Token& start)
+	{
 		std::unique_ptr<Ast> node = Make(AstKind::Postfix, start);
 		node->children.push_back(std::move(primary));
 		for (;;)
@@ -630,15 +904,7 @@ private:
 		case TokenKind::Decimal:
 		case TokenKind::Double:
 		case TokenKind::String:
-		{
-			const AstKind kind = t.kind == TokenKind::Integer	? AstKind::Integer
-								 : t.kind == TokenKind::Decimal ? AstKind::Decimal
-								 : t.kind == TokenKind::Double	? AstKind::Double
-																: AstKind::String;
-			std::unique_ptr<Ast> literal = Make(kind, t);
-			literal->text = Take().text;
-			return literal;
-		}
+			return ParseLiteral();
 		case TokenKind::Symbol:
 			if (t.text == "$")
 				return ParseVarRef();
@@ -649,11 +915,7 @@ private:
 			if (t.text == "[")
 				return ParseSquareArray();
 			if (t.text == "?")
-			{
-				std::unique_ptr<Ast> lookup = Make(AstKind::UnaryLookup, Take());
-				ParseKeySpecifier(*lookup);
-				return lookup;
-			}
+				return ParseUnaryLookup();
 			break;
 		case TokenKind::Name:
 		case TokenKind::BracedName:
@@ -663,6 +925,9 @@ private:
 				return ParseMap();
 			if (IsKeyword(t, "array") && AtSymbol("{", 1))
 				return ParseCurlyArray();
+			// A function call or reference may not use these names unprefixed (XPath 3.1 A.1.2, reserved-function-names).
+			if (t.kind == TokenKind::Name && t.prefix.empty() && IsReservedFunctionName(t.text))
+				FailAbout(t, "is a reserved name: a function of that name needs a prefix");
 			if (AtSymbol("#", 1))
 				return ParseFunctionRef();
 			return ParseFunctionCall();
@@ -672,11 +937,32 @@ private:
 		Unexpected(t);
 	}
 
+	// A numeric or string literal.
+	__declspec(noinline) std::unique_ptr<Ast> ParseLiteral()
+	{
+		const Token& t = Peek();
+		const AstKind kind = t.kind == TokenKind::Integer	? AstKind::Integer
+							 : t.kind == TokenKind::Decimal ? AstKind::Decimal
+							 : t.kind == TokenKind::Double	? AstKind::Double
+															: AstKind::String;
+		std::unique_ptr<Ast> literal = Make(kind, t);
+		literal->text = Take().text;
+		return literal;
+	}
+
+	// UnaryLookup: "?" KeySpecifier
+	__declspec(noinline) std::unique_ptr<Ast> ParseUnaryLookup()
+	{
+		std::unique_ptr<Ast> lookup = Make(AstKind::UnaryLookup, Take());
+		ParseKeySpecifier(*lookup);
+		return lookup;
+	}
+
 	// VarRef: "$" EQName
-	std::unique_ptr<Ast> ParseVarRef()
+	__declspec(noinline) std::unique_ptr<Ast> ParseVarRef()
 	{
 		std::unique_ptr<Ast> var = Make(AstKind::VarRef, Take());
-		var->name = TakeEQName("a variable name");
+		TakeEQName(var->name, "a variable name");
 		return var;
 	}
 
@@ -695,19 +981,19 @@ private:
 	}
 
 	// EQName ArgumentList
-	std::unique_ptr<Ast> ParseFunctionCall()
+	__declspec(noinline) std::unique_ptr<Ast> ParseFunctionCall()
 	{
 		std::unique_ptr<Ast> call = Make(AstKind::FunctionCall, Peek());
-		call->name = NameOf(Take());
+		TakeEQName(call->name, "a name");
 		ParseArguments(*call);
 		return call;
 	}
 
 	// NamedFunctionRef: EQName "#" IntegerLiteral
-	std::unique_ptr<Ast> ParseFunctionRef()
+	__declspec(noinline) std::unique_ptr<Ast> ParseFunctionRef()
 	{
 		std::unique_ptr<Ast> ref = Make(AstKind::NamedFunctionRef, Peek());
-		ref->name = NameOf(Take());
+		TakeEQName(ref->name, "a name");
 		Take();	 // '#'
 		if (Peek().kind != TokenKind::Integer)
 			FailExpected(Peek(), "the arity (an integer) after '#'", false);
@@ -716,33 +1002,10 @@ private:
 	}
 
 	// InlineFunctionExpr: "function" "(" ParamList? ")" ("as" SequenceType)? FunctionBody
-	std::unique_ptr<Ast> ParseInlineFunction()
+	__declspec(noinline) std::unique_ptr<Ast> ParseInlineFunction()
 	{
 		std::unique_ptr<Ast> function = Make(AstKind::InlineFunction, Take());
-		ExpectSymbol("(");
-		if (!AtSymbol(")"))
-		{
-			for (;;)
-			{
-				std::unique_ptr<Ast> param = Make(AstKind::Param, ExpectSymbol("$"));
-				param->name = TakeEQName("a parameter name");
-				if (AtKeyword("as"))
-				{
-					Take();
-					param->type = ParseSequenceType();
-				}
-				function->children.push_back(std::move(param));
-				if (!AtSymbol(","))
-					break;
-				Take();
-			}
-		}
-		ExpectSymbol(")");
-		if (AtKeyword("as"))
-		{
-			Take();
-			function->type = ParseSequenceType();
-		}
+		ParseSignature(*function);
 		const Token& open = ExpectSymbol("{");
 		if (AtSymbol("}"))
 			function->children.push_back(Make(AstKind::Empty, open));
@@ -752,8 +1015,37 @@ private:
 		return function;
 	}
 
+	// "(" ParamList? ")" ("as" SequenceType)? of an inline function: its Param children and its result type.
+	__declspec(noinline) void ParseSignature(Ast& function)
+	{
+		ExpectSymbol("(");
+		if (!AtSymbol(")"))
+		{
+			for (;;)
+			{
+				std::unique_ptr<Ast> param = Make(AstKind::Param, ExpectSymbol("$"));
+				TakeEQName(param->name, "a parameter name");
+				if (AtKeyword("as"))
+				{
+					Take();
+					param->type = ParseSequenceType();
+				}
+				function.children.push_back(std::move(param));
+				if (!AtSymbol(","))
+					break;
+				Take();
+			}
+		}
+		ExpectSymbol(")");
+		if (AtKeyword("as"))
+		{
+			Take();
+			function.type = ParseSequenceType();
+		}
+	}
+
 	// MapConstructor: "map" "{" (ExprSingle ":" ExprSingle ("," ExprSingle ":" ExprSingle)*)? "}"
-	std::unique_ptr<Ast> ParseMap()
+	__declspec(noinline) std::unique_ptr<Ast> ParseMap()
 	{
 		std::unique_ptr<Ast> map = Make(AstKind::MapConstructor, Take());
 		ExpectSymbol("{");
@@ -776,7 +1068,7 @@ private:
 	}
 
 	// SquareArrayConstructor: "[" (ExprSingle ("," ExprSingle)*)? "]"
-	std::unique_ptr<Ast> ParseSquareArray()
+	__declspec(noinline) std::unique_ptr<Ast> ParseSquareArray()
 	{
 		std::unique_ptr<Ast> array = Make(AstKind::SquareArray, Take());
 		if (!AtSymbol("]"))
@@ -794,7 +1086,7 @@ private:
 	}
 
 	// CurlyArrayConstructor: "array" "{" Expr? "}"
-	std::unique_ptr<Ast> ParseCurlyArray()
+	__declspec(noinline) std::unique_ptr<Ast> ParseCurlyArray()
 	{
 		std::unique_ptr<Ast> array = Make(AstKind::CurlyArray, Take());
 		ExpectSymbol("{");
@@ -810,38 +1102,103 @@ private:
 	// item type is always its occurrence indicator (XPath 3.1 A.1.2, occurrence-indicators).
 	std::unique_ptr<SequenceType> ParseSequenceType()
 	{
-		auto type = std::make_unique<SequenceType>();
 		if (AtKeyword("empty-sequence") && AtSymbol("(", 1))
 		{
 			Take();
 			Take();
 			ExpectSymbol(")");
+			auto type = std::make_unique<SequenceType>();
 			type->kind = SequenceType::Kind::EmptySequence;
 			return type;
 		}
-		if (AtKeyword("item") && AtSymbol("(", 1))
-		{
-			Take();
-			Take();
-			ExpectSymbol(")");
-			type->kind = SequenceType::Kind::Item;
-		}
-		else
-		{
-			type->kind = SequenceType::Kind::Atomic;
-			type->atomic = TakeEQName("a sequence type");
-		}
+		std::unique_ptr<SequenceType> type = ParseItemType();
 		if (AtSymbol("?") || AtSymbol("*") || AtSymbol("+"))
 			type->occurrence = Take().text[0];
 		return type;
 	}
 
+	// ItemType (XPath 3.1 section 2.5.4): a kind test, item(), function(*), function(T, ...) as T, map(*),
+	// map(K, T), array(*), array(T), an atomic or union type name, or an item type in parentheses.
+	std::unique_ptr<SequenceType> ParseItemType()
+	{
+		using Kind = SequenceType::Kind;
+		const Token& t = Peek();
+		const Nest nest(*this, t);	// function, map and array types hold sequence types
+		auto type = std::make_unique<SequenceType>();
+		if (AtKindTest())
+		{
+			type->kind = Kind::KindTest;
+			type->kindTest = ParseKindTest();
+			return type;
+		}
+		if (AtSymbol("(", 1) && (IsKeyword(t, "item") || IsKeyword(t, "function") || IsKeyword(t, "map") || IsKeyword(t, "array")))
+		{
+			const std::string& k = Take().text;
+			Take();	 // '('
+			if (k == "item")
+			{
+				ExpectSymbol(")");
+				type->kind = Kind::Item;
+				return type;
+			}
+			if (AtSymbol("*"))
+			{
+				Take();
+				ExpectSymbol(")");
+				type->kind = k == "function" ? Kind::AnyFunction : k == "map" ? Kind::AnyMap : Kind::AnyArray;
+				return type;
+			}
+			if (k == "function")
+			{
+				type->kind = Kind::TypedFunction;
+				if (!AtSymbol(")"))
+				{
+					for (;;)
+					{
+						type->params.push_back(ParseSequenceType());
+						if (!AtSymbol(","))
+							break;
+						Take();
+					}
+				}
+				ExpectSymbol(")");
+				ExpectKeyword("as");
+				type->result = ParseSequenceType();
+				return type;
+			}
+			if (k == "map")
+			{
+				type->kind = Kind::TypedMap;
+				TakeEQName(type->atomic, "an atomic type name");
+				ExpectSymbol(",");
+				type->params.push_back(ParseSequenceType());
+				ExpectSymbol(")");
+				return type;
+			}
+			type->kind = Kind::TypedArray;
+			type->params.push_back(ParseSequenceType());
+			ExpectSymbol(")");
+			return type;
+		}
+		if (IsSymbol(t, "("))
+		{
+			Take();
+			type = ParseItemType();
+			ExpectSymbol(")");
+			type->parenthesized = true;
+			return type;
+		}
+		type->kind = Kind::Atomic;
+		TakeEQName(type->atomic, "a sequence type");
+		return type;
+	}
+
 	// SingleType: SimpleTypeName "?"?
-	std::unique_ptr<SequenceType> ParseSingleType()
+	__declspec(noinline) std::unique_ptr<SequenceType> ParseSingleType()
 	{
 		auto type = std::make_unique<SequenceType>();
 		type->kind = SequenceType::Kind::Atomic;
-		type->atomic = TakeEQName("a type name");
+		TakeEQName(type->atomic, "a type name");
 		if (AtSymbol("?"))
 			type->occurrence = Take().text[0];
 		return type;

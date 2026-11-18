@@ -28,20 +28,92 @@ std::string Display(const QName& name)
 	return name.local;
 }
 
+std::string Display(const NodeTest& test)
+{
+	using Kind = NodeTest::Kind;
+	switch (test.kind)
+	{
+	case Kind::Name:
+		return Display(test.name);
+	case Kind::Wildcard:
+		if (test.name.braced)
+			return "Q{" + test.name.uri + "}*";
+		if (!test.name.prefix.empty())
+			return test.name.prefix + ":*";
+		if (!test.name.local.empty())
+			return "*:" + test.name.local;
+		return "*";
+	case Kind::AnyKind:
+		return "node()";
+	case Kind::Document:
+		return "document-node(" + (test.documentElement ? Display(*test.documentElement) : std::string()) + ")";
+	case Kind::Element:
+	case Kind::Attribute:
+	{
+		std::string s = test.kind == Kind::Element ? "element(" : "attribute(";
+		if (test.hasName)
+			s += test.wildcardName ? "*" : Display(test.name);
+		if (test.hasType)
+			s += ", " + Display(test.typeName) + (test.nillable ? "?" : "");
+		return s + ")";
+	}
+	case Kind::SchemaElement:
+		return "schema-element(" + Display(test.name) + ")";
+	case Kind::SchemaAttribute:
+		return "schema-attribute(" + Display(test.name) + ")";
+	case Kind::PI:
+		return "processing-instruction(" + test.piTarget + ")";
+	case Kind::Comment:
+		return "comment()";
+	case Kind::Text:
+		return "text()";
+	case Kind::NamespaceNode:
+		return "namespace-node()";
+	}
+	return "?";
+}
+
 std::string Display(const SequenceType& type)
 {
+	using Kind = SequenceType::Kind;
 	std::string s;
 	switch (type.kind)
 	{
-	case SequenceType::Kind::EmptySequence:
+	case Kind::EmptySequence:
 		return "empty-sequence()";
-	case SequenceType::Kind::Item:
+	case Kind::Item:
 		s = "item()";
 		break;
-	case SequenceType::Kind::Atomic:
+	case Kind::KindTest:
+		s = type.kindTest ? Display(*type.kindTest) : std::string("?");
+		break;
+	case Kind::Atomic:
 		s = Display(type.atomic);
 		break;
+	case Kind::AnyFunction:
+		s = "function(*)";
+		break;
+	case Kind::TypedFunction:
+		s = "function(";
+		for (size_t i = 0; i < type.params.size(); ++i)
+			s += (i == 0 ? "" : ", ") + Display(*type.params[i]);
+		s += ") as " + (type.result ? Display(*type.result) : std::string("?"));
+		break;
+	case Kind::AnyMap:
+		s = "map(*)";
+		break;
+	case Kind::TypedMap:
+		s = "map(" + Display(type.atomic) + ", " + (type.params.empty() ? std::string("?") : Display(*type.params[0])) + ")";
+		break;
+	case Kind::AnyArray:
+		s = "array(*)";
+		break;
+	case Kind::TypedArray:
+		s = "array(" + (type.params.empty() ? std::string("?") : Display(*type.params[0])) + ")";
+		break;
 	}
+	if (type.parenthesized)
+		s = "(" + s + ")";
 	if (type.occurrence != 0)
 		s += type.occurrence;
 	return s;
@@ -82,11 +154,6 @@ const char* AxisName(Axis axis)
 		return "self";
 	}
 	return "?";
-}
-
-std::string Display(const NodeTest& test)
-{
-	return Display(test.name);
 }
 
 std::string Quoted(const std::string& value)
@@ -150,6 +217,8 @@ std::string Head(const Ast& a)
 		return a.children.empty() ? "lookup " + a.text : "lookup";
 	case AstKind::Path:
 		return "path";
+	case AstKind::Root:
+		return "root";
 	case AstKind::Step:
 		return std::string("step ") + AxisName(a.axis) + "::" + (a.test ? Display(*a.test) : std::string("?"));
 	case AstKind::Sequence:

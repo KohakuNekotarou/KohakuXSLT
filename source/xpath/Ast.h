@@ -25,30 +25,63 @@ struct QName
 // "local", "prefix:local" or "Q{uri}local".
 std::string Display(const QName& name);
 
+// A NameTest or a KindTest (XPath 3.1 sections 3.3.2.1 and 2.5.5).
 struct NodeTest
 {
 	enum class Kind : uint8_t
 	{
-		Name,
+		Name,		  // name
+		Wildcard,	  // "*", or name holds the known part: prefix ("p:*"), local ("*:l"), or braced uri ("Q{u}*")
+		AnyKind,	  // node()
+		Document,	  // document-node(), with documentElement when it names an element test
+		Element,	  // element(), element(*), element(name), element(name-or-*, type), element(..., type?)
+		Attribute,	  // attribute(), attribute(*), attribute(name), attribute(name-or-*, type)
+		SchemaElement,
+		SchemaAttribute,
+		PI,		  // processing-instruction(), with piTarget when one is named
+		Comment,  // comment()
+		Text,	  // text()
+		NamespaceNode,	// namespace-node()
 	};
 	Kind kind = Kind::Name;
 	QName name;
+	bool hasName = false;	   // Element / Attribute: a name or '*' was written
+	bool wildcardName = false;  // Element / Attribute: it was '*'
+	bool hasType = false;	   // Element / Attribute: a type name was written
+	QName typeName;
+	bool nillable = false;	// Element: the type name had '?'
+	std::string piTarget;	// as written: an NCName, or a string literal's value
+	std::unique_ptr<NodeTest> documentElement;
 };
+
+// The test as XPath writes it: "p:*", "element(a, xs:string?)", "document-node(element(r))".
+std::string Display(const NodeTest& test);
 
 struct SequenceType
 {
 	enum class Kind : uint8_t
 	{
 		EmptySequence,
-		Item,
-		Atomic,
+		Item,			// item()
+		KindTest,		// kindTest
+		Atomic,			// atomic (an atomic or union type name)
+		AnyFunction,	// function(*)
+		TypedFunction,	// function(params...) as result
+		AnyMap,			// map(*)
+		TypedMap,		// map(atomic, params[0])
+		AnyArray,		// array(*)
+		TypedArray,		// array(params[0])
 	};
 	Kind kind = Kind::Item;
+	std::unique_ptr<NodeTest> kindTest;
 	QName atomic;
-	char occurrence = 0;  // 0 (exactly one), '?', '*' or '+'
+	std::vector<std::unique_ptr<SequenceType>> params;
+	std::unique_ptr<SequenceType> result;
+	bool parenthesized = false;	 // the item type was written in parentheses
+	char occurrence = 0;		 // 0 (exactly one), '?', '*' or '+'
 };
 
-// The type as XPath writes it: "xs:integer?", "item()*", "empty-sequence()".
+// The type as XPath writes it: "xs:integer?", "item()*", "(function() as xs:int)?".
 std::string Display(const SequenceType& type);
 
 enum class AstKind : uint8_t
@@ -77,7 +110,8 @@ enum class AstKind : uint8_t
 	Arguments,	// children: the arguments
 	Lookup,		// as UnaryLookup
 	// paths
-	Path,  // children: the steps, joined by '/'
+	Path,  // children: the steps, joined by '/' ("//" is already a descendant-or-self::node() step)
+	Root,  // a leading '/': the root of the tree the context node is in
 	Step,  // axis, test; children: Predicate...
 	// operators
 	Sequence,		  // children: two or more
