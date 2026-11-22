@@ -2,6 +2,8 @@
 //! that what it reads - XML and stylesheets from anywhere - cannot corrupt the memory of the program it runs in.
 #![forbid(unsafe_code)]
 
+pub mod core;
+
 /// The library's name and version: "Kohaku XSLT <major>.<minor>.<patch>".
 pub fn version() -> &'static str {
     concat!("Kohaku XSLT ", env!("CARGO_PKG_VERSION"))
