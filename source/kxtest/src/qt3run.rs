@@ -1,0 +1,997 @@
+//! Running w3c/qt3tests: every test case that applies to XPath 3.1, evaluated in its environment and judged by its
+//! assertions the way the suite's guide (guide/running.html) and the catalog schema describe them ("kxtest qt3run"),
+//! and two runs compared ("kxtest qt3compare").
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use kx::core::error::XPathError;
+use kx::host::{read_file, run_with_stack, write_file};
+use kx::serialize::{SerializeOptions, serialize_node};
+use kx::tree::{Document, NamespaceBinding, NodeKind, NodeRef, in_scope_bindings, parse_document};
+use kx::xdm::deep_equal::deep_equal;
+use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_value};
+use kx::xdm::types::Type;
+use kx::xml::ParseOptions;
+use kx::xpath::context::CODEPOINT_COLLATION;
+use kx::xpath::describe::describe_sequence_within;
+use kx::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
+use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
+
+use crate::qt3::applies_to_xpath31;
+use crate::suite_xml::{attribute, child_elements, field, has_attribute, load, local_name, print};
+
+/// The stack an evaluation runs on (the parser's nesting limit needs far less; this leaves room).
+const CASE_STACK: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Qt3RunOptions {
+    /// Only the test sets whose name starts with it.
+    pub prefix: String,
+    /// Only this test set.
+    pub set: String,
+    /// Only this test case.
+    pub test_case: String,
+    pub time_limit_ms: u32,
+    pub max_sequence_length: usize,
+    /// No summary on stdout.
+    pub quiet: bool,
+}
+
+impl Default for Qt3RunOptions {
+    fn default() -> Self {
+        Self { prefix: String::new(), set: String::new(), test_case: String::new(), time_limit_ms: 5000, max_sequence_length: 2_000_000, quiet: false }
+    }
+}
+
+fn trim(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+/// fn:normalize-space: XML white space collapsed to single spaces and trimmed.
+fn collapse_space(s: &str) -> String {
+    s.split([' ', '\t', '\r', '\n']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn is_true_attribute(element: &NodeRef, name: &str) -> bool {
+    matches!(trim(&attribute(element, name)), "true" | "1")
+}
+
+/// The library's own errors: not built yet (KXNI), a limit (KXLM), and failures of the run itself.
+fn is_own_error(code: &str) -> bool {
+    code.starts_with("KX") || code == "EXCEPTION"
+}
+
+fn file_uri(path: &Path) -> String {
+    format!("file:///{}", path.to_string_lossy().replace('\\', "/"))
+}
+
+// --- Dependencies ---
+
+/// Whether this processor has the feature, language, version ... a dependency names.
+fn has(kind: &str, value: &str) -> bool {
+    match kind {
+        "feature" => matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal"),
+        "xsd-version" => value == "1.1",
+        "xml-version" => value.starts_with("1.0"),
+        "language" | "default-language" => value == "en",
+        _ => false,
+    }
+}
+
+/// None when the dependency is satisfied, else what is missing.
+fn unsatisfied(dependency: &NodeRef) -> Option<String> {
+    let kind = attribute(dependency, "type");
+    if kind == "spec" {
+        return None;
+    }
+    let value = attribute(dependency, "value");
+    let value = trim(&value);
+    let wanted = trim(&attribute(dependency, "satisfied")) != "false";
+    if has(&kind, value) == wanted {
+        return None;
+    }
+    Some(format!("dependency {kind}={value}{}", if wanted { "" } else { " (absent)" }))
+}
+
+// --- Environments ---
+
+#[derive(Default)]
+struct Environment {
+    /// Why this processor does not provide it ("" when it does): the case is n/a.
+    unusable: String,
+    /// Why evaluating a part of it failed ("" when it did not): the case fails.
+    failed: String,
+    namespaces: BTreeMap<String, String>,
+    base_uri: String,
+    context_item: Option<Item>,
+    variable_names: Vec<QNameValue>,
+    variable_values: Vec<Sequence>,
+}
+
+type EnvPtr = Arc<Environment>;
+
+/// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
+/// $result.
+fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>) -> Result<Sequence, XPathError> {
+    let mut sc = StaticContext::default();
+    for (prefix, uri) in &env.namespaces {
+        sc.namespaces.insert(prefix.clone(), uri.clone());
+    }
+    sc.base_uri.clone_from(&env.base_uri);
+    sc.variables.clone_from(&env.variable_names);
+    let mut dc = DynamicContext::default();
+    dc.variables.clone_from(&env.variable_values);
+    if let Some(result) = result {
+        sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: "result".into() });
+        dc.variables.push(result.clone());
+    }
+    if let Some(item) = &env.context_item {
+        dc.set_context_item(item.clone());
+    }
+    dc.limits.time_limit_ms = options.time_limit_ms;
+    dc.limits.max_sequence_length = options.max_sequence_length;
+    let compiled = compile_xpath(text, &sc)?;
+    evaluate(&compiled, &mut dc)
+}
+
+/// The environment an <environment> element describes; folder: where its files are.
+fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) -> EnvPtr {
+    let mut env = Environment { base_uri: file_uri(&folder.join("catalog.xml")), ..Environment::default() };
+    let mut params = Vec::new();
+    let mut context_item = None;
+    for child in child_elements(element) {
+        match local_name(&child) {
+            "namespace" => {
+                env.namespaces.insert(attribute(&child, "prefix"), attribute(&child, "uri"));
+            }
+            "static-base-uri" => {
+                let uri = attribute(&child, "uri");
+                env.base_uri = if uri == "#UNDEFINED" { String::new() } else { uri };
+            }
+            "source" => {
+                let validation = attribute(&child, "validation");
+                if !trim(&validation).is_empty() && trim(&validation) != "skip" {
+                    env.unusable = "schema validation of a source".into();
+                    return Arc::new(env);
+                }
+                let doc = match load(&folder.join(attribute(&child, "file")).to_string_lossy()) {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        env.unusable = format!("source not read: {e}");
+                        return Arc::new(env);
+                    }
+                };
+                let role = attribute(&child, "role");
+                let role = trim(&role);
+                if role == "." {
+                    env.context_item = Some(Item::Node(NodeRef::root(&doc)));
+                } else if let Some(name) = role.strip_prefix('$').filter(|n| !n.is_empty()) {
+                    env.variable_names.push(QNameValue { prefix: String::new(), uri: String::new(), local: name.to_owned() });
+                    env.variable_values.push(vec![Item::Node(NodeRef::root(&doc))]);
+                }
+            }
+            "param" => params.push(child),
+            "context-item" => context_item = Some(child),
+            "collation" if trim(&attribute(&child, "uri")) != CODEPOINT_COLLATION => {
+                env.unusable = format!("collation {}", attribute(&child, "uri"));
+                return Arc::new(env);
+            }
+            tag @ ("schema" | "decimal-format" | "resource" | "collection" | "function-library") => {
+                env.unusable = format!("environment {tag}");
+                return Arc::new(env);
+            }
+            _ => {}
+        }
+    }
+    if let Err(e) = evaluate_parts(&mut env, &params, context_item.as_ref(), options) {
+        env.failed = format!("environment: {}: {}", e.code, e.message);
+    }
+    Arc::new(env)
+}
+
+/// The params and the context item of an environment, evaluated in it.
+fn evaluate_parts(env: &mut Environment, params: &[NodeRef], context_item: Option<&NodeRef>, options: &Qt3RunOptions) -> Result<(), XPathError> {
+    for param in params {
+        let mut value = evaluate_in(env, &attribute(param, "select"), options, None)?;
+        let declared = attribute(param, "as");
+        if !trim(&declared).is_empty() {
+            let mut sc = StaticContext::default();
+            for (prefix, uri) in &env.namespaces {
+                sc.namespaces.insert(prefix.clone(), uri.clone());
+            }
+            value = coerce_argument(value, &parse_resolved_sequence_type(trim(&declared), &sc)?)?;
+        }
+        let name = attribute(param, "name");
+        let name = trim(&name);
+        let (uri, local) = match name.split_once(':') {
+            Some((prefix, local)) => (env.namespaces.get(prefix).cloned().unwrap_or_default(), local),
+            None => (String::new(), name),
+        };
+        env.variable_names.push(QNameValue { prefix: String::new(), uri, local: local.to_owned() });
+        env.variable_values.push(value);
+    }
+    if let Some(context_item) = context_item {
+        let value = evaluate_in(env, &attribute(context_item, "select"), options, None)?;
+        if let [item] = value.as_slice() {
+            env.context_item = Some(item.clone());
+        }
+    }
+    Ok(())
+}
+
+// --- Running a case ---
+
+#[derive(Default)]
+struct Outcome {
+    error: bool,
+    code: String,
+    /// Without the code and the place.
+    message: String,
+    /// "<line>:<column>", or "".
+    place: String,
+    value: Sequence,
+}
+
+impl Outcome {
+    /// "CODE: message [line:column]"
+    fn error_text(&self) -> String {
+        if self.place.is_empty() { format!("{}: {}", self.code, self.message) } else { format!("{}: {} [{}]", self.code, self.message, self.place) }
+    }
+}
+
+fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions) -> Outcome {
+    match evaluate_in(env, expression, options, None) {
+        Ok(value) => Outcome { value, ..Outcome::default() },
+        Err(e) => Outcome {
+            error: true,
+            place: if e.line != 0 { format!("{}:{}", e.line, e.column) } else { String::new() },
+            code: e.code,
+            message: e.message,
+            value: Sequence::new(),
+        },
+    }
+}
+
+// --- Serializing a result, and comparing XML (assert-xml) ---
+
+fn escape_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The result serialized as XML (no declaration, no indentation): nodes as they are, a document as its children,
+/// adjacent atomic values separated by a space. None for what cannot be serialized (attribute and namespace nodes on
+/// their own: SENR0001).
+fn serialize_result(value: &[Item]) -> Option<String> {
+    let options = SerializeOptions { omit_xml_declaration: true };
+    let mut out = String::new();
+    let mut previous_atomic = false;
+    for item in value {
+        match item {
+            Item::Node(node) => {
+                if matches!(node.kind(), NodeKind::Attribute | NodeKind::Namespace) {
+                    return None;
+                }
+                out += &serialize_node(node, &options);
+                previous_atomic = false;
+            }
+            Item::Atomic(_) => {
+                if previous_atomic {
+                    out.push(' ');
+                }
+                out += &escape_text(&string_value(item));
+                previous_atomic = true;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn sorted_bindings(doc: &Document, element: u32) -> Vec<NamespaceBinding> {
+    let mut b = in_scope_bindings(doc, element);
+    b.sort();
+    b
+}
+
+fn same_element(doc: &Document, a: u32, b: u32, ignore_prefixes: bool) -> bool {
+    let (na, nb) = (doc.name_of(a), doc.name_of(b));
+    if na.fp != nb.fp || (!ignore_prefixes && na.prefix != nb.prefix) {
+        return false;
+    }
+    let count = doc.attribute_count_of(a);
+    if count != doc.attribute_count_of(b) {
+        return false;
+    }
+    let (first_a, first_b) = (doc.first_attribute_of(a), doc.first_attribute_of(b));
+    let attributes_match = (first_a..first_a + count).all(|i| {
+        (first_b..first_b + count).any(|j| {
+            let (x, y) = (doc.attribute_name(i), doc.attribute_name(j));
+            x.fp == y.fp && doc.attribute_value(i) == doc.attribute_value(j) && (ignore_prefixes || x.prefix == y.prefix)
+        })
+    });
+    if !attributes_match {
+        return false;
+    }
+    if ignore_prefixes {
+        return true;
+    }
+    let (ba, bb) = (sorted_bindings(doc, a), sorted_bindings(doc, b));
+    ba.len() == bb.len() && ba.iter().zip(&bb).all(|(x, y)| x.prefix == y.prefix && doc.names().uri_text(x.uri) == doc.names().uri_text(y.uri))
+}
+
+/// Whether two XML fragments are the same tree: elements (names, attributes, namespaces unless ignore_prefixes),
+/// text, comments and processing instructions. Not recursive.
+fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
+    // Both in one document, so their names share codes: <z><z>a</z><z>b</z></z>.
+    let Ok(doc) = parse_document(format!("<z><z>{a}</z><z>{b}</z></z>").as_bytes(), &ParseOptions::default()) else {
+        return false;
+    };
+    let outer = NodeRef::document_element(&doc).index;
+    let first = doc.first_child_of(outer);
+    let second = doc.next_sibling_of(first);
+    let children = |x: u32| {
+        let mut out = Vec::new();
+        let mut c = doc.first_child_of(x);
+        while c != Document::NONE {
+            out.push(c);
+            c = doc.next_sibling_of(c);
+        }
+        out
+    };
+    let mut work = vec![(first, second)];
+    while let Some((x, y)) = work.pop() {
+        if doc.kind_of(x) != doc.kind_of(y) {
+            return false;
+        }
+        match doc.kind_of(x) {
+            NodeKind::Element => {
+                if !same_element(&doc, x, y, ignore_prefixes) {
+                    return false;
+                }
+                let (cx, cy) = (children(x), children(y));
+                if cx.len() != cy.len() {
+                    return false;
+                }
+                work.extend(cx.into_iter().zip(cy).rev());
+            }
+            NodeKind::ProcessingInstruction => {
+                if doc.name_of(x).fp != doc.name_of(y).fp || doc.text_of(x) != doc.text_of(y) {
+                    return false;
+                }
+            }
+            _ => {
+                if doc.text_of(x) != doc.text_of(y) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// --- Judging ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tri {
+    False,
+    True,
+    Unknown,
+}
+
+fn of(b: bool) -> Tri {
+    if b { Tri::True } else { Tri::False }
+}
+
+struct Judge<'a> {
+    env: &'a Environment,
+    options: &'a Qt3RunOptions,
+    folder: &'a Path,
+    outcome: &'a Outcome,
+    /// What the assertions that failed expected, separated by " | ".
+    why: String,
+}
+
+impl Judge<'_> {
+    fn check(&mut self, assertion: &NodeRef) -> Tri {
+        let tag = local_name(assertion);
+        match tag {
+            "any-of" | "all-of" => {
+                let any = tag == "any-of";
+                let mut unknown = false;
+                for child in child_elements(assertion) {
+                    let t = self.check(&child);
+                    if t == Tri::Unknown {
+                        unknown = true;
+                    } else if (t == Tri::True) == any {
+                        return t;
+                    }
+                }
+                if unknown { Tri::Unknown } else { of(!any) }
+            }
+            "not" => match child_elements(assertion).first() {
+                None => Tri::Unknown,
+                Some(child) => match self.check(child) {
+                    Tri::Unknown => Tri::Unknown,
+                    t => of(t == Tri::False),
+                },
+            },
+            "error" => {
+                let code = attribute(assertion, "code");
+                let code = trim(&code);
+                if !self.outcome.error || is_own_error(&self.outcome.code) {
+                    let expected = if self.outcome.error { format!("the error {code}") } else { format!("an error {code}") };
+                    return self.note(&expected);
+                }
+                if code == "*" || code == self.outcome.code { Tri::True } else { self.note(&format!("the error {code}")) }
+            }
+            "serialization-matches" | "assert-serialization-error" => {
+                if self.why.is_empty() {
+                    self.why = format!("cannot judge {tag}");
+                }
+                Tri::Unknown
+            }
+            _ if self.outcome.error => self.note(&format!("{tag} {}", trim(&assertion.string_value()))),
+            _ => self.check_value(tag, assertion),
+        }
+    }
+
+    fn note(&mut self, expected: &str) -> Tri {
+        if self.why.len() < 400 {
+            if !self.why.is_empty() {
+                self.why += " | ";
+            }
+            self.why += expected;
+        }
+        Tri::False
+    }
+
+    /// A boolean expression with $result bound; false (noted) when it cannot be evaluated.
+    fn holds(&mut self, text: &str, what: &str) -> Tri {
+        match evaluate_in(self.env, text, self.options, Some(&self.outcome.value)) {
+            Ok(v) => match v.as_slice() {
+                [Item::Atomic(a)] if a.ty() == Type::Boolean && a.as_bool() == Some(true) => Tri::True,
+                _ => self.note(what),
+            },
+            Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
+        }
+    }
+
+    /// The value of an expected-value expression; None (noted) when it cannot be evaluated.
+    fn expected(&mut self, text: &str, what: &str) -> Option<Sequence> {
+        match evaluate_in(self.env, &format!("({text})"), self.options, Some(&self.outcome.value)) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.note(&format!("{what} (not checked: {} {})", e.code, e.message));
+                None
+            }
+        }
+    }
+
+    fn check_value(&mut self, tag: &str, assertion: &NodeRef) -> Tri {
+        let r = &self.outcome.value;
+        let text = assertion.string_value();
+        let what = format!("{tag} {}", trim(&text));
+        match tag {
+            "assert-true" | "assert-false" => {
+                let ok = matches!(r.as_slice(), [Item::Atomic(a)] if a.ty().primitive() == Type::Boolean && a.as_bool() == Some(tag == "assert-true"));
+                if ok { Tri::True } else { self.note(&what) }
+            }
+            "assert-empty" => {
+                if r.is_empty() {
+                    Tri::True
+                } else {
+                    self.note(&what)
+                }
+            }
+            "assert-count" => {
+                if r.len().to_string() == trim(&text) {
+                    Tri::True
+                } else {
+                    self.note(&what)
+                }
+            }
+            "assert-eq" => self.holds(&format!("$result eq ({text})"), &what),
+            "assert-type" => self.holds(&format!("$result instance of {text}"), &what),
+            "assert" => match evaluate_in(self.env, &text, self.options, Some(r)).and_then(|v| effective_boolean_value(&v)) {
+                Ok(true) => Tri::True,
+                Ok(false) => self.note(&what),
+                Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
+            },
+            "assert-deep-eq" => match self.expected(&text, &what) {
+                None => Tri::False,
+                Some(expected) if deep_equal(r, &expected) => Tri::True,
+                Some(_) => self.note(&what),
+            },
+            "assert-permutation" => match self.expected(&text, &what) {
+                None => Tri::False,
+                Some(expected) if is_permutation(r, &expected) => Tri::True,
+                Some(_) => self.note(&what),
+            },
+            "assert-string-value" => {
+                let mut actual = r.iter().map(string_value).collect::<Vec<_>>().join(" ");
+                let mut expected = text.clone();
+                if is_true_attribute(assertion, "normalize-space") {
+                    actual = collapse_space(&actual);
+                    expected = collapse_space(&expected);
+                }
+                if actual == expected { Tri::True } else { self.note(&what) }
+            }
+            "assert-xml" | "assert-serialization" => self.check_xml(assertion, &what),
+            _ => {
+                if self.why.is_empty() {
+                    self.why = format!("unknown assertion {tag}");
+                }
+                Tri::Unknown
+            }
+        }
+    }
+
+    fn check_xml(&mut self, assertion: &NodeRef, what: &str) -> Tri {
+        let mut expected = assertion.string_value();
+        if has_attribute(assertion, "file") {
+            match read_file(&self.folder.join(attribute(assertion, "file")).to_string_lossy()) {
+                Ok(bytes) => expected = String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => return self.note(&format!("assert-xml (file not read: {e})")),
+            }
+        }
+        let Some(actual) = serialize_result(&self.outcome.value) else {
+            return self.note("assert-xml (the result cannot be serialized)");
+        };
+        if actual == expected || same_xml(&actual, &expected, is_true_attribute(assertion, "ignore-prefixes")) {
+            return Tri::True;
+        }
+        self.note(&what[..what.floor_char_boundary(200)])
+    }
+}
+
+fn is_permutation(actual: &[Item], expected: &[Item]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut used = vec![false; expected.len()];
+    actual.iter().all(|a| {
+        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j])));
+        if let Some(j) = found {
+            used[j] = true;
+        }
+        found.is_some()
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+struct Verdict {
+    verdict: String,
+    detail: String,
+}
+
+impl Verdict {
+    fn new(verdict: &str, detail: impl Into<String>) -> Self {
+        Self { verdict: verdict.into(), detail: detail.into() }
+    }
+}
+
+/// Whether some acceptable result of the case is an error.
+fn expects_error(node: &NodeRef) -> bool {
+    local_name(node) == "error" || child_elements(node).iter().any(expects_error)
+}
+
+fn judge_case(env: &Environment, outcome: &Outcome, assertion: &NodeRef, options: &Qt3RunOptions, folder: &Path) -> Verdict {
+    let mut judge = Judge { env, options, folder, outcome, why: String::new() };
+    let t = judge.check(assertion);
+    if t == Tri::True {
+        return Verdict::new("pass", if outcome.error { outcome.code.clone() } else { String::new() });
+    }
+    if t == Tri::Unknown {
+        return Verdict::new("n/a", judge.why);
+    }
+    if outcome.error {
+        if !is_own_error(&outcome.code) && expects_error(assertion) {
+            return Verdict::new("wrongError", format!("{}; expected {}", outcome.error_text(), judge.why));
+        }
+        return Verdict::new("fail", outcome.error_text());
+    }
+    Verdict::new("fail", format!("got {}; expected {}", describe_sequence_within(&outcome.value, 120), judge.why))
+}
+
+// --- The run ---
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    pass: usize,
+    wrong_error: usize,
+    fail: usize,
+    not_applicable: usize,
+}
+
+impl Counts {
+    fn add(&mut self, verdict: &str) {
+        match verdict {
+            "pass" => self.pass += 1,
+            "wrongError" => self.wrong_error += 1,
+            "fail" => self.fail += 1,
+            _ => self.not_applicable += 1,
+        }
+    }
+    fn run(&self) -> usize {
+        self.pass + self.wrong_error + self.fail
+    }
+    fn all(&self) -> usize {
+        self.run() + self.not_applicable
+    }
+}
+
+fn percent(part: usize, whole: usize) -> String {
+    if whole == 0 {
+        return "-".into();
+    }
+    format!("{:.1}%", 100.0 * part as f64 / whole as f64)
+}
+
+/// What a fail's detail is about, for counting the commonest reasons: an error's code and message without its place,
+/// or the kind of assertion a wrong result did not meet.
+fn reason_of(detail: &str) -> String {
+    if detail.starts_with("got ") {
+        let Some(e) = detail.find("; expected ") else {
+            return "wrong result".into();
+        };
+        let expected = &detail[e + 11..];
+        if expected.starts_with("an error ") {
+            return "a value where an error was expected".into();
+        }
+        return format!("wrong result ({})", expected.split(' ').next().unwrap_or_default());
+    }
+    let place = detail.rfind(" [").unwrap_or(detail.len());
+    detail[..detail.floor_char_boundary(place.min(90))].to_owned()
+}
+
+/// Runs the cases of the suite at root (its catalog.xml) and writes one line per case to out_tsv: verdict, test set,
+/// test case, detail, expression. The verdicts: pass (the assertion holds); wrongError (an error was expected and
+/// another one was raised: counted apart, as the guide asks); fail (anything else; the detail says what came
+/// instead - the library's own errors, KXNI and KXLM, never count as an expected error); n/a (not run: a dependency
+/// or a part of the environment this processor does not provide, or an assertion it cannot judge). Prints the counts
+/// (unless quiet): by verdict, by test set prefix, the commonest reasons for fail, the time. Exit code 0.
+pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
+    let started = Instant::now();
+    let folder = Path::new(root);
+    let catalog = match load(&folder.join("catalog.xml").to_string_lossy()) {
+        Ok(doc) => doc,
+        Err(e) => {
+            print(&format!("catalog not read\t{e}"));
+            return 0;
+        }
+    };
+    let mut catalog_environments: BTreeMap<String, NodeRef> = BTreeMap::new();
+    let mut catalog_built: BTreeMap<String, EnvPtr> = BTreeMap::new();
+    let mut sets = Vec::new();
+    for child in child_elements(&NodeRef::document_element(&catalog)) {
+        match local_name(&child) {
+            "environment" => {
+                catalog_environments.insert(attribute(&child, "name"), child);
+            }
+            "test-set" => sets.push(child),
+            _ => {}
+        }
+    }
+    let empty_environment: EnvPtr = Arc::new(Environment::default());
+    let mut tsv = String::from("verdict\tset\tcase\tdetail\texpression\n");
+    let mut total = Counts::default();
+    let mut by_prefix: BTreeMap<String, Counts> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sets_run = 0;
+    for set_ref in &sets {
+        let set_name = attribute(set_ref, "name");
+        if (!options.set.is_empty() && set_name != options.set) || !set_name.starts_with(&options.prefix) {
+            continue;
+        }
+        let set_file = folder.join(attribute(set_ref, "file"));
+        let set_folder = set_file.parent().unwrap_or(folder).to_path_buf();
+        let set_doc = match load(&set_file.to_string_lossy()) {
+            Ok(doc) => doc,
+            Err(e) => {
+                print(&format!("test set not read\t{e}"));
+                continue;
+            }
+        };
+        let mut set_spec = String::new();
+        let mut set_dependencies = Vec::new();
+        let mut set_environments: BTreeMap<String, NodeRef> = BTreeMap::new();
+        let mut set_built: BTreeMap<String, EnvPtr> = BTreeMap::new();
+        let mut cases = Vec::new();
+        for child in child_elements(&NodeRef::document_element(&set_doc)) {
+            match local_name(&child) {
+                "dependency" if attribute(&child, "type") == "spec" => set_spec = attribute(&child, "value"),
+                "dependency" => set_dependencies.push(child),
+                "environment" => {
+                    set_environments.insert(attribute(&child, "name"), child);
+                }
+                "test-case" => cases.push(child),
+                _ => {}
+            }
+        }
+        let prefix = set_name.split('-').next().unwrap_or_default().to_owned();
+        for test_case in &cases {
+            let case_name = attribute(test_case, "name");
+            if !options.test_case.is_empty() && case_name != options.test_case {
+                continue;
+            }
+            let mut spec = set_spec.clone();
+            let mut dependencies = set_dependencies.clone();
+            let (mut test, mut result, mut environment) = (None, None, None);
+            for child in child_elements(test_case) {
+                match local_name(&child) {
+                    "dependency" if attribute(&child, "type") == "spec" => spec = attribute(&child, "value"),
+                    "dependency" => dependencies.push(child),
+                    "test" => test = Some(child),
+                    "result" => result = Some(child),
+                    "environment" => environment = Some(child),
+                    _ => {}
+                }
+            }
+            if !applies_to_xpath31(&spec) {
+                continue;
+            }
+            let expression = test.as_ref().map(NodeRef::string_value).unwrap_or_default();
+            let mut verdict = dependencies.iter().find_map(unsatisfied).map(|missing| Verdict::new("n/a", missing));
+            let mut env = None;
+            if verdict.is_none() {
+                env = match &environment {
+                    None => Some(empty_environment.clone()),
+                    Some(environment) => {
+                        let reference = attribute(environment, "ref");
+                        if reference.is_empty() {
+                            Some(build_environment(environment, &set_folder, options))
+                        } else if let Some(element) = set_environments.get(&reference) {
+                            Some(set_built.entry(reference).or_insert_with(|| build_environment(element, &set_folder, options)).clone())
+                        } else if let Some(element) = catalog_environments.get(&reference) {
+                            Some(catalog_built.entry(reference).or_insert_with(|| build_environment(element, folder, options)).clone())
+                        } else {
+                            verdict = Some(Verdict::new("n/a", format!("environment {reference} not found")));
+                            None
+                        }
+                    }
+                };
+                if let Some(e) = &env {
+                    if !e.unusable.is_empty() {
+                        verdict = Some(Verdict::new("n/a", e.unusable.clone()));
+                    } else if !e.failed.is_empty() {
+                        verdict = Some(Verdict::new("fail", e.failed.clone()));
+                    }
+                }
+            }
+            if verdict.is_none() && test.as_ref().is_none_or(|t| has_attribute(t, "file")) {
+                verdict = Some(Verdict::new("n/a", "expression in a file"));
+            }
+            let verdict = match (verdict, &result, &env) {
+                (Some(v), _, _) => v,
+                (None, None, _) => Verdict::new("n/a", "no result"),
+                (None, Some(result), Some(env)) => match child_elements(result).first() {
+                    None => Verdict::new("n/a", "no assertion"),
+                    Some(assertion) => run_with_stack(CASE_STACK, || {
+                        let outcome = run_case(env, &expression, options);
+                        judge_case(env, &outcome, assertion, options, &set_folder)
+                    })
+                    .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
+                },
+                (None, Some(_), None) => Verdict::new("n/a", "no environment"),
+            };
+            total.add(&verdict.verdict);
+            by_prefix.entry(prefix.clone()).or_default().add(&verdict.verdict);
+            if verdict.verdict == "fail" {
+                *reasons.entry(reason_of(&verdict.detail)).or_default() += 1;
+            }
+            tsv += &format!("{}\t{set_name}\t{case_name}\t{}\t{}\n", verdict.verdict, field(&verdict.detail), field(&expression));
+        }
+        sets_run += 1;
+    }
+    if let Err(e) = write_file(out_tsv, tsv.as_bytes()) {
+        print(&format!("cannot write\t{e}"));
+    }
+    if options.quiet {
+        return 0;
+    }
+    print(&format!("test sets\t{sets_run}"));
+    print(&format!("test cases (XPath 3.1)\t{}", total.all()));
+    print(&format!("pass\t{}\t{} of all, {} of those run", total.pass, percent(total.pass, total.all()), percent(total.pass, total.run())));
+    print(&format!("wrongError\t{}", total.wrong_error));
+    print(&format!("fail\t{}", total.fail));
+    print(&format!("n/a\t{}", total.not_applicable));
+    for (p, c) in &by_prefix {
+        print(&format!("  {p}\t{} / {} run ({}), n/a {}", c.pass, c.run(), percent(c.pass, c.run()), c.not_applicable));
+    }
+    let mut top: Vec<(usize, &String)> = reasons.iter().map(|(r, n)| (*n, r)).collect();
+    top.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    print("commonest reasons for fail:");
+    for (n, r) in top.iter().take(30) {
+        print(&format!("  {n}\t{r}"));
+    }
+    print(&format!("time\t{:.1} s", started.elapsed().as_secs_f64()));
+    0
+}
+
+/// "set\tcase" -> verdict, from a qt3run TSV (its header skipped); None when it cannot be read.
+fn read_verdicts(path: &str) -> Option<BTreeMap<String, String>> {
+    let bytes = match read_file(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            print(&format!("cannot read\t{e}"));
+            return None;
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = BTreeMap::new();
+    for line in text.lines().skip(1) {
+        let mut fields = line.splitn(4, '\t');
+        let (Some(verdict), Some(set), Some(case), Some(_)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        out.insert(format!("{set}\t{case}"), verdict.to_owned());
+    }
+    Some(out)
+}
+
+/// Compares two qt3run TSVs: the cases that passed before and do not now (regressions), and the new passes. Exit code
+/// 1 when there is a regression.
+pub fn compare_qt3(before_tsv: &str, after_tsv: &str) -> u8 {
+    let (Some(before), Some(after)) = (read_verdicts(before_tsv), read_verdicts(after_tsv)) else {
+        return 1;
+    };
+    let passed = |m: &BTreeMap<String, String>, k: &str| m.get(k).is_some_and(|v| v == "pass");
+    let mut regressions = Vec::new();
+    let mut pass_before = 0;
+    for (case, verdict) in &before {
+        if verdict != "pass" {
+            continue;
+        }
+        pass_before += 1;
+        if !passed(&after, case) {
+            regressions.push(format!("{case}\t{}", after.get(case).map_or("(missing)", String::as_str)));
+        }
+    }
+    let pass_after = after.values().filter(|v| *v == "pass").count();
+    let gains = after.iter().filter(|(case, v)| *v == "pass" && !passed(&before, case)).count();
+    print(&format!("pass before\t{pass_before}"));
+    print(&format!("pass after\t{pass_after}"));
+    print(&format!("new passes\t{gains}"));
+    print(&format!("regressions\t{}", regressions.len()));
+    for r in regressions.iter().take(50) {
+        print(&format!("  {r}"));
+    }
+    u8::from(!regressions.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suite_xml::testing::{scratch, write};
+
+    /// case name -> verdict, from a qt3run TSV.
+    fn verdicts(tsv: &str) -> BTreeMap<String, String> {
+        let text = String::from_utf8_lossy(&read_file(tsv).unwrap_or_default()).into_owned();
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let f: Vec<&str> = line.splitn(4, '\t').collect();
+                (f.len() == 4).then(|| (f[2].to_owned(), f[0].to_owned()))
+            })
+            .collect()
+    }
+
+    const CATALOG: &str = r#"<catalog xmlns="http://www.w3.org/2010/09/qt-fots-catalog" test-suite="QT3" version="3.1">
+  <environment name="empty"/>
+  <environment name="doc1">
+    <namespace prefix="p" uri="urn:p"/>
+    <source role="." file="doc1.xml"/>
+  </environment>
+  <test-set name="mini" file="mini.xml"/>
+</catalog>"#;
+
+    const DOC1: &str = r#"<r xmlns:p="urn:p"><p:a>x</p:a><b>y</b></r>"#;
+
+    const MINI: &str = r#"<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" name="mini">
+  <dependency type="spec" value="XP31+ XQ31+"/>
+  <test-case name="true"><test>1 = 1</test><result><assert-true/></result></test-case>
+  <test-case name="true-fails"><test>1 = 2</test><result><assert-true/></result></test-case>
+  <test-case name="true-not-boolean"><test>1</test><result><assert-true/></result></test-case>
+  <test-case name="false"><test>1 = 2</test><result><assert-false/></result></test-case>
+  <test-case name="eq"><test>12.0</test><result><assert-eq>12</assert-eq></result></test-case>
+  <test-case name="eq-fails"><test>13</test><result><assert-eq>12</assert-eq></result></test-case>
+  <test-case name="deep-eq"><test>(1, 2)</test><result><assert-deep-eq>1, 2</assert-deep-eq></result></test-case>
+  <test-case name="permutation"><test>(1, 2)</test><result><assert-permutation>2, 1</assert-permutation></result></test-case>
+  <test-case name="permutation-fails"><test>(1, 1)</test><result><assert-permutation>2, 1</assert-permutation></result></test-case>
+  <test-case name="string-value"><test>(1, '  a  b ')</test><result><assert-string-value normalize-space="true">1 a b</assert-string-value></result></test-case>
+  <test-case name="string-value-exact"><test>(1, 'a')</test><result><assert-string-value>1 a</assert-string-value></result></test-case>
+  <test-case name="count"><test>(1, 2, 3)</test><result><assert-count>3</assert-count></result></test-case>
+  <test-case name="empty"><test>()</test><result><assert-empty/></result></test-case>
+  <test-case name="type"><test>(1, 2)</test><result><assert-type>xs:integer+</assert-type></result></test-case>
+  <test-case name="assert"><test>2</test><result><assert>$result = 2</assert></result></test-case>
+  <test-case name="xml"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[<r xmlns:p="urn:p"><p:a>x</p:a><b>y</b></r>]]></assert-xml></result></test-case>
+  <test-case name="xml-as-tree"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[<r xmlns:p='urn:p'><p:a>x</p:a><b>y</b></r>]]></assert-xml></result></test-case>
+  <test-case name="xml-fails"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[<r><b>z</b></r>]]></assert-xml></result></test-case>
+  <test-case name="error"><test>(1, 2) + 1</test><result><error code="XPTY0004"/></result></test-case>
+  <test-case name="error-any"><test>1 div 0</test><result><error code="*"/></result></test-case>
+  <test-case name="wrong-error"><test>1 div 0</test><result><error code="XPTY0004"/></result></test-case>
+  <test-case name="not-implemented"><test>map { 1: 2 }</test><result><error code="XPST0017"/></result></test-case>
+  <test-case name="not-implemented-any"><test>map { 1: 2 }</test><result><error code="*"/></result></test-case>
+  <test-case name="any-of"><test>1</test><result><any-of><assert-eq>2</assert-eq><assert-eq>1</assert-eq></any-of></result></test-case>
+  <test-case name="all-of"><test>1</test><result><all-of><assert-eq>1</assert-eq><assert-type>xs:string</assert-type></all-of></result></test-case>
+  <test-case name="not"><test>1</test><result><not><assert-eq>2</assert-eq></not></result></test-case>
+  <test-case name="dependency"><dependency type="feature" value="schemaImport"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="dependency-absent"><dependency type="feature" value="staticTyping" satisfied="false"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="serialization"><test>1</test><result><serialization-matches>1</serialization-matches></result></test-case>
+  <test-case name="serialization-or-eq"><test>1</test><result><any-of><serialization-matches>1</serialization-matches><assert-eq>1</assert-eq></any-of></result></test-case>
+  <test-case name="xquery-only"><dependency type="spec" value="XQ31+"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="namespace"><environment ref="doc1"/><test>('p:x' cast as xs:QName) instance of xs:QName</test><result><assert-true/></result></test-case>
+  <test-case name="variable"><environment><source role="$d" file="doc1.xml"/></environment><test>$d instance of document-node()</test><result><assert-true/></result></test-case>
+  <test-case name="param"><environment><param name="x" select="40 + 2" declared="true"/></environment><test>$x</test><result><assert-eq>42</assert-eq></result></test-case>
+  <test-case name="schema"><environment><schema uri="urn:s" file="s.xsd"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="environment-fails"><environment><param name="x" select="map { 1: 2 }"/></environment><test>$x</test><result><assert-eq>1</assert-eq></result></test-case>
+</test-set>"#;
+
+    #[test]
+    fn qt3run_judges_each_assertion() {
+        let dir = scratch("qt3run");
+        write(&format!("{dir}\\catalog.xml"), CATALOG);
+        write(&format!("{dir}\\doc1.xml"), DOC1);
+        write(&format!("{dir}\\mini.xml"), MINI);
+        let tsv = format!("{dir}\\out.tsv");
+        let _ = std::fs::remove_file(&tsv);
+        assert_eq!(run_qt3(&dir, &tsv, &Qt3RunOptions { quiet: true, ..Qt3RunOptions::default() }), 0);
+        let v = verdicts(&tsv);
+        let expected = [
+            ("true", "pass"),
+            ("true-fails", "fail"),
+            ("true-not-boolean", "fail"),
+            ("false", "pass"),
+            ("eq", "pass"),
+            ("eq-fails", "fail"),
+            ("deep-eq", "pass"),
+            ("permutation", "pass"),
+            ("permutation-fails", "fail"),
+            ("string-value", "pass"),
+            ("string-value-exact", "pass"),
+            ("count", "pass"),
+            ("empty", "pass"),
+            ("type", "pass"),
+            ("assert", "pass"),
+            ("xml", "pass"),
+            ("xml-as-tree", "pass"),
+            ("xml-fails", "fail"),
+            ("error", "pass"),
+            ("error-any", "pass"),
+            ("wrong-error", "wrongError"),
+            ("not-implemented", "fail"),
+            ("not-implemented-any", "fail"),
+            ("any-of", "pass"),
+            ("all-of", "fail"),
+            ("not", "pass"),
+            ("dependency", "n/a"),
+            ("dependency-absent", "pass"),
+            ("serialization", "n/a"),
+            ("serialization-or-eq", "pass"),
+            ("namespace", "pass"),
+            ("variable", "pass"),
+            ("param", "pass"),
+            ("schema", "n/a"),
+            // What this processor cannot evaluate yet in an environment is its own failure, not a missing feature.
+            ("environment-fails", "fail"),
+        ];
+        for (case, verdict) in expected {
+            assert_eq!(format!("{case} {}", v.get(case).map_or("", String::as_str)), format!("{case} {verdict}"));
+        }
+        assert!(!v.contains_key("xquery-only")); // not XPath: not run, not counted
+        assert_eq!(v.len(), expected.len());
+    }
+
+    #[test]
+    fn qt3compare_reports_regressions() {
+        let dir = scratch("qt3compare");
+        let header = "verdict\tset\tcase\tdetail\texpression\n";
+        write(&format!("{dir}\\before.tsv"), &format!("{header}pass\ts\ta\t\t1\npass\ts\tb\t\t1\nfail\ts\tc\tx\t1\n"));
+        write(&format!("{dir}\\same.tsv"), &format!("{header}pass\ts\ta\t\t1\npass\ts\tb\t\t1\npass\ts\tc\t\t1\n"));
+        write(&format!("{dir}\\worse.tsv"), &format!("{header}pass\ts\ta\t\t1\nfail\ts\tb\tx\t1\npass\ts\tc\t\t1\n"));
+        assert_eq!(compare_qt3(&format!("{dir}\\before.tsv"), &format!("{dir}\\same.tsv")), 0);
+        assert_eq!(compare_qt3(&format!("{dir}\\before.tsv"), &format!("{dir}\\worse.tsv")), 1);
+    }
+}

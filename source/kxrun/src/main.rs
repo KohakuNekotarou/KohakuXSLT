@@ -1,19 +1,95 @@
-//! kxrun: the command-line front of Kohaku XSLT. Arguments and output are UTF-8.
-//!   kxrun version    the library's name and version
+//! kxrun: the command-line front of Kohaku XSLT. Arguments and output are UTF-8 (any path works).
+//!   kxrun version                 the library's name and version
+//!   kxrun copy <in> <out>         reads an XML file and writes it back out as UTF-8 XML
+//!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
+//!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item) and prints its value
 #![forbid(unsafe_code)]
 
+use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["version"] => {
-            println!("{}", kx::version());
+use kx::api::Host;
+use kx::tree::NodeRef;
+use kx::xdm::item::Item;
+use kx::xpath::describe::describe_sequence_within;
+use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
+
+fn print(line: &str) {
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
+fn host() -> Host {
+    Host { decoder: Some(Arc::new(|name: &str, bytes: &[u8]| kx_win::decode_code_page(name, bytes))) }
+}
+
+fn usage() -> ExitCode {
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression>");
+    ExitCode::from(2)
+}
+
+/// The expression's value, the document (when one is named) its context item, as one line; or the error.
+fn xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
+    let mut dc = DynamicContext::default();
+    if let Some(path) = xml_path {
+        match kx::api::read_document(path, &host()) {
+            Ok(doc) => dc.set_context_item(Item::Node(NodeRef::root(&doc))),
+            Err(e) => {
+                print(&e);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    dc.limits.time_limit_ms = 60_000;
+    match compile_xpath(expression, &StaticContext::default()).and_then(|compiled| evaluate(&compiled, &mut dc)) {
+        Ok(value) => {
+            print(&describe_sequence_within(&value, 100_000));
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!("usage: kxrun version");
-            ExitCode::from(2)
+        Err(e) => {
+            print(&e.describe());
+            ExitCode::FAILURE
         }
+    }
+}
+
+fn well_formed(target: &str) -> ExitCode {
+    let root = Path::new(target);
+    let files: Vec<String> = if root.is_dir() {
+        kx::host::xml_files_under(root).iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    } else {
+        vec![target.to_owned()]
+    };
+    let host = host();
+    let mut bad = 0;
+    for f in &files {
+        if let Err(problem) = kx::api::check_xml_file(f, &host) {
+            bad += 1;
+            print(&problem);
+        }
+    }
+    print(&format!("{} files, {bad} not well-formed", files.len()));
+    if bad == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["version"] => {
+            print(kx::version());
+            ExitCode::SUCCESS
+        }
+        ["copy", input, output] => match kx::api::copy_xml_file(input, output, &host()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                print(&e);
+                ExitCode::FAILURE
+            }
+        },
+        ["wf", target] => well_formed(target),
+        ["xpath", expression] => xpath(None, expression),
+        ["xpath", xml, expression] => xpath(Some(xml), expression),
+        _ => usage(),
     }
 }

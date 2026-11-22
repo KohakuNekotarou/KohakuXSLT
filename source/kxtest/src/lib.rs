@@ -1,6 +1,8 @@
-//! The W3C test-suite tools of Kohaku XSLT (the kxtest commands): reading w3c/qt3tests and w3c/xslt30-test.
+//! The W3C test-suite tools of Kohaku XSLT (the kxtest commands): reading w3c/qt3tests and w3c/xslt30-test, and
+//! running and judging qt3tests.
 #![forbid(unsafe_code)]
 
 pub mod catalog;
 pub mod qt3;
+pub mod qt3run;
 pub mod suite_xml;

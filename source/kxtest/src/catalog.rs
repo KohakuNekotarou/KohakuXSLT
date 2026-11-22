@@ -4,9 +4,9 @@
 //! </dependencies> (xslt30-test). A test set's own dependencies apply to every case in it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::ReadDir;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use kx::host::xml_files_under;
 use kx::tree::NodeRef;
 
 use crate::suite_xml::{attribute, child_elements, host, load, local_name, print};
@@ -80,26 +80,6 @@ pub fn read_catalog(catalog_path: &str) -> (Vec<TestCase>, Option<String>) {
     (tests, error)
 }
 
-/// Every regular file under root, in the order a recursive directory walk meets them: a folder's entries in the
-/// order Windows lists them, each subfolder walked where it is met (not followed through a link).
-fn suite_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut open: Vec<ReadDir> = std::fs::read_dir(root).into_iter().collect();
-    while let Some(entries) = open.last_mut() {
-        let Some(Ok(entry)) = entries.next() else {
-            open.pop(); // the folder's end, or a folder that cannot be listed further
-            continue;
-        };
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            open.extend(std::fs::read_dir(&path));
-        } else if path.is_file() {
-            files.push(path);
-        }
-    }
-    files
-}
-
 /// "kxtest census <suite root>": the number of test cases per dependency, as TSV, and every .xml .xsl .xslt
 /// .xsd file under the root that the parser rejects. Exit code 0.
 pub fn run_census(suite_root: &str) -> u8 {
@@ -127,11 +107,7 @@ pub fn run_census(suite_root: &str) -> u8 {
     let host = host();
     let mut files = 0;
     let mut rejected = 0;
-    for path in suite_files(Path::new(suite_root)) {
-        let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if !matches!(extension.as_str(), "xml" | "xsl" | "xslt" | "xsd") {
-            continue;
-        }
+    for path in xml_files_under(Path::new(suite_root)) {
         files += 1;
         if let Err(problem) = kx::api::check_xml_file(&path.to_string_lossy(), &host) {
             rejected += 1;
