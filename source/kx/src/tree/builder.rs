@@ -1,0 +1,155 @@
+//! Builds a Document from Receiver events. Adjacent character data becomes one text node; empty character data
+//! makes no node.
+
+use std::sync::Arc;
+
+use super::document::{AttributeEntry, Document, NamespaceBinding, NodeKind, NodeName, TreeNode};
+use crate::core::error::XmlError;
+use crate::xml::{Name, NamespaceDecl, ParseOptions, Receiver, parse_xml_bytes};
+
+struct Open {
+    index: u32,
+    last_child: u32,
+}
+
+pub struct TreeBuilder {
+    doc: Document,
+    open: Vec<Open>,
+    pending_text: String,
+    /// Offsets into the document's text are 32-bit: past 4GB the build fails.
+    too_large: bool,
+}
+
+impl Default for TreeBuilder {
+    fn default() -> Self {
+        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), too_large: false }
+    }
+}
+
+impl TreeBuilder {
+    /// The document built (call after end_document); XML-LIMIT past 4GB of text.
+    pub fn take(self) -> Result<Arc<Document>, XmlError> {
+        if self.too_large {
+            return Err(XmlError::new("XML-LIMIT", "a document's text is limited to 4 GB", self.doc.base_uri.clone(), 1, 1));
+        }
+        Ok(Arc::new(self.doc))
+    }
+
+    /// Appends text to the document's characters: (start, length).
+    fn store(&mut self, text: &str) -> (u32, u32) {
+        let start = self.doc.text.len();
+        if start + text.len() > u32::MAX as usize {
+            self.too_large = true;
+            return (0, 0);
+        }
+        self.doc.text.push_str(text);
+        (start as u32, text.len() as u32)
+    }
+
+    fn add_node(&mut self, kind: NodeKind, name: NodeName, text: &str) -> u32 {
+        let (depth, parent) = match self.open.last() {
+            Some(o) => (self.doc.nodes[o.index as usize].depth + 1, o.index),
+            None => (0, Document::NONE),
+        };
+        let (text_start, text_length) = if text.is_empty() { (0, 0) } else { self.store(text) };
+        let index = self.doc.nodes.len() as u32;
+        self.doc.nodes.push(TreeNode {
+            kind,
+            depth,
+            parent,
+            next: Document::NONE,
+            name,
+            text_start,
+            text_length,
+            first_attribute: 0,
+            attribute_count: 0,
+            first_namespace: 0,
+            namespace_count: 0,
+        });
+        if let Some(parent) = self.open.last_mut() {
+            if parent.last_child != Document::NONE {
+                self.doc.nodes[parent.last_child as usize].next = index;
+            }
+            parent.last_child = index;
+        }
+        index
+    }
+
+    fn flush_text(&mut self) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        self.add_node(NodeKind::Text, NodeName::default(), &text);
+    }
+
+    fn intern(&mut self, name: Name<'_>) -> NodeName {
+        NodeName { fp: self.doc.names.allocate(name.uri, name.local), prefix: self.doc.names.allocate_prefix(name.prefix) }
+    }
+}
+
+impl Receiver for TreeBuilder {
+    fn start_document(&mut self, base_uri: &str) {
+        self.doc.base_uri = base_uri.to_owned();
+        let index = self.add_node(NodeKind::Document, NodeName::default(), "");
+        self.open.push(Open { index, last_child: Document::NONE });
+    }
+
+    fn end_document(&mut self) {
+        self.flush_text();
+        self.open.pop();
+    }
+
+    fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]) {
+        self.flush_text();
+        let name = self.intern(name);
+        let index = self.add_node(NodeKind::Element, name, "");
+        let first_namespace = self.doc.namespaces.len() as u32;
+        for d in declared_here {
+            let binding = NamespaceBinding { prefix: self.doc.names.allocate_prefix(&d.prefix), uri: self.doc.names.allocate_uri(&d.uri) };
+            self.doc.namespaces.push(binding);
+        }
+        let node = &mut self.doc.nodes[index as usize];
+        node.first_namespace = first_namespace;
+        node.namespace_count = declared_here.len() as u32;
+        node.first_attribute = self.doc.attributes.len() as u32;
+        self.open.push(Open { index, last_child: Document::NONE });
+    }
+
+    fn attribute(&mut self, name: Name<'_>, value: &str, flags: u8) {
+        let element = self.open.last().map_or(0, |o| o.index);
+        let name = self.intern(name);
+        let (value_start, value_length) = self.store(value);
+        self.doc.attributes.push(AttributeEntry { name, element, value_start, value_length, flags });
+        self.doc.nodes[element as usize].attribute_count += 1;
+    }
+
+    fn end_start_tag(&mut self) {}
+
+    fn end_element(&mut self) {
+        self.flush_text();
+        self.open.pop();
+    }
+
+    fn characters(&mut self, text: &str) {
+        self.pending_text.push_str(text);
+    }
+
+    fn comment(&mut self, text: &str) {
+        self.flush_text();
+        self.add_node(NodeKind::Comment, NodeName::default(), text);
+    }
+
+    fn processing_instruction(&mut self, target: &str, data: &str) {
+        self.flush_text();
+        let name = NodeName { fp: self.doc.names.allocate("", target), prefix: 0 };
+        self.add_node(NodeKind::ProcessingInstruction, name, data);
+    }
+}
+
+/// Parses bytes (any encoding parse_xml_bytes knows) into a Document.
+pub fn parse_document(bytes: &[u8], options: &ParseOptions) -> Result<Arc<Document>, XmlError> {
+    let mut builder = TreeBuilder::default();
+    parse_xml_bytes(bytes, options, &mut builder)?;
+    builder.take()
+}

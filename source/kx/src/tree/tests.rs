@@ -1,0 +1,263 @@
+//! The tree's tests (ported from the C++ test_tree, test_namepool - onto a document's own name table - and
+//! test_axis, expectations unchanged).
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use super::*;
+use crate::xml::{ParseOptions, XML_NAMESPACE};
+
+fn parse(xml: &str) -> Arc<Document> {
+    parse_document(xml.as_bytes(), &ParseOptions::default()).unwrap()
+}
+
+fn element(doc: &Arc<Document>) -> NodeRef {
+    NodeRef::document_element(doc)
+}
+
+// ---- test_tree
+
+#[test]
+fn tree_string_value_of_element_concatenates_text() {
+    let doc = parse("<a>x<b>y</b>z<!--c--><?p q?></a>");
+    assert_eq!(element(&doc).string_value(), "xyz");
+    assert_eq!(NodeRef::root(&doc).string_value(), "xyz");
+    assert_eq!(NodeRef::root(&doc).kind(), NodeKind::Document);
+    assert_eq!(element(&doc).kind(), NodeKind::Element);
+}
+
+#[test]
+fn tree_adjacent_text_merged() {
+    let doc = parse("<a>a&amp;b<![CDATA[c]]>d</a>");
+    let a = element(&doc);
+    let first = doc.first_child_of(a.index);
+    assert_ne!(first, Document::NONE);
+    assert_eq!(doc.kind_of(first), NodeKind::Text);
+    assert_eq!(doc.text_of(first), "a&bcd");
+    assert_eq!(doc.next_sibling_of(first), Document::NONE);
+}
+
+#[test]
+fn tree_kinds_names_and_text() {
+    let doc = parse("<p:a xmlns:p='u'><!--c--><?t d?></p:a>");
+    let a = element(&doc);
+    assert_eq!(doc.names().uri(a.name().fp), "u");
+    assert_eq!(doc.names().local(a.name().fp), "a");
+    assert_eq!(doc.names().prefix(a.name().prefix), "p");
+    let comment = doc.first_child_of(a.index);
+    assert_eq!(doc.kind_of(comment), NodeKind::Comment);
+    assert_eq!(doc.text_of(comment), "c");
+    let pi = doc.next_sibling_of(comment);
+    assert_eq!(doc.kind_of(pi), NodeKind::ProcessingInstruction);
+    assert_eq!(doc.names().local(doc.name_of(pi).fp), "t");
+    assert_eq!(doc.text_of(pi), "d");
+    assert_eq!(doc.namespace_count_of(a.index), 1);
+}
+
+#[test]
+fn tree_attribute_parent_and_order() {
+    let doc = parse("<a x='1' y='2'><b/></a>");
+    let a = element(&doc);
+    assert_eq!(doc.attribute_count_of(a.index), 2);
+    let x = NodeRef::attribute(&doc, doc.first_attribute_of(a.index));
+    let y = NodeRef::attribute(&doc, doc.first_attribute_of(a.index) + 1);
+    assert_eq!(x.kind(), NodeKind::Attribute);
+    assert_eq!(x.string_value(), "1");
+    assert_eq!(doc.names().local(y.name().fp), "y");
+    assert_eq!(x.parent(), Some(a.clone()));
+    let b = NodeRef::node(&doc, doc.first_child_of(a.index));
+    assert_eq!(compare_order(&a, &x), Ordering::Less);
+    assert_eq!(compare_order(&x, &y), Ordering::Less);
+    assert_eq!(compare_order(&y, &b), Ordering::Less);
+    assert_eq!(compare_order(&b, &a), Ordering::Greater);
+    assert_eq!(compare_order(&b, &b), Ordering::Equal);
+    assert_eq!(NodeRef::root(&doc).parent(), None);
+}
+
+#[test]
+fn tree_order_across_documents() {
+    let first = parse("<a/>");
+    let second = parse("<a/>");
+    assert!(first.document_number() < second.document_number());
+    assert_eq!(compare_order(&element(&first), &NodeRef::root(&second)), Ordering::Less);
+    assert_eq!(compare_order(&NodeRef::root(&second), &element(&first)), Ordering::Greater);
+    assert_ne!(NodeRef::root(&first), NodeRef::root(&second));
+}
+
+#[test]
+fn tree_100k_deep_nesting_builds_and_walks() {
+    let depth = 100_000;
+    let xml = "<a>".repeat(depth) + "x" + &"</a>".repeat(depth);
+    let doc = parse(&xml);
+    let mut i = element(&doc).index;
+    let mut down = 1;
+    while doc.first_child_of(i) != Document::NONE && doc.kind_of(doc.first_child_of(i)) == NodeKind::Element {
+        i = doc.first_child_of(i);
+        down += 1;
+    }
+    assert_eq!(down, depth);
+    assert_eq!(doc.text_of(doc.first_child_of(i)), "x");
+    let mut up = 0;
+    let mut n = Some(NodeRef::node(&doc, i));
+    while let Some(node) = n {
+        up += 1;
+        n = node.parent();
+    }
+    assert_eq!(up, depth + 1); // the elements and the document node
+    assert_eq!(element(&doc).string_value(), "x");
+}
+
+// ---- test_namepool, onto a document's name table
+
+#[test]
+fn namepool_same_name_same_fingerprint() {
+    let mut t = NameTable::default();
+    let a = t.allocate("u", "a");
+    assert_eq!(t.allocate("u", "a"), a);
+    assert_ne!(t.allocate("v", "a"), a);
+    assert_ne!(t.allocate("", "a"), a);
+    assert_eq!(t.uri(a), "u");
+    assert_eq!(t.local(a), "a");
+    assert_eq!(t.uri_code_of(a), t.allocate_uri("u"));
+    assert_eq!(t.find("u", "a"), Some(a));
+    assert_eq!(t.find("u", "never"), None);
+}
+
+#[test]
+fn namepool_prefixes_and_reserved_codes() {
+    let mut t = NameTable::default();
+    assert_eq!(t.allocate_prefix(""), 0);
+    assert_eq!(t.allocate_uri(""), 0);
+    let p = t.allocate_prefix("p");
+    assert_eq!(t.allocate_prefix("p"), p);
+    assert_eq!(t.prefix(p), "p");
+    assert_eq!(t.prefix(NameTable::XML_PREFIX), "xml");
+    assert_eq!(t.uri_text(NameTable::XML_URI), XML_NAMESPACE);
+}
+
+#[test]
+fn namepool_grows() {
+    let mut t = NameTable::default();
+    let first = t.allocate("urn:first", "x");
+    for i in 0..10_000 {
+        t.allocate(&format!("urn:{i}"), &format!("n{i}"));
+    }
+    assert_eq!(t.local(first), "x");
+    assert_eq!(t.uri(first), "urn:first");
+}
+
+// ---- test_axis
+
+/// The nodes on an axis, by name: an element or attribute by local name, a namespace node by its prefix ("#default"
+/// for the default namespace), the document "#doc", text "#text".
+fn names(origin: &NodeRef, axis: Axis) -> String {
+    iterate_axis(origin, axis)
+        .map(|n| match n.kind() {
+            NodeKind::Document => "#doc".to_owned(),
+            NodeKind::Text => "#text".to_owned(),
+            NodeKind::Namespace if n.local_name().is_empty() => "#default".to_owned(),
+            _ => n.local_name().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The first element named `local` in document order.
+fn find(doc: &Arc<Document>, local: &str) -> NodeRef {
+    (0..doc.node_count() as u32)
+        .find(|&i| doc.kind_of(i) == NodeKind::Element && doc.names().local(doc.name_of(i).fp) == local)
+        .map_or_else(|| NodeRef::root(doc), |i| NodeRef::node(doc, i))
+}
+
+fn sample() -> Arc<Document> {
+    parse("<r><a><b/><c/></a><d xmlns:p=\"u\"><e/></d></r>")
+}
+
+#[test]
+fn axis_child_and_descendant() {
+    let doc = sample();
+    assert_eq!(names(&find(&doc, "r"), Axis::Child), "a d");
+    assert_eq!(names(&find(&doc, "r"), Axis::Descendant), "a b c d e");
+    assert_eq!(names(&find(&doc, "a"), Axis::DescendantOrSelf), "a b c");
+    assert_eq!(names(&NodeRef::root(&doc), Axis::Child), "r");
+    assert_eq!(names(&find(&doc, "b"), Axis::Child), "");
+    assert_eq!(names(&find(&doc, "b"), Axis::SelfAxis), "b");
+}
+
+#[test]
+fn axis_parent_and_ancestor_reverse_order() {
+    let doc = sample();
+    assert_eq!(names(&find(&doc, "b"), Axis::Parent), "a");
+    assert_eq!(names(&find(&doc, "r"), Axis::Parent), "#doc");
+    assert_eq!(names(&NodeRef::root(&doc), Axis::Parent), "");
+    assert_eq!(names(&find(&doc, "e"), Axis::Ancestor), "d r #doc");
+    assert_eq!(names(&find(&doc, "e"), Axis::AncestorOrSelf), "e d r #doc");
+}
+
+#[test]
+fn axis_siblings() {
+    let doc = sample();
+    assert_eq!(names(&find(&doc, "b"), Axis::FollowingSibling), "c");
+    assert_eq!(names(&find(&doc, "a"), Axis::FollowingSibling), "d");
+    assert_eq!(names(&find(&doc, "c"), Axis::PrecedingSibling), "b");
+    assert_eq!(names(&find(&doc, "d"), Axis::PrecedingSibling), "a");
+    assert_eq!(names(&find(&doc, "a"), Axis::PrecedingSibling), "");
+}
+
+#[test]
+fn axis_following_excludes_descendants() {
+    let doc = sample();
+    assert_eq!(names(&find(&doc, "b"), Axis::Following), "c d e");
+    assert_eq!(names(&find(&doc, "a"), Axis::Following), "d e");
+    assert_eq!(names(&find(&doc, "e"), Axis::Following), "");
+}
+
+#[test]
+fn axis_preceding_excludes_ancestors() {
+    let doc = sample();
+    assert_eq!(names(&find(&doc, "e"), Axis::Preceding), "c b a");
+    assert_eq!(names(&find(&doc, "d"), Axis::Preceding), "c b a");
+    assert_eq!(names(&find(&doc, "b"), Axis::Preceding), "");
+}
+
+#[test]
+fn axis_attribute_and_attribute_origins() {
+    let doc = parse("<x k=\"1\" j=\"2\"><y/>t</x>");
+    let x = find(&doc, "x");
+    assert_eq!(names(&x, Axis::Attribute), "k j");
+    assert_eq!(names(&NodeRef::node(&doc, doc.first_child_of(x.index) + 1), Axis::Attribute), ""); // the text node
+    let k = NodeRef::attribute(&doc, doc.first_attribute_of(x.index));
+    assert_eq!(names(&k, Axis::Parent), "x");
+    assert_eq!(names(&k, Axis::Ancestor), "x #doc");
+    assert_eq!(names(&k, Axis::Following), "y #text");
+    assert_eq!(names(&k, Axis::Preceding), "");
+    assert_eq!(names(&k, Axis::Child), "");
+    assert_eq!(names(&k, Axis::FollowingSibling), "");
+    assert_eq!(names(&k, Axis::DescendantOrSelf), "k");
+}
+
+#[test]
+fn axis_namespace_inherits_and_includes_xml() {
+    let doc = sample();
+    assert_eq!(names(&find(&doc, "e"), Axis::Namespace), "xml p");
+    assert_eq!(names(&find(&doc, "b"), Axis::Namespace), "xml");
+    let values: String = iterate_axis(&find(&doc, "e"), Axis::Namespace).map(|n| n.string_value() + ";").collect();
+    assert_eq!(values, format!("{XML_NAMESPACE};u;"));
+}
+
+#[test]
+fn axis_namespace_undeclared_default_is_gone() {
+    let doc = parse("<a xmlns=\"u\"><b xmlns=\"\"/></a>");
+    assert_eq!(names(&find(&doc, "a"), Axis::Namespace), "#default xml");
+    assert_eq!(names(&find(&doc, "b"), Axis::Namespace), "xml");
+}
+
+#[test]
+fn axis_descendant_on_100k_deep_is_iterative() {
+    let depth = 100_000;
+    let doc = parse(&("<a>".repeat(depth) + &"</a>".repeat(depth)));
+    assert_eq!(iterate_axis(&element(&doc), Axis::Descendant).count(), depth - 1);
+    let deepest = NodeRef::node(&doc, depth as u32);
+    assert_eq!(iterate_axis(&deepest, Axis::Ancestor).count(), depth); // the other elements and the document node
+    assert_eq!(iterate_axis(&deepest, Axis::Preceding).count(), 0);
+}

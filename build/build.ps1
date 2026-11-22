@@ -28,7 +28,7 @@ try {
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     $vcvars = Join-Path $toolset.Root "VC\Auxiliary\Build\vcvars64.bat"
     $source = Join-Path $root "source\kx-capi\cpp\capi_test.cpp"
-    $include = Join-Path $root "source\include"
+    $include = Join-Path $root "source\kx-capi\include"
     $lib = Join-Path $root "target\release\kohaku_xslt.lib"
     $exe = Join-Path $out "capi_test.exe"
     $system = "kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib"

@@ -1,0 +1,452 @@
+//! A parsed (or constructed) document: an XDM tree held in arrays, immutable once built (and so shareable between
+//! threads).
+//!
+//! The tree's nodes - document, elements, text, comments, processing instructions - are one array in document
+//! order (pre-order), so a node's descendants are the entries after it whose depth is greater, and its first child
+//! is the next entry when that one is deeper. Attributes and namespace declarations are separate arrays, each
+//! element's run contiguous. Names are numbers in the document's own name table: a fingerprint for (namespace URI,
+//! local name) and a prefix code.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::xml::XML_NAMESPACE;
+
+pub type Fingerprint = u32;
+pub type PrefixCode = u32;
+pub type UriCode = u32;
+
+/// An element's, attribute's or processing instruction's name in its document's table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NodeName {
+    pub fp: Fingerprint,
+    pub prefix: PrefixCode,
+}
+
+/// A namespace declaration: prefix code 0 with a URI code is a default namespace; URI code 0 undeclares it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NamespaceBinding {
+    pub prefix: PrefixCode,
+    pub uri: UriCode,
+}
+
+/// Interned names: one number for (namespace URI, local name), others for prefixes and URIs. Code 0 is "" for
+/// prefixes and URIs; prefix code 1 is xml, URI code 1 the XML namespace.
+#[derive(Debug)]
+pub struct NameTable {
+    uris: Vec<String>,
+    uri_codes: HashMap<String, UriCode>,
+    prefixes: Vec<String>,
+    prefix_codes: HashMap<String, PrefixCode>,
+    names: Vec<(UriCode, String)>,
+    name_codes: HashMap<(UriCode, String), Fingerprint>,
+}
+
+impl Default for NameTable {
+    fn default() -> Self {
+        let mut t = Self {
+            uris: Vec::new(),
+            uri_codes: HashMap::new(),
+            prefixes: Vec::new(),
+            prefix_codes: HashMap::new(),
+            names: Vec::new(),
+            name_codes: HashMap::new(),
+        };
+        t.allocate_uri("");
+        t.allocate_prefix("");
+        t.allocate_uri(XML_NAMESPACE);
+        t.allocate_prefix("xml");
+        t.allocate("", ""); // fingerprint 0: no name
+        t
+    }
+}
+
+impl NameTable {
+    pub fn allocate_uri(&mut self, uri: &str) -> UriCode {
+        if let Some(&code) = self.uri_codes.get(uri) {
+            return code;
+        }
+        let code = self.uris.len() as UriCode;
+        self.uris.push(uri.to_owned());
+        self.uri_codes.insert(uri.to_owned(), code);
+        code
+    }
+
+    pub fn allocate_prefix(&mut self, prefix: &str) -> PrefixCode {
+        if let Some(&code) = self.prefix_codes.get(prefix) {
+            return code;
+        }
+        let code = self.prefixes.len() as PrefixCode;
+        self.prefixes.push(prefix.to_owned());
+        self.prefix_codes.insert(prefix.to_owned(), code);
+        code
+    }
+
+    pub fn allocate(&mut self, uri: &str, local: &str) -> Fingerprint {
+        let uri = self.allocate_uri(uri);
+        let key = (uri, local.to_owned());
+        if let Some(&fp) = self.name_codes.get(&key) {
+            return fp;
+        }
+        let fp = self.names.len() as Fingerprint;
+        self.names.push(key.clone());
+        self.name_codes.insert(key, fp);
+        fp
+    }
+
+    /// The fingerprint of a name the table has seen.
+    pub fn find(&self, uri: &str, local: &str) -> Option<Fingerprint> {
+        let uri = *self.uri_codes.get(uri)?;
+        self.name_codes.get(&(uri, local.to_owned())).copied()
+    }
+
+    pub fn uri(&self, fp: Fingerprint) -> &str {
+        &self.uris[self.names[fp as usize].0 as usize]
+    }
+
+    pub fn uri_code_of(&self, fp: Fingerprint) -> UriCode {
+        self.names[fp as usize].0
+    }
+
+    pub fn local(&self, fp: Fingerprint) -> &str {
+        &self.names[fp as usize].1
+    }
+
+    pub fn prefix(&self, prefix: PrefixCode) -> &str {
+        &self.prefixes[prefix as usize]
+    }
+
+    pub fn uri_text(&self, uri: UriCode) -> &str {
+        &self.uris[uri as usize]
+    }
+
+    pub const XML_PREFIX: PrefixCode = 1;
+    pub const XML_URI: UriCode = 1;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Element,
+    Attribute,
+    Text,
+    Comment,
+    ProcessingInstruction,
+    Namespace,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TreeNode {
+    pub kind: NodeKind,
+    pub depth: u32,
+    pub parent: u32,
+    pub next: u32,
+    pub name: NodeName,
+    pub text_start: u32,
+    pub text_length: u32,
+    pub first_attribute: u32,
+    pub attribute_count: u32,
+    pub first_namespace: u32,
+    pub namespace_count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AttributeEntry {
+    pub name: NodeName,
+    pub element: u32,
+    pub value_start: u32,
+    pub value_length: u32,
+    pub flags: u8,
+}
+
+static NEXT_DOCUMENT_NUMBER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub struct Document {
+    pub(crate) number: u64,
+    pub(crate) base_uri: String,
+    pub(crate) names: NameTable,
+    pub(crate) nodes: Vec<TreeNode>,
+    pub(crate) attributes: Vec<AttributeEntry>,
+    pub(crate) namespaces: Vec<NamespaceBinding>,
+    /// The characters of every text, comment and processing-instruction node and attribute value.
+    pub(crate) text: String,
+}
+
+impl Document {
+    pub const NONE: u32 = u32::MAX;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            number: NEXT_DOCUMENT_NUMBER.fetch_add(1, Ordering::Relaxed),
+            base_uri: String::new(),
+            names: NameTable::default(),
+            nodes: Vec::new(),
+            attributes: Vec::new(),
+            namespaces: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    pub fn names(&self) -> &NameTable {
+        &self.names
+    }
+    pub fn document_number(&self) -> u64 {
+        self.number
+    }
+    pub fn base_uri(&self) -> &str {
+        &self.base_uri
+    }
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn kind_of(&self, i: u32) -> NodeKind {
+        self.nodes[i as usize].kind
+    }
+    pub fn depth_of(&self, i: u32) -> u32 {
+        self.nodes[i as usize].depth
+    }
+    pub fn parent_of(&self, i: u32) -> u32 {
+        self.nodes[i as usize].parent
+    }
+    pub fn next_sibling_of(&self, i: u32) -> u32 {
+        self.nodes[i as usize].next
+    }
+    pub fn first_child_of(&self, i: u32) -> u32 {
+        let next = i as usize + 1;
+        if next < self.nodes.len() && self.nodes[next].depth > self.nodes[i as usize].depth { i + 1 } else { Self::NONE }
+    }
+    pub fn name_of(&self, i: u32) -> NodeName {
+        self.nodes[i as usize].name
+    }
+    pub fn text_of(&self, i: u32) -> &str {
+        let n = &self.nodes[i as usize];
+        &self.text[n.text_start as usize..(n.text_start + n.text_length) as usize]
+    }
+    pub fn first_attribute_of(&self, element: u32) -> u32 {
+        self.nodes[element as usize].first_attribute
+    }
+    pub fn attribute_count_of(&self, element: u32) -> u32 {
+        self.nodes[element as usize].attribute_count
+    }
+    pub fn attribute_name(&self, attribute: u32) -> NodeName {
+        self.attributes[attribute as usize].name
+    }
+    pub fn attribute_value(&self, attribute: u32) -> &str {
+        let a = &self.attributes[attribute as usize];
+        &self.text[a.value_start as usize..(a.value_start + a.value_length) as usize]
+    }
+    pub fn attribute_flags(&self, attribute: u32) -> u8 {
+        self.attributes[attribute as usize].flags
+    }
+    /// The namespace declarations written on an element (not the ones it inherits).
+    pub fn first_namespace_of(&self, element: u32) -> u32 {
+        self.nodes[element as usize].first_namespace
+    }
+    pub fn namespace_count_of(&self, element: u32) -> u32 {
+        self.nodes[element as usize].namespace_count
+    }
+    pub fn namespace_declaration(&self, n: u32) -> NamespaceBinding {
+        self.namespaces[n as usize]
+    }
+}
+
+/// A node of a Document. slot -1 is the tree node at index; slot >= 0 is the attribute with that index (index is
+/// then its element); slot <= -2 is the namespace node of element index whose prefix code is -2 - slot.
+#[derive(Clone, Debug)]
+pub struct NodeRef {
+    pub doc: Arc<Document>,
+    pub index: u32,
+    pub slot: i32,
+}
+
+impl PartialEq for NodeRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.doc, &other.doc) && self.index == other.index && self.slot == other.slot
+    }
+}
+
+impl Eq for NodeRef {}
+
+impl NodeRef {
+    pub fn node(doc: &Arc<Document>, index: u32) -> Self {
+        Self { doc: doc.clone(), index, slot: -1 }
+    }
+    pub fn root(doc: &Arc<Document>) -> Self {
+        Self::node(doc, 0)
+    }
+    /// The first element child of the root, or the root itself when there is none.
+    pub fn document_element(doc: &Arc<Document>) -> Self {
+        let mut c = doc.first_child_of(0);
+        while c != Document::NONE {
+            if doc.kind_of(c) == NodeKind::Element {
+                return Self::node(doc, c);
+            }
+            c = doc.next_sibling_of(c);
+        }
+        Self::root(doc)
+    }
+    pub fn attribute(doc: &Arc<Document>, attribute: u32) -> Self {
+        Self { doc: doc.clone(), index: doc.attributes[attribute as usize].element, slot: attribute as i32 }
+    }
+
+    pub fn is_tree_node(&self) -> bool {
+        self.slot == -1
+    }
+    pub fn is_attribute(&self) -> bool {
+        self.slot >= 0
+    }
+    pub fn is_namespace(&self) -> bool {
+        self.slot <= -2
+    }
+
+    pub fn kind(&self) -> NodeKind {
+        if self.slot >= 0 {
+            NodeKind::Attribute
+        } else if self.slot <= -2 {
+            NodeKind::Namespace
+        } else {
+            self.doc.kind_of(self.index)
+        }
+    }
+
+    /// An element's, attribute's or processing instruction's name; the default (fingerprint 0) for anything else.
+    /// A namespace node's name is its prefix: see `local_name`.
+    pub fn name(&self) -> NodeName {
+        if self.slot >= 0 {
+            return self.doc.attribute_name(self.slot as u32);
+        }
+        if self.slot == -1 && matches!(self.doc.kind_of(self.index), NodeKind::Element | NodeKind::ProcessingInstruction) {
+            return self.doc.name_of(self.index);
+        }
+        NodeName::default()
+    }
+
+    /// The prefix code of a namespace node.
+    pub fn namespace_prefix(&self) -> PrefixCode {
+        (-2 - self.slot) as PrefixCode
+    }
+
+    /// The local name: an element's, attribute's or processing instruction's, a namespace node's prefix, "" else.
+    pub fn local_name(&self) -> &str {
+        if self.is_namespace() {
+            return self.doc.names.prefix(self.namespace_prefix());
+        }
+        self.doc.names.local(self.name().fp)
+    }
+
+    /// The namespace URI of the name ("" for none, and for namespace nodes).
+    pub fn namespace_uri(&self) -> &str {
+        if self.is_namespace() {
+            return "";
+        }
+        self.doc.names.uri(self.name().fp)
+    }
+
+    /// The prefix of the name ("" for none, and for namespace nodes).
+    pub fn prefix(&self) -> &str {
+        if self.is_namespace() {
+            return "";
+        }
+        self.doc.names.prefix(self.name().prefix)
+    }
+
+    pub fn string_value(&self) -> String {
+        if self.slot >= 0 {
+            return self.doc.attribute_value(self.slot as u32).to_owned();
+        }
+        if self.slot <= -2 {
+            return namespace_uri_in_scope(&self.doc, self.index, self.namespace_prefix()).to_owned();
+        }
+        let kind = self.doc.kind_of(self.index);
+        if kind != NodeKind::Document && kind != NodeKind::Element {
+            return self.doc.text_of(self.index).to_owned();
+        }
+        let mut value = String::new();
+        let depth = self.doc.depth_of(self.index);
+        let mut i = self.index + 1;
+        while (i as usize) < self.doc.node_count() && self.doc.depth_of(i) > depth {
+            if self.doc.kind_of(i) == NodeKind::Text {
+                value.push_str(self.doc.text_of(i));
+            }
+            i += 1;
+        }
+        value
+    }
+
+    pub fn parent(&self) -> Option<NodeRef> {
+        if self.slot != -1 {
+            return Some(Self::node(&self.doc, self.index));
+        }
+        let parent = self.doc.parent_of(self.index);
+        (parent != Document::NONE).then(|| Self::node(&self.doc, parent))
+    }
+}
+
+/// The URI the prefix is bound to in scope at element (it is bound: namespace nodes exist only for bound prefixes).
+fn namespace_uri_in_scope(doc: &Document, element: u32, prefix: PrefixCode) -> &str {
+    if prefix == NameTable::XML_PREFIX {
+        return XML_NAMESPACE;
+    }
+    let mut e = element;
+    while e != Document::NONE {
+        if doc.kind_of(e) == NodeKind::Element {
+            let first = doc.first_namespace_of(e);
+            for n in first..first + doc.namespace_count_of(e) {
+                if doc.namespace_declaration(n).prefix == prefix {
+                    return doc.names.uri_text(doc.namespace_declaration(n).uri);
+                }
+            }
+        }
+        e = doc.parent_of(e);
+    }
+    ""
+}
+
+/// Document order: Less when a comes first, Equal when they are the same node. Nodes of different documents order
+/// by the documents' numbers.
+pub fn compare_order(a: &NodeRef, b: &NodeRef) -> std::cmp::Ordering {
+    if !Arc::ptr_eq(&a.doc, &b.doc) {
+        return a.doc.number.cmp(&b.doc.number);
+    }
+    if a.index != b.index {
+        return a.index.cmp(&b.index);
+    }
+    // The same element: the element itself, then its namespace nodes, then its attributes.
+    let rank = |n: &NodeRef| -> i64 {
+        if n.slot == -1 {
+            -1
+        } else if n.slot <= -2 {
+            -2 - i64::from(n.slot)
+        } else {
+            (1i64 << 32) + i64::from(n.slot)
+        }
+    };
+    rank(a).cmp(&rank(b))
+}
+
+/// The namespace bindings in scope at an element - what its namespace axis holds: every prefix bound (the innermost
+/// declaration wins), always xml, never an undeclared default. Ordered by prefix code.
+pub fn in_scope_bindings(doc: &Document, element: u32) -> Vec<NamespaceBinding> {
+    let mut seen: Vec<NamespaceBinding> = Vec::new();
+    let mut x = element;
+    while x != Document::NONE {
+        if doc.kind_of(x) == NodeKind::Element {
+            let first = doc.first_namespace_of(x);
+            for n in first..first + doc.namespace_count_of(x) {
+                let b = doc.namespace_declaration(n);
+                if !seen.iter().any(|s| s.prefix == b.prefix) {
+                    seen.push(b);
+                }
+            }
+        }
+        x = doc.parent_of(x);
+    }
+    if !seen.iter().any(|s| s.prefix == NameTable::XML_PREFIX) {
+        seen.push(NamespaceBinding { prefix: NameTable::XML_PREFIX, uri: NameTable::XML_URI });
+    }
+    seen.sort();
+    seen.retain(|s| s.uri != 0); // xmlns="": no default namespace here
+    seen
+}

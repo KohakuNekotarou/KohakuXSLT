@@ -1,0 +1,105 @@
+//! The library's entry points for a host (the C entry points of kx-capi, kxrun). Every external DTD and external
+//! entity is read from files, a relative one taken from the document's path (or base URI); one named by http:,
+//! https: or any URI other than file: is not fetched: an external DTD then is not read (an entity it would have
+//! declared is an error that says so), and an external entity referenced in the document is an error.
+
+use std::sync::Arc;
+
+use crate::host::{FileEntityResolver, read_file, write_file};
+use crate::serialize::{SerializeOptions, serialize_node};
+use crate::tree::{Document, NodeRef, parse_document};
+use crate::xml::{DecodeHook, ParseOptions};
+
+/// What the host lends the library: a decoder for the legacy encodings (Shift_JIS ...), when it has one.
+#[derive(Clone, Default)]
+pub struct Host {
+    pub decoder: Option<DecodeHook>,
+}
+
+fn options(base_uri: &str, host: &Host) -> ParseOptions {
+    ParseOptions {
+        base_uri: base_uri.to_owned(),
+        decoder: host.decoder.clone(),
+        resolver: Some(Arc::new(FileEntityResolver::default())),
+        ..ParseOptions::default()
+    }
+}
+
+fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
+    let bytes = read_file(path)?;
+    parse_document(&bytes, &options(path, host)).map_err(|e| e.describe())
+}
+
+/// Reads an XML file (any encoding the parser knows) and writes it back out as UTF-8 XML. Paths are UTF-8. The
+/// error: "<path>:<line>:<column>: <message>" when the input is not well-formed, otherwise what went wrong.
+pub fn copy_xml_file(in_path: &str, out_path: &str, host: &Host) -> Result<(), String> {
+    let doc = read_document(in_path, host)?;
+    write_file(out_path, serialize_node(&NodeRef::root(&doc), SerializeOptions::default()).as_bytes())
+}
+
+/// Parses an XML file (any encoding the parser knows); the error as copy_xml_file gives it.
+pub fn check_xml_file(path: &str, host: &Host) -> Result<(), String> {
+    read_document(path, host).map(|_| ())
+}
+
+/// copy_xml_file in memory: `bytes` (any encoding the parser knows) written back out as UTF-8 XML. `base_uri` names
+/// the document in error messages and is the base for relative external identifiers (with none, relative ones are
+/// not read).
+pub fn copy_xml(bytes: &[u8], base_uri: &str, host: &Host) -> Result<String, String> {
+    let doc = parse_document(bytes, &options(base_uri, host)).map_err(|e| e.describe())?;
+    Ok(serialize_node(&NodeRef::root(&doc), SerializeOptions::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn windows() -> Host {
+        let hook: DecodeHook = Arc::new(|name: &str, bytes: &[u8]| kx_win::decode_code_page(name, bytes));
+        Host { decoder: Some(hook) }
+    }
+
+    /// A scratch folder of the test's own under the system's temporary folder, as UTF-8.
+    fn scratch(name: &str) -> String {
+        let dir = std::env::temp_dir().join("kx-test").join("api").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn api_version_names_the_library() {
+        assert!(crate::version().starts_with("Kohaku XSLT "));
+    }
+
+    #[test]
+    fn api_copy_file_with_japanese_path() {
+        let folder = scratch("japanese");
+        let input = format!("{folder}\\\u{65E5}\u{672C} a.xml"); // U+65E5 U+672C, a space
+        let output = format!("{folder}\\\u{65E5}\u{672C} a.out.xml");
+        write_file(&input, "<a>\u{65E5}</a>".as_bytes()).unwrap();
+        copy_xml_file(&input, &output, &windows()).unwrap();
+        assert_eq!(read_file(&output).unwrap(), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a>\u{65E5}</a>".as_bytes());
+    }
+
+    #[test]
+    fn api_copy_xml_in_memory() {
+        // Shift_JIS in, UTF-8 out: the host decoder is used as for files.
+        assert_eq!(
+            copy_xml(b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>\x93\xFA</a>", "mem.xml", &windows()).unwrap(),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a>\u{65E5}</a>"
+        );
+        let error = copy_xml(b"<a>", "mem.xml", &windows()).unwrap_err();
+        assert!(error.contains("mem.xml:1:4: "), "{error}");
+    }
+
+    #[test]
+    fn api_copy_file_reports_where_the_input_is_wrong() {
+        let folder = scratch("broken");
+        let input = format!("{folder}\\broken.xml");
+        write_file(&input, b"<a>\n<b></a>").unwrap();
+        let error = copy_xml_file(&input, &format!("{folder}\\broken.out.xml"), &windows()).unwrap_err();
+        assert!(error.contains(":2:4: "), "{error}");
+        assert!(!copy_xml_file(&format!("{folder}\\no such file.xml"), &format!("{folder}\\x.xml"), &windows()).unwrap_err().is_empty());
+        assert!(check_xml_file(&input, &windows()).is_err());
+    }
+}
