@@ -1,14 +1,16 @@
 //! Compiling the syntax tree into the expression tree - names resolved in the static context (namespace prefixes,
-//! variables to slots), literals made values, the static errors raised - and evaluating it. What this version does
-//! not do yet is KXNI0001.
+//! variables to slots, function names to their definitions), literals made values, the static errors raised - and
+//! evaluating it. What this version does not do yet is KXNI0001.
 
 use std::sync::Arc;
 
 use super::ast::{Ast, AstKind, SequenceType};
 use super::context::{DynamicContext, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
+use super::expr_call::make_function_call;
 use super::expr_core::*;
 use super::expr_types::{CastTarget, CastTargetKind, make_cast, make_instance_of, make_treat_as};
+use super::functions::{CallSite, canonical_name, core_functions, is_spec_function};
 use super::node_test::resolve_uri;
 use super::parser::parse_xpath;
 use super::sequence_types::{is_list_type, is_pending_atomic_type, resolve_sequence_type};
@@ -105,6 +107,8 @@ impl<'a> Compiler<'a> {
             AstKind::SimpleMap => Ok(make_simple_map(self.compile_all(&ast.children)?, place_of(ast))),
             AstKind::Postfix => self.postfix(ast),
             AstKind::InstanceOf | AstKind::TreatAs | AstKind::CastableAs | AstKind::CastAs => self.type_expression(ast),
+            AstKind::FunctionCall => self.function_call(ast, None),
+            AstKind::Arrow => self.arrow(ast),
             _ => Err(Self::not_yet_kind(ast)),
         }
     }
@@ -250,6 +254,46 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// A static function call; first, when given, is the operand of an arrow (the first argument).
+    #[inline(never)]
+    fn function_call(&mut self, call: &Ast, first: Option<ExprPtr>) -> C {
+        let mut args = Vec::with_capacity(call.children.len() + 1);
+        args.extend(first);
+        for child in &call.children {
+            if child.kind == AstKind::Placeholder {
+                return Err(not_yet("partial function applications are", child));
+            }
+            args.push(self.compile(child)?);
+        }
+        let uri = self.uri_of(&call.name, &self.sc.default_function_namespace, call)?;
+        let local = call.name.local.as_str();
+        let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
+        let Some(def) = library.find(&uri, local, args.len()) else {
+            let arity = format!("#{}", args.len());
+            if is_spec_function(&uri, local, args.len()) {
+                return Err(not_yet(&format!("{}{arity} is", canonical_name(&uri, &call.name)), call));
+            }
+            if uri == XS_NAMESPACE && args.len() == 1 && (is_pending_atomic_type(local) || is_list_type(local)) {
+                return Err(not_yet(&format!("xs:{local}{arity} is"), call));
+            }
+            return Err(static_error("XPST0017", format!("there is no function {}{arity}", call.name), call));
+        };
+        let site = CallSite { namespaces: self.namespaces.clone(), base_uri: self.sc.base_uri.clone(), at: place_of(call) };
+        Ok(make_function_call(def.clone(), args, site, place_of(call)))
+    }
+
+    /// E => f(a) => g(): f(E, a), then g of that.
+    fn arrow(&mut self, ast: &Ast) -> C {
+        let mut base = self.compile(&ast.children[0])?;
+        for call in &ast.children[1..] {
+            if call.kind != AstKind::FunctionCall {
+                return Err(not_yet("dynamic function calls are", call));
+            }
+            base = self.function_call(call, Some(base))?;
+        }
+        Ok(base)
+    }
+
     #[cold]
     #[inline(never)]
     fn not_yet_kind(ast: &Ast) -> XPathError {
@@ -260,7 +304,6 @@ impl<'a> Compiler<'a> {
                 AstKind::SquareArray | AstKind::CurlyArray => "arrays are",
                 AstKind::UnaryLookup => "lookups are",
                 AstKind::InlineFunction | AstKind::NamedFunctionRef | AstKind::DynamicCall | AstKind::Placeholder => "function items are",
-                AstKind::FunctionCall | AstKind::Arrow => "function calls are",
                 _ => "this kind of expression is",
             },
             ast,

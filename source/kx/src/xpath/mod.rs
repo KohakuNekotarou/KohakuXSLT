@@ -6,8 +6,12 @@ pub mod compiler;
 pub mod context;
 pub mod describe;
 pub mod expr;
+pub mod expr_call;
 pub mod expr_core;
 pub mod expr_types;
+pub mod fn_constructors;
+pub mod fn_core;
+pub mod functions;
 pub mod lexer;
 pub mod node_test;
 pub mod parser;
@@ -19,6 +23,8 @@ mod tests_eval_core;
 #[cfg(test)]
 mod tests_eval_types;
 #[cfg(test)]
+mod tests_fn_core;
+#[cfg(test)]
 mod tests_lexer;
 #[cfg(test)]
 mod tests_parser_expr;
@@ -27,4 +33,5 @@ mod tests_parser_path;
 
 pub use compiler::{CompiledXPath, compile_xpath, evaluate};
 pub use context::{DynamicContext, Focus, Limits, StaticContext};
+pub use functions::{FunctionLibrary, core_functions};
 pub use describe::describe_sequence;

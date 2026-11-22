@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::functions::FunctionLibrary;
 use crate::core::error::XPathError;
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xdm::types::XS_NAMESPACE;
@@ -29,6 +30,8 @@ pub struct StaticContext {
     pub base_uri: String,
     /// The variables the host supplies, in the order DynamicContext::variables holds their values.
     pub variables: Vec<QNameValue>,
+    /// The functions an expression may call by name; None: the core functions.
+    pub functions: Option<Arc<FunctionLibrary>>,
 }
 
 /// xml, xs, xsi, fn, math, map, array and err bound; fn the default function namespace; no default element
@@ -51,6 +54,7 @@ impl Default for StaticContext {
             default_function_namespace: FN_NAMESPACE.to_owned(),
             base_uri: String::new(),
             variables: Vec::new(),
+            functions: None,
         }
     }
 }

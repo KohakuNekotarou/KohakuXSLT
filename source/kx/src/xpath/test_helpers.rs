@@ -1,8 +1,8 @@
 //! Evaluating XPath expressions in tests: the value as describe_sequence writes it, or the error's code (the C++
 //! tests' XPathHelpers).
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use super::compiler::{compile_xpath, evaluate};
 use super::context::{DynamicContext, Limits, StaticContext};
@@ -22,6 +22,8 @@ pub(crate) struct EvalSetup {
     pub limits: Limits,
     /// The cancel flag is set before the evaluation starts.
     pub cancelled: bool,
+    /// Where fn:trace's lines go.
+    pub trace: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -40,6 +42,14 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     dc.limits = setup.limits.clone();
     if setup.cancelled {
         dc.limits.cancel = Some(Arc::new(AtomicBool::new(true)));
+    }
+    if let Some(lines) = &setup.trace {
+        let lines = lines.clone();
+        dc.trace = Some(Box::new(move |line: &str| {
+            if let Ok(mut l) = lines.lock() {
+                l.push(line.to_owned());
+            }
+        }));
     }
     Ok(describe_sequence(&evaluate(&compiled, &mut dc)?))
 }
