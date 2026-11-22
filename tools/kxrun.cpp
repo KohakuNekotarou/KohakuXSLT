@@ -2,7 +2,16 @@
 //   kxrun version                 the library's name and version
 //   kxrun copy <in> <out>         reads an XML file and writes it back out as UTF-8 XML
 //   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
+//   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item) and prints its value
 #include "kx/kx.h"
+
+#include "core/Error.h"
+#include "host/FileResolver.h"
+#include "host/Files.h"
+#include "host/WinDecoder.h"
+#include "tree/TreeBuilder.h"
+#include "xpath/Describe.h"
+#include "xpath/XPath.h"
 
 #include <windows.h>
 
@@ -32,8 +41,54 @@ void Print(const std::string& line)
 
 int Usage()
 {
-	Print("usage: kxrun version | copy <in> <out> | wf <file-or-folder>");
+	Print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression>");
 	return 2;
+}
+
+// The expression's value, the document (when one is named) its context item, as one line; or the error.
+int XPath(const std::string& xmlPath, const std::string& expression)
+{
+	try
+	{
+		kx::NamePool pool;
+		std::shared_ptr<kx::Document> doc;
+		if (!xmlPath.empty())
+		{
+			std::string bytes;
+			std::string error;
+			if (!kx::host::ReadFile(xmlPath, bytes, error))
+			{
+				Print(error);
+				return 1;
+			}
+			kx::ParseOptions options;
+			options.baseUri = xmlPath;
+			options.decoder = kx::host::WindowsDecodeHook();
+			options.resolver = kx::host::FileEntityResolver();
+			doc = kx::ParseDocument(bytes, options, pool);
+		}
+		const kx::xpath::StaticContext sc;
+		const std::shared_ptr<const kx::xpath::CompiledXPath> compiled = kx::xpath::CompileXPath(expression, sc, pool);
+		kx::xpath::DynamicContext dc;
+		if (doc)
+			dc.SetContextItem(doc->Root());
+		dc.limits.timeLimitMs = 60000;
+		Print(kx::xpath::DescribeSequence(kx::xpath::Evaluate(*compiled, dc), 100000));
+		return 0;
+	}
+	catch (const kx::XPathError& e)
+	{
+		Print(e.Describe());
+	}
+	catch (const kx::XmlError& e)
+	{
+		Print(e.Describe());
+	}
+	catch (const std::exception& e)
+	{
+		Print(e.what());
+	}
+	return 1;
 }
 
 int WellFormed(const std::string& target)
@@ -97,5 +152,7 @@ int wmain(int argc, wchar_t** argv)
 	}
 	if (args[0] == "wf" && args.size() == 2)
 		return WellFormed(args[1]);
+	if (args[0] == "xpath" && (args.size() == 2 || args.size() == 3))
+		return XPath(args.size() == 3 ? args[1] : std::string(), args.back());
 	return Usage();
 }
