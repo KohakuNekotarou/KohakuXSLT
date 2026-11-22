@@ -18,13 +18,14 @@ Design: `docs/superpowers/specs/2026-11-18-xslt3-processor-design.md` in the SDK
 - `source/kx-win/` - the only code that calls the Windows API (legacy encodings).
 - `source/kx-capi/` - the C entry points (`kohaku_xslt.lib`), and `cpp/capi_test.cpp`, which calls them the
   way a plug-in does.
-- `source/include/kx/kx_c.h` - the C interface a plug-in includes.
+- `source/include/kx/` - what a plug-in includes: `kx_c.h`, the C interface, and `kx.h`, C++ functions inline
+  over it.
 - `source/kxtest/` - the W3C test-suite runner; `source/kxrun/` - the command-line tool.
 - `build/build.ps1` - builds and tests everything.
 
-The C++ processor this replaces (up to M1c Task 4) is kept under the tag `cpp-m1c-t4`; until the Rust one
-reaches it, its sources stay in `source/` beside the crates, with `tests/`, `tools/` and
-`build/build-cpp.ps1`.
+The C++ processor this replaced (up to M1c Task 4) is kept under the tag `cpp-m1c-t4`. The Rust one reached
+it before the C++ was removed: every C++ test is a Rust test with the same expectations, and `kxtest qt3run`
+gives the same verdicts and details on the whole of w3c/qt3tests.
 
 ## Build
 
