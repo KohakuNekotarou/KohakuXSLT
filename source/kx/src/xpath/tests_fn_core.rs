@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::test_helpers::{EvalSetup, error_at, run, run_on, run_with};
+use crate::host::run_with_stack;
 
 #[test]
 fn fn_boolean_family() {
@@ -190,4 +191,18 @@ fn fn_constructors() {
     assert_eq!(run("xs:error('x')"), "FORG0001");
     assert_eq!(run("xs:error(())"), "()");
     assert_eq!(run_on("<a>5</a>", "xs:integer(.) + 1"), "integer 6");
+}
+
+#[test]
+fn fn_long_arrow_chains_iterate() {
+    // "E => f() => g()" stands for g(f(E)), but the chain is one node evaluated call after call, as every other chain
+    // is: the tree stays no deeper than the expression's nesting, so a long chain costs no stack.
+    let chain = "1".to_owned() + &" => string()".repeat(100_000);
+    let result = run_with_stack(512 * 1024, move || run(&chain));
+    assert_eq!(result.as_deref(), Ok("string \"1\""));
+    // The value so far is each call's first argument and the call's own arguments follow it; an error a call raises
+    // has that call's place; the operand counts in the arity a name is looked up with.
+    assert_eq!(run("(1, 2, 3) => remove(1) => subsequence(2)"), "integer 3");
+    assert_eq!(error_at("'a' => string()\n => abs()"), "XPTY0004 at 2:5");
+    assert_eq!(error_at("(1, 2) => nosuch()"), "XPST0017 at 1:11");
 }
