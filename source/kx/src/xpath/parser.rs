@@ -348,12 +348,16 @@ impl Parser {
     }
 
     /// for / let / some / every: one or more "$name in E" (let: "$name := E") bindings, then the body after "return"
-    /// (some / every: "satisfies"). Each binding becomes a node holding the next one.
+    /// (some / every: "satisfies"). Each binding becomes a node holding the next one, as the clause is the same as one
+    /// nested clause per binding - and so each binding after the first counts one level of nesting, as it would there.
     fn bindings(&mut self, kind: AstKind) -> R<Box<Ast>> {
         self.take(); // the keyword
         let mut bindings = Vec::new();
         loop {
             let dollar = self.expect_symbol("$")?;
+            if !bindings.is_empty() {
+                self.enter(dollar)?;
+            }
             let mut binding = self.make(kind, dollar);
             self.take_eqname(&mut binding.name, "a variable name")?;
             if kind == AstKind::Let {
@@ -370,6 +374,7 @@ impl Parser {
         }
         self.expect_keyword(if matches!(kind, AstKind::For | AstKind::Let) { "return" } else { "satisfies" })?;
         let mut body = self.expr_single()?;
+        self.depth -= bindings.len() - 1;
         while let Some(mut binding) = bindings.pop() {
             binding.children.push(body);
             body = binding;

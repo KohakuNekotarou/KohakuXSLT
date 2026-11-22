@@ -204,16 +204,20 @@ fn parse_operator_ladders_at_the_limit_fit_in_half_a_megabyte() {
 }
 
 #[test]
-fn parse_many_bindings_make_a_deep_tree_that_frees_and_dumps_without_recursion() {
-    // Each binding of a for or let is a node holding the next: 100,000 of them are a tree 100,000 deep.
-    let n = 100_000;
-    let tree = parse_xpath(&("for ".to_owned() + &"$a in 1, ".repeat(n - 1) + "$a in 1 return 1")).unwrap();
-    let dump = dump_ast(&tree);
-    assert!(dump.starts_with("(for a (integer 1) (for a (integer 1) "), "{}", &dump[..60]);
-    assert!(dump.ends_with(&(" (integer 1)".to_owned() + &")".repeat(n))));
-    drop(tree);
-    let lets = parse_xpath(&("let ".to_owned() + &"$a := 1, ".repeat(n - 1) + "$a := 1 return $a")).unwrap();
-    assert_eq!(lets.children.len(), 2);
+fn parse_bindings_count_as_the_nesting_they_stand_for() {
+    // "for $a in A, $b in B return R" is "for $a in A return for $b in B return R": each binding after the first is
+    // one more level of nesting, so the tree its bindings make stays within the limit too.
+    let clause = |keyword: &str, binding: &str, k: usize, body: &str| format!("{keyword} {}{binding} {body}", format!("{binding}, ").repeat(k - 1));
+    assert_eq!(error(&clause("for", "$a in 1", MAX_NESTING - 1, "return 1")), "ok");
+    assert_eq!(error(&clause("let", "$a := 1", MAX_NESTING - 1, "return $a")), "ok");
+    assert_eq!(error(&clause("some", "$a in 1", MAX_NESTING - 1, "satisfies $a")), "ok");
+    for refused in [clause("for", "$a in 1", MAX_NESTING, "return 1"), clause("every", "$a in 1", 100_000, "satisfies 1")] {
+        let e = error(&refused);
+        assert!(e.starts_with("XPST0003"), "{e}");
+    }
+    // At the limit, the tree a clause makes is as deep as its bindings: it frees and dumps without recursion.
+    let tree = parse_xpath(&clause("for", "$a in 1", MAX_NESTING - 1, "return 1")).unwrap();
+    assert!(dump_ast(&tree).starts_with("(for a (integer 1) (for a (integer 1) "));
 }
 
 #[test]
