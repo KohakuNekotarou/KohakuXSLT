@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod core;
+pub mod host;
 pub mod xml;
 
 /// The library's name and version: "Kohaku XSLT <major>.<minor>.<patch>".

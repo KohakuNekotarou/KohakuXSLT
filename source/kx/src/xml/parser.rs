@@ -1361,12 +1361,11 @@ impl<'a> Parser<'a> {
                 a.flags = ATTR_IS_ID;
                 continue;
             }
-            if let Some(decl) = self.dtd.find_attribute(element, &a.qname) {
-                if decl.kind != AttributeType::CData {
+            if let Some(decl) = self.dtd.find_attribute(element, &a.qname)
+                && decl.kind != AttributeType::CData {
                     a.value = normalize_tokenized(&a.value);
                     a.flags = Self::flags_of(decl.kind);
                 }
-            }
         }
         let Some(list) = self.dtd.attribute_lists.get(element) else { return };
         for decl in list {

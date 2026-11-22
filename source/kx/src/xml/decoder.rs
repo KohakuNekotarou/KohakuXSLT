@@ -82,10 +82,10 @@ fn validated(bytes: &[u8], options: &ParseOptions) -> Result<String, XmlError> {
 
 fn utf16_to_utf8(bytes: &[u8], start: usize, big_endian: bool, options: &ParseOptions) -> Result<String, XmlError> {
     let body = &bytes[start..];
-    if body.len() % 2 != 0 {
+    if !body.len().is_multiple_of(2) {
         return Err(fail(options, "a UTF-16 document has an odd number of bytes", 1, 1));
     }
-    let units = body.chunks_exact(2).map(|c| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+    let units = body.as_chunks::<2>().0.iter().map(|c| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
     let mut out = String::with_capacity(body.len() / 2 * 3 / 2);
     for unit in char::decode_utf16(units) {
         match unit {
@@ -105,11 +105,10 @@ fn utf16_to_utf8(bytes: &[u8], start: usize, big_endian: bool, options: &ParseOp
 
 fn from_utf16(bytes: &[u8], start: usize, big_endian: bool, options: &ParseOptions) -> Result<String, XmlError> {
     let utf8 = utf16_to_utf8(bytes, start, big_endian, options)?;
-    if let Some(declared) = declared_encoding(utf8.as_bytes()) {
-        if !is_utf16_name(&declared.to_ascii_lowercase()) {
+    if let Some(declared) = declared_encoding(utf8.as_bytes())
+        && !is_utf16_name(&declared.to_ascii_lowercase()) {
             return Err(fail(options, format!("the document is UTF-16 but its XML declaration says {declared}"), 1, 1));
         }
-    }
     Ok(utf8)
 }
 
@@ -123,11 +122,10 @@ pub fn decode_xml_bytes(bytes: &[u8], options: &ParseOptions) -> Result<String, 
     }
     if bytes.starts_with(b"\xEF\xBB\xBF") {
         let text = &bytes[3..];
-        if let Some(declared) = declared_encoding(text) {
-            if !is_utf8_name(&declared.to_ascii_lowercase()) {
+        if let Some(declared) = declared_encoding(text)
+            && !is_utf8_name(&declared.to_ascii_lowercase()) {
                 return Err(fail(options, format!("the byte-order mark says UTF-8 but the XML declaration says {declared}"), 1, 1));
             }
-        }
         return validated(text, options);
     }
     if bytes.len() >= 2 && at(0) == 0xFF && at(1) == 0xFE {

@@ -8,6 +8,10 @@ pub mod parser;
 pub mod receiver;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dtd;
+#[cfg(test)]
+mod tests_external;
 
 use std::sync::Arc;
 
