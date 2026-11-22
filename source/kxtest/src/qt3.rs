@@ -1,10 +1,12 @@
 //! Reading w3c/qt3tests (the XPath and XQuery test suite) test case by test case.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use kx::tree::{Axis, NodeKind, NodeRef, iterate_axis};
+use kx::xpath::parser::parse_xpath;
 
-use crate::suite_xml::{attribute, child_elements, has_attribute, load, local_name};
+use crate::suite_xml::{attribute, child_elements, field, has_attribute, load, local_name, print};
 
 #[derive(Clone, Debug, Default)]
 pub struct Qt3Case {
@@ -126,6 +128,51 @@ pub fn applies_to_xpath31(spec: &str) -> bool {
         return true;
     }
     spec.split([' ', '\t', '\n', '\x0B', '\x0C', '\r']).any(|w| matches!(w, "XP31" | "XP31+" | "XP30+" | "XP20+" | "XP10+"))
+}
+
+/// "kxtest qt3parse <qt3tests root> <out.tsv>": parses every XPath 3.1 expression of the suite, writes one line per
+/// case (class, set, case, expected errors, the parser's message, the expression) and prints the counts. Exit code 0.
+pub fn run_qt3_parse(root: &str, out_tsv: &str) -> u8 {
+    let (cases, error) = read_qt3(root);
+    if let Some(e) = error {
+        print(&format!("catalog error\t{e}"));
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let (mut not_xpath, mut no_spec, mut from_file) = (0, 0, 0);
+    let mut tsv = String::from("class\tset\tcase\texpected\tmessage\texpression\n");
+    for c in &cases {
+        if c.spec.is_empty() {
+            no_spec += 1;
+        }
+        if !applies_to_xpath31(&c.spec) {
+            not_xpath += 1;
+            continue;
+        }
+        if c.from_file {
+            from_file += 1;
+            continue;
+        }
+        let (code, message) = match parse_xpath(&c.expression) {
+            Ok(_) => (String::new(), String::new()),
+            Err(e) => {
+                let message = e.describe();
+                (e.code, message)
+            }
+        };
+        let outcome = classify_parse(c, &code);
+        *counts.entry(outcome).or_default() += 1;
+        tsv += &format!("{outcome}\t{}\t{}\t{}\t{}\t{}\n", c.set, c.name, c.expected_errors.join(" "), field(&message), field(&c.expression));
+    }
+    print(&format!("test cases\t{}", cases.len()));
+    print(&format!("not XPath 3.1\t{not_xpath}\t(of which without a spec dependency: {no_spec})"));
+    print(&format!("expression in a file\t{from_file}"));
+    for outcome in ["parsed", "rejected", "should-parse", "should-reject"] {
+        print(&format!("{outcome}\t{}", counts.get(outcome).copied().unwrap_or(0)));
+    }
+    if let Err(e) = kx::host::write_file(out_tsv, tsv.as_bytes()) {
+        print(&format!("cannot write\t{e}"));
+    }
+    0
 }
 
 /// How a parse came out against what the case expects. error_code: the parser's error, "" when it parsed.

@@ -8,6 +8,7 @@ pub mod host;
 pub mod serialize;
 pub mod tree;
 pub mod xml;
+pub mod xpath;
 
 /// The library's name and version: "Kohaku XSLT <major>.<minor>.<patch>".
 pub fn version() -> &'static str {
