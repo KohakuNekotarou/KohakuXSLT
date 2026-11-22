@@ -6,3 +6,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+kx-win = { path = "../kx-win" }

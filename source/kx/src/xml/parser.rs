@@ -1,0 +1,1636 @@
+//! The XML 1.0 / 1.1 parser (well-formedness only - it does not validate).
+//!
+//! It reads the whole document from memory with one loop and an explicit stack of open elements, so a deep
+//! document costs heap, not stack. The replacement text of an entity, an external entity and the external DTD
+//! subset are read by pushing an input, not by recursion. Every error names the first character of what is wrong,
+//! in the document or in the external entity it is in (for an error inside an internal entity's replacement text:
+//! the reference that brought it in); the line and column are worked out only when an error is made.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::decoder::{decode_xml_bytes, line_and_column};
+use super::dtd::{AttributeDecl, AttributeType, DtdInfo, DtdModel, EntityDecl, UnparsedEntity, normalize_tokenized};
+use super::receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver};
+use super::{Fetched, ParseOptions, XML_NAMESPACE, XMLNS_NAMESPACE};
+use crate::core::error::XmlError;
+use crate::core::xmlchars;
+
+const WF: &str = "XML-WF";
+const NS: &str = "XML-NS";
+const LIMIT: &str = "XML-LIMIT";
+const IO: &str = "XML-IO";
+
+/// How deeply entity references may nest inside each other's replacement text.
+const MAX_ENTITY_DEPTH: usize = 64;
+
+type R<T> = Result<T, XmlError>;
+
+struct PendingAttribute {
+    qname: String,
+    value: String,
+    /// Where the attribute's name starts, for error positions.
+    at: usize,
+    flags: u8,
+    /// xmlns or xmlns:prefix
+    declaration: bool,
+    /// Once resolved.
+    uri: String,
+}
+
+/// The replacement of a predefined entity.
+fn predefined_entity(name: &str) -> Option<&'static str> {
+    match name {
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "amp" => Some("&"),
+        "apos" => Some("'"),
+        "quot" => Some("\""),
+        _ => None,
+    }
+}
+
+/// A character reference "&#...;" starting at `*p` in `text`; on success moves `*p` past it. Nothing for a malformed
+/// reference or one to a character XML does not allow (XML 1.1 allows the control characters).
+fn read_char_ref(text: &[u8], p: &mut usize, xml11: bool) -> Option<char> {
+    let mut q = *p + 2; // "&#"
+    let hex = text.get(q) == Some(&b'x');
+    if hex {
+        q += 1;
+    }
+    let mut value: u32 = 0;
+    let mut digits = 0;
+    while q < text.len() && text[q] != b';' {
+        let d = match text[q] {
+            c @ b'0'..=b'9' => u32::from(c - b'0'),
+            c @ b'a'..=b'f' if hex => u32::from(c - b'a' + 10),
+            c @ b'A'..=b'F' if hex => u32::from(c - b'A' + 10),
+            _ => return None,
+        };
+        value = value.saturating_mul(if hex { 16 } else { 10 }).saturating_add(d).min(0x11_0000); // stays out of range
+        digits += 1;
+        q += 1;
+    }
+    if q >= text.len() || digits == 0 {
+        return None;
+    }
+    let c = char::from_u32(value)?;
+    let allowed = if xml11 { xmlchars::is_char11(c) } else { xmlchars::is_char(c) };
+    if !allowed {
+        return None;
+    }
+    *p = q + 1;
+    Some(c)
+}
+
+fn is_pubid_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " \r\n-'()+,./:=?;!*#@$_%".contains(c)
+}
+
+/// VersionNum: 1.x (XML 1.0 Fifth Edition reads any 1.x as 1.0).
+fn is_xml_version(version: &str) -> bool {
+    version.len() >= 3 && version.starts_with("1.") && version[2..].bytes().all(|c| c.is_ascii_digit())
+}
+
+fn is_whitespace_byte(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// What an input is, and so what may end it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Document,
+    ExternalSubset,
+    /// A general entity referenced in content.
+    Content,
+    /// A parameter entity referenced where a declaration may begin.
+    BetweenDeclarations,
+    /// A parameter entity referenced inside a declaration: its ends count as spaces.
+    InDeclaration,
+    /// A parameter entity referenced in an entity value.
+    InLiteral,
+}
+
+/// An external entity's text, fetched once.
+struct ExternalText {
+    text: Rc<str>,
+    /// Where it was read from.
+    uri: String,
+}
+
+/// Something being read: the document, the external DTD subset, an external entity's text or an internal entity's
+/// replacement text. The last of `inputs` is the one being read (its text and position are `s` and `pos`).
+struct Input {
+    text: Rc<str>,
+    /// Where reading stopped when another input was pushed over this one.
+    pos: usize,
+    /// The document or an external text: errors are placed by its own lines.
+    positional: bool,
+    /// A positional input's URI: the base for relative system identifiers in it.
+    uri: String,
+    /// "e" for &e;, "%p" for %p;, "[dtd]" for the external subset, "" for the document.
+    key: String,
+    role: Role,
+    /// Where the reference that brought it in is, in the input under it.
+    ref_at: usize,
+    /// open.len() when it began.
+    open_depth: usize,
+    /// include_depth when it began.
+    include_depth: usize,
+}
+
+struct Parser<'a> {
+    s: Rc<str>,
+    pos: usize,
+    opt: &'a ParseOptions,
+    out: &'a mut dyn Receiver,
+    /// The qualified names of the open elements.
+    open: Vec<String>,
+    /// Character data not yet delivered.
+    text: String,
+    attributes: Vec<PendingAttribute>,
+    /// The namespace declarations in scope (prefix, uri), innermost last.
+    bindings: Vec<(String, String)>,
+    /// bindings.len() when each open element started.
+    scope_starts: Vec<usize>,
+    dtd: DtdModel,
+    info: DtdInfo,
+    /// The XML declaration said version="1.1".
+    xml11: bool,
+    saw_doctype: bool,
+    /// What external DTD or parameter entity was not read, for later errors.
+    not_read_note: String,
+    /// After an unread external parameter entity (XML 1.0 section 5.1).
+    stop_declarations: bool,
+    /// INCLUDE sections open.
+    include_depth: usize,
+    inputs: Vec<Input>,
+    /// By input key.
+    externals: HashMap<String, Rc<ExternalText>>,
+    /// Every entity being expanded, inputs and attribute values alike.
+    expanding: Vec<String>,
+    expanded: u64,
+}
+
+impl<'a> Parser<'a> {
+    fn new(text: Rc<str>, opt: &'a ParseOptions, out: &'a mut dyn Receiver) -> Self {
+        let document = Input {
+            text: text.clone(),
+            pos: 0,
+            positional: true,
+            uri: opt.base_uri.clone(),
+            key: String::new(),
+            role: Role::Document,
+            ref_at: 0,
+            open_depth: 0,
+            include_depth: 0,
+        };
+        Self {
+            s: text,
+            pos: 0,
+            opt,
+            out,
+            open: Vec::new(),
+            text: String::new(),
+            attributes: Vec::new(),
+            bindings: Vec::new(),
+            scope_starts: Vec::new(),
+            dtd: DtdModel::default(),
+            info: DtdInfo::default(),
+            xml11: false,
+            saw_doctype: false,
+            not_read_note: String::new(),
+            stop_declarations: false,
+            include_depth: 0,
+            inputs: vec![document],
+            externals: HashMap::new(),
+            expanding: Vec::new(),
+            expanded: 0,
+        }
+    }
+
+    fn run(&mut self) -> R<DtdInfo> {
+        self.out.start_document(&self.opt.base_uri.clone());
+        if self.starts_with("\u{FEFF}") {
+            self.pos += 3;
+        }
+        if self.starts_with("<?xml") && self.byte_at(self.pos + 5).is_some_and(is_whitespace_byte) {
+            self.parse_xml_declaration()?;
+        }
+        self.parse_misc(true)?;
+        if self.at_end() || !self.starts_with("<") || self.starts_with("<!") || self.starts_with("<?") || self.starts_with("</") {
+            return Err(self.fail(self.pos, WF, "the document has no root element"));
+        }
+        self.parse_root_element()?;
+        self.parse_misc(false)?;
+        if !self.at_end() {
+            if self.starts_with("<") {
+                return Err(self.fail(self.pos, WF, "a document has only one root element"));
+            }
+            return Err(self.fail(self.pos, WF, "text is not allowed after the root element"));
+        }
+        self.out.end_document();
+        Ok(std::mem::take(&mut self.info))
+    }
+
+    // ---- errors and positions
+
+    fn fail(&self, at: usize, code: &'static str, message: impl Into<String>) -> XmlError {
+        let mut message = message.into();
+        // Out from the current input to the nearest one with positions of its own.
+        let mut i = self.inputs.len() - 1;
+        let mut p = at;
+        if !self.inputs[i].positional {
+            let key = &self.inputs[i].key;
+            message += &if key.starts_with('%') {
+                format!(" (in the replacement text of {key};)")
+            } else {
+                format!(" (in the replacement text of &{key};)")
+            };
+            while !self.inputs[i].positional {
+                p = self.inputs[i].ref_at;
+                i -= 1;
+            }
+        }
+        let (line, column) = line_and_column(self.inputs[i].text.as_bytes(), p);
+        XmlError::new(code, message, self.inputs[i].uri.clone(), line, column)
+    }
+
+    // ---- inputs
+
+    /// Starts reading `text` in place of the current input; `ref_at` is where the reference is in the current input.
+    fn push_input(&mut self, ref_at: usize, key: String, text: Rc<str>, uri: Option<String>, role: Role) {
+        if let Some(top) = self.inputs.last_mut() {
+            top.pos = self.pos;
+        }
+        self.inputs.push(Input {
+            text: text.clone(),
+            pos: 0,
+            positional: uri.is_some(),
+            uri: uri.unwrap_or_default(),
+            key: key.clone(),
+            role,
+            ref_at,
+            open_depth: self.open.len(),
+            include_depth: self.include_depth,
+        });
+        self.expanding.push(key);
+        self.s = text;
+        self.pos = 0;
+    }
+
+    fn pop_input(&mut self) {
+        self.inputs.pop();
+        self.expanding.pop();
+        let top = self.inputs.last().expect("the document input stays");
+        self.s = top.text.clone();
+        self.pos = top.pos;
+    }
+
+    /// The index of the nearest input with positions of its own: the document, or the external text being read.
+    fn positional_input(&self) -> usize {
+        self.inputs.iter().rposition(|i| i.positional).unwrap_or(0)
+    }
+
+    /// In the external subset or an external parameter entity, where parameter-entity references may stand inside
+    /// declarations and conditional sections may be (XML 1.0 sections 2.8 and 3.4).
+    fn in_external_context(&self) -> bool {
+        self.positional_input() != 0
+    }
+
+    /// The text of the external entity `key` names, fetched once and decoded. Nothing when it is not read: there is
+    /// no resolver, or it refused (the second value then says why) - which only `allow_not_read` permits; otherwise
+    /// that is an error.
+    fn fetch(&mut self, at: usize, key: &str, system_id: &str, base_uri: &str, shown: &str, allow_not_read: bool) -> R<(Option<Rc<ExternalText>>, String)> {
+        if let Some(known) = self.externals.get(key) {
+            return Ok((Some(known.clone()), String::new()));
+        }
+        let Some(resolver) = self.opt.resolver.clone() else {
+            if !allow_not_read {
+                return Err(self.fail(at, WF, format!("{shown} is not read")));
+            }
+            return Ok((None, String::new()));
+        };
+        match resolver.fetch(system_id, base_uri) {
+            Fetched::Refused(why) => {
+                if !allow_not_read {
+                    return Err(self.fail(at, IO, format!("{shown} ({system_id}) is not read: {why}")));
+                }
+                Ok((None, why))
+            }
+            Fetched::Failed(why) => Err(self.fail(at, IO, format!("cannot read {shown} ({system_id}): {why}"))),
+            Fetched::Read { bytes, resolved_uri } => {
+                let decoding = ParseOptions { base_uri: resolved_uri.clone(), decoder: self.opt.decoder.clone(), ..ParseOptions::default() };
+                let text = decode_xml_bytes(&bytes, &decoding)?;
+                let stored = Rc::new(ExternalText { text: Rc::from(text), uri: resolved_uri });
+                self.externals.insert(key.to_owned(), stored.clone());
+                Ok((Some(stored), String::new()))
+            }
+        }
+    }
+
+    /// Remembers the first external DTD or parameter entity that was not read, for the errors it may explain.
+    fn note_not_read(&mut self, what: &str, why: &str) {
+        if self.not_read_note.is_empty() {
+            self.not_read_note = format!(" (it may be declared in {what}, which is not read{})", if why.is_empty() { String::new() } else { format!(": {why}") });
+        }
+    }
+
+    /// The text declaration an external text may start with (XML 1.0 section 4.3.1); its encoding was used to decode it.
+    fn skip_text_declaration(&mut self) -> R<()> {
+        if !(self.starts_with("<?xml") && self.byte_at(self.pos + 5).is_some_and(is_whitespace_byte)) {
+            return Ok(());
+        }
+        self.pos += 5;
+        self.skip_whitespace();
+        if self.starts_with("version") {
+            self.pos += 7;
+            let version = self.read_quoted_after_equals()?;
+            if !is_xml_version(&version) {
+                return Err(self.fail(self.pos, WF, "the XML version must be 1.x"));
+            }
+            if !self.skip_whitespace() {
+                return Err(self.fail(self.pos, WF, "white space must come before encoding in the text declaration"));
+            }
+        }
+        if !self.starts_with("encoding") {
+            return Err(self.fail(self.pos, WF, "a text declaration must give the encoding"));
+        }
+        self.pos += 8;
+        let encoding = self.read_quoted_after_equals()?;
+        if !encoding.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return Err(self.fail(self.pos, WF, "a malformed encoding name"));
+        }
+        self.skip_whitespace();
+        if !self.starts_with("?>") {
+            return Err(self.fail(self.pos, WF, "the text declaration is malformed"));
+        }
+        self.pos += 2;
+        Ok(())
+    }
+
+    // ---- low-level reading
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.s.len()
+    }
+
+    fn byte_at(&self, i: usize) -> Option<u8> {
+        self.s.as_bytes().get(i).copied()
+    }
+
+    /// The byte at pos (which must not be at the end).
+    fn cur(&self) -> u8 {
+        self.s.as_bytes()[self.pos]
+    }
+
+    fn starts_with(&self, literal: &str) -> bool {
+        self.s.as_bytes().get(self.pos..).is_some_and(|rest| rest.starts_with(literal.as_bytes()))
+    }
+
+    /// The character at pos (which must not be at the end).
+    fn peek_char(&self) -> char {
+        self.s[self.pos..].chars().next().expect("not at the end")
+    }
+
+    /// Skips S; true when there was any.
+    fn skip_whitespace(&mut self) -> bool {
+        let start = self.pos;
+        while !self.at_end() && is_whitespace_byte(self.cur()) {
+            self.pos += 1;
+        }
+        self.pos != start
+    }
+
+    fn require_whitespace(&mut self, after: &str) -> R<()> {
+        if !self.skip_whitespace() {
+            return Err(self.fail(self.pos, WF, format!("white space must follow {after}")));
+        }
+        Ok(())
+    }
+
+    /// True when a parameter-entity reference ('%' and a name) starts at pos.
+    fn at_parameter_reference(&self) -> bool {
+        !self.at_end() && self.cur() == b'%' && self.s[self.pos + 1..].chars().next().is_some_and(xmlchars::is_name_start_char)
+    }
+
+    /// White space inside a markup declaration. In the external subset or an external parameter entity a
+    /// parameter-entity reference here is read in place, with a space before and after it (XML 1.0 section 4.4.8):
+    /// reaching the end of its text goes back to where it was referenced. True when there was any.
+    fn skip_decl_space(&mut self) -> R<bool> {
+        let mut any = false;
+        loop {
+            if self.skip_whitespace() {
+                any = true;
+            }
+            if self.at_end() {
+                if self.inputs.last().map(|i| i.role) != Some(Role::InDeclaration) {
+                    return Ok(any);
+                }
+                self.pop_input();
+                any = true;
+                continue;
+            }
+            if !self.at_parameter_reference() {
+                return Ok(any);
+            }
+            if !self.in_external_context() {
+                return Err(self.fail(self.pos, WF, "a parameter-entity reference is not allowed inside a declaration in the internal DTD subset"));
+            }
+            self.take_parameter_reference(Role::InDeclaration)?;
+            any = true;
+        }
+    }
+
+    fn require_decl_space(&mut self, after: &str) -> R<()> {
+        if !self.skip_decl_space()? {
+            return Err(self.fail(self.pos, WF, format!("white space must follow {after}")));
+        }
+        Ok(())
+    }
+
+    /// Moves past `keyword` when it stands here as a whole token (no name character follows it).
+    fn take_keyword(&mut self, keyword: &str) -> bool {
+        if !self.starts_with(keyword) {
+            return false;
+        }
+        let p = self.pos + keyword.len();
+        if self.s[p..].chars().next().is_some_and(xmlchars::is_name_char) {
+            return false;
+        }
+        self.pos = p;
+        true
+    }
+
+    fn expect(&mut self, c: u8, what: &str) -> R<()> {
+        if self.at_end() || self.cur() != c {
+            return Err(self.fail(self.pos, WF, format!("expected {what}")));
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// Name (production [5]).
+    fn read_name(&mut self) -> R<String> {
+        let start = self.pos;
+        if self.at_end() || !xmlchars::is_name_start_char(self.peek_char()) {
+            return Err(self.fail(self.pos, WF, "a name was expected"));
+        }
+        self.pos += self.peek_char().len_utf8();
+        self.read_name_chars();
+        Ok(self.s[start..self.pos].to_owned())
+    }
+
+    /// Nmtoken (production [7]).
+    fn read_nmtoken(&mut self) -> R<()> {
+        let start = self.pos;
+        self.read_name_chars();
+        if self.pos == start {
+            return Err(self.fail(self.pos, WF, "a name token was expected"));
+        }
+        Ok(())
+    }
+
+    fn read_name_chars(&mut self) {
+        while !self.at_end() {
+            let c = self.peek_char();
+            if !xmlchars::is_name_char(c) {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+    }
+
+    /// The character at pos after checking it is a Char, pos moved past it. Line ends become LF: CRLF and CR, and in
+    /// XML 1.1 also NEL, CR NEL and LSEP (XML 1.1 section 2.11).
+    fn take_char(&mut self) -> R<char> {
+        let c = self.cur();
+        if c == b'\r' {
+            self.pos += 1;
+            if !self.at_end() && self.cur() == b'\n' {
+                self.pos += 1;
+            } else if self.xml11 && self.starts_with("\u{85}") {
+                self.pos += 2;
+            }
+            return Ok('\n');
+        }
+        if c < 0x80 {
+            if c < 0x20 && c != b'\t' && c != b'\n' {
+                return Err(self.fail(self.pos, WF, "this character is not allowed in XML"));
+            }
+            if self.xml11 && c == 0x7F {
+                return Err(self.fail(self.pos, WF, "in XML 1.1 this character may only be written as a character reference"));
+            }
+            self.pos += 1;
+            return Ok(char::from(c));
+        }
+        let ch = self.peek_char();
+        if self.xml11 {
+            if ch == '\u{85}' || ch == '\u{2028}' {
+                self.pos += ch.len_utf8();
+                return Ok('\n');
+            }
+            if xmlchars::is_restricted_char11(ch) {
+                return Err(self.fail(self.pos, WF, "in XML 1.1 this character may only be written as a character reference"));
+            }
+        }
+        if !xmlchars::is_char(ch) {
+            return Err(self.fail(self.pos, WF, "this character is not allowed in XML"));
+        }
+        self.pos += ch.len_utf8();
+        Ok(ch)
+    }
+
+    /// A quoted string with no references in it (system and public literals).
+    fn read_quoted_literal(&mut self) -> R<String> {
+        if self.at_end() || (self.cur() != b'"' && self.cur() != b'\'') {
+            return Err(self.fail(self.pos, WF, "a quoted literal was expected"));
+        }
+        let quote = self.cur();
+        self.pos += 1;
+        let mut value = String::new();
+        loop {
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the quoted literal is not closed"));
+            }
+            if self.cur() == quote {
+                self.pos += 1;
+                return Ok(value);
+            }
+            value.push(self.take_char()?);
+        }
+    }
+
+    /// ExternalID: SYSTEM "sys" | PUBLIC "pub" "sys". `public_id_alone`: a NOTATION may name a public ID only.
+    /// Returns (system ID, public ID).
+    fn read_external_id(&mut self, public_id_alone: bool) -> R<(String, String)> {
+        if self.starts_with("SYSTEM") {
+            self.pos += 6;
+            self.require_decl_space("SYSTEM")?;
+            return Ok((self.read_quoted_literal()?, String::new()));
+        }
+        self.pos += 6; // "PUBLIC"
+        self.require_decl_space("PUBLIC")?;
+        let at = self.pos;
+        let public_id = self.read_quoted_literal()?;
+        if !public_id.chars().all(is_pubid_char) {
+            return Err(self.fail(at, WF, "this character is not allowed in a public identifier"));
+        }
+        let space = self.skip_decl_space()?;
+        if public_id_alone && (self.at_end() || (self.cur() != b'"' && self.cur() != b'\'')) {
+            return Ok((String::new(), public_id));
+        }
+        if !space {
+            return Err(self.fail(self.pos, WF, "white space must follow the public identifier"));
+        }
+        Ok((self.read_quoted_literal()?, public_id))
+    }
+
+    // ---- entities
+
+    fn count_expansion(&mut self, at: usize, length: usize) -> R<()> {
+        self.expanded += length as u64;
+        if self.expanded > self.opt.max_entity_expansion {
+            return Err(self.fail(at, LIMIT, format!("entity references expand to more than {} characters", self.opt.max_entity_expansion)));
+        }
+        Ok(())
+    }
+
+    fn check_not_expanding(&self, at: usize, key: &str) -> R<()> {
+        if self.expanding.iter().any(|k| k == key) {
+            let shown = if key.starts_with('%') { format!("{key};") } else { format!("&{key};") };
+            return Err(self.fail(at, WF, format!("the entity {shown} refers to itself")));
+        }
+        if self.expanding.len() >= MAX_ENTITY_DEPTH {
+            return Err(self.fail(at, LIMIT, "entity references are nested too deeply"));
+        }
+        Ok(())
+    }
+
+    fn find_general_entity(&self, at: usize, name: &str) -> R<EntityDecl> {
+        match self.dtd.general_entities.get(name) {
+            Some(e) => Ok(e.clone()),
+            None => Err(self.fail(at, WF, format!("the entity &{name}; is not declared{}", self.not_read_note))),
+        }
+    }
+
+    fn find_parameter_entity(&self, at: usize, name: &str) -> R<EntityDecl> {
+        match self.dtd.parameter_entities.get(name) {
+            Some(e) => Ok(e.clone()),
+            None => Err(self.fail(at, WF, format!("the parameter entity %{name}; is not declared{}", self.not_read_note))),
+        }
+    }
+
+    /// A parameter-entity reference at pos inside a declaration or an entity value: its text is read next.
+    fn take_parameter_reference(&mut self, role: Role) -> R<()> {
+        let at = self.pos;
+        self.pos += 1; // '%'
+        let name = self.read_name()?;
+        if self.at_end() || self.cur() != b';' {
+            return Err(self.fail(at, WF, "a parameter-entity reference must end with ';'"));
+        }
+        self.pos += 1;
+        let entity = self.find_parameter_entity(at, &name)?;
+        let key = format!("%{name}");
+        self.check_not_expanding(at, &key)?;
+        if entity.external {
+            let (text, _) = self.fetch(at, &key, &entity.system_id, &entity.base_uri, &format!("the external parameter entity %{name};"), false)?;
+            let text = text.expect("fetched, not allowed to be unread");
+            self.count_expansion(at, text.text.len())?;
+            self.push_input(at, key, text.text.clone(), Some(text.uri.clone()), role);
+            return self.skip_text_declaration();
+        }
+        self.count_expansion(at, entity.value.len())?;
+        self.push_input(at, key, entity.value.clone(), None, role);
+        Ok(())
+    }
+
+    /// A reference at pos ("&..."): its name, with pos moved past the ';'.
+    fn read_entity_reference_name(&mut self, at: usize) -> R<String> {
+        self.pos += 1; // '&'
+        let name = self.read_name()?;
+        if self.at_end() || self.cur() != b';' {
+            return Err(self.fail(at, WF, "an entity reference must end with ';'"));
+        }
+        self.pos += 1;
+        Ok(name)
+    }
+
+    fn take_character_reference(&mut self) -> R<char> {
+        let at = self.pos;
+        let mut p = self.pos;
+        match read_char_ref(self.s.as_bytes(), &mut p, self.xml11) {
+            Some(c) => {
+                self.pos = p;
+                Ok(c)
+            }
+            None => Err(self.fail(at, WF, "a malformed character reference, or one to a character that is not allowed in XML")),
+        }
+    }
+
+    /// A reference in content: characters go to the pending text; an internal entity's replacement is read next.
+    fn take_content_reference(&mut self) -> R<()> {
+        let at = self.pos;
+        if self.byte_at(self.pos + 1) == Some(b'#') {
+            let c = self.take_character_reference()?;
+            self.text.push(c);
+            return Ok(());
+        }
+        let name = self.read_entity_reference_name(at)?;
+        if let Some(predefined) = predefined_entity(&name) {
+            self.text.push_str(predefined);
+            return Ok(());
+        }
+        let entity = self.find_general_entity(at, &name)?;
+        if entity.unparsed {
+            return Err(self.fail(at, WF, format!("the unparsed entity &{name}; cannot be referenced in content")));
+        }
+        self.check_not_expanding(at, &name)?;
+        if entity.external {
+            let (text, _) = self.fetch(at, &name, &entity.system_id, &entity.base_uri, &format!("the external entity &{name};"), false)?;
+            let text = text.expect("fetched, not allowed to be unread");
+            self.count_expansion(at, text.text.len())?;
+            self.push_input(at, name, text.text.clone(), Some(text.uri.clone()), Role::Content);
+            return self.skip_text_declaration();
+        }
+        self.count_expansion(at, entity.value.len())?;
+        self.push_input(at, name, entity.value.clone(), None, Role::Content);
+        Ok(())
+    }
+
+    /// The replacement text of an entity referenced from an attribute value, normalized as CDATA, appended to `out`.
+    fn expand_in_attribute(&mut self, at: usize, name: &str, entity: &EntityDecl, out: &mut String) -> R<()> {
+        if entity.external || entity.unparsed {
+            return Err(self.fail(at, WF, format!("an attribute value cannot refer to the external entity &{name};")));
+        }
+        self.check_not_expanding(at, name)?;
+        self.count_expansion(at, entity.value.len())?;
+        self.expanding.push(name.to_owned());
+        let r = entity.value.clone();
+        let bytes = r.as_bytes();
+        let mut p = 0;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'<' => return Err(self.fail(at, WF, format!("'<' is not allowed in an attribute value (it comes from the entity &{name};)"))),
+                b'&' => {
+                    if bytes.get(p + 1) == Some(&b'#') {
+                        let Some(c) = read_char_ref(bytes, &mut p, self.xml11) else {
+                            return Err(self.fail(at, WF, format!("a malformed character reference in the entity &{name};")));
+                        };
+                        out.push(c);
+                        continue;
+                    }
+                    // A general entity reference: its syntax was checked when the entity was declared.
+                    let semi = p + r[p..].find(';').unwrap_or(r.len() - p);
+                    let inner = r[p + 1..semi].to_owned();
+                    p = semi + 1;
+                    if let Some(predefined) = predefined_entity(&inner) {
+                        out.push_str(predefined);
+                        continue;
+                    }
+                    let nested = self.find_general_entity(at, &inner)?;
+                    self.expand_in_attribute(at, &inner, &nested, out)?;
+                }
+                b' ' | b'\t' | b'\n' | b'\r' => {
+                    out.push(' ');
+                    p += 1;
+                }
+                _ => {
+                    let c = r[p..].chars().next().expect("inside the text");
+                    out.push(c);
+                    p += c.len_utf8();
+                }
+            }
+        }
+        self.expanding.pop();
+        Ok(())
+    }
+
+    // ---- prolog and epilog
+
+    fn parse_xml_declaration(&mut self) -> R<()> {
+        self.pos += 5; // "<?xml"
+        self.skip_whitespace();
+        if !self.starts_with("version") {
+            return Err(self.fail(self.pos, WF, "the XML declaration must start with version"));
+        }
+        self.pos += 7;
+        let version = self.read_quoted_after_equals()?;
+        if !is_xml_version(&version) {
+            return Err(self.fail(self.pos, WF, "the XML version must be 1.x"));
+        }
+        self.xml11 = version == "1.1"; // any other 1.x is read as 1.0 (XML 1.0 Fifth Edition, section 2.8)
+        let mut space = self.skip_whitespace();
+        if space && self.starts_with("encoding") {
+            self.pos += 8;
+            let encoding = self.read_quoted_after_equals()?;
+            if !encoding.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                return Err(self.fail(self.pos, WF, "a malformed encoding name"));
+            }
+            space = self.skip_whitespace();
+        }
+        if space && self.starts_with("standalone") {
+            self.pos += 10;
+            let standalone = self.read_quoted_after_equals()?;
+            if standalone != "yes" && standalone != "no" {
+                return Err(self.fail(self.pos, WF, "standalone must be yes or no"));
+            }
+            self.skip_whitespace();
+        }
+        if !self.starts_with("?>") {
+            return Err(self.fail(self.pos, WF, "the XML declaration is malformed"));
+        }
+        self.pos += 2;
+        Ok(())
+    }
+
+    /// Eq and a quoted value with no references (the XML declaration's pseudo-attributes).
+    fn read_quoted_after_equals(&mut self) -> R<String> {
+        self.skip_whitespace();
+        self.expect(b'=', "'='")?;
+        self.skip_whitespace();
+        if self.at_end() || (self.cur() != b'"' && self.cur() != b'\'') {
+            return Err(self.fail(self.pos, WF, "a quoted value was expected"));
+        }
+        let quote = self.cur();
+        self.pos += 1;
+        let start = self.pos;
+        while !self.at_end() && self.cur() != quote {
+            self.pos += 1;
+        }
+        if self.at_end() {
+            return Err(self.fail(start, WF, "the quoted value is not closed"));
+        }
+        let value = self.s[start..self.pos].to_owned();
+        self.pos += 1;
+        Ok(value)
+    }
+
+    /// Misc*: comments, processing instructions and white space - and, in the prolog, the DOCTYPE.
+    fn parse_misc(&mut self, prolog: bool) -> R<()> {
+        loop {
+            self.skip_whitespace();
+            if self.at_end() {
+                return Ok(());
+            }
+            if self.starts_with("<!--") {
+                self.parse_comment(true)?;
+            } else if self.starts_with("<?") {
+                self.parse_processing_instruction(true)?;
+            } else if self.starts_with("<!DOCTYPE") {
+                if !prolog {
+                    return Err(self.fail(self.pos, WF, "the document type declaration must come before the root element"));
+                }
+                if self.saw_doctype {
+                    return Err(self.fail(self.pos, WF, "a document has only one document type declaration"));
+                }
+                self.parse_doctype()?;
+            } else if self.starts_with("<") {
+                return Ok(());
+            } else {
+                return Err(self.fail(self.pos, WF, "text is not allowed outside the root element"));
+            }
+        }
+    }
+
+    // ---- the document type declaration
+
+    fn parse_doctype(&mut self) -> R<()> {
+        self.pos += 9; // "<!DOCTYPE"
+        self.require_whitespace("<!DOCTYPE")?;
+        self.saw_doctype = true;
+        self.info.has_doctype = true;
+        self.info.root_name = self.read_name()?;
+        let space = self.skip_whitespace();
+        let mut external_at = 0;
+        if space && (self.starts_with("SYSTEM") || self.starts_with("PUBLIC")) {
+            external_at = self.pos;
+            let (system_id, public_id) = self.read_external_id(false)?;
+            self.info.system_id = system_id;
+            self.info.public_id = public_id;
+            self.info.has_external_subset = true;
+            self.skip_whitespace();
+        }
+        if !self.at_end() && self.cur() == b'[' {
+            self.pos += 1;
+            self.parse_subset(true)?;
+            self.skip_whitespace();
+        }
+        self.expect(b'>', "'>' at the end of the document type declaration")?;
+        if self.info.has_external_subset {
+            self.read_external_subset(external_at)?;
+        }
+        Ok(())
+    }
+
+    /// The external subset is read after the internal one, whose declarations so come first and win (XML 1.0
+    /// section 2.8).
+    fn read_external_subset(&mut self, at: usize) -> R<()> {
+        let what = format!("the external DTD {}", self.info.system_id);
+        if !self.opt.load_external_dtd || self.stop_declarations {
+            self.note_not_read(&what, "");
+            return Ok(());
+        }
+        let base = self.inputs[self.positional_input()].uri.clone();
+        let system_id = self.info.system_id.clone();
+        let (text, why) = self.fetch(at, "[dtd]", &system_id, &base, "the external DTD", true)?;
+        let Some(text) = text else {
+            self.note_not_read(&what, &why);
+            return Ok(());
+        };
+        self.count_expansion(at, text.text.len())?; // a DTD read from elsewhere counts like any external text
+        self.push_input(at, "[dtd]".to_owned(), text.text.clone(), Some(text.uri.clone()), Role::ExternalSubset);
+        self.skip_text_declaration()?;
+        self.parse_subset(false)?;
+        self.pop_input();
+        Ok(())
+    }
+
+    /// Declarations to the end of a DTD subset: for the internal subset the ']' that closes it, for the external
+    /// subset the end of its text.
+    fn parse_subset(&mut self, internal: bool) -> R<()> {
+        let base = self.inputs.len();
+        loop {
+            if self.at_end() {
+                if self.inputs.len() > base {
+                    let top = self.inputs.last().expect("an input above the base");
+                    if top.role == Role::BetweenDeclarations && self.include_depth != top.include_depth {
+                        return Err(self.fail(self.pos, WF, "a conditional section that begins in a parameter entity must end in it"));
+                    }
+                    self.pop_input();
+                    continue;
+                }
+                if internal {
+                    return Err(self.fail(self.pos, WF, "the internal DTD subset is not closed"));
+                }
+                if self.include_depth != 0 {
+                    return Err(self.fail(self.pos, WF, "a conditional section is not closed"));
+                }
+                return Ok(());
+            }
+            if self.skip_whitespace() {
+                continue;
+            }
+            let c = self.cur();
+            if c == b']' {
+                if self.include_depth > 0 && self.starts_with("]]>") {
+                    self.pos += 3;
+                    self.include_depth -= 1;
+                    continue;
+                }
+                if internal && self.inputs.len() == base {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                let message = if self.inputs.len() > base { "']' is not allowed in the replacement text of a parameter entity" } else { "']' is not allowed here" };
+                return Err(self.fail(self.pos, WF, message));
+            }
+            if c == b'%' {
+                self.take_declaration_separator_reference()?;
+            } else if self.starts_with("<![") {
+                self.parse_conditional_section()?;
+            } else if self.starts_with("<!--") {
+                self.parse_comment(false)?;
+            } else if self.starts_with("<?") {
+                self.parse_processing_instruction(false)?;
+            } else if self.starts_with("<!ENTITY") {
+                self.parse_entity_declaration()?;
+            } else if self.starts_with("<!ATTLIST") {
+                self.parse_attribute_list_declaration()?;
+            } else if self.starts_with("<!ELEMENT") || self.starts_with("<!NOTATION") {
+                self.skip_declaration()?;
+            } else {
+                return Err(self.fail(self.pos, WF, "a markup declaration was expected in the DTD"));
+            }
+        }
+    }
+
+    /// <![INCLUDE[ declarations ]]> or <![IGNORE[ anything ]]> (XML 1.0 section 3.4). The keyword may come from a
+    /// parameter entity. An INCLUDE section's declarations are read by parse_subset, which counts its "]]>".
+    fn parse_conditional_section(&mut self) -> R<()> {
+        if !self.in_external_context() {
+            return Err(self.fail(self.pos, WF, "a conditional section is allowed only in the external DTD subset or an external parameter entity"));
+        }
+        self.pos += 3; // "<!["
+        self.skip_decl_space()?;
+        if self.take_keyword("INCLUDE") {
+            self.skip_decl_space()?;
+            self.expect(b'[', "'[' after INCLUDE")?;
+            self.include_depth += 1;
+            return Ok(());
+        }
+        if !self.take_keyword("IGNORE") {
+            return Err(self.fail(self.pos, WF, "INCLUDE or IGNORE was expected"));
+        }
+        self.skip_decl_space()?;
+        self.expect(b'[', "'[' after IGNORE")?;
+        // Nothing in it is recognized but other sections' "<![" and "]]>", which nest.
+        let mut depth = 1;
+        while depth > 0 {
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the ignored section is not closed"));
+            }
+            if self.starts_with("<![") {
+                self.pos += 3;
+                depth += 1;
+            } else if self.starts_with("]]>") {
+                self.pos += 3;
+                depth -= 1;
+            } else {
+                self.take_char()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A parameter-entity reference between declarations: its text is read as declarations.
+    fn take_declaration_separator_reference(&mut self) -> R<()> {
+        let at = self.pos;
+        self.pos += 1; // '%'
+        let name = self.read_name()?;
+        self.expect(b';', "';' at the end of the parameter-entity reference")?;
+        let entity = self.find_parameter_entity(at, &name)?;
+        let key = format!("%{name}");
+        self.check_not_expanding(at, &key)?;
+        if entity.external {
+            let (text, why) = self.fetch(at, &key, &entity.system_id, &entity.base_uri, &format!("the external parameter entity %{name};"), true)?;
+            let Some(text) = text else {
+                // Not read: and so no later entity or attribute-list declaration may be used (XML 1.0 section 5.1).
+                self.note_not_read(&format!("the external parameter entity %{name}; ({})", entity.system_id), &why);
+                self.stop_declarations = true;
+                return Ok(());
+            };
+            self.count_expansion(at, text.text.len())?;
+            self.push_input(at, key, text.text.clone(), Some(text.uri.clone()), Role::BetweenDeclarations);
+            return self.skip_text_declaration();
+        }
+        self.count_expansion(at, entity.value.len())?;
+        self.push_input(at, key, entity.value.clone(), None, Role::BetweenDeclarations);
+        Ok(())
+    }
+
+    /// EntityValue: character references are expanded now, general entity references are kept as written, and in
+    /// the external subset or an external parameter entity a parameter-entity reference's text is read in place,
+    /// its quotes as data (XML 1.0 section 4.4.5).
+    fn read_entity_value(&mut self) -> R<String> {
+        let depth = self.inputs.len();
+        let quote = self.cur();
+        self.pos += 1;
+        let mut value = String::new();
+        loop {
+            if self.at_end() {
+                if self.inputs.len() > depth {
+                    self.pop_input();
+                    continue;
+                }
+                return Err(self.fail(self.pos, WF, "the entity value is not closed"));
+            }
+            let c = self.cur();
+            if c == quote && self.inputs.len() == depth {
+                self.pos += 1;
+                return Ok(value);
+            }
+            if c == b'%' {
+                if !self.in_external_context() {
+                    return Err(self.fail(self.pos, WF, "a parameter-entity reference is not allowed inside a declaration in the internal DTD subset"));
+                }
+                self.take_parameter_reference(Role::InLiteral)?;
+                continue;
+            }
+            if c == b'&' {
+                if self.byte_at(self.pos + 1) == Some(b'#') {
+                    value.push(self.take_character_reference()?);
+                    continue;
+                }
+                let start = self.pos;
+                self.read_entity_reference_name(start)?;
+                value.push_str(&self.s[start..self.pos]);
+                continue;
+            }
+            value.push(self.take_char()?);
+        }
+    }
+
+    fn parse_entity_declaration(&mut self) -> R<()> {
+        self.pos += 8; // "<!ENTITY"
+        self.require_decl_space("<!ENTITY")?;
+        let mut parameter = false;
+        if !self.at_end() && self.cur() == b'%' {
+            self.pos += 1;
+            self.require_decl_space("'%'")?;
+            parameter = true;
+        }
+        let name = self.read_name()?;
+        self.require_decl_space("the entity name")?;
+        // A relative system identifier is taken from where it is declared.
+        let mut decl = EntityDecl { base_uri: self.inputs[self.positional_input()].uri.clone(), ..EntityDecl::default() };
+        if !self.at_end() && (self.cur() == b'"' || self.cur() == b'\'') {
+            decl.value = Rc::from(self.read_entity_value()?);
+        } else if self.starts_with("SYSTEM") || self.starts_with("PUBLIC") {
+            let (system_id, public_id) = self.read_external_id(false)?;
+            decl.system_id = system_id;
+            decl.public_id = public_id;
+            decl.external = true;
+            let space = self.skip_decl_space()?;
+            if space && self.starts_with("NDATA") {
+                if parameter {
+                    return Err(self.fail(self.pos, WF, "a parameter entity cannot be unparsed (NDATA)"));
+                }
+                self.pos += 5;
+                self.require_decl_space("NDATA")?;
+                decl.notation = self.read_name()?;
+                decl.unparsed = true;
+            }
+        } else {
+            return Err(self.fail(self.pos, WF, "an entity value or an external identifier was expected"));
+        }
+        self.skip_decl_space()?;
+        self.expect(b'>', "'>' at the end of the entity declaration")?;
+        if self.stop_declarations || (!parameter && predefined_entity(&name).is_some()) {
+            return Ok(());
+        }
+        let table = if parameter { &mut self.dtd.parameter_entities } else { &mut self.dtd.general_entities };
+        if table.contains_key(&name) {
+            return Ok(()); // the first declaration binds
+        }
+        if !parameter && decl.unparsed {
+            self.info.unparsed_entities.push(UnparsedEntity {
+                name: name.clone(),
+                system_id: decl.system_id.clone(),
+                public_id: decl.public_id.clone(),
+                notation: decl.notation.clone(),
+            });
+        }
+        let table = if parameter { &mut self.dtd.parameter_entities } else { &mut self.dtd.general_entities };
+        table.insert(name, decl);
+        Ok(())
+    }
+
+    /// '(' token ('|' token)* ')' with optional white space; names (NOTATION) or name tokens.
+    fn read_enumeration(&mut self, names: bool) -> R<()> {
+        self.expect(b'(', "'('")?;
+        loop {
+            self.skip_decl_space()?;
+            if names {
+                self.read_name()?;
+            } else {
+                self.read_nmtoken()?;
+            }
+            self.skip_decl_space()?;
+            if !self.at_end() && self.cur() == b')' {
+                self.pos += 1;
+                return Ok(());
+            }
+            self.expect(b'|', "'|' or ')'")?;
+        }
+    }
+
+    fn read_attribute_type(&mut self) -> R<AttributeType> {
+        // A keyword is a whole token, so ID does not match the start of IDREFS. (It may end a parameter entity's text.)
+        const KEYWORDS: [(&str, AttributeType); 8] = [
+            ("CDATA", AttributeType::CData),
+            ("IDREFS", AttributeType::IdRefs),
+            ("IDREF", AttributeType::IdRef),
+            ("ID", AttributeType::Id),
+            ("ENTITIES", AttributeType::Tokenized),
+            ("ENTITY", AttributeType::Tokenized),
+            ("NMTOKENS", AttributeType::Tokenized),
+            ("NMTOKEN", AttributeType::Tokenized),
+        ];
+        for (text, kind) in KEYWORDS {
+            if self.take_keyword(text) {
+                return Ok(kind);
+            }
+        }
+        if self.take_keyword("NOTATION") {
+            self.require_decl_space("NOTATION")?;
+            self.read_enumeration(true)?;
+            return Ok(AttributeType::Tokenized);
+        }
+        if !self.at_end() && self.cur() == b'(' {
+            self.read_enumeration(false)?;
+            return Ok(AttributeType::Tokenized);
+        }
+        Err(self.fail(self.pos, WF, "an attribute type was expected"))
+    }
+
+    fn parse_attribute_list_declaration(&mut self) -> R<()> {
+        self.pos += 9; // "<!ATTLIST"
+        self.require_decl_space("<!ATTLIST")?;
+        let element = self.read_name()?;
+        loop {
+            let space = self.skip_decl_space()?;
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the attribute-list declaration is not closed"));
+            }
+            if self.cur() == b'>' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if !space {
+                return Err(self.fail(self.pos, WF, "white space must separate attribute definitions"));
+            }
+            let name = self.read_name()?;
+            self.require_decl_space("the attribute name")?;
+            let kind = self.read_attribute_type()?;
+            self.require_decl_space("the attribute type")?;
+            let mut decl = AttributeDecl { name, kind, has_default: false, default_value: String::new() };
+            if self.starts_with("#REQUIRED") {
+                self.pos += 9;
+            } else if self.starts_with("#IMPLIED") {
+                self.pos += 8;
+            } else {
+                if self.starts_with("#FIXED") {
+                    self.pos += 6;
+                    self.require_decl_space("#FIXED")?;
+                }
+                decl.default_value = self.read_attribute_value()?;
+                decl.has_default = true;
+            }
+            if self.stop_declarations {
+                continue;
+            }
+            let list = self.dtd.attribute_lists.entry(element.clone()).or_default();
+            if !list.iter().any(|d| d.name == decl.name) {
+                list.push(decl); // the first declaration binds
+            }
+        }
+    }
+
+    /// An element or notation declaration: read to its '>' (parameter-entity references in it read in place) and
+    /// dropped.
+    fn skip_declaration(&mut self) -> R<()> {
+        self.pos += 2; // "<!"
+        loop {
+            self.skip_decl_space()?;
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the declaration is not closed"));
+            }
+            let c = self.cur();
+            if c == b'>' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if c == b'"' || c == b'\'' {
+                self.read_quoted_literal()?;
+                continue;
+            }
+            self.take_char()?;
+        }
+    }
+
+    // ---- markup
+
+    fn parse_comment(&mut self, report: bool) -> R<()> {
+        self.pos += 4; // "<!--"
+        let mut text = String::new();
+        loop {
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the comment is not closed"));
+            }
+            if self.starts_with("--") {
+                if self.byte_at(self.pos + 2) == Some(b'>') {
+                    self.pos += 3;
+                    break;
+                }
+                return Err(self.fail(self.pos, WF, "'--' is not allowed inside a comment"));
+            }
+            text.push(self.take_char()?);
+        }
+        if report {
+            self.flush_text();
+            self.out.comment(&text);
+        }
+        Ok(())
+    }
+
+    fn parse_processing_instruction(&mut self, report: bool) -> R<()> {
+        let at = self.pos;
+        self.pos += 2; // "<?"
+        let target = self.read_name()?;
+        if target.eq_ignore_ascii_case("xml") {
+            return Err(self.fail(at, WF, "the processing-instruction target 'xml' is reserved"));
+        }
+        let mut data = String::new();
+        if !self.starts_with("?>") {
+            if !self.skip_whitespace() {
+                return Err(self.fail(self.pos, WF, "white space must follow the processing-instruction target"));
+            }
+            loop {
+                if self.at_end() {
+                    return Err(self.fail(at, WF, "the processing instruction is not closed"));
+                }
+                if self.starts_with("?>") {
+                    break;
+                }
+                data.push(self.take_char()?);
+            }
+        }
+        self.pos += 2; // "?>"
+        if report {
+            self.flush_text();
+            self.out.processing_instruction(&target, &data);
+        }
+        Ok(())
+    }
+
+    fn parse_cdata(&mut self) -> R<()> {
+        self.pos += 9; // "<![CDATA["
+        let mut text = String::new();
+        loop {
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the CDATA section is not closed"));
+            }
+            if self.starts_with("]]>") {
+                self.pos += 3;
+                break;
+            }
+            text.push(self.take_char()?);
+        }
+        self.flush_text();
+        self.out.characters(&text);
+        Ok(())
+    }
+
+    fn flush_text(&mut self) {
+        if !self.text.is_empty() {
+            self.out.characters(&self.text);
+            self.text.clear();
+        }
+    }
+
+    /// An attribute value at pos (the opening quote), normalized as CDATA (XML 1.0 section 3.3.3).
+    fn read_attribute_value(&mut self) -> R<String> {
+        if self.at_end() || (self.cur() != b'"' && self.cur() != b'\'') {
+            return Err(self.fail(self.pos, WF, "a quoted attribute value was expected"));
+        }
+        let quote = self.cur();
+        self.pos += 1;
+        let mut value = String::new();
+        loop {
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the attribute value is not closed"));
+            }
+            let c = self.cur();
+            if c == quote {
+                self.pos += 1;
+                return Ok(value);
+            }
+            if c == b'<' {
+                return Err(self.fail(self.pos, WF, "'<' is not allowed in an attribute value"));
+            }
+            if c == b'&' {
+                let at = self.pos;
+                if self.byte_at(self.pos + 1) == Some(b'#') {
+                    value.push(self.take_character_reference()?);
+                    continue;
+                }
+                let name = self.read_entity_reference_name(at)?;
+                if let Some(predefined) = predefined_entity(&name) {
+                    value.push_str(predefined);
+                } else {
+                    let entity = self.find_general_entity(at, &name)?;
+                    self.expand_in_attribute(at, &name, &entity, &mut value)?;
+                }
+                continue;
+            }
+            if c == b'\t' || c == b'\n' || c == b'\r' {
+                self.take_char()?; // CRLF counts once
+                value.push(' ');
+                continue;
+            }
+            let taken = self.take_char()?;
+            // NEL or LSEP: a line end, so a space (XML 1.1 section 3.3.3).
+            value.push(if self.xml11 && taken == '\n' { ' ' } else { taken });
+        }
+    }
+
+    fn flags_of(kind: AttributeType) -> u8 {
+        match kind {
+            AttributeType::Id => ATTR_IS_ID,
+            AttributeType::IdRef | AttributeType::IdRefs => ATTR_IS_IDREFS,
+            _ => 0,
+        }
+    }
+
+    /// Applies the DTD to the attributes just read: declared types (normalization, ID flags) and defaults.
+    fn apply_attribute_declarations(&mut self, element: &str) {
+        for a in &mut self.attributes {
+            if a.qname == "xml:id" {
+                a.value = normalize_tokenized(&a.value);
+                a.flags = ATTR_IS_ID;
+                continue;
+            }
+            if let Some(decl) = self.dtd.find_attribute(element, &a.qname) {
+                if decl.kind != AttributeType::CData {
+                    a.value = normalize_tokenized(&a.value);
+                    a.flags = Self::flags_of(decl.kind);
+                }
+            }
+        }
+        let Some(list) = self.dtd.attribute_lists.get(element) else { return };
+        for decl in list {
+            if !decl.has_default || self.attributes.iter().any(|a| a.qname == decl.name) {
+                continue;
+            }
+            self.attributes.push(PendingAttribute {
+                qname: decl.name.clone(),
+                value: if decl.kind == AttributeType::CData { decl.default_value.clone() } else { normalize_tokenized(&decl.default_value) },
+                at: self.pos,
+                flags: Self::flags_of(decl.kind),
+                declaration: false,
+                uri: String::new(),
+            });
+        }
+    }
+
+    /// The URI a prefix is bound to in scope ("" is the default namespace); nothing when it is not declared.
+    fn look_up(&self, prefix: &str) -> Option<String> {
+        if prefix == "xml" {
+            return Some(XML_NAMESPACE.to_owned());
+        }
+        for (p, uri) in self.bindings.iter().rev() {
+            if p == prefix {
+                if !prefix.is_empty() && uri.is_empty() {
+                    return None; // undeclared (Namespaces in XML 1.1)
+                }
+                return Some(uri.clone());
+            }
+        }
+        prefix.is_empty().then(String::new) // no default namespace means "no namespace"
+    }
+
+    /// The namespace URI of an element's or attribute's QName (Namespaces in XML 1.0); the prefix and local name are
+    /// the QName's own parts.
+    fn resolve(&self, qname: &str, at: usize, is_element: bool) -> R<String> {
+        let (prefix, local) = match qname.find(':') {
+            Some(colon) => (&qname[..colon], &qname[colon + 1..]),
+            None => ("", qname),
+        };
+        if !xmlchars::is_ncname(local) || (qname.contains(':') && !xmlchars::is_ncname(prefix)) {
+            return Err(self.fail(at, NS, format!("{qname} is not a qualified name")));
+        }
+        if prefix == "xmlns" {
+            return Err(self.fail(at, NS, "the prefix xmlns is reserved for namespace declarations"));
+        }
+        if prefix.is_empty() && !is_element {
+            return Ok(String::new());
+        }
+        self.look_up(prefix).ok_or_else(|| self.fail(at, NS, format!("the prefix {prefix} is not declared")))
+    }
+
+    /// The xmlns and xmlns:prefix attributes among the attributes become bindings in scope.
+    fn take_namespace_declarations(&mut self) -> R<Vec<NamespaceDecl>> {
+        let mut declared = Vec::new();
+        for i in 0..self.attributes.len() {
+            let (qname, value, at) = {
+                let a = &self.attributes[i];
+                if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
+                    continue;
+                }
+                (a.qname.clone(), a.value.clone(), a.at)
+            };
+            self.attributes[i].declaration = true;
+            let prefix = if qname == "xmlns" { String::new() } else { qname[6..].to_owned() };
+            if !prefix.is_empty() && !xmlchars::is_ncname(&prefix) {
+                return Err(self.fail(at, NS, format!("{qname} is not a valid namespace declaration")));
+            }
+            if prefix == "xmlns" {
+                return Err(self.fail(at, NS, "the prefix xmlns cannot be declared"));
+            }
+            if prefix == "xml" {
+                if value != XML_NAMESPACE {
+                    return Err(self.fail(at, NS, format!("the prefix xml can only be bound to {XML_NAMESPACE}")));
+                }
+                continue; // it always is: nothing changes
+            }
+            if value == XML_NAMESPACE {
+                return Err(self.fail(at, NS, format!("only the prefix xml can be bound to {XML_NAMESPACE}")));
+            }
+            if value == XMLNS_NAMESPACE {
+                return Err(self.fail(at, NS, format!("no prefix can be bound to {XMLNS_NAMESPACE}")));
+            }
+            if !prefix.is_empty() && value.is_empty() && !self.xml11 {
+                return Err(self.fail(at, NS, "a prefix cannot be undeclared in XML 1.0"));
+            }
+            self.bindings.push((prefix.clone(), value.clone()));
+            declared.push(NamespaceDecl { prefix, uri: value });
+        }
+        Ok(declared)
+    }
+
+    fn parse_start_tag(&mut self) -> R<()> {
+        self.pos += 1; // '<'
+        let element_at = self.pos;
+        let qname = self.read_name()?;
+        self.attributes.clear();
+        let mut empty = false;
+        loop {
+            let space = self.skip_whitespace();
+            if self.at_end() {
+                return Err(self.fail(self.pos, WF, "the start tag is not closed"));
+            }
+            if self.starts_with("/>") {
+                self.pos += 2;
+                empty = true;
+                break;
+            }
+            if self.cur() == b'>' {
+                self.pos += 1;
+                break;
+            }
+            if !space {
+                return Err(self.fail(self.pos, WF, "white space must separate attributes"));
+            }
+            let at = self.pos;
+            let name = self.read_name()?;
+            self.skip_whitespace();
+            self.expect(b'=', "'=' after the attribute name")?;
+            self.skip_whitespace();
+            let value = self.read_attribute_value()?;
+            if self.attributes.iter().any(|a| a.qname == name) {
+                return Err(self.fail(at, WF, format!("the attribute {name} appears twice")));
+            }
+            self.attributes.push(PendingAttribute { qname: name, value, at, flags: 0, declaration: false, uri: String::new() });
+        }
+        self.apply_attribute_declarations(&qname);
+        let scope_start = self.bindings.len();
+        let declared = self.take_namespace_declarations()?;
+        let element_uri = self.resolve(&qname, element_at, true)?;
+        for i in 0..self.attributes.len() {
+            if self.attributes[i].declaration {
+                continue;
+            }
+            let uri = self.resolve(&self.attributes[i].qname, self.attributes[i].at, false)?;
+            self.attributes[i].uri = uri;
+            let local_i = local_part(&self.attributes[i].qname);
+            for j in 0..i {
+                let (a, b) = (&self.attributes[j], &self.attributes[i]);
+                if !a.declaration && a.uri == b.uri && local_part(&a.qname) == local_i {
+                    return Err(self.fail(b.at, NS, format!("the attributes {} and {} have the same expanded name", a.qname, b.qname)));
+                }
+            }
+        }
+        let (prefix, local) = split_qname(&qname);
+        self.out.start_element(Name { prefix, uri: &element_uri, local }, &declared);
+        for a in &self.attributes {
+            if !a.declaration {
+                let (prefix, local) = split_qname(&a.qname);
+                self.out.attribute(Name { prefix, uri: &a.uri, local }, &a.value, a.flags);
+            }
+        }
+        self.out.end_start_tag();
+        if empty {
+            self.out.end_element();
+            self.bindings.truncate(scope_start);
+        } else {
+            self.open.push(qname);
+            self.scope_starts.push(scope_start);
+        }
+        Ok(())
+    }
+
+    fn parse_end_tag(&mut self) -> R<()> {
+        let at = self.pos;
+        self.pos += 2; // "</"
+        let name = self.read_name()?;
+        self.skip_whitespace();
+        self.expect(b'>', "'>' at the end of the end tag")?;
+        if self.inputs.len() > 1 && self.open.len() <= self.inputs.last().map_or(0, |i| i.open_depth) {
+            return Err(self.fail(at, WF, "an end tag in an entity's replacement text cannot close an element started outside it"));
+        }
+        let open = self.open.last().cloned().unwrap_or_default();
+        if name != open {
+            return Err(self.fail(at, WF, format!("the end tag </{name}> does not match <{open}>")));
+        }
+        self.open.pop();
+        let start = self.scope_starts.pop().unwrap_or(0);
+        self.bindings.truncate(start);
+        self.out.end_element();
+        Ok(())
+    }
+
+    /// Character data up to the next '<' or '&'.
+    fn parse_char_data(&mut self) -> R<()> {
+        while !self.at_end() {
+            let c = self.cur();
+            if c == b'<' || c == b'&' {
+                return Ok(());
+            }
+            if c == b']' && self.starts_with("]]>") {
+                return Err(self.fail(self.pos, WF, "']]>' is not allowed in content"));
+            }
+            let taken = self.take_char()?;
+            self.text.push(taken);
+        }
+        Ok(())
+    }
+
+    fn parse_root_element(&mut self) -> R<()> {
+        self.parse_start_tag()?;
+        while !self.open.is_empty() {
+            if self.at_end() {
+                if self.inputs.len() > 1 {
+                    if self.open.len() != self.inputs.last().map_or(0, |i| i.open_depth) {
+                        return Err(self.fail(self.pos, WF, "an element started in an entity's replacement text must end there"));
+                    }
+                    self.pop_input();
+                    continue;
+                }
+                let open = self.open.last().cloned().unwrap_or_default();
+                return Err(self.fail(self.pos, WF, format!("the element <{open}> is not closed")));
+            }
+            let c = self.cur();
+            if c == b'<' {
+                if self.starts_with("</") {
+                    self.flush_text();
+                    self.parse_end_tag()?;
+                } else if self.starts_with("<!--") {
+                    self.parse_comment(true)?;
+                } else if self.starts_with("<![CDATA[") {
+                    self.parse_cdata()?;
+                } else if self.starts_with("<?") {
+                    self.parse_processing_instruction(true)?;
+                } else if self.starts_with("<!") {
+                    return Err(self.fail(self.pos, WF, "a markup declaration is not allowed in content"));
+                } else {
+                    self.flush_text();
+                    self.parse_start_tag()?;
+                }
+            } else if c == b'&' {
+                self.take_content_reference()?;
+            } else {
+                self.parse_char_data()?;
+            }
+        }
+        if self.inputs.len() > 1 {
+            return Err(self.fail(self.pos, WF, "the root element ended inside an entity's replacement text"));
+        }
+        Ok(())
+    }
+}
+
+fn split_qname(qname: &str) -> (&str, &str) {
+    match qname.find(':') {
+        Some(colon) => (&qname[..colon], &qname[colon + 1..]),
+        None => ("", qname),
+    }
+}
+
+fn local_part(qname: &str) -> &str {
+    split_qname(qname).1
+}
+
+/// Parses a whole document that is already UTF-8 and delivers it to `out` (Namespaces in XML 1.0 applied; XML 1.1
+/// and Namespaces in XML 1.1 when it declares version 1.1). The error names what is wrong and where; the DTD's
+/// facts come back on success.
+pub fn parse_xml(utf8: &str, options: &ParseOptions, out: &mut dyn Receiver) -> Result<DtdInfo, XmlError> {
+    Parser::new(Rc::from(utf8), options, out).run()
+}
+
+/// Parses a whole document as bytes: the encoding comes from the byte-order mark, the first four bytes and the XML
+/// declaration (XML 1.0 Appendix F).
+pub fn parse_xml_bytes(bytes: &[u8], options: &ParseOptions, out: &mut dyn Receiver) -> Result<DtdInfo, XmlError> {
+    let utf8 = decode_xml_bytes(bytes, options)?;
+    parse_xml(&utf8, options, out)
+}
