@@ -5,12 +5,16 @@ version = 4
 [[package]]
 name = "kx"
 version = "0.1.0"
+dependencies = [
+ "kx-win",
+]
 
 [[package]]
 name = "kx-capi"
 version = "0.1.0"
 dependencies = [
  "kx",
+ "kx-win",
 ]
 
 [[package]]
@@ -29,4 +33,5 @@ name = "kxtest"
 version = "0.1.0"
 dependencies = [
  "kx",
+ "kx-win",
 ]
