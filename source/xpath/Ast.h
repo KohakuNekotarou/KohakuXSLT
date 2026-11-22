@@ -156,7 +156,9 @@ struct Ast
 	Axis axis = Axis::Child;
 	std::unique_ptr<NodeTest> test;
 	std::unique_ptr<SequenceType> type;
-	uint32_t line = 0;	// where it starts in the expression (1-based, the column counting code points)
+	// Where it is in the expression: its first token, an operator's own token for an operator node (1-based,
+	// the column counting code points).
+	uint32_t line = 0;
 	uint32_t column = 0;
 };
 
