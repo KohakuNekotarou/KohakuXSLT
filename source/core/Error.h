@@ -34,6 +34,8 @@ struct XPathError : std::runtime_error
 	XPathError(std::string code, std::string message, uint32_t line, uint32_t column);
 
 	std::string code;
+	// The namespace URI of the code; "" for the standard error namespace (fn:error can raise other ones).
+	std::string codeNamespace;
 	uint32_t line;
 	uint32_t column;
 

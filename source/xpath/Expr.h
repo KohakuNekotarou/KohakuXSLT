@@ -8,6 +8,7 @@
 #include "xdm/Item.h"
 #include "xdm/Operators.h"
 #include "xpath/Context.h"
+#include "xpath/Functions.h"
 #include "xpath/SequenceTypes.h"
 
 #include <cstdint>
@@ -121,5 +122,10 @@ ExprPtr MakeInstanceOf(ExprPtr operand, SeqTypeC type, Place at);
 ExprPtr MakeTreatAs(ExprPtr operand, SeqTypeC type, Place at);
 // cast as, or castable as.
 ExprPtr MakeCast(ExprPtr operand, CastTarget target, NamespacesPtr namespaces, bool castable, Place at);
+
+// --- Static function calls (ExprCall.cpp). ---
+
+// A call of def (which must outlive the expression) with args, each converted to its parameter's type.
+ExprPtr MakeFunctionCall(const FunctionDef& def, std::vector<ExprPtr> args, CallSite site, Place at);
 
 }	// namespace kx::xpath

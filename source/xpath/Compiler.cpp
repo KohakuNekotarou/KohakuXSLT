@@ -44,6 +44,21 @@ Place PlaceOf(const Ast& ast)
 	StaticError("KXNI0001", what + " not implemented yet", at);
 }
 
+// A function's name with the prefix its specification uses (fn:, math:, map:, array:), however it was written,
+// so that the same missing function is always named the same way.
+std::string CanonicalName(const std::string& uri, const QName& name)
+{
+	if (uri == kFnNamespace)
+		return "fn:" + name.local;
+	if (uri == kMathNamespace)
+		return "math:" + name.local;
+	if (uri == kMapNamespace)
+		return "map:" + name.local;
+	if (uri == kArrayNamespace)
+		return "array:" + name.local;
+	return Display(name);
+}
+
 xdm::CompareOp CompareOpOf(const std::string& op)
 {
 	if (op == "=" || op == "eq")
@@ -127,6 +142,10 @@ public:
 		case AstKind::CastableAs:
 		case AstKind::CastAs:
 			return CompileTypeExpression(ast);
+		case AstKind::FunctionCall:
+			return CompileFunctionCall(ast, nullptr);
+		case AstKind::Arrow:
+			return CompileArrow(ast);
 		default:
 			return CompileNotYet(ast);
 		}
@@ -337,13 +356,53 @@ private:
 		}
 	}
 
+	// A static function call; first, when given, is the operand of an arrow (the first argument).
+	__declspec(noinline) ExprPtr CompileFunctionCall(const Ast& call, ExprPtr first)
+	{
+		std::vector<ExprPtr> args;
+		args.reserve(call.children.size() + 1);
+		if (first)
+			args.push_back(std::move(first));
+		for (const std::unique_ptr<Ast>& child : call.children)
+		{
+			if (child->kind == AstKind::Placeholder)
+				NotYet("partial function applications are", *child);
+			args.push_back(Compile(*child));
+		}
+		const std::string uri = UriOf(call.name, sc_.defaultFunctionNamespace, call);
+		const FunctionLibrary& library = sc_.functions != nullptr ? *sc_.functions : CoreFunctions();
+		const FunctionDef* def = library.Find(uri, call.name.local, args.size());
+		if (def == nullptr)
+		{
+			const std::string arity = "#" + std::to_string(args.size());
+			if (IsSpecFunction(uri, call.name.local, args.size()))
+				NotYet(CanonicalName(uri, call.name) + arity + " is", call);
+			if (uri == xdm::kXsNamespace && args.size() == 1 && (IsPendingAtomicType(call.name.local) || IsListType(call.name.local)))
+				NotYet("xs:" + call.name.local + arity + " is", call);
+			StaticError("XPST0017", "there is no function " + Display(call.name) + arity, call);
+		}
+		CallSite site{namespaces_, sc_.baseUri, PlaceOf(call)};
+		return MakeFunctionCall(*def, std::move(args), std::move(site), PlaceOf(call));
+	}
+
+	// E => f(a) => g(): f(E, a), then g of that.
+	__declspec(noinline) ExprPtr CompileArrow(const Ast& ast)
+	{
+		ExprPtr base = Compile(*ast.children[0]);
+		for (size_t i = 1; i < ast.children.size(); ++i)
+		{
+			const Ast& call = *ast.children[i];
+			if (call.kind != AstKind::FunctionCall)
+				NotYet("dynamic function calls are", call);
+			base = CompileFunctionCall(call, std::move(base));
+		}
+		return base;
+	}
+
 	__declspec(noinline) ExprPtr CompileNotYet(const Ast& ast)
 	{
 		switch (ast.kind)
 		{
-		case AstKind::FunctionCall:
-		case AstKind::Arrow:
-			NotYet("function calls are", ast);
 		case AstKind::Path:
 		case AstKind::Root:
 		case AstKind::Step:
