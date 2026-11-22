@@ -7,6 +7,7 @@ pub mod core;
 pub mod host;
 pub mod serialize;
 pub mod tree;
+pub mod xdm;
 pub mod xml;
 pub mod xpath;
 
