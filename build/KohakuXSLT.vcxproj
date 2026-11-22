@@ -31,9 +31,10 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <Import Project="kx.props" />
-  <!-- Every .cpp under source/ belongs to the library: a new file needs no registration here. -->
+  <!-- Every .cpp under source/ belongs to the library: a new file needs no registration here. The Rust crates
+       (source/kx*) are not part of it; their C++ is a test of the C entry points. -->
   <ItemGroup>
-    <ClCompile Include="..\source\**\*.cpp" />
+    <ClCompile Include="..\source\**\*.cpp" Exclude="..\source\kx*\**\*.cpp" />
     <ClInclude Include="..\source\**\*.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

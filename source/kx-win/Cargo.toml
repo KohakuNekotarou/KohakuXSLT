@@ -1,0 +1,8 @@
+[package]
+name = "kx-win"
+description = "Kohaku XSLT: the Windows API calls (legacy encodings)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

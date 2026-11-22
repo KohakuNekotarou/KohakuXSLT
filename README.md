@@ -1,9 +1,10 @@
 # Kohaku XSLT (KX)
 
-An XSLT 3.0 processor written from scratch in C++17, so that Adobe InDesign can use XSLT 3.0
-(InDesign's own XSLT engine is XSLT 1.0 only). It is a static library with no dependency on the
-InDesign SDK and no third-party code; the InDesign side lives in the KohakuTest (KT) plug-in, which
-only connects the two.
+An XSLT 3.0 processor written from scratch, so that Adobe InDesign can use XSLT 3.0 (InDesign's own XSLT
+engine is XSLT 1.0 only). It is written in Rust without unsafe code and without other crates, so that the XML
+and stylesheets it reads cannot corrupt the memory of InDesign, in whose process it runs. The InDesign
+plug-ins (KohakuTest first, later Kohaku InDesign MCP and Kohaku Change Marker) are C++, as the InDesign SDK
+requires; they call the processor through a small C interface.
 
 Targets: XSLT 3.0, XPath 3.1, XDM 3.1, Functions and Operators 3.1, Serialization 3.1 - the basic
 XSLT processor with the serialization, XPath 3.1 and higher-order functions features. Not planned:
@@ -13,19 +14,25 @@ Design: `docs/superpowers/specs/2026-11-18-xslt3-processor-design.md` in the SDK
 
 ## Layout
 
-- `source/include/kx/` - the public entry points (`kx.h`) a host includes.
-- `source/core/`, `source/xml/`, `source/tree/`, `source/serialize/`, `source/api/` - the library.
-- `source/host/` - the only place that calls the Windows API (file names, code-page decoding).
-- `tests/` - the unit tests and the W3C test-suite tools, built into `kxtest.exe`.
-- `tools/` - `kxrun.exe`, the command-line tool.
-- `build/` - Visual Studio 2022 projects and `build.ps1`.
+- `source/kx/` - the processor (`#![forbid(unsafe_code)]`).
+- `source/kx-win/` - the only code that calls the Windows API (legacy encodings).
+- `source/kx-capi/` - the C entry points (`kohaku_xslt.lib`), and `cpp/capi_test.cpp`, which calls them the
+  way a plug-in does.
+- `source/include/kx/kx_c.h` - the C interface a plug-in includes.
+- `source/kxtest/` - the W3C test-suite runner; `source/kxrun/` - the command-line tool.
+- `build/build.ps1` - builds and tests everything.
+
+The C++ processor this replaces (up to M1c Task 4) is kept under the tag `cpp-m1c-t4`; until the Rust one
+reaches it, its sources stay in `source/` beside the crates, with `tests/`, `tools/` and
+`build/build-cpp.ps1`.
 
 ## Build
 
-Windows, Visual Studio 2022 (v143), Release x64:
+Windows, Rust 1.100.0 (`rust-toolchain.toml`), and Visual Studio with the MSVC 14.42 toolset (the one the
+InDesign SDK builds plug-ins with) for the C++ side:
 
     powershell -NoProfile -ExecutionPolicy Bypass -File build/build.ps1
 
-It builds `KohakuXSLT.lib`, `kxtest.exe` and `kxrun.exe` and runs the unit tests.
-The W3C test suites (`w3c/qt3tests`, `w3c/xslt30-test`) are fetched next to the SDK
-(`work/xslt3/suites/`), never into this repository.
+It runs `cargo build --release` and `cargo test --release`, then builds `capi_test.cpp` with MSVC 14.42
+(/MD /EHsc /vmg) against `kohaku_xslt.lib` and runs it. The W3C test suites (`w3c/qt3tests`,
+`w3c/xslt30-test`) are fetched next to the SDK (`work/xslt3/suites/`), never into this repository.

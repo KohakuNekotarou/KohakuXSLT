@@ -1,0 +1,13 @@
+[package]
+name = "kx-capi"
+description = "Kohaku XSLT: the C entry points for the InDesign plug-ins"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "kohaku_xslt"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+kx = { path = "../kx" }

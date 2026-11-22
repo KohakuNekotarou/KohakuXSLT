@@ -1,0 +1,8 @@
+[package]
+name = "kx"
+description = "Kohaku XSLT: an XSLT 3.0 and XPath 3.1 processor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

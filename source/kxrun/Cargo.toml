@@ -1,0 +1,9 @@
+[package]
+name = "kxrun"
+description = "Kohaku XSLT: the command-line tool"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kx = { path = "../kx" }

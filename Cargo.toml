@@ -1,0 +1,18 @@
+# Kohaku XSLT: the Rust workspace. The crates are under source/:
+#   kx       the processor (no unsafe code, no other crates)
+#   kx-win   the only code that calls the Windows API (legacy encodings; later ICU)
+#   kx-capi  the C entry points the InDesign plug-ins call (kohaku_xslt.lib, include/kx/kx_c.h)
+#   kxtest   the W3C test-suite runner
+#   kxrun    the command-line tool
+[workspace]
+resolver = "3"
+members = ["source/kx", "source/kx-win", "source/kx-capi", "source/kxtest", "source/kxrun"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+# A panic unwinds to the C entry point that catches it; it never reaches the plug-in.
+panic = "unwind"

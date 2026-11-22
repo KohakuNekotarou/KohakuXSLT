@@ -1,0 +1,9 @@
+[package]
+name = "kxtest"
+description = "Kohaku XSLT: the W3C test-suite runner"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kx = { path = "../kx" }
