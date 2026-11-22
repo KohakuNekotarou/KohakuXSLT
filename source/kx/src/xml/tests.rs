@@ -267,6 +267,20 @@ fn parse_rejects_wf_errors() {
 }
 
 #[test]
+fn utf8_bytes_are_checked_where_reading_meets_them() {
+    // The first problem in reading order is the one reported, as when the text is decoded as it is read (the C++
+    // parser's way): a character that is not allowed before bytes that are not UTF-8 is the error.
+    assert_eq!(error_at(b"<a>\x01\xE6\x97</a>"), "XML-WF 1:4");
+    assert_eq!(error_at(b"\xEF\xBB\xBF<a>\x01\xFF</a>"), "XML-WF 1:4"); // after a byte-order mark too
+    assert_eq!(error_at(b"<a>ok\xFF<</a>"), "XML-ENC 1:6"); // the bytes come before the '<'
+    assert_eq!(error_at(b"<a\xFF/>"), "XML-ENC 1:3"); // in a name
+    assert_eq!(error_at(b"<a x='\xFF'/>"), "XML-ENC 1:7"); // in an attribute value
+    assert_eq!(error_at(b"<a/><!--\xFF-->"), "XML-ENC 1:9"); // in a comment after the root element
+    assert_eq!(error_at(b"<a/>\xFF"), "XML-ENC 1:5"); // after the root element
+    assert_eq!(error_at(b"<a>\n<b>\xFF"), "XML-ENC 2:4"); // not "not closed": the bytes are what stops it
+}
+
+#[test]
 fn parse_truncated_inputs_never_crash() {
     let doc = "<?xml version=\"1.0\"?><!--c--><r a=\"1\" b='&amp;'><x>t&#x65E5;\u{672C}</x><![CDATA[q]]><?p d?><y/></r>".as_bytes();
     let accepted = (0..doc.len()).filter(|&n| events_with(&doc[..n], &ParseOptions::default()).is_ok()).count();

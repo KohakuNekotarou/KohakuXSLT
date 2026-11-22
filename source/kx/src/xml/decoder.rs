@@ -1,5 +1,7 @@
 //! Working out a document's encoding and turning it into UTF-8 (XML 1.0 Appendix F).
 
+use std::rc::Rc;
+
 use super::ParseOptions;
 use crate::core::error::XmlError;
 
@@ -69,13 +71,37 @@ fn declared_encoding(text: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&decl[p..p + close]).into_owned())
 }
 
-/// UTF-8 text, or XML-ENC at the first byte that is not.
-fn validated(bytes: &[u8], options: &ParseOptions) -> Result<String, XmlError> {
+/// Bytes that should be UTF-8 and are not: where they begin in the decoded text, and the error for them.
+#[derive(Debug)]
+pub(crate) struct BadBytes {
+    pub at: usize,
+    pub error: XmlError,
+}
+
+/// A text decoded to UTF-8. When bytes that should be UTF-8 are not, the text stops where they begin, U+FFFF (which
+/// no XML text may hold) standing in their place, and `bad` says so: reading meets any earlier error first, and an
+/// error at them is theirs - as when the text is decoded as it is read.
+pub(crate) struct DecodedText {
+    pub text: String,
+    pub bad: Option<Rc<BadBytes>>,
+}
+
+impl DecodedText {
+    fn whole(text: String) -> Self {
+        Self { text, bad: None }
+    }
+}
+
+/// Text that should be UTF-8, decoded as far as it is (see DecodedText).
+fn utf8_text(bytes: &[u8], options: &ParseOptions) -> DecodedText {
     match std::str::from_utf8(bytes) {
-        Ok(s) => Ok(s.to_owned()),
+        Ok(s) => DecodedText::whole(s.to_owned()),
         Err(e) => {
-            let (line, column) = line_and_column(bytes, e.valid_up_to());
-            Err(fail(options, "the bytes here are not UTF-8", line, column))
+            let at = e.valid_up_to();
+            let (line, column) = line_and_column(bytes, at);
+            let mut text = String::from_utf8_lossy(&bytes[..at]).into_owned();
+            text.push('\u{FFFF}');
+            DecodedText { text, bad: Some(Rc::new(BadBytes { at, error: fail(options, "the bytes here are not UTF-8", line, column) })) }
         }
     }
 }
@@ -116,6 +142,16 @@ fn from_utf16(bytes: &[u8], start: usize, big_endian: bool, options: &ParseOptio
 /// the XML declaration. XML-ENC when the encoding is not supported, the bytes are not valid in it, or the byte-order
 /// mark and the declaration disagree. A UTF-8 byte-order mark is dropped.
 pub fn decode_xml_bytes(bytes: &[u8], options: &ParseOptions) -> Result<String, XmlError> {
+    let decoded = decode_xml_text(bytes, options)?;
+    match decoded.bad {
+        Some(bad) => Err(bad.error.clone()),
+        None => Ok(decoded.text),
+    }
+}
+
+/// decode_xml_bytes for the parser: bytes that should be UTF-8 and are not are left for reading to meet (see
+/// DecodedText).
+pub(crate) fn decode_xml_text(bytes: &[u8], options: &ParseOptions) -> Result<DecodedText, XmlError> {
     let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
     if bytes.len() >= 4 && ((at(0) == 0 && at(1) == 0 && at(2) == 0xFE && at(3) == 0xFF) || (at(0) == 0xFF && at(1) == 0xFE && at(2) == 0 && at(3) == 0)) {
         return Err(fail(options, "UTF-32 is not supported", 1, 1));
@@ -126,26 +162,26 @@ pub fn decode_xml_bytes(bytes: &[u8], options: &ParseOptions) -> Result<String, 
             && !is_utf8_name(&declared.to_ascii_lowercase()) {
                 return Err(fail(options, format!("the byte-order mark says UTF-8 but the XML declaration says {declared}"), 1, 1));
             }
-        return validated(text, options);
+        return Ok(utf8_text(text, options));
     }
     if bytes.len() >= 2 && at(0) == 0xFF && at(1) == 0xFE {
-        return from_utf16(bytes, 2, false, options);
+        return from_utf16(bytes, 2, false, options).map(DecodedText::whole);
     }
     if bytes.len() >= 2 && at(0) == 0xFE && at(1) == 0xFF {
-        return from_utf16(bytes, 2, true, options);
+        return from_utf16(bytes, 2, true, options).map(DecodedText::whole);
     }
     if bytes.len() >= 4 && at(0) == 0x3C && at(1) == 0 && at(2) == 0x3F && at(3) == 0 {
-        return from_utf16(bytes, 0, false, options);
+        return from_utf16(bytes, 0, false, options).map(DecodedText::whole);
     }
     if bytes.len() >= 4 && at(0) == 0 && at(1) == 0x3C && at(2) == 0 && at(3) == 0x3F {
-        return from_utf16(bytes, 0, true, options);
+        return from_utf16(bytes, 0, true, options).map(DecodedText::whole);
     }
     let Some(declared) = declared_encoding(bytes) else {
-        return validated(bytes, options);
+        return Ok(utf8_text(bytes, options));
     };
     let name = declared.to_ascii_lowercase();
     if is_utf8_name(&name) {
-        return validated(bytes, options);
+        return Ok(utf8_text(bytes, options));
     }
     if is_utf16_name(&name) {
         return Err(fail(options, format!("the XML declaration says {declared} but the bytes are not UTF-16"), 1, 1));
@@ -163,13 +199,14 @@ pub fn decode_xml_bytes(bytes: &[u8], options: &ParseOptions) -> Result<String, 
                 column += 1;
             }
         }
-        return validated(bytes, options);
+        return Ok(utf8_text(bytes, options));
     }
     if is_latin1_name(&name) {
-        return Ok(bytes.iter().map(|&b| char::from(b)).collect());
+        return Ok(DecodedText::whole(bytes.iter().map(|&b| char::from(b)).collect()));
     }
     if let Some(decoder) = &options.decoder {
         return decoder(&declared, bytes)
+            .map(DecodedText::whole)
             .ok_or_else(|| fail(options, format!("the document is not valid {declared}, or that encoding is not known"), 1, 1));
     }
     Err(fail(options, format!("the encoding {declared} is not supported"), 1, 1))

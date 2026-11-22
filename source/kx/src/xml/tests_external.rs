@@ -241,3 +241,16 @@ fn ext_without_resolver_keeps_m0_behaviour() {
     let r = rejection_with("<!DOCTYPE a SYSTEM \"x.dtd\"><a>&e;</a>", &options(&d, false));
     assert!(r.starts_with("XML-WF") && r.contains("external"), "{r}");
 }
+
+#[test]
+fn ext_utf8_bytes_in_an_entity_are_checked_where_reading_meets_them() {
+    let d = folder("utf8-reading-order");
+    put(&d, "bad.ent", b"x\x01\xFF");
+    let error = events_with(b"<!DOCTYPE a [<!ENTITY e SYSTEM 'bad.ent'>]><a>&e;</a>", &options(&d, true)).unwrap_err();
+    assert_eq!((error.code, error.line, error.column), ("XML-WF", 1, 2), "{}", error.describe());
+    assert!(error.uri.ends_with("bad.ent"), "{}", error.uri);
+    put(&d, "bad2.ent", b"xy\xFF");
+    let error = events_with(b"<!DOCTYPE a [<!ENTITY e SYSTEM 'bad2.ent'>]><a>&e;</a>", &options(&d, true)).unwrap_err();
+    assert_eq!((error.code, error.line, error.column), ("XML-ENC", 1, 3), "{}", error.describe());
+    assert!(error.uri.ends_with("bad2.ent"), "{}", error.uri);
+}

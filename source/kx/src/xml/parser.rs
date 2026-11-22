@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::decoder::{decode_xml_bytes, line_and_column};
+use super::decoder::{BadBytes, decode_xml_text, line_and_column};
 use super::dtd::{AttributeDecl, AttributeType, DtdInfo, DtdModel, EntityDecl, UnparsedEntity, normalize_tokenized};
 use super::receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver};
 use super::{Fetched, ParseOptions, XML_NAMESPACE, XMLNS_NAMESPACE};
@@ -116,6 +116,8 @@ struct ExternalText {
     text: Rc<str>,
     /// Where it was read from.
     uri: String,
+    /// Bytes in it that are not UTF-8 (where its text stops).
+    bad: Option<Rc<BadBytes>>,
 }
 
 /// Something being read: the document, the external DTD subset, an external entity's text or an internal entity's
@@ -137,6 +139,8 @@ struct Input {
     open_depth: usize,
     /// include_depth when it began.
     include_depth: usize,
+    /// Bytes in a positional input that are not UTF-8: its text stops where they begin (see DecodedText).
+    bad: Option<Rc<BadBytes>>,
 }
 
 struct Parser<'a> {
@@ -184,6 +188,7 @@ impl<'a> Parser<'a> {
             ref_at: 0,
             open_depth: 0,
             include_depth: 0,
+            bad: None,
         };
         Self {
             s: text,
@@ -252,6 +257,14 @@ impl<'a> Parser<'a> {
                 i -= 1;
             }
         }
+        // Bytes that are not UTF-8 stop the text where they begin: an error there is theirs, and so is any error once
+        // reading has gone past them (which only reading that does not check the characters could do).
+        if let Some(bad) = &self.inputs[i].bad {
+            let reached = if i + 1 == self.inputs.len() { self.pos } else { self.inputs[i].pos };
+            if p >= bad.at || reached > bad.at {
+                return bad.error.clone();
+            }
+        }
         let (line, column) = line_and_column(self.inputs[i].text.as_bytes(), p);
         XmlError::new(code, message, self.inputs[i].uri.clone(), line, column)
     }
@@ -273,18 +286,33 @@ impl<'a> Parser<'a> {
             ref_at,
             open_depth: self.open.len(),
             include_depth: self.include_depth,
+            bad: None,
         });
         self.expanding.push(key);
         self.s = text;
         self.pos = 0;
     }
 
-    fn pop_input(&mut self) {
+    /// Starts reading an external text in place of the current input.
+    fn push_external(&mut self, ref_at: usize, key: String, text: &ExternalText, role: Role) {
+        self.push_input(ref_at, key, text.text.clone(), Some(text.uri.clone()), role);
+        if let Some(top) = self.inputs.last_mut() {
+            top.bad = text.bad.clone();
+        }
+    }
+
+    /// Ends the current input at its end. An input that holds bytes that are not UTF-8 cannot end well: reading stops
+    /// at them before its end.
+    fn pop_input(&mut self) -> R<()> {
+        if let Some(bad) = self.inputs.last().and_then(|i| i.bad.clone()) {
+            return Err(bad.error.clone());
+        }
         self.inputs.pop();
         self.expanding.pop();
         let top = self.inputs.last().expect("the document input stays");
         self.s = top.text.clone();
         self.pos = top.pos;
+        Ok(())
     }
 
     /// The index of the nearest input with positions of its own: the document, or the external text being read.
@@ -321,8 +349,8 @@ impl<'a> Parser<'a> {
             Fetched::Failed(why) => Err(self.fail(at, IO, format!("cannot read {shown} ({system_id}): {why}"))),
             Fetched::Read { bytes, resolved_uri } => {
                 let decoding = ParseOptions { base_uri: resolved_uri.clone(), decoder: self.opt.decoder.clone(), ..ParseOptions::default() };
-                let text = decode_xml_bytes(&bytes, &decoding)?;
-                let stored = Rc::new(ExternalText { text: Rc::from(text), uri: resolved_uri });
+                let decoded = decode_xml_text(&bytes, &decoding)?;
+                let stored = Rc::new(ExternalText { text: Rc::from(decoded.text), uri: resolved_uri, bad: decoded.bad });
                 self.externals.insert(key.to_owned(), stored.clone());
                 Ok((Some(stored), String::new()))
             }
@@ -427,7 +455,7 @@ impl<'a> Parser<'a> {
                 if self.inputs.last().map(|i| i.role) != Some(Role::InDeclaration) {
                     return Ok(any);
                 }
-                self.pop_input();
+                self.pop_input()?;
                 any = true;
                 continue;
             }
@@ -637,7 +665,7 @@ impl<'a> Parser<'a> {
             let (text, _) = self.fetch(at, &key, &entity.system_id, &entity.base_uri, &format!("the external parameter entity %{name};"), false)?;
             let text = text.expect("fetched, not allowed to be unread");
             self.count_expansion(at, text.text.len())?;
-            self.push_input(at, key, text.text.clone(), Some(text.uri.clone()), role);
+            self.push_external(at, key, &text, role);
             return self.skip_text_declaration();
         }
         self.count_expansion(at, entity.value.len())?;
@@ -690,7 +718,7 @@ impl<'a> Parser<'a> {
             let (text, _) = self.fetch(at, &name, &entity.system_id, &entity.base_uri, &format!("the external entity &{name};"), false)?;
             let text = text.expect("fetched, not allowed to be unread");
             self.count_expansion(at, text.text.len())?;
-            self.push_input(at, name, text.text.clone(), Some(text.uri.clone()), Role::Content);
+            self.push_external(at, name, &text, Role::Content);
             return self.skip_text_declaration();
         }
         self.count_expansion(at, entity.value.len())?;
@@ -879,10 +907,10 @@ impl<'a> Parser<'a> {
             return Ok(());
         };
         self.count_expansion(at, text.text.len())?; // a DTD read from elsewhere counts like any external text
-        self.push_input(at, "[dtd]".to_owned(), text.text.clone(), Some(text.uri.clone()), Role::ExternalSubset);
+        self.push_external(at, "[dtd]".to_owned(), &text, Role::ExternalSubset);
         self.skip_text_declaration()?;
         self.parse_subset(false)?;
-        self.pop_input();
+        self.pop_input()?;
         Ok(())
     }
 
@@ -897,7 +925,7 @@ impl<'a> Parser<'a> {
                     if top.role == Role::BetweenDeclarations && self.include_depth != top.include_depth {
                         return Err(self.fail(self.pos, WF, "a conditional section that begins in a parameter entity must end in it"));
                     }
-                    self.pop_input();
+                    self.pop_input()?;
                     continue;
                 }
                 if internal {
@@ -1001,7 +1029,7 @@ impl<'a> Parser<'a> {
                 return Ok(());
             };
             self.count_expansion(at, text.text.len())?;
-            self.push_input(at, key, text.text.clone(), Some(text.uri.clone()), Role::BetweenDeclarations);
+            self.push_external(at, key, &text, Role::BetweenDeclarations);
             return self.skip_text_declaration();
         }
         self.count_expansion(at, entity.value.len())?;
@@ -1020,7 +1048,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.at_end() {
                 if self.inputs.len() > depth {
-                    self.pop_input();
+                    self.pop_input()?;
                     continue;
                 }
                 return Err(self.fail(self.pos, WF, "the entity value is not closed"));
@@ -1573,7 +1601,7 @@ impl<'a> Parser<'a> {
                     if self.open.len() != self.inputs.last().map_or(0, |i| i.open_depth) {
                         return Err(self.fail(self.pos, WF, "an element started in an entity's replacement text must end there"));
                     }
-                    self.pop_input();
+                    self.pop_input()?;
                     continue;
                 }
                 let open = self.open.last().cloned().unwrap_or_default();
@@ -1630,6 +1658,13 @@ pub fn parse_xml(utf8: &str, options: &ParseOptions, out: &mut dyn Receiver) -> 
 /// Parses a whole document as bytes: the encoding comes from the byte-order mark, the first four bytes and the XML
 /// declaration (XML 1.0 Appendix F).
 pub fn parse_xml_bytes(bytes: &[u8], options: &ParseOptions, out: &mut dyn Receiver) -> Result<DtdInfo, XmlError> {
-    let utf8 = decode_xml_bytes(bytes, options)?;
-    parse_xml(&utf8, options, out)
+    let decoded = decode_xml_text(bytes, options)?;
+    let mut parser = Parser::new(Rc::from(decoded.text), options, out);
+    parser.inputs[0].bad = decoded.bad.clone();
+    let info = parser.run()?;
+    // Reading stops at bytes that are not UTF-8 before the document's end; a document that ended well has none.
+    match decoded.bad {
+        Some(bad) => Err(bad.error.clone()),
+        None => Ok(info),
+    }
 }
