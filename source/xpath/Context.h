@@ -28,6 +28,13 @@ constexpr const char* kCodepointCollation = "http://www.w3.org/2005/xpath-functi
 
 class FunctionLibrary;
 
+// Where an expression is in its text (1-based; the column counts code points). 0 when there is no place.
+struct Place
+{
+	uint32_t line = 0;
+	uint32_t column = 0;
+};
+
 struct StaticContext
 {
 	// xml, xs, xsi, fn, math, map, array and err bound; fn the default function namespace; no default

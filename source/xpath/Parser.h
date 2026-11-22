@@ -20,4 +20,7 @@ constexpr size_t kMaxNesting = 256;
 // Throws XPathError (XPST0003) when the expression is not XPath 3.1.
 std::unique_ptr<Ast> ParseXPath(std::string_view expression);
 
+// A SequenceType on its own ("xs:integer?", "element(a)*"); XPST0003 when text is not one.
+std::unique_ptr<SequenceType> ParseSequenceType(std::string_view text);
+
 }	// namespace kx::xpath

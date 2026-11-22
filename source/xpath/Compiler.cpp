@@ -7,9 +7,12 @@
 #include "core/Double.h"
 #include "core/Error.h"
 #include "core/Integer.h"
+#include "xdm/Type.h"
 #include "xpath/Ast.h"
 #include "xpath/Expr.h"
+#include "xpath/NodeTest.h"
 #include "xpath/Parser.h"
+#include "xpath/SequenceTypes.h"
 
 #include <utility>
 
@@ -119,6 +122,11 @@ public:
 			return MakeSimpleMap(CompileAll(ast.children), PlaceOf(ast));
 		case AstKind::Postfix:
 			return CompilePostfix(ast);
+		case AstKind::InstanceOf:
+		case AstKind::TreatAs:
+		case AstKind::CastableAs:
+		case AstKind::CastAs:
+			return CompileTypeExpression(ast);
 		default:
 			return CompileNotYet(ast);
 		}
@@ -149,20 +157,40 @@ private:
 		return ns;
 	}
 
-	// The namespace URI of a name as written: a braced name's own; a prefixed name's through the static
-	// context (XPST0081 when the prefix is not bound); unprefixedUri for a name without either.
 	std::string UriOf(const QName& name, const std::string& unprefixedUri, const Ast& at) const
 	{
-		std::string uri;
-		if (name.braced)
-			uri = name.uri;
-		else if (name.prefix.empty())
-			uri = unprefixedUri;
-		else if (!sc_.ResolvePrefix(name.prefix, uri))
-			StaticError("XPST0081", "the namespace prefix " + name.prefix + " is not declared", at);
-		if (uri == kXmlnsNamespace)
-			StaticError("XQST0070", "a name may not be in the namespace " + uri, at);
-		return uri;
+		return ResolveUri(name, sc_, unprefixedUri, PlaceOf(at));
+	}
+
+	// The target type of cast as / castable as: a generalized atomic type (XPath 3.1 section 3.14.2).
+	CastTarget CastTargetOf(const SequenceType& type, const Ast& at) const
+	{
+		const std::string uri = UriOf(type.atomic, sc_.defaultElementNamespace, at);
+		const std::string& local = type.atomic.local;
+		CastTarget target;
+		target.allowEmpty = type.occurrence == '?';
+		if (uri == xdm::kXsNamespace)
+		{
+			if (local == "NOTATION" || local == "anySimpleType" || local == "anyAtomicType")
+				StaticError("XPST0080", "nothing can be cast to xs:" + local, at);
+			if (local == "anyType" || local == "untyped")
+				StaticError("XQST0052", "xs:" + local + " is not a simple type", at);
+			if (xdm::TypeNamed(local, target.type))
+				return target;
+			if (local == "numeric")
+			{
+				target.kind = CastTarget::Kind::Numeric;
+				return target;
+			}
+			if (local == "error")
+			{
+				target.kind = CastTarget::Kind::Error;
+				return target;
+			}
+			if (IsPendingAtomicType(local) || IsListType(local))
+				NotYet("casts to xs:" + local + " are", at);
+		}
+		StaticError("XPST0051", "the type " + Display(type.atomic) + " is not an atomic type", at);
 	}
 
 	std::vector<ExprPtr> CompileAll(const std::vector<std::unique_ptr<Ast>>& children)
@@ -295,6 +323,20 @@ private:
 		return MakeFilter(std::move(base), std::move(predicates), PlaceOf(ast));
 	}
 
+	__declspec(noinline) ExprPtr CompileTypeExpression(const Ast& ast)
+	{
+		ExprPtr operand = Compile(*ast.children[0]);
+		switch (ast.kind)
+		{
+		case AstKind::InstanceOf:
+			return MakeInstanceOf(std::move(operand), ResolveSequenceType(*ast.type, sc_, pool_, PlaceOf(ast)), PlaceOf(ast));
+		case AstKind::TreatAs:
+			return MakeTreatAs(std::move(operand), ResolveSequenceType(*ast.type, sc_, pool_, PlaceOf(ast)), PlaceOf(ast));
+		default:
+			return MakeCast(std::move(operand), CastTargetOf(*ast.type, ast), namespaces_, ast.kind == AstKind::CastableAs, PlaceOf(ast));
+		}
+	}
+
 	__declspec(noinline) ExprPtr CompileNotYet(const Ast& ast)
 	{
 		switch (ast.kind)
@@ -302,11 +344,6 @@ private:
 		case AstKind::FunctionCall:
 		case AstKind::Arrow:
 			NotYet("function calls are", ast);
-		case AstKind::InstanceOf:
-		case AstKind::TreatAs:
-		case AstKind::CastableAs:
-		case AstKind::CastAs:
-			NotYet("type expressions are", ast);
 		case AstKind::Path:
 		case AstKind::Root:
 		case AstKind::Step:

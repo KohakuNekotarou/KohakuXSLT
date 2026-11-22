@@ -8,6 +8,7 @@
 #include "xdm/Item.h"
 #include "xdm/Operators.h"
 #include "xpath/Context.h"
+#include "xpath/SequenceTypes.h"
 
 #include <cstdint>
 #include <map>
@@ -19,13 +20,6 @@
 
 namespace kx::xpath
 {
-
-// Where an expression starts in the text (1-based; the column counts code points).
-struct Place
-{
-	uint32_t line = 0;
-	uint32_t column = 0;
-};
 
 class Expr
 {
@@ -106,5 +100,26 @@ ExprPtr MakeValueCompare(xdm::CompareOp op, ExprPtr left, ExprPtr right, Place a
 ExprPtr MakeGeneralCompare(xdm::CompareOp op, ExprPtr left, ExprPtr right, NamespacesPtr namespaces, Place at);
 ExprPtr MakeSimpleMap(std::vector<ExprPtr> steps, Place at);
 ExprPtr MakeFilter(ExprPtr base, std::vector<ExprPtr> predicates, Place at);
+
+// --- Type expressions (ExprTypes.cpp). ---
+
+// The target type of cast as / castable as (XPath 3.1 section 3.14.2).
+struct CastTarget
+{
+	enum class Kind : uint8_t
+	{
+		Atomic,
+		Numeric,  // xs:numeric: a number stays as it is, anything else is cast to its first member type, xs:double
+		Error,	  // xs:error: no value
+	};
+	Kind kind = Kind::Atomic;
+	xdm::Type type = xdm::Type::String;	 // Atomic
+	bool allowEmpty = false;			 // written with '?'
+};
+
+ExprPtr MakeInstanceOf(ExprPtr operand, SeqTypeC type, Place at);
+ExprPtr MakeTreatAs(ExprPtr operand, SeqTypeC type, Place at);
+// cast as, or castable as.
+ExprPtr MakeCast(ExprPtr operand, CastTarget target, NamespacesPtr namespaces, bool castable, Place at);
 
 }	// namespace kx::xpath

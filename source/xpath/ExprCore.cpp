@@ -357,18 +357,20 @@ private:
 
 // --- Ranges, arithmetic, concatenation ---
 
-// An operand of "to" as an xs:integer?: untyped values are cast, other values must be integers (XPath 3.1
-// section 3.4.1, the function conversion rules for xs:integer?).
-std::optional<kx::Integer> RangeOperand(const xdm::Sequence& value)
+// An operand of "to", converted as an argument whose type is xs:integer? (XPath 3.1 section 3.4.1).
+std::optional<kx::Integer> RangeOperand(xdm::Sequence value)
 {
-	std::optional<xdm::Atomic> a = AtomizeOptional(value, "an operand of 'to'");
-	if (!a)
+	static const SeqTypeC kIntegerOptional = [] {
+		SeqTypeC t;
+		t.item.kind = ItemTypeC::Kind::Atomic;
+		t.item.atomic = xdm::Type::Integer;
+		t.occurrence = '?';
+		return t;
+	}();
+	const xdm::Sequence v = CoerceArgument(std::move(value), kIntegerOptional);
+	if (v.empty())
 		return std::nullopt;
-	if (a->GetType() == xdm::Type::UntypedAtomic)
-		a = xdm::Cast(*a, xdm::Type::Integer, nullptr);
-	if (!xdm::IsSubtype(a->GetType(), xdm::Type::Integer))
-		throw XPathError("XPTY0004", std::string("an operand of 'to' is an xs:") + xdm::LocalName(a->GetType()) + ", not an xs:integer", 0, 0);
-	return a->AsInteger();
+	return std::get<xdm::Atomic>(v.front()).AsInteger();
 }
 
 class Range final : public Expr

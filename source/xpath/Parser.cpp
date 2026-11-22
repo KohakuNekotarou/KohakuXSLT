@@ -195,6 +195,14 @@ public:
 		return expression;
 	}
 
+	std::unique_ptr<SequenceType> RunSequenceType()
+	{
+		std::unique_ptr<SequenceType> type = ParseSequenceType();
+		if (Peek().kind != TokenKind::End)
+			Unexpected(Peek());
+		return type;
+	}
+
 private:
 	std::vector<Token> tokens_;	 // ends with an End token
 	size_t pos_ = 0;
@@ -1210,6 +1218,11 @@ private:
 std::unique_ptr<Ast> ParseXPath(std::string_view expression)
 {
 	return Parser(expression).Run();
+}
+
+std::unique_ptr<SequenceType> ParseSequenceType(std::string_view text)
+{
+	return Parser(text).RunSequenceType();
 }
 
 }	// namespace kx::xpath
