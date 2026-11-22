@@ -2,7 +2,7 @@
 # which calls the C entry points the way an InDesign plug-in does (MSVC 14.42, /MD /EHsc /vmg /std:c++17).
 # Exit code 1 when a build or a test failed.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File build/build.ps1 [-Filter <substring>] [-NoTest]
-# The C++ processor that is being replaced builds with build/build-cpp.ps1.
+# The C++ processor this replaced is kept under the git tag cpp-m1c-t4.
 param(
     [string]$Filter = "",
     [switch]$NoTest
