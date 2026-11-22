@@ -40,7 +40,8 @@ pub struct NameTable {
     prefixes: Vec<String>,
     prefix_codes: HashMap<String, PrefixCode>,
     names: Vec<(UriCode, String)>,
-    name_codes: HashMap<(UriCode, String), Fingerprint>,
+    /// For each URI code, its local names' fingerprints (looked up by &str, with no key built).
+    name_codes: Vec<HashMap<String, Fingerprint>>,
 }
 
 impl Default for NameTable {
@@ -51,7 +52,7 @@ impl Default for NameTable {
             prefixes: Vec::new(),
             prefix_codes: HashMap::new(),
             names: Vec::new(),
-            name_codes: HashMap::new(),
+            name_codes: Vec::new(),
         };
         t.allocate_uri("");
         t.allocate_prefix("");
@@ -70,6 +71,7 @@ impl NameTable {
         let code = self.uris.len() as UriCode;
         self.uris.push(uri.to_owned());
         self.uri_codes.insert(uri.to_owned(), code);
+        self.name_codes.push(HashMap::new());
         code
     }
 
@@ -85,20 +87,19 @@ impl NameTable {
 
     pub fn allocate(&mut self, uri: &str, local: &str) -> Fingerprint {
         let uri = self.allocate_uri(uri);
-        let key = (uri, local.to_owned());
-        if let Some(&fp) = self.name_codes.get(&key) {
+        if let Some(&fp) = self.name_codes[uri as usize].get(local) {
             return fp;
         }
         let fp = self.names.len() as Fingerprint;
-        self.names.push(key.clone());
-        self.name_codes.insert(key, fp);
+        self.names.push((uri, local.to_owned()));
+        self.name_codes[uri as usize].insert(local.to_owned(), fp);
         fp
     }
 
     /// The fingerprint of a name the table has seen.
     pub fn find(&self, uri: &str, local: &str) -> Option<Fingerprint> {
         let uri = *self.uri_codes.get(uri)?;
-        self.name_codes.get(&(uri, local.to_owned())).copied()
+        self.name_codes[uri as usize].get(local).copied()
     }
 
     pub fn uri(&self, fp: Fingerprint) -> &str {
@@ -191,6 +192,10 @@ impl Document {
 
     pub fn names(&self) -> &NameTable {
         &self.names
+    }
+    /// The fingerprint of (namespace URI, local name) in this document, or None when no node of it has that name.
+    pub fn find_name(&self, uri: &str, local: &str) -> Option<Fingerprint> {
+        self.names.find(uri, local)
     }
     pub fn document_number(&self) -> u64 {
         self.number

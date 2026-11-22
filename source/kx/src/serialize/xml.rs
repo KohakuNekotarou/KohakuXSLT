@@ -3,7 +3,7 @@
 use crate::tree::{Document, NodeKind, NodeRef, in_scope_bindings};
 use crate::xml::{Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SerializeOptions {
     pub omit_xml_declaration: bool,
 }
@@ -53,8 +53,8 @@ pub struct XmlSerializer<'a> {
 }
 
 impl<'a> XmlSerializer<'a> {
-    pub fn new(out: &'a mut String, options: SerializeOptions) -> Self {
-        Self { out, options, started: false, tag_open: false, open: Vec::new(), bindings: Vec::new(), scopes: Vec::new() }
+    pub fn new(out: &'a mut String, options: &SerializeOptions) -> Self {
+        Self { out, options: options.clone(), started: false, tag_open: false, open: Vec::new(), bindings: Vec::new(), scopes: Vec::new() }
     }
 
     fn begin(&mut self) {
@@ -230,7 +230,7 @@ pub fn emit_subtree(doc: &Document, root: u32, out: &mut dyn Receiver) {
 
 /// A node serialized: a document, an element and its subtree, or a text, comment or processing instruction (an
 /// attribute or namespace node: its value).
-pub fn serialize_node(node: &NodeRef, options: SerializeOptions) -> String {
+pub fn serialize_node(node: &NodeRef, options: &SerializeOptions) -> String {
     let mut out = String::new();
     let mut serializer = XmlSerializer::new(&mut out, options);
     let doc = &node.doc;

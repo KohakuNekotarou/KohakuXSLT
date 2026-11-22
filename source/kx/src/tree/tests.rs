@@ -107,6 +107,17 @@ fn tree_100k_deep_nesting_builds_and_walks() {
     assert_eq!(element(&doc).string_value(), "x");
 }
 
+#[test]
+fn tree_find_name_looks_up_without_adding() {
+    let doc = parse("<p:a xmlns:p='u' x='1'/>");
+    let a = element(&doc);
+    assert_eq!(doc.find_name("u", "a"), Some(a.name().fp));
+    assert_eq!(doc.find_name("", "x"), Some(NodeRef::attribute(&doc, doc.first_attribute_of(a.index)).name().fp));
+    assert_eq!(doc.find_name("", "a"), None);
+    assert_eq!(doc.find_name("u", "x"), None);
+    assert_eq!(doc.find_name("never", "a"), None);
+}
+
 // ---- test_namepool, onto a document's name table
 
 #[test]

@@ -25,7 +25,9 @@ fn options(base_uri: &str, host: &Host) -> ParseOptions {
     }
 }
 
-fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
+/// The document in an XML file (any encoding the parser knows), external DTDs and entities read from files; the
+/// error as copy_xml_file gives it.
+pub fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
     let bytes = read_file(path)?;
     parse_document(&bytes, &options(path, host)).map_err(|e| e.describe())
 }
@@ -34,7 +36,7 @@ fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
 /// error: "<path>:<line>:<column>: <message>" when the input is not well-formed, otherwise what went wrong.
 pub fn copy_xml_file(in_path: &str, out_path: &str, host: &Host) -> Result<(), String> {
     let doc = read_document(in_path, host)?;
-    write_file(out_path, serialize_node(&NodeRef::root(&doc), SerializeOptions::default()).as_bytes())
+    write_file(out_path, serialize_node(&NodeRef::root(&doc), &SerializeOptions::default()).as_bytes())
 }
 
 /// Parses an XML file (any encoding the parser knows); the error as copy_xml_file gives it.
@@ -47,7 +49,7 @@ pub fn check_xml_file(path: &str, host: &Host) -> Result<(), String> {
 /// not read).
 pub fn copy_xml(bytes: &[u8], base_uri: &str, host: &Host) -> Result<String, String> {
     let doc = parse_document(bytes, &options(base_uri, host)).map_err(|e| e.describe())?;
-    Ok(serialize_node(&NodeRef::root(&doc), SerializeOptions::default()))
+    Ok(serialize_node(&NodeRef::root(&doc), &SerializeOptions::default()))
 }
 
 #[cfg(test)]

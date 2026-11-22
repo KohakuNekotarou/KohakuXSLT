@@ -6,7 +6,7 @@ use crate::xml::ParseOptions;
 
 fn serialized(xml: &str, omit_declaration: bool) -> String {
     let doc = parse_document(xml.as_bytes(), &ParseOptions::default()).unwrap();
-    serialize_node(&NodeRef::root(&doc), SerializeOptions { omit_xml_declaration: omit_declaration })
+    serialize_node(&NodeRef::root(&doc), &SerializeOptions { omit_xml_declaration: omit_declaration })
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn serialize_roundtrip_sample() {
 fn serialize_adds_missing_namespace_declaration() {
     let doc = parse_document(b"<r xmlns:p=\"v\" xmlns=\"u\"><p:a q=\"1\" p:k=\"2\"><b/></p:a></r>", &ParseOptions::default()).unwrap();
     let a = NodeRef::node(&doc, doc.first_child_of(NodeRef::document_element(&doc).index));
-    assert_eq!(serialize_node(&a, SerializeOptions { omit_xml_declaration: true }), "<p:a xmlns=\"u\" xmlns:p=\"v\" q=\"1\" p:k=\"2\"><b/></p:a>");
+    assert_eq!(serialize_node(&a, &SerializeOptions { omit_xml_declaration: true }), "<p:a xmlns=\"u\" xmlns:p=\"v\" q=\"1\" p:k=\"2\"><b/></p:a>");
 }
 
 #[test]
