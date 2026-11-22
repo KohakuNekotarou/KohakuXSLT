@@ -1,5 +1,15 @@
-//! What every part of the library uses: its errors, UTF-8, and the character classes of XML.
+//! What every part of the library uses: its errors, UTF-8, the character classes of XML, and the numbers of XSD
+//! (integers and decimals of any size, and the formats of doubles and floats).
 
+pub mod decimal;
+pub mod double;
 pub mod error;
+pub mod integer;
 pub mod utf8;
 pub mod xmlchars;
+#[cfg(test)]
+mod tests_decimal;
+#[cfg(test)]
+mod tests_double;
+#[cfg(test)]
+mod tests_integer;
