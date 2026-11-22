@@ -1,0 +1,303 @@
+//! Sequence types resolved against a static context, matching values against them (XPath 3.1 section 2.5.5), and
+//! the function conversion rules (section 3.1.5.2).
+
+use super::ast::{QName, SequenceType, SequenceTypeKind};
+use super::context::StaticContext;
+use super::node_test::{NodeTestC, NodeTestCKind, matches_node, resolve_node_test, resolve_uri};
+use super::parser::parse_sequence_type;
+use crate::core::error::{Place, XPathError};
+use crate::tree::NodeKind;
+use crate::xdm::cast::cast;
+use crate::xdm::item::{Atomic, Item, Sequence, atomize};
+use crate::xdm::types::{Type, XS_NAMESPACE};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemTypeCKind {
+    /// item()
+    #[default]
+    AnyItem,
+    /// an atomic type (xs:anyAtomicType included)
+    Atomic,
+    /// xs:numeric: xs:double, xs:float, xs:decimal and the types derived from them
+    Numeric,
+    /// xs:error: no values
+    Error,
+    /// a kind test
+    Node,
+    // Function, map and array tests. No item of this version is one (they come in M1d), so they match nothing.
+    AnyFunction,
+    Function,
+    AnyMap,
+    Map,
+    AnyArray,
+    Array,
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemTypeC {
+    pub kind: ItemTypeCKind,
+    /// Atomic.
+    pub atomic: Type,
+    /// Node.
+    pub node: NodeTestC,
+}
+
+impl Default for ItemTypeC {
+    fn default() -> Self {
+        Self { kind: ItemTypeCKind::AnyItem, atomic: Type::AnyAtomic, node: NodeTestC::default() }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SeqTypeC {
+    /// empty-sequence()
+    pub empty_sequence: bool,
+    pub item: ItemTypeC,
+    /// None (exactly one), '?', '*' or '+'.
+    pub occurrence: Option<char>,
+}
+
+impl SeqTypeC {
+    /// One item of an atomic type, or none when optional ("xs:integer" or "xs:integer?").
+    pub fn atomic(ty: Type, optional: bool) -> Self {
+        Self { empty_sequence: false, item: ItemTypeC { kind: ItemTypeCKind::Atomic, atomic: ty, node: NodeTestC::default() }, occurrence: optional.then_some('?') }
+    }
+}
+
+/// Atomic types of the specifications this version does not have yet (dates, durations, the binary types): naming
+/// one is KXNI0001, not XPST0051.
+pub fn is_pending_atomic_type(local: &str) -> bool {
+    matches!(
+        local,
+        "dateTime" | "dateTimeStamp" | "date" | "time" | "duration" | "dayTimeDuration" | "yearMonthDuration" | "gYearMonth" | "gYear" | "gMonthDay" | "gDay" | "gMonth" | "hexBinary" | "base64Binary"
+    )
+}
+
+/// The list types xs:NMTOKENS, xs:IDREFS and xs:ENTITIES: a cast may target one (not yet: KXNI0001), a sequence type
+/// may not (XPST0051).
+pub fn is_list_type(local: &str) -> bool {
+    matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES")
+}
+
+/// Whether XSD 1.1 or XPath 3.1 defines a type of this name in the xs namespace.
+pub fn is_known_xs_type_name(local: &str) -> bool {
+    Type::named(local).is_some()
+        || is_pending_atomic_type(local)
+        || is_list_type(local)
+        || matches!(local, "anyType" | "untyped" | "anySimpleType" | "numeric" | "error")
+}
+
+fn error(code: &str, message: impl Into<String>, at: Place) -> XPathError {
+    XPathError::at(code, message, at)
+}
+
+/// The item type an atomic or union type name gives (XPath 3.1 section 2.5.4: a generalized atomic type).
+fn atomic_item_type(name: &QName, sc: &StaticContext, at: Place) -> Result<ItemTypeC, XPathError> {
+    let uri = resolve_uri(name, sc, &sc.default_element_namespace, at)?;
+    if uri == XS_NAMESPACE {
+        if let Some(atomic) = Type::named(&name.local) {
+            return Ok(ItemTypeC { kind: ItemTypeCKind::Atomic, atomic, ..ItemTypeC::default() });
+        }
+        match name.local.as_str() {
+            "numeric" => return Ok(ItemTypeC { kind: ItemTypeCKind::Numeric, ..ItemTypeC::default() }),
+            "error" => return Ok(ItemTypeC { kind: ItemTypeCKind::Error, ..ItemTypeC::default() }),
+            local if is_pending_atomic_type(local) => return Err(error("KXNI0001", format!("the type xs:{local} is not implemented yet"), at)),
+            _ => {}
+        }
+    }
+    Err(error("XPST0051", format!("the type {name} is not an atomic type"), at))
+}
+
+/// The member, value and result types of function, map and array tests are resolved for their static errors.
+fn resolve_nested(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<(), XPathError> {
+    for p in &ast.params {
+        resolve_sequence_type(p, sc, at)?;
+    }
+    if let Some(r) = &ast.result {
+        resolve_sequence_type(r, sc, at)?;
+    }
+    Ok(())
+}
+
+/// The type ast writes, resolved in sc. Errors at at: XPST0051 (a name that is not a generalized atomic type:
+/// unknown, a list type, xs:anyType ...), XPST0081, XPST0008, XQST0070, and KXNI0001 for an atomic type of the
+/// specifications this version does not have yet (dates, durations, binary types).
+pub fn resolve_sequence_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<SeqTypeC, XPathError> {
+    use SequenceTypeKind as K;
+    let kind = |kind| ItemTypeC { kind, ..ItemTypeC::default() };
+    let item = match ast.kind {
+        K::EmptySequence => return Ok(SeqTypeC { empty_sequence: true, ..SeqTypeC::default() }),
+        K::Item => kind(ItemTypeCKind::AnyItem),
+        K::KindTest => {
+            let node = match &ast.kind_test {
+                Some(test) => resolve_node_test(test, sc, true, at)?,
+                None => NodeTestC::default(),
+            };
+            ItemTypeC { kind: ItemTypeCKind::Node, node, ..ItemTypeC::default() }
+        }
+        K::Atomic => atomic_item_type(&ast.atomic, sc, at)?,
+        K::AnyFunction => kind(ItemTypeCKind::AnyFunction),
+        K::TypedFunction => {
+            resolve_nested(ast, sc, at)?;
+            kind(ItemTypeCKind::Function)
+        }
+        K::AnyMap => kind(ItemTypeCKind::AnyMap),
+        K::TypedMap => {
+            atomic_item_type(&ast.atomic, sc, at)?;
+            resolve_nested(ast, sc, at)?;
+            kind(ItemTypeCKind::Map)
+        }
+        K::AnyArray => kind(ItemTypeCKind::AnyArray),
+        K::TypedArray => {
+            resolve_nested(ast, sc, at)?;
+            kind(ItemTypeCKind::Array)
+        }
+    };
+    Ok(SeqTypeC { empty_sequence: false, item, occurrence: ast.occurrence })
+}
+
+/// A sequence type written as text ("xs:integer?", "element()*"), resolved in sc.
+pub fn parse_resolved_sequence_type(text: &str, sc: &StaticContext) -> Result<SeqTypeC, XPathError> {
+    resolve_sequence_type(&parse_sequence_type(text)?, sc, Place::default())
+}
+
+pub fn matches_item(item: &Item, ty: &ItemTypeC) -> bool {
+    match (ty.kind, item) {
+        (ItemTypeCKind::AnyItem, _) => true,
+        (ItemTypeCKind::Atomic, Item::Atomic(a)) => a.ty().is_subtype_of(ty.atomic),
+        (ItemTypeCKind::Numeric, Item::Atomic(a)) => a.ty().is_numeric(),
+        (ItemTypeCKind::Node, Item::Node(node)) => matches_node(&ty.node, node, NodeKind::Element),
+        _ => false, // xs:error; function, map and array tests
+    }
+}
+
+/// Whether the number of items n is what the occurrence indicator allows.
+fn count_allowed(occurrence: Option<char>, n: usize) -> bool {
+    match occurrence {
+        None => n == 1,
+        Some('?') => n <= 1,
+        Some('+') => n >= 1,
+        _ => true,
+    }
+}
+
+pub fn matches_sequence(value: &[Item], ty: &SeqTypeC) -> bool {
+    if ty.empty_sequence {
+        return value.is_empty();
+    }
+    count_allowed(ty.occurrence, value.len()) && value.iter().all(|item| matches_item(item, &ty.item))
+}
+
+/// One atomized item under the function conversion rules: an untyped value cast, numbers and URIs promoted.
+fn convert(a: &mut Atomic, expected: &ItemTypeC) -> Result<(), XPathError> {
+    let ty = a.ty();
+    if ty == Type::UntypedAtomic {
+        match expected.kind {
+            ItemTypeCKind::Numeric => *a = cast(a, Type::Double, None)?,
+            ItemTypeCKind::Error => return Err(XPathError::new("FORG0001", "no value can be cast to xs:error")),
+            ItemTypeCKind::Atomic => {
+                if expected.atomic == Type::AnyAtomic || expected.atomic == Type::UntypedAtomic {
+                    return Ok(());
+                }
+                if expected.atomic.is_subtype_of(Type::QName) || expected.atomic.is_subtype_of(Type::Notation) {
+                    return Err(XPathError::new(
+                        "XPTY0117",
+                        format!("an untyped value cannot be converted to the namespace-sensitive xs:{}", expected.atomic.local_name()),
+                    ));
+                }
+                *a = cast(a, expected.atomic, None)?;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if expected.kind != ItemTypeCKind::Atomic || ty.is_subtype_of(expected.atomic) {
+        return Ok(());
+    }
+    // Numeric promotion (B.1): decimal (and its subtypes) to float or double, float to double.
+    if expected.atomic == Type::Double && (ty.is_subtype_of(Type::Decimal) || ty.is_subtype_of(Type::Float)) {
+        *a = cast(a, Type::Double, None)?;
+    } else if expected.atomic == Type::Float && ty.is_subtype_of(Type::Decimal) {
+        *a = cast(a, Type::Float, None)?;
+    } else if expected.atomic == Type::String && ty.is_subtype_of(Type::AnyUri) {
+        // URI promotion: anyURI to string.
+        *a = cast(a, Type::String, None)?;
+    }
+    Ok(())
+}
+
+fn type_of_item(item: &Item) -> String {
+    match item {
+        Item::Atomic(a) => format!("an xs:{}", a.ty().local_name()),
+        Item::Node(_) => "a node".into(),
+    }
+}
+
+/// Why value does not match ty, for XPTY0004.
+fn mismatch(value: &[Item], ty: &SeqTypeC) -> String {
+    let required = describe_type(ty);
+    let n = value.len();
+    if ty.empty_sequence || !count_allowed(ty.occurrence, n) {
+        return format!("a sequence of {n} items where {required} is required");
+    }
+    match value.iter().find(|item| !matches_item(item, &ty.item)) {
+        Some(item) => format!("{} where {required} is required", type_of_item(item)),
+        None => format!("the value does not match {required}"),
+    }
+}
+
+/// value converted to expected by the function conversion rules (no XPath 1.0 compatibility): for an atomic expected
+/// type it is atomized, an untyped value cast to the expected type (to xs:double for xs:numeric; XPTY0117 for a
+/// namespace-sensitive type), numbers promoted (integer and decimal to float and double, float to double) and URIs
+/// to strings. XPTY0004 when the result does not match; a failed cast's own error (FORG0001).
+pub fn coerce_argument(mut value: Sequence, expected: &SeqTypeC) -> Result<Sequence, XPathError> {
+    if !expected.empty_sequence && matches!(expected.item.kind, ItemTypeCKind::Atomic | ItemTypeCKind::Numeric | ItemTypeCKind::Error) {
+        if !value.iter().all(|item| matches!(item, Item::Atomic(_))) {
+            let mut atoms = Vec::with_capacity(value.len());
+            for item in &value {
+                atomize(item, &mut atoms);
+            }
+            value = atoms;
+        }
+        for item in &mut value {
+            if let Item::Atomic(a) = item {
+                convert(a, &expected.item)?;
+            }
+        }
+    }
+    if !matches_sequence(&value, expected) {
+        return Err(XPathError::new("XPTY0004", mismatch(&value, expected)));
+    }
+    Ok(value)
+}
+
+/// The type as XPath writes it, near enough for messages: "xs:integer?", "element()*", "item()".
+pub fn describe_type(ty: &SeqTypeC) -> String {
+    if ty.empty_sequence {
+        return "empty-sequence()".into();
+    }
+    let mut s = match ty.item.kind {
+        ItemTypeCKind::AnyItem => "item()".to_owned(),
+        ItemTypeCKind::Atomic => format!("xs:{}", ty.item.atomic.local_name()),
+        ItemTypeCKind::Numeric => "xs:numeric".into(),
+        ItemTypeCKind::Error => "xs:error".into(),
+        ItemTypeCKind::Node => match ty.item.node.kind {
+            NodeTestCKind::Document => "document-node()",
+            NodeTestCKind::Element => "element()",
+            NodeTestCKind::Attribute => "attribute()",
+            NodeTestCKind::Pi => "processing-instruction()",
+            NodeTestCKind::Comment => "comment()",
+            NodeTestCKind::Text => "text()",
+            NodeTestCKind::NamespaceNode => "namespace-node()",
+            NodeTestCKind::Principal | NodeTestCKind::AnyKind => "node()",
+        }
+        .to_owned(),
+        ItemTypeCKind::AnyFunction | ItemTypeCKind::Function => "function(*)".into(),
+        ItemTypeCKind::AnyMap | ItemTypeCKind::Map => "map(*)".into(),
+        ItemTypeCKind::AnyArray | ItemTypeCKind::Array => "array(*)".into(),
+    };
+    if let Some(o) = ty.occurrence {
+        s.push(o);
+    }
+    s
+}

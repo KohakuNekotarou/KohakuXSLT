@@ -185,6 +185,7 @@ pub(crate) fn nested_forms(n: usize) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "the stack a level costs is measured in the release build")]
 fn parse_nesting_at_the_limit_fits_in_half_a_megabyte() {
     // Up to the limit it is read, in every form, on a thread with half of the usual 1MB stack.
     for form in nested_forms(MAX_NESTING - 1) {
@@ -194,6 +195,7 @@ fn parse_nesting_at_the_limit_fits_in_half_a_megabyte() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "the stack a level costs is measured in the release build")]
 fn parse_operator_ladders_at_the_limit_fit_in_half_a_megabyte() {
     // A ladder of operators of rising precedence at every level of nesting: the operator climb keeps its own stack,
     // so it costs no more of the thread's stack than plain nesting does.

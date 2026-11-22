@@ -1,0 +1,211 @@
+//! The static context an XPath expression is compiled in and the dynamic context it is evaluated in (XPath 3.1
+//! section 2.1), and the focus an expression is evaluated with.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::core::error::XPathError;
+use crate::xdm::item::{Item, QNameValue, Sequence};
+use crate::xdm::types::XS_NAMESPACE;
+use crate::xml::XML_NAMESPACE;
+
+pub const FN_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions";
+pub const MATH_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions/math";
+pub const MAP_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions/map";
+pub const ARRAY_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions/array";
+pub const ERR_NAMESPACE: &str = "http://www.w3.org/2005/xqt-errors";
+pub const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub const CODEPOINT_COLLATION: &str = "http://www.w3.org/2005/xpath-functions/collation/codepoint";
+
+#[derive(Clone, Debug)]
+pub struct StaticContext {
+    /// prefix -> namespace URI
+    pub namespaces: BTreeMap<String, String>,
+    /// "" is none.
+    pub default_element_namespace: String,
+    pub default_function_namespace: String,
+    pub base_uri: String,
+    /// The variables the host supplies, in the order DynamicContext::variables holds their values.
+    pub variables: Vec<QNameValue>,
+}
+
+/// xml, xs, xsi, fn, math, map, array and err bound; fn the default function namespace; no default element
+/// namespace.
+impl Default for StaticContext {
+    fn default() -> Self {
+        let namespaces = [
+            ("xml", XML_NAMESPACE),
+            ("xs", XS_NAMESPACE),
+            ("xsi", XSI_NAMESPACE),
+            ("fn", FN_NAMESPACE),
+            ("math", MATH_NAMESPACE),
+            ("map", MAP_NAMESPACE),
+            ("array", ARRAY_NAMESPACE),
+            ("err", ERR_NAMESPACE),
+        ];
+        Self {
+            namespaces: namespaces.iter().map(|(p, u)| ((*p).to_owned(), (*u).to_owned())).collect(),
+            default_element_namespace: String::new(),
+            default_function_namespace: FN_NAMESPACE.to_owned(),
+            base_uri: String::new(),
+            variables: Vec::new(),
+        }
+    }
+}
+
+impl StaticContext {
+    /// The URI bound to prefix ("" gives the default element namespace, which may be ""); None when it is not bound.
+    pub fn resolve_prefix(&self, prefix: &str) -> Option<String> {
+        if prefix.is_empty() {
+            return Some(self.default_element_namespace.clone());
+        }
+        if prefix == "xml" {
+            return Some(XML_NAMESPACE.to_owned());
+        }
+        self.namespaces.get(prefix).filter(|uri| !uri.is_empty()).cloned()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// The most items one sequence may hold (KXLM0001 beyond it).
+    pub max_sequence_length: usize,
+    /// How long one evaluation may run; 0 is no limit (KXLM0002 once it has passed).
+    pub time_limit_ms: u32,
+    /// When it is or becomes true, the evaluation stops (KXLM0002).
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None }
+    }
+}
+
+/// The context item, position and size an expression is evaluated with (XPath 3.1 section 2.1.2); no item: absent.
+#[derive(Clone, Copy, Debug)]
+pub struct Focus<'a> {
+    pub item: Option<&'a Item>,
+    pub position: usize,
+    pub size: usize,
+}
+
+impl<'a> Focus<'a> {
+    pub const ABSENT: Focus<'static> = Focus { item: None, position: 0, size: 0 };
+
+    pub fn of(item: &'a Item, position: usize, size: usize) -> Self {
+        Self { item: Some(item), position, size }
+    }
+
+    /// XPDY0002 when the context item is absent.
+    pub fn context_item(&self) -> Result<&'a Item, XPathError> {
+        self.item.ok_or_else(|| XPathError::new("XPDY0002", "the context item is absent"))
+    }
+
+    pub fn position(&self) -> Result<usize, XPathError> {
+        self.item.map(|_| self.position).ok_or_else(|| XPathError::new("XPDY0002", "the context position is absent"))
+    }
+
+    pub fn size(&self) -> Result<usize, XPathError> {
+        self.item.map(|_| self.size).ok_or_else(|| XPathError::new("XPDY0002", "the context size is absent"))
+    }
+}
+
+/// What fn:trace writes its lines to.
+pub type TraceSink = Box<dyn FnMut(&str) + Send>;
+
+/// Steps of work between looks at the clock and the cancel flag.
+const TICKS_PER_CHECK: u32 = 1024;
+
+#[derive(Default)]
+pub struct DynamicContext {
+    /// The initial context item, at position 1 of 1; without it the context item is absent.
+    initial: Option<Item>,
+    /// The values of StaticContext::variables, in the same order.
+    pub variables: Vec<Sequence>,
+    pub limits: Limits,
+    /// Where fn:trace writes; nothing is written without it.
+    pub trace: Option<TraceSink>,
+    /// The local variables (for, let, some and every bind them), one evaluation's.
+    slots: Vec<Sequence>,
+    ticks: u32,
+    deadline: Option<Instant>,
+    /// Evaluations under way (one may start another).
+    evaluations: u32,
+}
+
+impl DynamicContext {
+    /// The initial focus: item, at position 1 of 1.
+    pub fn set_context_item(&mut self, item: Item) {
+        self.initial = Some(item);
+    }
+
+    pub(crate) fn initial_item(&self) -> Option<&Item> {
+        self.initial.as_ref()
+    }
+
+    /// The local variable in slot.
+    pub(crate) fn slot(&mut self, slot: u32) -> &mut Sequence {
+        &mut self.slots[slot as usize]
+    }
+
+    pub(crate) fn slot_value(&self, slot: u32) -> &Sequence {
+        &self.slots[slot as usize]
+    }
+
+    /// Counts a step of work: every so often looks at the clock and the cancel flag (KXLM0002).
+    pub fn tick(&mut self) -> Result<(), XPathError> {
+        self.ticks += 1;
+        if self.ticks >= TICKS_PER_CHECK { self.check_time() } else { Ok(()) }
+    }
+
+    /// KXLM0001 when a sequence of length items would be too long.
+    pub fn check_length(&self, length: usize) -> Result<(), XPathError> {
+        if length > self.limits.max_sequence_length {
+            return Err(self.too_long(&length.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The KXLM0001 error for a sequence of `length` (written out) items.
+    pub(crate) fn too_long(&self, length: &str) -> XPathError {
+        XPathError::new("KXLM0001", format!("a sequence of {length} items is longer than the limit of {}", self.limits.max_sequence_length))
+    }
+
+    fn cancelled(&self) -> bool {
+        self.limits.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Looks at the clock and the cancel flag now.
+    pub fn check_time(&mut self) -> Result<(), XPathError> {
+        self.ticks = 0;
+        if self.cancelled() {
+            return Err(XPathError::new("KXLM0002", "the evaluation was cancelled"));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() > d) {
+            return Err(XPathError::new("KXLM0002", format!("the evaluation ran past its time limit of {} ms", self.limits.time_limit_ms)));
+        }
+        Ok(())
+    }
+
+    /// Begins an evaluation with slot_count local slots: the slots of an evaluation under way, to give back to
+    /// end_evaluation. The first evaluation starts the clock.
+    pub(crate) fn begin_evaluation(&mut self, slot_count: u32) -> Result<Vec<Sequence>, XPathError> {
+        if self.cancelled() {
+            return Err(XPathError::new("KXLM0002", "the evaluation was cancelled"));
+        }
+        if self.evaluations == 0 {
+            self.ticks = 0;
+            self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));
+        }
+        self.evaluations += 1;
+        Ok(std::mem::replace(&mut self.slots, vec![Sequence::new(); slot_count as usize]))
+    }
+
+    pub(crate) fn end_evaluation(&mut self, saved_slots: Vec<Sequence>) {
+        self.slots = saved_slots;
+        self.evaluations -= 1;
+    }
+}

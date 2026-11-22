@@ -1,11 +1,30 @@
-//! XPath 3.1: the lexer, the syntax tree and the parser.
+//! XPath 3.1: the lexer, the syntax tree and the parser; the static and dynamic contexts, the compiler and the
+//! evaluator.
 
 pub mod ast;
+pub mod compiler;
+pub mod context;
+pub mod describe;
+pub mod expr;
+pub mod expr_core;
+pub mod expr_types;
 pub mod lexer;
+pub mod node_test;
 pub mod parser;
+pub mod sequence_types;
+#[cfg(test)]
+mod test_helpers;
+#[cfg(test)]
+mod tests_eval_core;
+#[cfg(test)]
+mod tests_eval_types;
 #[cfg(test)]
 mod tests_lexer;
 #[cfg(test)]
 mod tests_parser_expr;
 #[cfg(test)]
 mod tests_parser_path;
+
+pub use compiler::{CompiledXPath, compile_xpath, evaluate};
+pub use context::{DynamicContext, Focus, Limits, StaticContext};
+pub use describe::describe_sequence;

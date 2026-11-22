@@ -1,0 +1,67 @@
+//! Evaluating XPath expressions in tests: the value as describe_sequence writes it, or the error's code (the C++
+//! tests' XPathHelpers).
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use super::compiler::{compile_xpath, evaluate};
+use super::context::{DynamicContext, Limits, StaticContext};
+use super::describe::describe_sequence;
+use crate::core::error::XPathError;
+use crate::tree::{NodeRef, parse_document};
+use crate::xdm::item::Item;
+use crate::xml::ParseOptions;
+
+#[derive(Default)]
+pub(crate) struct EvalSetup {
+    /// When not empty: parsed, and its document node is the context item.
+    pub xml: String,
+    /// (prefix, URI) added to the static context.
+    pub namespaces: Vec<(String, String)>,
+    pub default_element_namespace: String,
+    pub limits: Limits,
+    /// The cancel flag is set before the evaluation starts.
+    pub cancelled: bool,
+}
+
+/// Compiles and evaluates; the value described, or what compiling or evaluating raised.
+fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> {
+    let mut sc = StaticContext::default();
+    for (prefix, uri) in &setup.namespaces {
+        sc.namespaces.insert(prefix.clone(), uri.clone());
+    }
+    sc.default_element_namespace.clone_from(&setup.default_element_namespace);
+    let compiled = compile_xpath(expression, &sc)?;
+    let mut dc = DynamicContext::default();
+    if !setup.xml.is_empty() {
+        let doc = parse_document(setup.xml.as_bytes(), &ParseOptions::default()).unwrap_or_else(|e| panic!("{}", e.describe()));
+        dc.set_context_item(Item::Node(NodeRef::root(&doc)));
+    }
+    dc.limits = setup.limits.clone();
+    if setup.cancelled {
+        dc.limits.cancel = Some(Arc::new(AtomicBool::new(true)));
+    }
+    Ok(describe_sequence(&evaluate(&compiled, &mut dc)?))
+}
+
+/// The value of expression with no context item, or the code of the error it raised.
+pub(crate) fn run(expression: &str) -> String {
+    run_with(expression, &EvalSetup::default())
+}
+
+/// The value of expression with the document xml as the context item, or the error's code.
+pub(crate) fn run_on(xml: &str, expression: &str) -> String {
+    run_with(expression, &EvalSetup { xml: xml.to_owned(), ..EvalSetup::default() })
+}
+
+pub(crate) fn run_with(expression: &str, setup: &EvalSetup) -> String {
+    described(expression, setup).unwrap_or_else(|e| e.code)
+}
+
+/// "<code> at <line>:<column>" of the error expression raises, or "no error".
+pub(crate) fn error_at(expression: &str) -> String {
+    match described(expression, &EvalSetup::default()) {
+        Ok(_) => "no error".into(),
+        Err(e) => format!("{} at {}:{}", e.code, e.line, e.column),
+    }
+}
