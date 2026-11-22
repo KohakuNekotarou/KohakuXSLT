@@ -1,4 +1,4 @@
-//! The C entry points of Kohaku XSLT (`source/kx-capi/include/kx/kx_c.h`), which the InDesign plug-ins call. Strings
+//! The C entry points of Kohaku XSLT (`source/include/kx/kx_c.h`), which the InDesign plug-ins call. Strings
 //! are UTF-8. A panic inside the library is caught at the entry point and reported as a failure: nothing unwinds
 //! into the caller, and the default panic message (written to a console the plug-in does not have) is switched off.
 //! The unsafe code is the boundary itself: reading the caller's pointers and handing strings back.
