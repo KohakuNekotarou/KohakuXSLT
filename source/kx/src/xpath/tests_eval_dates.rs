@@ -322,4 +322,12 @@ fn datetime_limits() {
     assert_eq!(run("'25252734927766555-07-29' castable as xs:date"), "boolean false");
     assert_eq!(run("'-25252734927766555-06-06T00:00:00Z' castable as xs:dateTime"), "boolean false");
     assert_eq!(run("xs:gYear('25252734927766553')"), "gYear 25252734927766553");
+    // The months held are those an i64 holds either way (+-9223372036854775807): what arithmetic makes past them is
+    // FODT0002 as reading their lexical form is, so every value's canonical form reads back.
+    let most = "xs:yearMonthDuration('-P768614336404564650Y7M')";
+    assert_eq!(run(most), "yearMonthDuration -P768614336404564650Y7M");
+    assert_eq!(run("xs:yearMonthDuration('-P768614336404564650Y8M')"), "FODT0002");
+    assert_eq!(run(&format!("{most} - xs:yearMonthDuration('P1M')")), "FODT0002");
+    assert_eq!(run(&format!("sum(({most}, xs:yearMonthDuration('-P1M')))")), "FODT0002");
+    assert_eq!(run(&format!("{most} * 1.0000000000000000001")), "FODT0002");
 }

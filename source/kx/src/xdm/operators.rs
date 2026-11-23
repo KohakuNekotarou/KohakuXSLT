@@ -200,8 +200,10 @@ fn date_result(r: Result<DateTimeValue, DateTimeError>, ty: Type) -> Result<Atom
     r.map(|v| Atomic::date_time(v, ty)).map_err(|_| date_overflow())
 }
 
+/// A yearMonthDuration of months (rounded by fn:round): FODT0002 past +-i64::MAX, the months a lexical form can give,
+/// so that every value's canonical form reads back (i64::MIN has no positive twin).
 fn months_value(months: Decimal) -> Result<Atomic, XPathError> {
-    let months = months.round(0).to_integer().as_i64().ok_or_else(duration_overflow)?;
+    let months = months.round(0).to_integer().as_i64().filter(|m| *m != i64::MIN).ok_or_else(duration_overflow)?;
     Ok(Atomic::duration(DurationValue { months, seconds: Decimal::default() }, Type::YearMonthDuration))
 }
 
