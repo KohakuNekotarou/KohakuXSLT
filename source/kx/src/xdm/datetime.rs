@@ -61,6 +61,15 @@ pub fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// days_from_civil(0, 1, 1): 0000-01-01 is this many days before 1970-01-01.
+const YEAR_ZERO_DAYS: i128 = 719_528;
+
+/// The dates this processor holds (an implementation-defined limit, F&O 3.1 section 9.1.1): those at most i64::MAX
+/// days from 0000-01-01 either way, -25252734927766555-06-07 to 25252734927766554-07-27 (the W3C tests' limit).
+pub fn date_in_range(year: i64, month: u8, day: u8) -> bool {
+    (days_from_civil(year, month, day) + YEAR_ZERO_DAYS).abs() <= i128::from(i64::MAX)
+}
+
 /// The date days after 1970-01-01: year (it may be past what an i64 holds), month, day.
 pub fn civil_from_days(days: i128) -> (i128, u8, u8) {
     let z = days + 719_468;
@@ -303,6 +312,9 @@ pub fn parse_date_time(text: &str, ty: Type) -> Result<DateTimeValue, DateTimeEr
         let (year, month, day) = civil_from_days(days_from_civil(v.year, v.month, v.day) + 1);
         v.year = i64::try_from(year).map_err(|_| DateTimeError::Overflow)?;
         (v.month, v.day) = (month, day);
+    }
+    if !date_in_range(v.year, v.month, v.day) {
+        return Err(DateTimeError::Overflow);
     }
     Ok(v)
 }

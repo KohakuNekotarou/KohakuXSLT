@@ -3,8 +3,8 @@
 //! normalization), then, for a derived target, a check of the derived type's facets (the integer ranges, the string
 //! patterns).
 
-use super::datetime::{DateTimeError, parse_date_time};
-use super::duration::parse_duration;
+use super::datetime::{DateTimeError, DateTimeValue, REFERENCE_YEAR, parse_date_time};
+use super::duration::{DurationValue, parse_duration};
 use super::item::{Atomic, AtomicValue, QNameValue};
 use super::types::Type;
 use crate::core::decimal::Decimal;
@@ -224,6 +224,56 @@ fn is_numeric_or_boolean(ty: Type) -> bool {
     ty.is_numeric() || ty == Type::Boolean
 }
 
+/// Whether a value of the date/time primitive type from casts to the date/time primitive type to (F&O 3.1 section
+/// 19.1.4): to itself; a dateTime to all the others; a date to dateTime and the g types.
+fn date_time_cast_allowed(from: Type, to: Type) -> bool {
+    from == to
+        || match to {
+            Type::DateTime => from == Type::Date,
+            Type::Time | Type::Date => from == Type::DateTime,
+            Type::GYearMonth | Type::GYear | Type::GMonthDay | Type::GDay | Type::GMonth => matches!(from, Type::DateTime | Type::Date),
+            _ => false,
+        }
+}
+
+/// A date/time value as the date/time type target (F&O 3.1 sections 19.1.4 and 19.3): the properties target has,
+/// taken from v (a date's time is 00:00:00), the others at the templates' values, the timezone kept. XPTY0004 between
+/// two types the casting table does not join; FORG0001 for a dateTimeStamp without a timezone.
+fn date_time_to(value: &Atomic, v: &DateTimeValue, target: Type) -> Result<Atomic, XPathError> {
+    let (from, to) = (value.ty().primitive(), target.primitive());
+    if !date_time_cast_allowed(from, to) {
+        return Err(not_castable(value, target));
+    }
+    let mut out = v.clone();
+    if to != Type::DateTime && to != Type::Time {
+        (out.hour, out.minute, out.second) = (0, 0, Decimal::default());
+    }
+    match to {
+        Type::Time => (out.year, out.month, out.day) = (REFERENCE_YEAR, 12, 31),
+        Type::GYearMonth => out.day = 1,
+        Type::GYear => (out.month, out.day) = (1, 1),
+        Type::GMonthDay => out.year = REFERENCE_YEAR,
+        Type::GDay => (out.year, out.month) = (REFERENCE_YEAR, 12),
+        Type::GMonth => (out.year, out.day) = (REFERENCE_YEAR, 1),
+        _ => {}
+    }
+    if target == Type::DateTimeStamp && out.timezone.is_none() {
+        return Err(fail("FORG0001", format!("{} has no timezone, which an xs:dateTimeStamp must have", shown(&value.canonical()))));
+    }
+    Ok(Atomic::date_time(out, target))
+}
+
+/// A duration as one of the three duration types (F&O 3.1 section 19.1.3): a yearMonthDuration keeps the months, a
+/// dayTimeDuration the seconds.
+fn duration_to(v: &DurationValue, target: Type) -> Atomic {
+    let out = match target {
+        Type::YearMonthDuration => DurationValue { months: v.months, seconds: Decimal::default() },
+        Type::DayTimeDuration => DurationValue { months: 0, seconds: v.seconds.clone() },
+        _ => v.clone(),
+    };
+    Atomic::duration(out, target)
+}
+
 fn not_castable(value: &Atomic, target: Type) -> XPathError {
     fail("XPTY0004", format!("an {} cannot be cast as {}", type_name(value.ty()), type_name(target)))
 }
@@ -244,6 +294,16 @@ pub fn cast(value: &Atomic, target: Type, resolver: Option<PrefixResolver<'_>>) 
     }
     if target.is_subtype_of(Type::String) {
         return from_lexical(&value.canonical(), target, resolver); // through xs:string
+    }
+    if let Some(v) = value.as_date_time()
+        && target.is_date_time()
+    {
+        return date_time_to(value, v, target);
+    }
+    if let Some(v) = value.as_duration()
+        && target.is_duration()
+    {
+        return Ok(duration_to(v, target));
     }
     let target_primitive = target.primitive();
     if target_primitive == Type::Boolean && is_numeric_or_boolean(source_primitive) {
@@ -290,6 +350,9 @@ pub fn is_cast_allowed(from: Type, to: Type) -> bool {
     }
     if is_numeric_or_boolean(fp) && is_numeric_or_boolean(tp) {
         return true;
+    }
+    if from.is_date_time() && to.is_date_time() {
+        return date_time_cast_allowed(fp, tp);
     }
     fp == tp || (fp == Type::Notation && tp == Type::QName)
 }

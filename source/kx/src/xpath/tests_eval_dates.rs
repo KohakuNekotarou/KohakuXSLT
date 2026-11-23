@@ -109,9 +109,48 @@ fn datetime_values_and_keys() {
 }
 
 #[test]
+fn datetime_casts() {
+    // F&O 3.1 sections 19.1.3 and 19.1.4.
+    assert_eq!(run("xs:date(xs:dateTime('2002-01-03T14:04:00-05:00'))"), "date 2002-01-03-05:00");
+    assert_eq!(run("xs:time(xs:dateTime('2002-01-03T14:04:00-05:00'))"), "time 14:04:00-05:00");
+    assert_eq!(run("xs:time(xs:dateTime('2002-01-03T14:04:05.25'))"), "time 14:04:05.25");
+    assert_eq!(run("xs:gYear(xs:date('2002-01-03'))"), "gYear 2002");
+    assert_eq!(run("xs:gYearMonth(xs:dateTime('-0045-07-31T23:59:59+14:00'))"), "gYearMonth -0045-07+14:00");
+    assert_eq!(run("xs:gDay(xs:date('2001-01-07'))"), "gDay ---07");
+    assert_eq!(run("xs:gMonth(xs:date('2001-02-28Z'))"), "gMonth --02Z");
+    assert_eq!(run("xs:gMonthDay(xs:dateTime('2001-03-07T00:00:00Z'))"), "gMonthDay --03-07Z");
+    assert_eq!(run("xs:gMonthDay(xs:date('2000-02-29'))"), "gMonthDay --02-29");
+    assert_eq!(run("xs:dateTime(xs:date('2002-01-03Z'))"), "dateTime 2002-01-03T00:00:00Z");
+    assert_eq!(run("xs:date(xs:date('2002-01-03'))"), "date 2002-01-03");
+    assert_eq!(run("xs:time(xs:date('2002-01-03'))"), "XPTY0004");
+    assert_eq!(run("xs:date(xs:time('12:00:00'))"), "XPTY0004");
+    assert_eq!(run("xs:date(xs:gYear('2002'))"), "XPTY0004");
+    assert_eq!(run("xs:gYear(xs:gYearMonth('2002-01'))"), "XPTY0004");
+    assert_eq!(run("xs:yearMonthDuration(xs:duration('P1Y2M3DT4H'))"), "yearMonthDuration P1Y2M");
+    assert_eq!(run("xs:dayTimeDuration(xs:duration('P1Y2M3DT4H'))"), "dayTimeDuration P3DT4H");
+    assert_eq!(run("xs:dayTimeDuration(xs:yearMonthDuration('P1Y'))"), "dayTimeDuration PT0S");
+    assert_eq!(run("xs:yearMonthDuration(xs:dayTimeDuration('P1D'))"), "yearMonthDuration P0M");
+    assert_eq!(run("xs:duration(xs:dayTimeDuration('PT1H'))"), "duration PT1H");
+    assert_eq!(run("xs:duration(xs:yearMonthDuration('-P13M'))"), "duration -P1Y1M");
+    assert_eq!(run("xs:dateTimeStamp(xs:dateTime('2001-01-01T00:00:00'))"), "FORG0001");
+    assert_eq!(run("xs:dateTimeStamp(xs:dateTime('2001-01-01T00:00:00Z'))"), "dateTimeStamp 2001-01-01T00:00:00Z");
+    assert_eq!(run("xs:dateTimeStamp(xs:date('2001-01-01+05:00'))"), "dateTimeStamp 2001-01-01T00:00:00+05:00");
+    assert_eq!(run("xs:dateTime(xs:dateTimeStamp('2001-01-01T00:00:00Z')) instance of xs:dateTimeStamp"), "boolean false");
+    assert_eq!(run("xs:double(xs:date('2001-01-01'))"), "XPTY0004");
+    assert_eq!(run("xs:boolean(xs:dayTimeDuration('PT1H'))"), "XPTY0004");
+    assert_eq!(run("xs:date(1)"), "XPTY0004");
+    assert_eq!(run("xs:dayTimeDuration(xs:date('2001-01-01'))"), "XPTY0004");
+    assert_eq!(run("xs:untypedAtomic(xs:gDay('---05Z'))"), "untypedAtomic \"---05Z\"");
+    assert_eq!(run("xs:date('2001-01-01') castable as xs:gDay"), "boolean true");
+    assert_eq!(run("xs:gDay('---01') castable as xs:date"), "boolean false");
+    assert_eq!(run("xs:duration('PT10H') castable as xs:yearMonthDuration"), "boolean true");
+    assert_eq!(run("xs:dateTime('1999-05-31T13:20:00') castable as xs:dateTimeStamp"), "boolean false");
+}
+
+#[test]
 fn datetime_limits() {
     // A year past what the processor holds is an overflow; a year or a fraction as long as the input still costs no
-    // more than its length.
+    // more than its length (the 20-digit year is past an i64 too).
     assert_eq!(run("xs:gYear('99999999999999999999')"), "FODT0001");
     assert_eq!(run(&format!("xs:gYear('1{}')", "0".repeat(100_000))), "FODT0001");
     assert_eq!(run(&format!("xs:date('1{}-01-01')", "0".repeat(100_000))), "FODT0001");
@@ -119,4 +158,12 @@ fn datetime_limits() {
     assert_eq!(run(&format!("string-length(string(xs:time('12:00:00.{}1')))", "0".repeat(100_000))), "integer 100010");
     assert_eq!(run("xs:yearMonthDuration('P99999999999999999999Y')"), "FODT0002");
     assert_eq!(run("xs:dayTimeDuration('P99999999999999999999D')"), "dayTimeDuration P99999999999999999999D");
+    // The dates held are those at most i64::MAX days from 0000-01-01 either way.
+    assert_eq!(run("xs:date('-25252734927766555-06-07')"), "date -25252734927766555-06-07");
+    assert_eq!(run("xs:date('-25252734927766555-06-06')"), "FODT0001");
+    assert_eq!(run("xs:date('25252734927766554-07-27')"), "date 25252734927766554-07-27");
+    assert_eq!(run("xs:date('25252734927766554-07-28')"), "FODT0001");
+    assert_eq!(run("'25252734927766555-07-29' castable as xs:date"), "boolean false");
+    assert_eq!(run("'-25252734927766555-06-06T00:00:00Z' castable as xs:dateTime"), "boolean false");
+    assert_eq!(run("xs:gYear('25252734927766553')"), "gYear 25252734927766553");
 }

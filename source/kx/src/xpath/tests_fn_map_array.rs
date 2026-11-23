@@ -112,8 +112,10 @@ fn map_array_built_up_incrementally() {
     let start = Instant::now();
     assert_eq!(run("map:size(fold-left(1 to 5000, map{}, function($m, $i) { map:put($m, $i, $i) }))"), "integer 5000");
     assert_eq!(run("array:size(fold-left(1 to 5000, [], function($a, $i) { array:append($a, $i) }))"), "integer 5000");
+    // About 1.5 s on this machine, up to 2.4 s while it is busy with other work; copying each value at every step
+    // took 13 s (the bound catches that, not the machine's load).
     if !cfg!(debug_assertions) {
-        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
     let length = EvalSetup { limits: Limits { max_sequence_length: 1000, ..Limits::default() }, ..EvalSetup::default() };
     assert_eq!(run_with("fold-left(1 to 2000, [], function($a, $i) { array:append($a, $i) })", &length), "KXLM0001");
@@ -126,11 +128,12 @@ fn map_array_built_up_incrementally() {
 fn map_remove_many_keys_in_one_pass() {
     assert_eq!(run("map:remove(map{1:'a', 2:'b', 3:'c'}, (3, 1, 3, 9))"), "map {integer 2: string \"b\"}");
     assert_eq!(run("map:keys(map:remove(map{1:'a', 2:'b', 3:'c', 4:'d'}, 2))"), "integer 1, integer 3, integer 4");
-    // Every key of 40,000 entries removed at once: one pass over the map, not one per key.
+    // Every key of 40,000 entries removed at once: one pass over the map, not one per key (one pass per key took 8 s;
+    // the bound leaves room for a busy machine).
     let start = Instant::now();
     assert_eq!(run("map:size(map:remove(map:merge((1 to 40000) ! map:entry(., .)), 1 to 40000))"), "integer 0");
     if !cfg!(debug_assertions) {
-        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
     }
 }
 
