@@ -160,46 +160,76 @@ impl<'a> Compiler<'a> {
         slot
     }
 
+    /// Compiling recurses once a level of nesting, through compile and the function of the level's kind: compile
+    /// only dispatches, and every kind's work is out of line (#[inline(never)]), so that a level costs compile's
+    /// thin frame and its own kind's - not the frames of every kind inlined into compile (which took a level to
+    /// 2KB, past what eval_deep_nesting's 512KB holds).
     fn compile(&mut self, ast: &Ast) -> C {
         match ast.kind {
             AstKind::Integer | AstKind::Decimal | AstKind::Double | AstKind::String => self.literal(ast),
             AstKind::VarRef => self.variable(ast),
-            AstKind::ContextItem => Ok(make_context_item(place_of(ast))),
-            AstKind::Empty => Ok(make_empty(place_of(ast))),
-            AstKind::Sequence => Ok(make_sequence(self.compile_all(&ast.children)?, place_of(ast))),
+            AstKind::ContextItem | AstKind::Empty | AstKind::Root | AstKind::UnaryLookup => self.leaf(ast),
+            AstKind::Sequence
+            | AstKind::Or
+            | AstKind::And
+            | AstKind::Concat
+            | AstKind::SimpleMap
+            | AstKind::Union
+            | AstKind::SquareArray
+            | AstKind::CurlyArray => self.listed(ast),
             AstKind::For | AstKind::Let | AstKind::Some | AstKind::Every => self.binding(ast),
             AstKind::If => self.conditional(ast),
-            AstKind::Or | AstKind::And => Ok(make_logical(ast.kind == AstKind::And, self.compile_all(&ast.children)?, place_of(ast))),
             AstKind::GeneralCompare | AstKind::ValueCompare => self.comparison(ast),
-            AstKind::Concat => Ok(make_concat(self.compile_all(&ast.children)?, place_of(ast))),
             AstKind::Range => self.range(ast),
             AstKind::Additive | AstKind::Multiplicative => self.arithmetic(ast),
             AstKind::Unary => self.unary(ast),
-            AstKind::SimpleMap => Ok(make_simple_map(self.compile_all(&ast.children)?, place_of(ast))),
             AstKind::Postfix => self.postfix(ast),
             AstKind::InstanceOf | AstKind::TreatAs | AstKind::CastableAs | AstKind::CastAs => self.type_expression(ast),
             AstKind::FunctionCall => self.function_call(ast),
             AstKind::Arrow => self.arrow(ast),
-            AstKind::Root => Ok(make_root(place_of(ast))),
             AstKind::Step => self.step(ast, ast.axis),
             AstKind::Path => self.path(ast),
-            AstKind::Union => Ok(make_union(self.compile_all(&ast.children)?, place_of(ast))),
             AstKind::IntersectExcept => self.intersect_except(ast),
             AstKind::NodeCompare => self.node_comparison(ast),
             AstKind::MapConstructor => self.map_constructor(ast),
-            AstKind::SquareArray => Ok(make_square_array(self.compile_all(&ast.children)?, place_of(ast))),
-            AstKind::CurlyArray => {
-                let content = match ast.children.first() {
-                    Some(child) => Some(self.compile(child)?),
-                    None => None,
-                };
-                Ok(make_curly_array(content, place_of(ast)))
-            }
-            AstKind::UnaryLookup => Ok(make_unary_lookup(self.key_spec(ast)?, place_of(ast))),
             AstKind::InlineFunction => self.inline_function(ast),
             AstKind::NamedFunctionRef => self.named_function_ref(ast),
             _ => Err(Self::not_yet_kind(ast)),
         }
+    }
+
+    /// ., (), / and ?key: no subexpression to compile but a lookup's.
+    #[inline(never)]
+    fn leaf(&mut self, ast: &Ast) -> C {
+        Ok(match ast.kind {
+            AstKind::ContextItem => make_context_item(place_of(ast)),
+            AstKind::Empty => make_empty(place_of(ast)),
+            AstKind::Root => make_root(place_of(ast)),
+            _ => make_unary_lookup(self.key_spec(ast)?, place_of(ast)),
+        })
+    }
+
+    /// The kinds made of their children compiled in order: sequences, or, and, ||, !, union, the array
+    /// constructors.
+    #[inline(never)]
+    fn listed(&mut self, ast: &Ast) -> C {
+        let at = place_of(ast);
+        if ast.kind == AstKind::CurlyArray {
+            let content = match ast.children.first() {
+                Some(child) => Some(self.compile(child)?),
+                None => None,
+            };
+            return Ok(make_curly_array(content, at));
+        }
+        let children = self.compile_all(&ast.children)?;
+        Ok(match ast.kind {
+            AstKind::Sequence => make_sequence(children, at),
+            AstKind::Or | AstKind::And => make_logical(ast.kind == AstKind::And, children, at),
+            AstKind::Concat => make_concat(children, at),
+            AstKind::SimpleMap => make_simple_map(children, at),
+            AstKind::Union => make_union(children, at),
+            _ => make_square_array(children, at),
+        })
     }
 
     fn compile_all(&mut self, children: &[Box<Ast>]) -> Result<Vec<ExprPtr>, XPathError> {
@@ -296,6 +326,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[inline(never)]
     fn conditional(&mut self, ast: &Ast) -> C {
         let condition = self.compile(&ast.children[0])?;
         let then = self.compile(&ast.children[1])?;
@@ -303,6 +334,7 @@ impl<'a> Compiler<'a> {
         Ok(make_if(condition, then, otherwise, place_of(ast)))
     }
 
+    #[inline(never)]
     fn comparison(&mut self, ast: &Ast) -> C {
         let left = self.compile(&ast.children[0])?;
         let right = self.compile(&ast.children[1])?;
@@ -313,22 +345,26 @@ impl<'a> Compiler<'a> {
         Ok(make_general_compare(op, left, right, self.namespaces.clone(), place_of(ast)))
     }
 
+    #[inline(never)]
     fn range(&mut self, ast: &Ast) -> C {
         let from = self.compile(&ast.children[0])?;
         let to = self.compile(&ast.children[1])?;
         Ok(make_range(from, to, place_of(ast)))
     }
 
+    #[inline(never)]
     fn arithmetic(&mut self, ast: &Ast) -> C {
         let ops = ast.ops.iter().map(|op| arith_op_of(op)).collect();
         Ok(make_arithmetic(self.compile_all(&ast.children)?, ops, place_of(ast)))
     }
 
+    #[inline(never)]
     fn unary(&mut self, ast: &Ast) -> C {
         Ok(make_unary(ast.text == "-", self.compile(&ast.children[0])?, place_of(ast)))
     }
 
     /// A primary followed by predicates, lookups and argument lists (dynamic calls), one node applying them in turn.
+    #[inline(never)]
     fn postfix(&mut self, ast: &Ast) -> C {
         let base = self.compile(&ast.children[0])?;
         let mut ops = Vec::with_capacity(ast.children.len() - 1);
@@ -381,6 +417,7 @@ impl<'a> Compiler<'a> {
         Ok(make_map_constructor(entries, place_of(ast)))
     }
 
+    #[inline(never)]
     fn type_expression(&mut self, ast: &Ast) -> C {
         let operand = self.compile(&ast.children[0])?;
         let Some(ty) = &ast.seq_type else {
@@ -395,6 +432,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// A static function call; with a placeholder among its arguments, a partial application.
+    #[inline(never)]
     fn function_call(&mut self, call: &Ast) -> C {
         let args = self.arguments(&call.children)?;
         let (def, name, site) = self.find_function(call, args.len())?;
@@ -425,6 +463,7 @@ impl<'a> Compiler<'a> {
 
     /// E => f(a) => $g() => (expr)(b): each step given the value so far as its first argument - one chain,
     /// evaluated step after step.
+    #[inline(never)]
     fn arrow(&mut self, ast: &Ast) -> C {
         let operand = self.compile(&ast.children[0])?;
         let mut steps = Vec::with_capacity(ast.children.len() - 1);
@@ -542,11 +581,13 @@ impl<'a> Compiler<'a> {
         Ok(make_path(steps, place_of(ast)))
     }
 
+    #[inline(never)]
     fn intersect_except(&mut self, ast: &Ast) -> C {
         let ops = ast.ops.iter().map(|op| if op == "intersect" { SetOp::Intersect } else { SetOp::Except }).collect();
         Ok(make_intersect_except(self.compile_all(&ast.children)?, ops, place_of(ast)))
     }
 
+    #[inline(never)]
     fn node_comparison(&mut self, ast: &Ast) -> C {
         let left = self.compile(&ast.children[0])?;
         let right = self.compile(&ast.children[1])?;
