@@ -217,6 +217,19 @@ fn syntax_limits() {
 }
 
 #[test]
+fn syntax_class_memory() {
+    // A class holding \w holds as many ranges as \w; 20,000 classes of different text would hold millions of them:
+    // past the limit, KXLM0005 rather than memory without end.
+    assert!(super::charset::word_chars().ranges().len() > 400);
+    let distinct: String = (0..20_000u32).filter_map(|i| char::from_u32(0x4E00 + i)).map(|c| format!("[\\w{c}]")).collect();
+    assert_eq!(code(&distinct, ""), "KXLM0005");
+    // The same escape or class again costs no more.
+    assert_eq!(code(&r"\w".repeat(20_000), ""), "ok");
+    assert_eq!(code(&r"[\w-]".repeat(20_000), ""), "ok");
+    assert_eq!(code(&r"\p{L}\P{L}".repeat(20_000), "i"), "ok");
+}
+
+#[test]
 #[cfg_attr(debug_assertions, ignore = "the stack a level costs is measured in the release build")]
 fn syntax_nesting_on_a_small_stack() {
     let (groups, classes) = nested(256);

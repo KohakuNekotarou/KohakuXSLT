@@ -1,15 +1,24 @@
 //! Sets of characters for the regular expressions: code point ranges kept sorted, disjoint and apart, and the
 //! sets the escapes name (XSD 1.1 sections G.4.2.2-G.4.2.5).
 
+use std::sync::Arc;
+
 use super::case::variants_in;
 use super::unicode_tables::{BLOCKS, CATEGORIES, Gc};
 
 const LAST: u32 = 0x10FFFF;
 
-/// A set of code points: ranges (first, last) in order, neither overlapping nor adjacent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A set of code points: ranges (first, last) in order, neither overlapping nor adjacent. Shared when cloned (a set
+/// is never changed once made), so an expression that names one set many times holds it once.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CharSet {
-    ranges: Vec<(u32, u32)>,
+    ranges: Arc<[(u32, u32)]>,
+}
+
+impl Default for CharSet {
+    fn default() -> Self {
+        Self { ranges: Arc::from([]) }
+    }
 }
 
 impl CharSet {
@@ -18,7 +27,7 @@ impl CharSet {
     }
 
     pub fn all() -> Self {
-        Self { ranges: vec![(0, LAST)] }
+        Self { ranges: Arc::from([(0, LAST)]) }
     }
 
     pub fn single(c: char) -> Self {
@@ -41,7 +50,7 @@ impl CharSet {
                 _ => out.push((first, last)),
             }
         }
-        Self { ranges: out }
+        Self { ranges: Arc::from(out) }
     }
 
     pub fn ranges(&self) -> &[(u32, u32)] {
@@ -53,7 +62,10 @@ impl CharSet {
     }
 
     pub fn union(&self, other: &CharSet) -> CharSet {
-        let mut ranges = self.ranges.clone();
+        if other.is_empty() {
+            return self.clone();
+        }
+        let mut ranges = self.ranges.to_vec();
         ranges.extend_from_slice(&other.ranges);
         Self::from_ranges(ranges)
     }
@@ -61,7 +73,7 @@ impl CharSet {
     pub fn complement(&self) -> CharSet {
         let mut out = Vec::with_capacity(self.ranges.len() + 1);
         let mut next = 0;
-        for &(first, last) in &self.ranges {
+        for &(first, last) in self.ranges.iter() {
             if first > next {
                 out.push((next, first - 1));
             }
@@ -70,7 +82,7 @@ impl CharSet {
         if next <= LAST {
             out.push((next, LAST));
         }
-        Self { ranges: out }
+        Self { ranges: Arc::from(out) }
     }
 
     pub fn intersect(&self, other: &CharSet) -> CharSet {
@@ -88,7 +100,7 @@ impl CharSet {
             }
         }
         // Each piece lies in one range of each set, and the ranges of a set are apart: so are the pieces.
-        Self { ranges: out }
+        Self { ranges: Arc::from(out) }
     }
 
     pub fn subtract(&self, other: &CharSet) -> CharSet {
@@ -104,7 +116,7 @@ impl CharSet {
     /// The set with the case variants of its characters added (what the i flag makes of a range).
     pub fn case_closure(&self) -> CharSet {
         let mut extra: Vec<(u32, u32)> = Vec::new();
-        for &(first, last) in &self.ranges {
+        for &(first, last) in self.ranges.iter() {
             for variants in variants_in(first, last) {
                 extra.extend(variants.iter().map(|&v| (v as u32, v as u32)));
             }

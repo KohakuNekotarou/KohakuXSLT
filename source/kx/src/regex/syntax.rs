@@ -3,6 +3,8 @@
 //! flag is applied here: a character, a range and a single-character escape stand for the set with their case
 //! variants added; the other escapes (\p, \d, \s, \i, \c, \w) and the wildcard stay as they are.
 
+use std::collections::HashMap;
+
 use super::charset::{self, CharSet};
 use crate::core::error::XPathError;
 
@@ -10,6 +12,11 @@ type R<T> = Result<T, XPathError>;
 
 /// The most groups and character class expressions one may nest inside another (reading recurses once a level).
 pub const MAX_NESTING: u32 = 256;
+
+/// The most ranges the different class escapes and character class expressions of one expression may hold (8
+/// bytes each; KXLM0005 beyond). A class holding \w holds some thousand: without a limit a long expression of
+/// different classes would take memory without end. The same escape or class written again is held once.
+pub const MAX_CLASS_RANGES: usize = 4_000_000;
 
 /// A quantifier's maximum when it has none; a count past u64::MAX is u64::MAX too (no string is that long).
 pub const UNBOUNDED: u64 = u64::MAX;
@@ -82,7 +89,18 @@ pub fn parse(pattern: &str, flags: &Flags) -> R<Parsed> {
         return Ok(Parsed { root: concat(items), groups: 0, last_descendant: vec![0] });
     }
     let chars = if flags.extended { strip_white_space(pattern) } else { pattern.chars().collect() };
-    let mut p = Parser { chars, at: 0, flags, depth: 0, groups: 0, closed: vec![true], last_descendant: vec![0] };
+    let mut p = Parser {
+        chars,
+        at: 0,
+        flags,
+        depth: 0,
+        groups: 0,
+        closed: vec![true],
+        last_descendant: vec![0],
+        escapes: HashMap::new(),
+        classes: HashMap::new(),
+        held: 0,
+    };
     let root = p.reg_exp()?;
     if p.at < p.chars.len() {
         return Err(p.fail("a ')' closes no group"));
@@ -183,6 +201,12 @@ struct Parser<'a> {
     /// closed[g]: group g's ')' has been read.
     closed: Vec<bool>,
     last_descendant: Vec<usize>,
+    /// The sets of the class escapes read so far, by the escape's letter and property name.
+    escapes: HashMap<(char, String), CharSet>,
+    /// The sets of the character class expressions read so far, by their text.
+    classes: HashMap<Vec<char>, CharSet>,
+    /// The ranges those sets hold.
+    held: usize,
 }
 
 // Reading recurses once a level of nesting through reg_exp, branch, piece, atom and group, or through class_expr:
@@ -381,7 +405,19 @@ impl Parser<'_> {
     /// character after '\'.
     #[inline(never)]
     fn class_escape(&mut self, c: char) -> R<CharSet> {
-        Ok(match c {
+        let name = match c {
+            's' | 'S' | 'i' | 'I' | 'c' | 'C' | 'd' | 'D' | 'w' | 'W' => String::new(),
+            'p' | 'P' => self.property_name()?,
+            _ => {
+                self.at -= 2;
+                return Err(self.fail(&format!("'\\{c}' is not an escape of XPath's regular expressions")));
+            }
+        };
+        let key = (c, name);
+        if let Some(set) = self.escapes.get(&key) {
+            return Ok(set.clone());
+        }
+        let set = match c {
             's' => charset::space_chars(),
             'S' => charset::space_chars().complement(),
             'i' => charset::name_start_chars(),
@@ -392,17 +428,16 @@ impl Parser<'_> {
             'D' => charset::digit_chars().complement(),
             'w' => charset::word_chars(),
             'W' => charset::word_chars().complement(),
-            'p' => self.property()?,
-            'P' => self.property()?.complement(),
-            _ => {
-                self.at -= 2;
-                return Err(self.fail(&format!("'\\{c}' is not an escape of XPath's regular expressions")));
-            }
-        })
+            'p' => self.property(&key.1)?,
+            _ => self.property(&key.1)?.complement(),
+        };
+        self.hold(&set)?;
+        self.escapes.insert(key, set.clone());
+        Ok(set)
     }
 
-    /// After \p or \P: {name}, a category (IsCategory) or Is and a block name (IsBlock).
-    fn property(&mut self) -> R<CharSet> {
+    /// After \p or \P: {name}; the name.
+    fn property_name(&mut self) -> R<String> {
         if self.next() != Some('{') {
             return Err(self.fail("\\p and \\P are followed by '{'"));
         }
@@ -415,17 +450,32 @@ impl Parser<'_> {
         }
         let name: String = self.chars[start..self.at].iter().collect();
         self.at += 1;
+        Ok(name)
+    }
+
+    /// The set a property name names: a category (IsCategory) or Is and a block name (IsBlock).
+    fn property(&self, name: &str) -> R<CharSet> {
         let set = match name.strip_prefix("Is") {
             Some(block) if !block.is_empty() && block.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => charset::block(block),
             Some(_) => None,
-            None => charset::category(&name),
+            None => charset::category(name),
         };
         set.ok_or_else(|| self.fail(&format!("'{name}' is not a category or a block this processor knows")))
+    }
+
+    /// Counts the ranges of a set this expression keeps against MAX_CLASS_RANGES (KXLM0005).
+    fn hold(&mut self, set: &CharSet) -> R<()> {
+        self.held += set.ranges().len();
+        if self.held > MAX_CLASS_RANGES {
+            return Err(XPathError::new("KXLM0005", format!("the character classes of a regular expression hold more than the limit of {MAX_CLASS_RANGES} ranges")));
+        }
+        Ok(())
     }
 
     /// After '[': a character group, perhaps with a subtraction, and its ']' (XSD 1.1 [75]-[78]).
     fn class_expr(&mut self) -> R<CharSet> {
         self.enter()?;
+        let start = self.at - 1;
         let negated = self.peek() == Some('^');
         if negated {
             self.at += 1;
@@ -455,6 +505,18 @@ impl Parser<'_> {
             return Err(self.fail("a character class ends with ']' (after a subtraction, too)"));
         }
         self.depth -= 1;
+        self.keep_class(start, set)
+    }
+
+    /// The set of the class written from start to here: the one kept for the same text before, or this one, kept.
+    #[inline(never)]
+    fn keep_class(&mut self, start: usize, set: CharSet) -> R<CharSet> {
+        let text = self.chars[start..self.at].to_vec();
+        if let Some(kept) = self.classes.get(&text) {
+            return Ok(kept.clone());
+        }
+        self.hold(&set)?;
+        self.classes.insert(text, set.clone());
         Ok(set)
     }
 
