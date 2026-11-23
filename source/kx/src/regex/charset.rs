@@ -246,3 +246,23 @@ pub fn space_chars() -> CharSet {
 pub fn digit_chars() -> CharSet {
     of_categories(&[Gc::Nd])
 }
+
+/// The entry of CATEGORIES that holds c, if any.
+fn category_entry(c: char) -> Option<&'static (u32, u32, Gc)> {
+    let cp = c as u32;
+    let i = CATEGORIES.partition_point(|entry| entry.1 < cp);
+    CATEGORIES.get(i).filter(|entry| entry.0 <= cp)
+}
+
+/// The General Category of c; None when c is unassigned (Cn).
+pub fn general_category(c: char) -> Option<Gc> {
+    category_entry(c).map(|entry| entry.2)
+}
+
+/// The zero of c's family when c is a decimal digit (Nd); None for any other character. Unicode encodes each
+/// family's ten digits in a row from 0 to 9, so a run of Nd in the table is whole families from a zero.
+pub fn digit_zero(c: char) -> Option<char> {
+    let entry = category_entry(c).filter(|entry| entry.2 == Gc::Nd)?;
+    let cp = c as u32;
+    char::from_u32(cp - (cp - entry.0) % 10)
+}

@@ -80,7 +80,9 @@ fn has(kind: &str, value: &str) -> bool {
         "feature" => matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal"),
         "xsd-version" => value == "1.1",
         "xml-version" => value.starts_with("1.0"),
-        "language" | "default-language" => value == "en",
+        "language" => kx::format::language(Some(value)).is_some(),
+        "default-language" => value == "en",
+        "format-integer-sequence" => kx::format::numbering::supports_numbering(value),
         _ => false,
     }
 }

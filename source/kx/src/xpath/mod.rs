@@ -16,6 +16,7 @@ pub mod fn_array;
 pub mod fn_constructors;
 pub mod fn_core;
 pub mod fn_datetime;
+pub mod fn_format;
 pub mod fn_hof;
 pub mod fn_map;
 pub mod fn_node;
@@ -48,6 +49,8 @@ mod tests_eval_types;
 mod tests_fn_core;
 #[cfg(test)]
 mod tests_fn_datetime;
+#[cfg(test)]
+mod tests_fn_format;
 #[cfg(test)]
 mod tests_fn_hof;
 #[cfg(test)]

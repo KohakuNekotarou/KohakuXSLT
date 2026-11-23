@@ -160,6 +160,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_constructors::register_constructor_functions(&mut library);
         super::fn_datetime::register_datetime_functions(&mut library);
         super::fn_regex::register_regex_functions(&mut library);
+        super::fn_format::register_format_functions(&mut library);
         library
     });
     &LIBRARY
