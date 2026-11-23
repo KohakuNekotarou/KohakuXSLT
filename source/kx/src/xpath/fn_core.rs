@@ -120,9 +120,9 @@ fn distinct_key(a: &Atomic) -> Result<DistinctKey, XPathError> {
     Ok(DistinctKey::Other(t, a.canonical()))
 }
 
-fn distinct_values(a: &mut Args) -> R {
+fn distinct_values(call: &CallContext<'_>, a: &mut Args) -> R {
     if a.len() > 1 {
-        check_collation(&a[1])?;
+        check_collation(call, &a[1])?;
     }
     let mut out = Sequence::new();
     let mut buckets: HashMap<DistinctKey, Vec<usize>> = HashMap::new();
@@ -140,9 +140,9 @@ fn distinct_values(a: &mut Args) -> R {
     Ok(out)
 }
 
-fn index_of(a: &mut Args) -> R {
+fn index_of(call: &CallContext<'_>, a: &mut Args) -> R {
     if a.len() > 2 {
-        check_collation(&a[2])?;
+        check_collation(call, &a[2])?;
     }
     let search = atomic_of(&a[1])?;
     Ok(a[0]
@@ -215,9 +215,9 @@ fn unify(c: &mut Sequence, function: &str) -> Result<(), XPathError> {
     Ok(())
 }
 
-fn min_max(a: &mut Args, max: bool) -> R {
+fn min_max(call: &CallContext<'_>, a: &mut Args, max: bool) -> R {
     if a.len() > 1 {
-        check_collation(&a[1])?;
+        check_collation(call, &a[1])?;
     }
     let mut c = converted(&a[0])?;
     if c.is_empty() {
@@ -419,13 +419,13 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "subsequence", &["item()*", "xs:double"], |_, a| subsequence(a));
     define(lib, fn_, "subsequence", &["item()*", "xs:double", "xs:double"], |_, a| subsequence(a));
     define(lib, fn_, "unordered", &["item()*"], |_, a| Ok(std::mem::take(&mut a[0])));
-    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*"], |_, a| distinct_values(a));
-    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], |_, a| distinct_values(a));
-    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], |_, a| index_of(a));
-    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], |_, a| index_of(a));
+    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*"], |call, a| distinct_values(call, a));
+    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], |call, a| distinct_values(call, a));
+    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], |call, a| index_of(call, a));
+    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], |call, a| index_of(call, a));
     define(lib, fn_, "deep-equal", &["item()*", "item()*"], |_, a| Ok(boolean_value(deep_equal(&a[0], &a[1]))));
-    define(lib, fn_, "deep-equal", &["item()*", "item()*", "xs:string"], |_, a| {
-        check_collation(&a[2])?;
+    define(lib, fn_, "deep-equal", &["item()*", "item()*", "xs:string"], |call, a| {
+        check_collation(call, &a[2])?;
         Ok(boolean_value(deep_equal(&a[0], &a[1])))
     });
     define(lib, fn_, "zero-or-one", &["item()*"], |_, a| {
@@ -451,10 +451,10 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "sum", &["xs:anyAtomicType*"], |_, a| sum(a));
     define(lib, fn_, "sum", &["xs:anyAtomicType*", "xs:anyAtomicType?"], |_, a| sum(a));
     define(lib, fn_, "avg", &["xs:anyAtomicType*"], |_, a| avg(a));
-    define(lib, fn_, "max", &["xs:anyAtomicType*"], |_, a| min_max(a, true));
-    define(lib, fn_, "max", &["xs:anyAtomicType*", "xs:string"], |_, a| min_max(a, true));
-    define(lib, fn_, "min", &["xs:anyAtomicType*"], |_, a| min_max(a, false));
-    define(lib, fn_, "min", &["xs:anyAtomicType*", "xs:string"], |_, a| min_max(a, false));
+    define(lib, fn_, "max", &["xs:anyAtomicType*"], |call, a| min_max(call, a, true));
+    define(lib, fn_, "max", &["xs:anyAtomicType*", "xs:string"], |call, a| min_max(call, a, true));
+    define(lib, fn_, "min", &["xs:anyAtomicType*"], |call, a| min_max(call, a, false));
+    define(lib, fn_, "min", &["xs:anyAtomicType*", "xs:string"], |call, a| min_max(call, a, false));
     // Numbers.
     define(lib, fn_, "abs", &["xs:numeric?"], |_, a| rounded(&a[0], Rounding::Abs, 0));
     define(lib, fn_, "ceiling", &["xs:numeric?"], |_, a| rounded(&a[0], Rounding::Ceiling, 0));

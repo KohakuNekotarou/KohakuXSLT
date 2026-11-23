@@ -19,6 +19,8 @@ pub(crate) struct EvalSetup {
     /// (prefix, URI) added to the static context.
     pub namespaces: Vec<(String, String)>,
     pub default_element_namespace: String,
+    /// The static base URI ("" is none).
+    pub base_uri: String,
     pub limits: Limits,
     /// The cancel flag is set before the evaluation starts.
     pub cancelled: bool,
@@ -33,6 +35,7 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
         sc.namespaces.insert(prefix.clone(), uri.clone());
     }
     sc.default_element_namespace.clone_from(&setup.default_element_namespace);
+    sc.base_uri.clone_from(&setup.base_uri);
     let compiled = compile_xpath(expression, &sc)?;
     let mut dc = DynamicContext::default();
     if !setup.xml.is_empty() {

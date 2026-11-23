@@ -61,9 +61,9 @@ fn string_to_codepoints(call: &CallContext<'_>, a: &Args) -> R {
 
 // --- Comparing ---
 
-fn compare(a: &Args) -> R {
+fn compare(call: &CallContext<'_>, a: &Args) -> R {
     if a.len() > 2 {
-        check_collation(&a[2])?;
+        check_collation(call, &a[2])?;
     }
     let (Some(x), Some(y)) = (optional_atomic(&a[0]), optional_atomic(&a[1])) else {
         return Ok(Sequence::new());
@@ -80,9 +80,9 @@ fn codepoint_equal(a: &Args) -> Sequence {
 }
 
 /// Whether some string of $input, tokenized at white space, holds the token (white space trimmed from its ends).
-fn contains_token(a: &Args) -> R {
+fn contains_token(call: &CallContext<'_>, a: &Args) -> R {
     if a.len() > 2 {
-        check_collation(&a[2])?;
+        check_collation(call, &a[2])?;
     }
     let token = text(&a[1]).trim_matches(xmlchars::is_whitespace);
     if token.is_empty() {
@@ -189,8 +189,8 @@ fn substring_after(x: &str, y: &str) -> Sequence {
 /// name($arg1 as xs:string?, $arg2 as xs:string?) and name(..., $collation as xs:string).
 fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&str, &str) -> Sequence) {
     define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?"], move |_, a| Ok(f(text(&a[0]), text(&a[1]))));
-    define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?", "xs:string"], move |_, a| {
-        check_collation(&a[2])?;
+    define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?", "xs:string"], move |call, a| {
+        check_collation(call, &a[2])?;
         Ok(f(text(&a[0]), text(&a[1])))
     });
 }
@@ -199,11 +199,11 @@ pub fn register_string_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
     define(lib, fn_, "codepoints-to-string", &["xs:integer*"], |_, a| codepoints_to_string(a));
     define(lib, fn_, "string-to-codepoints", &["xs:string?"], |call, a| string_to_codepoints(call, a));
-    define(lib, fn_, "compare", &["xs:string?", "xs:string?"], |_, a| compare(a));
-    define(lib, fn_, "compare", &["xs:string?", "xs:string?", "xs:string"], |_, a| compare(a));
+    define(lib, fn_, "compare", &["xs:string?", "xs:string?"], |call, a| compare(call, a));
+    define(lib, fn_, "compare", &["xs:string?", "xs:string?", "xs:string"], |call, a| compare(call, a));
     define(lib, fn_, "codepoint-equal", &["xs:string?", "xs:string?"], |_, a| Ok(codepoint_equal(a)));
-    define(lib, fn_, "contains-token", &["xs:string*", "xs:string"], |_, a| contains_token(a));
-    define(lib, fn_, "contains-token", &["xs:string*", "xs:string", "xs:string"], |_, a| contains_token(a));
+    define(lib, fn_, "contains-token", &["xs:string*", "xs:string"], |call, a| contains_token(call, a));
+    define(lib, fn_, "contains-token", &["xs:string*", "xs:string", "xs:string"], |call, a| contains_token(call, a));
     define_with(lib, fn_, "concat", &["xs:anyAtomicType?", "xs:anyAtomicType?"], true, |_, a| Ok(concat(a)));
     define(lib, fn_, "string-join", &["xs:anyAtomicType*"], |_, a| Ok(string_join(a)));
     define(lib, fn_, "string-join", &["xs:anyAtomicType*", "xs:string"], |_, a| Ok(string_join(a)));

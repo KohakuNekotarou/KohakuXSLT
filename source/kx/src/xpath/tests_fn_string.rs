@@ -88,6 +88,24 @@ fn fn_string_matching_and_comparing() {
 }
 
 #[test]
+fn fn_relative_collation_uris() {
+    // F&O 3.1 section 5.3.5: a relative collation URI is resolved against the static base URI (qt3
+    // fn-substring-after-23 and fn-substring-before-23).
+    let base = EvalSetup { base_uri: "http://www.w3.org/2005/xpath-functions/".into(), ..EvalSetup::default() };
+    assert_eq!(run_with("substring-after('banana', 'a', 'collation/codepoint')", &base), "string \"nana\"");
+    assert_eq!(run_with("substring-before('banana', 'n', 'collation/codepoint')", &base), "string \"ba\"");
+    assert_eq!(run_with("compare('a', 'b', 'collation/codepoint')", &base), "integer -1");
+    assert_eq!(run_with("contains-token('a b', 'b', 'collation/codepoint')", &base), "boolean true");
+    assert_eq!(run_with("distinct-values(('a', 'a'), 'collation/codepoint')", &base), "string \"a\"");
+    assert_eq!(run_with("deep-equal(1, 1, 'collation/codepoint')", &base), "boolean true");
+    assert_eq!(run_with("compare('a', 'b', 'collation/other')", &base), "FOCH0002");
+    let deeper = EvalSetup { base_uri: "http://www.w3.org/2005/xpath-functions/x/y".into(), ..EvalSetup::default() };
+    assert_eq!(run_with("compare('a', 'b', '../collation/codepoint')", &deeper), "integer -1");
+    // Without a static base URI a relative one cannot be resolved.
+    assert_eq!(run("compare('a', 'b', 'collation/codepoint')"), "FOCH0002");
+}
+
+#[test]
 fn fn_substring_rules() {
     // F&O 3.1 section 5.4.3, the examples.
     assert_eq!(run("substring('motor car', 6)"), "string \" car\"");

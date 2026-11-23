@@ -10,6 +10,7 @@ use super::expr::NamespacesPtr;
 use super::sequence_types::{SeqTypeC, parse_resolved_sequence_type};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
+use crate::core::uri::resolve_reference;
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
 
@@ -381,10 +382,14 @@ pub fn atomic_of(arg: &[Item]) -> Result<&Atomic, XPathError> {
     optional_atomic(arg).ok_or_else(|| XPathError::new("XPTY0004", "an argument has no value"))
 }
 
-/// FOCH0002 unless collation (an xs:string argument) names the Unicode codepoint collation.
-pub fn check_collation(collation: &[Item]) -> Result<(), XPathError> {
-    match optional_atomic(collation).and_then(Atomic::as_str) {
-        Some(uri) if uri != CODEPOINT_COLLATION => Err(XPathError::new("FOCH0002", format!("the collation {uri} is not supported"))),
-        _ => Ok(()),
+/// FOCH0002 unless collation (an xs:string argument) names the Unicode codepoint collation - a relative URI once
+/// resolved against the static base URI (F&O 3.1 section 5.3.5; FOCH0002 when there is none to resolve it with).
+pub fn check_collation(call: &CallContext<'_>, collation: &[Item]) -> Result<(), XPathError> {
+    let Some(uri) = optional_atomic(collation).and_then(Atomic::as_str) else {
+        return Ok(());
+    };
+    if uri == CODEPOINT_COLLATION || resolve_reference(uri, &call.site.base_uri).is_some_and(|resolved| resolved == CODEPOINT_COLLATION) {
+        return Ok(());
     }
+    Err(XPathError::new("FOCH0002", format!("the collation {uri} is not supported")))
 }
