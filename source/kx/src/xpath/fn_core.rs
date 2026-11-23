@@ -58,7 +58,7 @@ fn remove(a: &mut Args) -> R {
 }
 
 /// fn:round on an xs:double: the nearest integer, a tie toward positive infinity.
-fn round_half_up(x: f64) -> f64 {
+pub(crate) fn round_half_up(x: f64) -> f64 {
     if x.is_nan() || x.is_infinite() {
         return x;
     }

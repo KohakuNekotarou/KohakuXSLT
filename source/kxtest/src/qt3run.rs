@@ -113,13 +113,24 @@ struct Environment {
 
 type EnvPtr = Arc<Environment>;
 
+/// A static context with env's namespaces: a zero-length prefix declares the default namespace for elements and
+/// types (catalog-schema.xsd, the namespace element).
+fn static_context_of(env: &Environment) -> StaticContext {
+    let mut sc = StaticContext::default();
+    for (prefix, uri) in &env.namespaces {
+        if prefix.is_empty() {
+            sc.default_element_namespace.clone_from(uri);
+        } else {
+            sc.namespaces.insert(prefix.clone(), uri.clone());
+        }
+    }
+    sc
+}
+
 /// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
 /// $result.
 fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>) -> Result<Sequence, XPathError> {
-    let mut sc = StaticContext::default();
-    for (prefix, uri) in &env.namespaces {
-        sc.namespaces.insert(prefix.clone(), uri.clone());
-    }
+    let mut sc = static_context_of(env);
     sc.base_uri.clone_from(&env.base_uri);
     sc.variables.clone_from(&env.variable_names);
     let mut dc = DynamicContext::default();
@@ -198,11 +209,7 @@ fn evaluate_parts(env: &mut Environment, params: &[NodeRef], context_item: Optio
         let mut value = evaluate_in(env, &attribute(param, "select"), options, None)?;
         let declared = attribute(param, "as");
         if !trim(&declared).is_empty() {
-            let mut sc = StaticContext::default();
-            for (prefix, uri) in &env.namespaces {
-                sc.namespaces.insert(prefix.clone(), uri.clone());
-            }
-            value = coerce_argument(value, &parse_resolved_sequence_type(trim(&declared), &sc)?)?;
+            value = coerce_argument(value, &parse_resolved_sequence_type(trim(&declared), &static_context_of(env))?)?;
         }
         let name = attribute(param, "name");
         let name = trim(&name);
@@ -923,6 +930,7 @@ mod tests {
   <test-case name="serialization-or-eq"><test>1</test><result><any-of><serialization-matches>1</serialization-matches><assert-eq>1</assert-eq></any-of></result></test-case>
   <test-case name="xquery-only"><dependency type="spec" value="XQ31+"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="namespace"><environment ref="doc1"/><test>('p:x' cast as xs:QName) instance of xs:QName</test><result><assert-true/></result></test-case>
+  <test-case name="default-namespace"><environment><namespace prefix="" uri="urn:d"/></environment><test>namespace-uri-from-QName(xs:QName("n"))</test><result><assert-string-value>urn:d</assert-string-value></result></test-case>
   <test-case name="variable"><environment><source role="$d" file="doc1.xml"/></environment><test>$d instance of document-node()</test><result><assert-true/></result></test-case>
   <test-case name="param"><environment><param name="x" select="40 + 2" declared="true"/></environment><test>$x</test><result><assert-eq>42</assert-eq></result></test-case>
   <test-case name="schema"><environment><schema uri="urn:s" file="s.xsd"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
@@ -971,6 +979,8 @@ mod tests {
             ("serialization", "n/a"),
             ("serialization-or-eq", "pass"),
             ("namespace", "pass"),
+            // A zero-length prefix declares the default namespace for elements and types (catalog-schema.xsd).
+            ("default-namespace", "pass"),
             ("variable", "pass"),
             ("param", "pass"),
             ("schema", "n/a"),

@@ -13,6 +13,8 @@ pub mod expr_types;
 pub mod fn_constructors;
 pub mod fn_core;
 pub mod fn_node;
+pub mod fn_qname;
+pub mod fn_string;
 pub mod functions;
 pub mod lexer;
 pub mod node_test;
@@ -30,6 +32,8 @@ mod tests_eval_types;
 mod tests_fn_core;
 #[cfg(test)]
 mod tests_fn_node;
+#[cfg(test)]
+mod tests_fn_string;
 #[cfg(test)]
 mod tests_lexer;
 #[cfg(test)]

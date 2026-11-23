@@ -1,0 +1,222 @@
+//! The string functions of F&O 3.1: code points (section 5.2), comparing strings (5.3.6, 5.3.7, 5.3.9), functions on
+//! string values (5.4) and substring matching (5.5). Strings are compared under the Unicode codepoint collation, the
+//! only one this version has (any other is FOCH0002); positions and lengths count code points. fn:upper-case,
+//! fn:lower-case and fn:normalize-unicode need Unicode's tables and come later.
+
+use std::collections::HashMap;
+
+use super::context::FN_NAMESPACE;
+use super::fn_core::round_half_up;
+use super::functions::{CallContext, FunctionLibrary, boolean_value, check_collation, define, define_with, integer_value, optional_atomic, string_of};
+use crate::core::error::XPathError;
+use crate::core::integer::Integer;
+use crate::core::xmlchars;
+use crate::xdm::item::{Atomic, Item, Sequence, string_value};
+use crate::xdm::types::Type;
+
+type Args = [Sequence];
+type R = Result<Sequence, XPathError>;
+
+/// The value of an xs:string? argument, "" for the empty sequence.
+fn text(arg: &[Item]) -> &str {
+    optional_atomic(arg).and_then(Atomic::as_str).unwrap_or("")
+}
+
+/// The value of an xs:double argument.
+fn double_arg(arg: &[Item]) -> f64 {
+    optional_atomic(arg).and_then(Atomic::as_double).unwrap_or(f64::NAN)
+}
+
+fn string(value: impl Into<String>) -> Sequence {
+    string_of(value, Type::String)
+}
+
+/// fn:string(.), what the zero-argument forms take (XPDY0002 when the context item is absent).
+fn context_string(call: &CallContext<'_>) -> Result<String, XPathError> {
+    Ok(string_value(call.focus.context_item()?))
+}
+
+// --- Code points ---
+
+fn codepoints_to_string(a: &Args) -> R {
+    let mut out = String::with_capacity(a[0].len());
+    for item in &a[0] {
+        let Item::Atomic(v) = item else {
+            continue;
+        };
+        let c = v.as_integer().and_then(Integer::as_i64).and_then(|n| u32::try_from(n).ok()).and_then(char::from_u32).filter(|c| xmlchars::is_char(*c));
+        match c {
+            Some(c) => out.push(c),
+            None => return Err(XPathError::new("FOCH0001", format!("{} is not the code point of an XML character", v.canonical()))),
+        }
+    }
+    Ok(string(out))
+}
+
+fn string_to_codepoints(call: &CallContext<'_>, a: &Args) -> R {
+    let s = text(&a[0]);
+    call.dynamic.check_length(s.chars().count())?;
+    Ok(s.chars().map(|c| Item::Atomic(Atomic::integer(Integer::from(i64::from(u32::from(c)))))).collect())
+}
+
+// --- Comparing ---
+
+fn compare(a: &Args) -> R {
+    if a.len() > 2 {
+        check_collation(&a[2])?;
+    }
+    let (Some(x), Some(y)) = (optional_atomic(&a[0]), optional_atomic(&a[1])) else {
+        return Ok(Sequence::new());
+    };
+    // UTF-8's byte order is the code points' order.
+    Ok(integer_value(x.as_str().unwrap_or("").cmp(y.as_str().unwrap_or("")) as i64))
+}
+
+fn codepoint_equal(a: &Args) -> Sequence {
+    match (optional_atomic(&a[0]), optional_atomic(&a[1])) {
+        (Some(x), Some(y)) => boolean_value(x.as_str() == y.as_str()),
+        _ => Sequence::new(),
+    }
+}
+
+/// Whether some string of $input, tokenized at white space, holds the token (white space trimmed from its ends).
+fn contains_token(a: &Args) -> R {
+    if a.len() > 2 {
+        check_collation(&a[2])?;
+    }
+    let token = text(&a[1]).trim_matches(xmlchars::is_whitespace);
+    if token.is_empty() {
+        return Ok(boolean_value(false));
+    }
+    let found = a[0].iter().any(|item| matches!(item, Item::Atomic(s) if s.as_str().unwrap_or("").split(xmlchars::is_whitespace).any(|t| t == token)));
+    Ok(boolean_value(found))
+}
+
+// --- Functions on string values ---
+
+fn concat(a: &Args) -> Sequence {
+    let mut out = String::new();
+    for arg in a {
+        if let Some(v) = optional_atomic(arg) {
+            out += &v.canonical();
+        }
+    }
+    string(out)
+}
+
+fn string_join(a: &Args) -> Sequence {
+    let separator = if a.len() > 1 { text(&a[1]) } else { "" };
+    let mut out = String::new();
+    for (i, item) in a[0].iter().enumerate() {
+        if i > 0 {
+            out += separator;
+        }
+        if let Item::Atomic(v) = item {
+            out += &v.canonical();
+        }
+    }
+    string(out)
+}
+
+/// The characters at positions p (from 1) with round($start) <= p < round($start) + round($length), compared as
+/// doubles (so NaN selects none); $length infinite when it is not given.
+fn substring(a: &Args) -> Sequence {
+    let start = round_half_up(double_arg(&a[1]));
+    let end = if a.len() > 2 { start + round_half_up(double_arg(&a[2])) } else { f64::INFINITY };
+    let mut out = String::new();
+    if start.is_nan() || end.is_nan() {
+        return string(out);
+    }
+    for (i, c) in text(&a[0]).chars().enumerate() {
+        let p = (i + 1) as f64;
+        if p >= end {
+            break;
+        }
+        if p >= start {
+            out.push(c);
+        }
+    }
+    string(out)
+}
+
+fn string_length(s: &str) -> Sequence {
+    integer_value(s.chars().count() as i64)
+}
+
+/// White space (XML's S) trimmed from both ends, each run inside made one space.
+fn normalize_space(s: &str) -> Sequence {
+    string(s.split(xmlchars::is_whitespace).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
+/// Each character of $mapString maps to the one at the same position of $transString, or to nothing past its end;
+/// the first occurrence counts.
+fn translate(a: &Args) -> Sequence {
+    let mut to: Vec<char> = text(&a[2]).chars().collect();
+    to.reverse();
+    let mut map: HashMap<char, Option<char>> = HashMap::new();
+    for c in text(&a[1]).chars() {
+        let target = to.pop();
+        map.entry(c).or_insert(target);
+    }
+    let out: String = text(&a[0]).chars().filter_map(|c| map.get(&c).copied().unwrap_or(Some(c))).collect();
+    string(out)
+}
+
+// --- Substring matching ---
+
+fn contains(x: &str, y: &str) -> Sequence {
+    boolean_value(x.contains(y))
+}
+
+fn starts_with(x: &str, y: &str) -> Sequence {
+    boolean_value(x.starts_with(y))
+}
+
+fn ends_with(x: &str, y: &str) -> Sequence {
+    boolean_value(x.ends_with(y))
+}
+
+/// What precedes the first occurrence of y in x ("" when there is none, or y is "").
+fn substring_before(x: &str, y: &str) -> Sequence {
+    string(x.find(y).map_or("", |i| &x[..i]))
+}
+
+/// What follows the first occurrence of y in x ("" when there is none; x when y is "").
+fn substring_after(x: &str, y: &str) -> Sequence {
+    string(x.find(y).map_or("", |i| &x[i + y.len()..]))
+}
+
+/// name($arg1 as xs:string?, $arg2 as xs:string?) and name(..., $collation as xs:string).
+fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&str, &str) -> Sequence) {
+    define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?"], move |_, a| Ok(f(text(&a[0]), text(&a[1]))));
+    define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?", "xs:string"], move |_, a| {
+        check_collation(&a[2])?;
+        Ok(f(text(&a[0]), text(&a[1])))
+    });
+}
+
+pub fn register_string_functions(lib: &mut FunctionLibrary) {
+    let fn_ = FN_NAMESPACE;
+    define(lib, fn_, "codepoints-to-string", &["xs:integer*"], |_, a| codepoints_to_string(a));
+    define(lib, fn_, "string-to-codepoints", &["xs:string?"], |call, a| string_to_codepoints(call, a));
+    define(lib, fn_, "compare", &["xs:string?", "xs:string?"], |_, a| compare(a));
+    define(lib, fn_, "compare", &["xs:string?", "xs:string?", "xs:string"], |_, a| compare(a));
+    define(lib, fn_, "codepoint-equal", &["xs:string?", "xs:string?"], |_, a| Ok(codepoint_equal(a)));
+    define(lib, fn_, "contains-token", &["xs:string*", "xs:string"], |_, a| contains_token(a));
+    define(lib, fn_, "contains-token", &["xs:string*", "xs:string", "xs:string"], |_, a| contains_token(a));
+    define_with(lib, fn_, "concat", &["xs:anyAtomicType?", "xs:anyAtomicType?"], true, |_, a| Ok(concat(a)));
+    define(lib, fn_, "string-join", &["xs:anyAtomicType*"], |_, a| Ok(string_join(a)));
+    define(lib, fn_, "string-join", &["xs:anyAtomicType*", "xs:string"], |_, a| Ok(string_join(a)));
+    define(lib, fn_, "substring", &["xs:string?", "xs:double"], |_, a| Ok(substring(a)));
+    define(lib, fn_, "substring", &["xs:string?", "xs:double", "xs:double"], |_, a| Ok(substring(a)));
+    define(lib, fn_, "string-length", &[], |call, _| Ok(string_length(&context_string(call)?)));
+    define(lib, fn_, "string-length", &["xs:string?"], |_, a| Ok(string_length(text(&a[0]))));
+    define(lib, fn_, "normalize-space", &[], |call, _| Ok(normalize_space(&context_string(call)?)));
+    define(lib, fn_, "normalize-space", &["xs:string?"], |_, a| Ok(normalize_space(text(&a[0]))));
+    define(lib, fn_, "translate", &["xs:string?", "xs:string", "xs:string"], |_, a| Ok(translate(a)));
+    define_matching(lib, "contains", contains);
+    define_matching(lib, "starts-with", starts_with);
+    define_matching(lib, "ends-with", ends_with);
+    define_matching(lib, "substring-before", substring_before);
+    define_matching(lib, "substring-after", substring_after);
+}
