@@ -8,6 +8,7 @@ pub mod describe;
 pub mod expr;
 pub mod expr_call;
 pub mod expr_core;
+pub mod expr_maps;
 pub mod expr_path;
 pub mod expr_types;
 pub mod fn_constructors;
@@ -24,6 +25,8 @@ pub mod sequence_types;
 mod test_helpers;
 #[cfg(test)]
 mod tests_eval_core;
+#[cfg(test)]
+mod tests_eval_maps;
 #[cfg(test)]
 mod tests_eval_path;
 #[cfg(test)]

@@ -94,9 +94,8 @@ fn eval_static_errors() {
     assert_eq!(run("for $x in 1 return $y"), "XPST0008");
     assert_eq!(run("$p:v"), "XPST0081");
     assert_eq!(run("$Q{http://www.w3.org/2000/xmlns/}a"), "XQST0070");
-    assert_eq!(run("map { 1: 2 }"), "KXNI0001");
+    // Maps and arrays came in M1d (tests_eval_maps); what is not built yet is KXNI0001.
     assert_eq!(run("function($x) { $x }"), "KXNI0001");
-    assert_eq!(run("[1, 2]"), "KXNI0001");
     // An operator's error is placed at the operator.
     assert_eq!(error_at("1 +\n (2 div 0)"), "FOAR0001 at 2:5");
     assert_eq!(error_at("1 + $nope"), "XPST0008 at 1:5");

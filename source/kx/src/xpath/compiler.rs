@@ -9,6 +9,7 @@ use super::context::{DynamicContext, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
 use super::expr_call::{ArrowCall, make_arrow_chain, make_function_call};
 use super::expr_core::*;
+use super::expr_maps::{KeySpec, PostfixOp, make_curly_array, make_map_constructor, make_postfix, make_square_array, make_unary_lookup};
 use super::expr_path::{NodeOp, SetOp, make_axis_step, make_intersect_except, make_node_compare, make_path, make_root, make_union};
 use super::expr_types::{CastTarget, CastTargetKind, make_cast, make_instance_of, make_treat_as};
 use super::functions::{CallSite, FunctionDef, canonical_name, core_functions, is_spec_function};
@@ -117,6 +118,16 @@ impl<'a> Compiler<'a> {
             AstKind::Union => Ok(make_union(self.compile_all(&ast.children)?, place_of(ast))),
             AstKind::IntersectExcept => self.intersect_except(ast),
             AstKind::NodeCompare => self.node_comparison(ast),
+            AstKind::MapConstructor => self.map_constructor(ast),
+            AstKind::SquareArray => Ok(make_square_array(self.compile_all(&ast.children)?, place_of(ast))),
+            AstKind::CurlyArray => {
+                let content = match ast.children.first() {
+                    Some(child) => Some(self.compile(child)?),
+                    None => None,
+                };
+                Ok(make_curly_array(content, place_of(ast)))
+            }
+            AstKind::UnaryLookup => Ok(make_unary_lookup(self.key_spec(ast)?, place_of(ast))),
             _ => Err(Self::not_yet_kind(ast)),
         }
     }
@@ -236,17 +247,48 @@ impl<'a> Compiler<'a> {
         Ok(make_unary(ast.text == "-", self.compile(&ast.children[0])?, place_of(ast)))
     }
 
-    /// A primary followed by predicates (argument lists and lookups come with function items, M1d).
+    /// A primary followed by predicates and lookups, one node applying them in turn (argument lists: the dynamic
+    /// calls of function items, M1d Task 3).
     fn postfix(&mut self, ast: &Ast) -> C {
         let base = self.compile(&ast.children[0])?;
-        let mut predicates = Vec::with_capacity(ast.children.len() - 1);
+        let mut ops = Vec::with_capacity(ast.children.len() - 1);
         for part in &ast.children[1..] {
-            if part.kind != AstKind::Predicate {
-                return Err(not_yet(if part.kind == AstKind::Arguments { "dynamic function calls are" } else { "lookups are" }, part));
-            }
-            predicates.push(self.compile(&part.children[0])?);
+            ops.push(match part.kind {
+                AstKind::Predicate => PostfixOp::Predicate(self.compile(&part.children[0])?),
+                AstKind::Lookup => PostfixOp::Lookup(self.key_spec(part)?),
+                _ => return Err(not_yet("dynamic function calls are", part)),
+            });
         }
-        Ok(make_filter(base, predicates, place_of(ast)))
+        Ok(make_postfix(base, ops, place_of(ast)))
+    }
+
+    /// The key specifier of a lookup: "*", an integer literal, an NCName, or a parenthesized expression.
+    #[inline(never)]
+    fn key_spec(&mut self, lookup: &Ast) -> Result<KeySpec, XPathError> {
+        if let Some(e) = lookup.children.first() {
+            return Ok(KeySpec::Expr(self.compile(e)?));
+        }
+        let text = lookup.text.as_str();
+        if text == "*" {
+            return Ok(KeySpec::Wildcard);
+        }
+        if text.starts_with(|c: char| c.is_ascii_digit()) {
+            let value = Integer::parse(text).ok_or_else(|| static_error("XPST0003", format!("not an integer: {text}"), lookup))?;
+            return Ok(KeySpec::Integer(value));
+        }
+        Ok(KeySpec::Name(text.to_owned()))
+    }
+
+    /// map { key: value, ... }
+    #[inline(never)]
+    fn map_constructor(&mut self, ast: &Ast) -> C {
+        let mut entries = Vec::with_capacity(ast.children.len());
+        for entry in &ast.children {
+            let key = self.compile(&entry.children[0])?;
+            let value = self.compile(&entry.children[1])?;
+            entries.push((key, value));
+        }
+        Ok(make_map_constructor(entries, place_of(ast)))
     }
 
     fn type_expression(&mut self, ast: &Ast) -> C {
@@ -378,9 +420,6 @@ impl<'a> Compiler<'a> {
     fn not_yet_kind(ast: &Ast) -> XPathError {
         not_yet(
             match ast.kind {
-                AstKind::MapConstructor => "maps are",
-                AstKind::SquareArray | AstKind::CurlyArray => "arrays are",
-                AstKind::UnaryLookup => "lookups are",
                 AstKind::InlineFunction | AstKind::NamedFunctionRef | AstKind::DynamicCall | AstKind::Placeholder => "function items are",
                 _ => "this kind of expression is",
             },

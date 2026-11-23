@@ -1,10 +1,11 @@
 //! The core expressions: literals, variables, the context item, sequences, conditionals, logic, for / let / some /
-//! every, ranges, arithmetic, string concatenation, comparisons, the simple map and filters.
+//! every, ranges, arithmetic, string concatenation, comparisons and the simple map. (Filters are postfix
+//! expressions: expr_maps.)
 
 use std::sync::LazyLock;
 
 use super::context::{DynamicContext, Focus};
-use super::expr::{Expr, ExprPtr, NamespacesPtr, append_to, atomize_into, atomize_optional, filter_by_predicate, placed};
+use super::expr::{Expr, ExprPtr, NamespacesPtr, append_to, atomize_into, atomize_optional, placed};
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
@@ -354,21 +355,6 @@ impl Expr for SimpleMap {
     }
 }
 
-struct Filter {
-    base: ExprPtr,
-    predicates: Vec<ExprPtr>,
-}
-
-impl Expr for Filter {
-    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
-        let mut current = self.base.evaluate(dc, focus)?;
-        for predicate in &self.predicates {
-            current = filter_by_predicate(current, predicate.as_ref(), dc)?;
-        }
-        Ok(current)
-    }
-}
-
 pub fn make_literal(value: Atomic, at: Place) -> ExprPtr {
     placed(at, Literal(vec![Item::Atomic(value)]))
 }
@@ -440,8 +426,4 @@ pub fn make_general_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, namesp
 
 pub fn make_simple_map(steps: Vec<ExprPtr>, at: Place) -> ExprPtr {
     placed(at, SimpleMap(steps))
-}
-
-pub fn make_filter(base: ExprPtr, predicates: Vec<ExprPtr>, at: Place) -> ExprPtr {
-    placed(at, Filter { base, predicates })
 }

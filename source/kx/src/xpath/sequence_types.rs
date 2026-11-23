@@ -40,11 +40,15 @@ pub struct ItemTypeC {
     pub atomic: Type,
     /// Node.
     pub node: NodeTestC,
+    /// Map: the type of the keys (atomic, xs:numeric or xs:error).
+    pub key: Option<Box<ItemTypeC>>,
+    /// Map: the type of the values; Array: the type of the members.
+    pub member: Option<Box<SeqTypeC>>,
 }
 
 impl Default for ItemTypeC {
     fn default() -> Self {
-        Self { kind: ItemTypeCKind::AnyItem, atomic: Type::AnyAtomic, node: NodeTestC::default() }
+        Self { kind: ItemTypeCKind::AnyItem, atomic: Type::AnyAtomic, node: NodeTestC::default(), key: None, member: None }
     }
 }
 
@@ -60,7 +64,7 @@ pub struct SeqTypeC {
 impl SeqTypeC {
     /// One item of an atomic type, or none when optional ("xs:integer" or "xs:integer?").
     pub fn atomic(ty: Type, optional: bool) -> Self {
-        Self { empty_sequence: false, item: ItemTypeC { kind: ItemTypeCKind::Atomic, atomic: ty, node: NodeTestC::default() }, occurrence: optional.then_some('?') }
+        Self { empty_sequence: false, item: ItemTypeC { kind: ItemTypeCKind::Atomic, atomic: ty, ..ItemTypeC::default() }, occurrence: optional.then_some('?') }
     }
 }
 
@@ -108,6 +112,14 @@ fn atomic_item_type(name: &QName, sc: &StaticContext, at: Place) -> Result<ItemT
     Err(error("XPST0051", format!("the type {name} is not an atomic type"), at))
 }
 
+/// A map test's value type or an array test's member type (its first parameter).
+fn member_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<Option<Box<SeqTypeC>>, XPathError> {
+    match ast.params.first() {
+        Some(p) => Ok(Some(Box::new(resolve_sequence_type(p, sc, at)?))),
+        None => Ok(None),
+    }
+}
+
 /// The member, value and result types of function, map and array tests are resolved for their static errors.
 fn resolve_nested(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<(), XPathError> {
     for p in &ast.params {
@@ -143,15 +155,12 @@ pub fn resolve_sequence_type(ast: &SequenceType, sc: &StaticContext, at: Place) 
         }
         K::AnyMap => kind(ItemTypeCKind::AnyMap),
         K::TypedMap => {
-            atomic_item_type(&ast.atomic, sc, at)?;
-            resolve_nested(ast, sc, at)?;
-            kind(ItemTypeCKind::Map)
+            let key = atomic_item_type(&ast.atomic, sc, at)?;
+            let member = member_type(ast, sc, at)?;
+            ItemTypeC { kind: ItemTypeCKind::Map, key: Some(Box::new(key)), member, ..ItemTypeC::default() }
         }
         K::AnyArray => kind(ItemTypeCKind::AnyArray),
-        K::TypedArray => {
-            resolve_nested(ast, sc, at)?;
-            kind(ItemTypeCKind::Array)
-        }
+        K::TypedArray => ItemTypeC { kind: ItemTypeCKind::Array, member: member_type(ast, sc, at)?, ..ItemTypeC::default() },
     };
     Ok(SeqTypeC { empty_sequence: false, item, occurrence: ast.occurrence })
 }
@@ -171,7 +180,23 @@ pub fn matches_item(item: &Item, ty: &ItemTypeC) -> bool {
         (ItemTypeCKind::AnyFunction, Item::Function(_) | Item::Map(_) | Item::Array(_)) => true,
         (ItemTypeCKind::AnyMap, Item::Map(_)) => true,
         (ItemTypeCKind::AnyArray, Item::Array(_)) => true,
-        _ => false, // xs:error; the typed function, map and array tests (M1d Tasks 2 and 3)
+        // map(K, V): every key an instance of K, every value of V (XPath 3.1 section 2.5.5.8).
+        (ItemTypeCKind::Map, Item::Map(map)) => map.entries().all(|(key, value)| {
+            ty.key.as_ref().is_none_or(|k| matches_atomic(key, k)) && ty.member.as_ref().is_none_or(|v| matches_sequence(value, v))
+        }),
+        // array(T): every member of T (section 2.5.5.9).
+        (ItemTypeCKind::Array, Item::Array(array)) => array.members().iter().all(|member| ty.member.as_ref().is_none_or(|t| matches_sequence(member, t))),
+        _ => false, // xs:error; the typed function tests (M1d Task 3)
+    }
+}
+
+/// Whether an atomic value is an instance of an atomic item type (an atomic type, xs:numeric or xs:error).
+fn matches_atomic(a: &Atomic, ty: &ItemTypeC) -> bool {
+    match ty.kind {
+        ItemTypeCKind::Atomic => a.ty().is_subtype_of(ty.atomic),
+        ItemTypeCKind::Numeric => a.ty().is_numeric(),
+        ItemTypeCKind::AnyItem => true,
+        _ => false,
     }
 }
 
