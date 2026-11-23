@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::cast::{PrefixResolver, cast};
+use super::datetime::DateTimeValue;
+use super::duration::DurationValue;
 use super::item::{Atomic, AtomicValue};
 use super::types::Type;
 use crate::core::decimal::Decimal;
@@ -224,10 +226,38 @@ fn untyped_as_string(a: &Atomic) -> Cow<'_, Atomic> {
     }
 }
 
+/// The two durations compared (F&O 3.1 sections 8.2.1-8.2.5): equal when their months and their seconds are; an
+/// order only between two yearMonthDurations or two dayTimeDurations.
+fn compare_durations(op: CompareOp, a: &Atomic, x: &DurationValue, b: &Atomic, y: &DurationValue) -> Result<bool, XPathError> {
+    if op == CompareOp::Eq || op == CompareOp::Ne {
+        return Ok((x == y) == (op == CompareOp::Eq));
+    }
+    let both = |t: Type| a.ty().is_subtype_of(t) && b.ty().is_subtype_of(t);
+    let c = if both(Type::YearMonthDuration) {
+        x.months.cmp(&y.months)
+    } else if both(Type::DayTimeDuration) {
+        x.seconds.cmp(&y.seconds)
+    } else {
+        return Err(fail("XPTY0004", format!("an {} and an {} have no order", type_name(a.ty()), type_name(b.ty()))));
+    };
+    Ok(holds(op, c))
+}
+
+/// The two date/time values of one primitive type compared (F&O 3.1 section 9.4): by their starting instants, a
+/// value without a timezone taken in implicit_timezone; the g types eq and ne only.
+fn compare_date_times(op: CompareOp, a: &Atomic, x: &DateTimeValue, y: &DateTimeValue, implicit_timezone: i16) -> Result<bool, XPathError> {
+    let ordered = matches!(a.ty().primitive(), Type::DateTime | Type::Date | Type::Time);
+    if !ordered && op != CompareOp::Eq && op != CompareOp::Ne {
+        return Err(fail("XPTY0004", format!("{} values have no order", type_name(a.ty().primitive()))));
+    }
+    Ok(holds(op, x.instant(implicit_timezone).cmp(&y.instant(implicit_timezone))))
+}
+
 /// a op b as eq, ne, lt, le, gt, ge do: xs:untypedAtomic as xs:string; numbers promoted to a common type (NaN is
 /// unequal to everything, itself included); strings and anyURIs by code point; booleans false < true; QNames eq and
-/// ne only. XPTY0004 for operands that do not compare.
-pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic) -> Result<bool, XPathError> {
+/// ne only; durations and date/time values as F&O 3.1 sections 8.2 and 9.4 compare them, a date/time value without a
+/// timezone in implicit_timezone (minutes). XPTY0004 for operands that do not compare.
+pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic, implicit_timezone: i16) -> Result<bool, XPathError> {
     let a = untyped_as_string(left);
     let b = untyped_as_string(right);
     let (pa, pb) = (a.ty().primitive(), b.ty().primitive());
@@ -255,6 +285,12 @@ pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic) -> Result<boo
         };
         let equal = x.uri == y.uri && x.local == y.local;
         return Ok(if op == CompareOp::Eq { equal } else { !equal });
+    } else if let (Some(x), Some(y)) = (a.as_duration(), b.as_duration()) {
+        return compare_durations(op, &a, x, &b, y);
+    } else if let (Some(x), Some(y)) = (a.as_date_time(), b.as_date_time())
+        && pa == pb
+    {
+        return compare_date_times(op, &a, x, y, implicit_timezone);
     } else {
         return Err(fail("XPTY0004", format!("an {} and an {} cannot be compared", type_name(a.ty()), type_name(b.ty()))));
     };
@@ -267,14 +303,14 @@ pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic) -> Result<boo
 /// One pair of a general comparison (=, !=, <, <=, >, >=): both xs:untypedAtomic as strings; one of them cast to
 /// xs:double when the other is numeric, else to the other's primitive type; then value_compare. resolver resolves the
 /// prefix of an untyped value compared with a QName.
-pub fn general_compare_pair(op: CompareOp, a: &Atomic, b: &Atomic, resolver: Option<PrefixResolver<'_>>) -> Result<bool, XPathError> {
+pub fn general_compare_pair(op: CompareOp, a: &Atomic, b: &Atomic, resolver: Option<PrefixResolver<'_>>, implicit_timezone: i16) -> Result<bool, XPathError> {
     let untyped_a = a.ty() == Type::UntypedAtomic;
     let untyped_b = b.ty() == Type::UntypedAtomic;
     if untyped_a == untyped_b {
-        return value_compare(op, a, b); // both untyped compare as strings there
+        return value_compare(op, a, b, implicit_timezone); // both untyped compare as strings there
     }
     let (untyped, other) = if untyped_a { (a, b) } else { (b, a) };
     let target = if other.ty().is_numeric() { Type::Double } else { other.ty().primitive() };
     let cast_value = cast(untyped, target, resolver)?;
-    if untyped_a { value_compare(op, &cast_value, b) } else { value_compare(op, a, &cast_value) }
+    if untyped_a { value_compare(op, &cast_value, b, implicit_timezone) } else { value_compare(op, a, &cast_value, implicit_timezone) }
 }

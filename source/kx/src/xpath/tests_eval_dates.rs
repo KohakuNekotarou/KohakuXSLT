@@ -2,7 +2,70 @@
 //! 3.3.6-3.3.14, 3.4.26-3.4.28; F&O 3.1 section 9.2), casts among them, comparison, arithmetic and functions. The
 //! examples are the specifications'.
 
-use super::test_helpers::run;
+use super::test_helpers::{EvalSetup, run, run_with};
+
+/// The value of expression with the implicit timezone -05:00, as the specifications' examples assume.
+fn at_minus_five(expression: &str) -> String {
+    run_with(expression, &EvalSetup { implicit_timezone: -300, ..EvalSetup::default() })
+}
+
+#[test]
+fn datetime_comparisons() {
+    // F&O 3.1 sections 8.2 and 9.4, implicit timezone -05:00.
+    for (expression, expected) in [
+        ("xs:dateTime('2002-04-02T12:00:00-01:00') eq xs:dateTime('2002-04-02T17:00:00+04:00')", true),
+        ("xs:dateTime('2002-04-02T12:00:00') eq xs:dateTime('2002-04-02T23:00:00+06:00')", true),
+        ("xs:dateTime('2002-04-02T12:00:00') eq xs:dateTime('2002-04-02T17:00:00')", false),
+        ("xs:dateTime('2002-04-02T12:00:00') eq xs:dateTime('2002-04-02T12:00:00')", true),
+        ("xs:dateTime('2002-04-02T23:00:00-04:00') eq xs:dateTime('2002-04-03T02:00:00-01:00')", true),
+        ("xs:dateTime('1999-12-31T24:00:00') eq xs:dateTime('2000-01-01T00:00:00')", true),
+        ("xs:dateTime('2005-04-04T24:00:00') eq xs:dateTime('2005-04-04T00:00:00')", false),
+        ("xs:dateTime('2004-12-25T12:00:00') lt xs:dateTime('2004-12-25T12:00:01Z')", false),
+        ("xs:dateTimeStamp('2001-01-01T00:00:00Z') eq xs:dateTime('2000-12-31T19:00:00')", true),
+        ("xs:date('2004-12-25Z') eq xs:date('2004-12-25+07:00')", false),
+        ("xs:date('2004-12-25-12:00') eq xs:date('2004-12-26+12:00')", true),
+        ("xs:date('2004-12-25Z') lt xs:date('2004-12-25-05:00')", true),
+        ("xs:time('08:00:00+09:00') eq xs:time('17:00:00-06:00')", false),
+        ("xs:time('21:30:00+10:30') eq xs:time('06:00:00-05:00')", true),
+        ("xs:time('24:00:00+01:00') eq xs:time('00:00:00+01:00')", true),
+        ("xs:time('12:00:00') lt xs:time('23:00:00+06:00')", false),
+        ("xs:gYearMonth('1986-02') eq xs:gYearMonth('1986-03')", false),
+        ("xs:gYearMonth('1978-03') eq xs:gYearMonth('1986-03Z')", false),
+        ("xs:gYear('2005-12:00') eq xs:gYear('2005+12:00')", false),
+        ("xs:gYear('1976-05:00') eq xs:gYear('1976')", true),
+        ("xs:gMonthDay('--12-25-14:00') eq xs:gMonthDay('--12-26+10:00')", true),
+        ("xs:gDay('---12-05:00') ne xs:gDay('---12')", false),
+        ("xs:gMonth('--12-14:00') eq xs:gMonth('--12+10:00')", false),
+        ("xs:yearMonthDuration('P1Y') eq xs:yearMonthDuration('P12M')", true),
+        ("xs:dayTimeDuration('PT24H') eq xs:dayTimeDuration('P1D')", true),
+        ("xs:duration('P1Y') eq xs:duration('P365D')", false),
+        ("xs:yearMonthDuration('P0Y') eq xs:dayTimeDuration('PT0S')", true),
+        ("xs:duration('P1Y') eq xs:yearMonthDuration('P12M')", true),
+        ("xs:yearMonthDuration('P1Y') lt xs:yearMonthDuration('P13M')", true),
+        ("xs:dayTimeDuration('PT1S') gt xs:dayTimeDuration('PT0.999S')", true),
+        ("xs:untypedAtomic('2001-01-01') = xs:date('2001-01-01')", true),
+        ("deep-equal(xs:date('2001-01-01'), xs:date('2001-01-01Z'))", false),
+        ("deep-equal(xs:date('2001-01-01'), xs:date('2001-01-01-05:00'))", true),
+    ] {
+        assert_eq!(at_minus_five(expression), format!("boolean {expected}"), "{expression}");
+    }
+    for expression in [
+        "xs:duration('P1Y') lt xs:duration('P2Y')",
+        "xs:yearMonthDuration('P1Y') lt xs:dayTimeDuration('P1D')",
+        "xs:gDay('---01') lt xs:gDay('---02')",
+        "xs:gYear('2001') gt xs:gYear('2000')",
+        "xs:date('2001-01-01') eq xs:dateTime('2001-01-01T00:00:00')",
+        "xs:date('2001-01-01') = '2001-01-01'",
+        "xs:dayTimeDuration('PT1H') eq 3600",
+    ] {
+        assert_eq!(at_minus_five(expression), "XPTY0004", "{expression}");
+    }
+    assert_eq!(at_minus_five("count(distinct-values((xs:time('12:00:00Z'), xs:time('13:00:00+01:00'))))"), "integer 1");
+    assert_eq!(at_minus_five("count(distinct-values((xs:time('07:00:00'), xs:time('12:00:00Z'))))"), "integer 1");
+    assert_eq!(at_minus_five("count(distinct-values((xs:yearMonthDuration('P0Y'), xs:dayTimeDuration('P0D'))))"), "integer 1");
+    assert_eq!(at_minus_five("index-of((xs:date('2001-01-01Z'), xs:date('2001-01-02')), xs:date('2001-01-01-00:00'))"), "integer 1");
+    assert_eq!(at_minus_five("sort((xs:time('12:00:00Z'), xs:time('06:00:00')))"), "time 06:00:00, time 12:00:00Z");
+}
 
 #[test]
 fn datetime_lexical_round_trips() {

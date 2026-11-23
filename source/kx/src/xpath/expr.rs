@@ -112,7 +112,8 @@ fn predicate_truth(value: &[Item], position: usize) -> Result<bool, XPathError> 
     if let [Item::Atomic(a)] = value
         && a.ty().is_numeric()
     {
-        return value_compare(CompareOp::Eq, a, &Atomic::integer(Integer::from(position as i64)));
+        // Two numbers: the implicit timezone plays no part.
+        return value_compare(CompareOp::Eq, a, &Atomic::integer(Integer::from(position as i64)), 0);
     }
     effective_boolean_value(value)
 }

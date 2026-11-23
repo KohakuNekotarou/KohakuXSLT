@@ -21,14 +21,14 @@ fn a(op: ArithOp, x: &Atomic, y: &Atomic) -> String {
 
 /// "true", "false" or the error's code.
 fn v(op: CompareOp, x: &Atomic, y: &Atomic) -> String {
-    match value_compare(op, x, y) {
+    match value_compare(op, x, y, 0) {
         Ok(r) => r.to_string(),
         Err(e) => e.code,
     }
 }
 
 fn g(op: CompareOp, x: &Atomic, y: &Atomic) -> String {
-    match general_compare_pair(op, x, y, None) {
+    match general_compare_pair(op, x, y, None, 0) {
         Ok(r) => r.to_string(),
         Err(e) => e.code,
     }

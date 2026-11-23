@@ -295,7 +295,7 @@ impl Expr for ValueComparison {
         let Some(b) = atomize_optional(self.right.evaluate(dc, focus)?, VALUE_COMPARISON_OPERAND)? else {
             return Ok(Sequence::new());
         };
-        Ok(vec![Item::Atomic(Atomic::boolean(value_compare(self.op, &a, &b)?))])
+        Ok(vec![Item::Atomic(Atomic::boolean(value_compare(self.op, &a, &b, dc.implicit_timezone)?))])
     }
 }
 
@@ -323,7 +323,7 @@ impl Expr for GeneralComparison {
         for x in &a {
             for y in &b {
                 if let (Item::Atomic(x), Item::Atomic(y)) = (x, y)
-                    && general_compare_pair(self.op, x, y, Some(&resolver))?
+                    && general_compare_pair(self.op, x, y, Some(&resolver), dc.implicit_timezone)?
                 {
                     return Ok(true);
                 }

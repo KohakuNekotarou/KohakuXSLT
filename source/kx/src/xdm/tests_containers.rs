@@ -5,7 +5,6 @@ use std::any::Any;
 use std::sync::Arc;
 
 use super::array::ArrayItem;
-use super::deep_equal::deep_equal;
 use super::function::FunctionValue;
 use super::item::{Atomic, Item, QNameValue, Sequence, atomize, dismantle, effective_boolean_value, string_value};
 use super::map::{MapItem, same_key};
@@ -18,6 +17,11 @@ use crate::tree::{NodeRef, parse_document};
 use crate::xml::ParseOptions;
 use crate::xpath::context::FN_NAMESPACE;
 use crate::xpath::describe::{describe_sequence, describe_sequence_within};
+
+/// fn:deep-equal, the implicit timezone UTC.
+fn deep_equal(a: &[Item], b: &[Item]) -> Result<bool, XPathError> {
+    super::deep_equal::deep_equal(a, b, 0)
+}
 
 /// A function value for these tests: an arity, perhaps a name, and sequences it holds.
 #[derive(Debug)]

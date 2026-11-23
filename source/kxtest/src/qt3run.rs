@@ -26,6 +26,10 @@ use crate::suite_xml::{attribute, child_elements, field, has_attribute, load, lo
 /// The stack an evaluation runs on (the parser's nesting limit needs far less; this leaves room).
 const CASE_STACK: usize = 64 * 1024 * 1024;
 
+/// The implicit timezone the cases are evaluated and compared in: UTC, the dynamic context's default, so the results
+/// do not depend on the machine's timezone.
+const JUDGE_TIMEZONE: i16 = 0;
+
 #[derive(Clone, Debug)]
 pub struct Qt3RunOptions {
     /// Only the test sets whose name starts with it.
@@ -515,7 +519,7 @@ impl Judge<'_> {
             },
             "assert-deep-eq" => match self.expected(&text, &what) {
                 None => Tri::False,
-                Some(expected) => match deep_equal(r, &expected) {
+                Some(expected) => match deep_equal(r, &expected, JUDGE_TIMEZONE) {
                     Ok(true) => Tri::True,
                     Ok(false) => self.note(&what),
                     Err(e) => self.note(&format!("{what} (not compared: {} {})", e.code, e.message)),
@@ -572,7 +576,7 @@ fn is_permutation(actual: &[Item], expected: &[Item]) -> bool {
     }
     let mut used = vec![false; expected.len()];
     actual.iter().all(|a| {
-        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j])) == Ok(true));
+        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j]), JUDGE_TIMEZONE) == Ok(true));
         if let Some(j) = found {
             used[j] = true;
         }

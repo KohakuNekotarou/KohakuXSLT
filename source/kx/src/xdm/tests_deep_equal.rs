@@ -1,6 +1,5 @@
 //! The deep-equal tests (ported from the C++ test_deep_equal, expectations unchanged).
 
-use super::deep_equal::atomic_equal;
 use super::item::{Atomic, Item};
 use super::types::Type;
 use crate::core::decimal::Decimal;
@@ -8,9 +7,14 @@ use crate::core::integer::Integer;
 use crate::tree::{NodeRef, parse_document};
 use crate::xml::ParseOptions;
 
-/// fn:deep-equal of sequences without function items (which never raise an error).
+/// fn:deep-equal of sequences without function items (which never raise an error), the implicit timezone UTC.
 fn deep_equal(a: &[Item], b: &[Item]) -> bool {
-    super::deep_equal::deep_equal(a, b).unwrap()
+    super::deep_equal::deep_equal(a, b, 0).unwrap()
+}
+
+/// atomic_equal, the implicit timezone UTC.
+fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool) -> bool {
+    super::deep_equal::atomic_equal(a, b, nan_equal, 0)
 }
 
 fn int(v: i64) -> Item {

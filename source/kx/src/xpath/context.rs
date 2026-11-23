@@ -135,6 +135,9 @@ pub struct DynamicContext {
     pub limits: Limits,
     /// Where fn:trace writes; nothing is written without it.
     pub trace: Option<TraceSink>,
+    /// The implicit timezone in minutes east of UTC (F&O 3.1 section 15.6): what a date/time value without a
+    /// timezone is compared and subtracted in. 0 (UTC) unless the host sets it.
+    pub implicit_timezone: i16,
     /// The local variables (for, let, some and every bind them), one evaluation's.
     slots: Vec<Sequence>,
     ticks: u32,

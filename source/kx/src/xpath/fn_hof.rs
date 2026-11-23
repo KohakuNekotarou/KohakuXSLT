@@ -156,17 +156,17 @@ fn is_string(a: &Atomic) -> bool {
 
 /// deep-less-than (F&O 3.1 fn:sort) with the Unicode codepoint collation: the keys in lexicographic order - the
 /// empty key first, then by the first values that are not deep-equal: NaN before any other value, strings by code
-/// point, others by lt. XPTY0004 for two values lt does not compare - also when the first is NaN, so the error does
-/// not depend on which of the two came first.
-fn deep_less_than(a: &[Atomic], b: &[Atomic]) -> Result<bool, XPathError> {
+/// point, others by lt (a date/time value without a timezone in implicit_timezone). XPTY0004 for two values lt does
+/// not compare - also when the first is NaN, so the error does not depend on which of the two came first.
+fn deep_less_than(a: &[Atomic], b: &[Atomic], implicit_timezone: i16) -> Result<bool, XPathError> {
     for (i, x) in a.iter().enumerate() {
         let Some(y) = b.get(i) else {
             return Ok(is_nan(x)); // $A[1] lt () is the empty sequence: false
         };
-        if atomic_equal(x, y, true) {
+        if atomic_equal(x, y, true, implicit_timezone) {
             continue;
         }
-        let less = if is_string(x) && is_string(y) { x.as_str() < y.as_str() } else { value_compare(CompareOp::Lt, x, y)? };
+        let less = if is_string(x) && is_string(y) { x.as_str() < y.as_str() } else { value_compare(CompareOp::Lt, x, y, implicit_timezone)? };
         return Ok(is_nan(x) || less);
     }
     Ok(b.len() > a.len())
@@ -209,7 +209,7 @@ pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext) ->
             while i < middle && j < end {
                 dc.tick()?;
                 // The right one goes first only if it is less: equal keys keep their order.
-                if deep_less_than(&keys[order[j]], &keys[order[i]])? {
+                if deep_less_than(&keys[order[j]], &keys[order[i]], dc.implicit_timezone)? {
                     merged[k] = order[j];
                     j += 1;
                 } else {

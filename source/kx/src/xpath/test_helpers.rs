@@ -26,6 +26,8 @@ pub(crate) struct EvalSetup {
     pub cancelled: bool,
     /// Where fn:trace's lines go.
     pub trace: Option<Arc<Mutex<Vec<String>>>>,
+    /// The implicit timezone, in minutes (the specifications' examples take -05:00: -300).
+    pub implicit_timezone: i16,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -43,6 +45,7 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
         dc.set_context_item(Item::Node(NodeRef::root(&doc)));
     }
     dc.limits = setup.limits.clone();
+    dc.implicit_timezone = setup.implicit_timezone;
     if setup.cancelled {
         dc.limits.cancel = Some(Arc::new(AtomicBool::new(true)));
     }

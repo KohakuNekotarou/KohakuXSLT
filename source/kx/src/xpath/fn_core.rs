@@ -85,7 +85,8 @@ fn subsequence(a: &mut Args) -> R {
 
 /// The bucket of distinct-values: values equal under eq (NaN equal to NaN) always share one - numbers by their
 /// value as an xs:float (eq compares numbers exactly, as floats or as doubles, and both kinds of equality survive
-/// rounding to a float), strings, URIs and untyped values by their text.
+/// rounding to a float), strings, URIs and untyped values by their text, date/time values by their primitive type and
+/// their instant in the implicit timezone, durations by their months and seconds whatever their type.
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum DistinctKey {
     Text(String),
@@ -95,10 +96,19 @@ enum DistinctKey {
     Number(u32),
     /// QName (true) or NOTATION, by namespace and local name.
     QName(bool, String, String),
+    DateTime(Type, i128, String),
+    Duration(i64, String),
     Other(Type, String),
 }
 
-fn distinct_key(a: &Atomic) -> Result<DistinctKey, XPathError> {
+fn distinct_key(a: &Atomic, implicit_timezone: i16) -> Result<DistinctKey, XPathError> {
+    if let Some(v) = a.as_date_time() {
+        let instant = v.instant(implicit_timezone);
+        return Ok(DistinctKey::DateTime(a.ty().primitive(), instant.seconds, instant.fraction.to_string()));
+    }
+    if let Some(v) = a.as_duration() {
+        return Ok(DistinctKey::Duration(v.months, v.seconds.to_string()));
+    }
     let t = a.ty();
     let p = t.primitive();
     if matches!(p, Type::String | Type::UntypedAtomic | Type::AnyUri) {
@@ -124,14 +134,15 @@ fn distinct_values(call: &CallContext<'_>, a: &mut Args) -> R {
     if a.len() > 1 {
         check_collation(call, &a[1])?;
     }
+    let tz = call.dynamic.implicit_timezone;
     let mut out = Sequence::new();
     let mut buckets: HashMap<DistinctKey, Vec<usize>> = HashMap::new();
     for item in std::mem::take(&mut a[0]) {
         let Item::Atomic(v) = &item else {
             continue;
         };
-        let bucket = buckets.entry(distinct_key(v)?).or_default();
-        let seen = bucket.iter().any(|&i| matches!(&out[i], Item::Atomic(o) if atomic_equal(o, v, true)));
+        let bucket = buckets.entry(distinct_key(v, tz)?).or_default();
+        let seen = bucket.iter().any(|&i| matches!(&out[i], Item::Atomic(o) if atomic_equal(o, v, true, tz)));
         if !seen {
             bucket.push(out.len());
             out.push(item);
@@ -145,10 +156,11 @@ fn index_of(call: &CallContext<'_>, a: &mut Args) -> R {
         check_collation(call, &a[2])?;
     }
     let search = atomic_of(&a[1])?;
+    let tz = call.dynamic.implicit_timezone;
     Ok(a[0]
         .iter()
         .enumerate()
-        .filter(|(_, item)| matches!(item, Item::Atomic(x) if atomic_equal(x, search, false)))
+        .filter(|(_, item)| matches!(item, Item::Atomic(x) if atomic_equal(x, search, false, tz)))
         .map(|(i, _)| Item::Atomic(Atomic::integer(Integer::from(i as i64 + 1))))
         .collect())
 }
@@ -234,7 +246,7 @@ fn min_max(call: &CallContext<'_>, a: &mut Args, max: bool) -> R {
         }
         if i > 0
             && let Item::Atomic(b) = &c[best]
-            && value_compare(if max { CompareOp::Gt } else { CompareOp::Lt }, v, b)?
+            && value_compare(if max { CompareOp::Gt } else { CompareOp::Lt }, v, b, call.dynamic.implicit_timezone)?
         {
             best = i;
         }
@@ -424,10 +436,10 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], |call, a| distinct_values(call, a));
     define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], |call, a| index_of(call, a));
     define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], |call, a| index_of(call, a));
-    define(lib, fn_, "deep-equal", &["item()*", "item()*"], |_, a| Ok(boolean_value(deep_equal(&a[0], &a[1])?)));
+    define(lib, fn_, "deep-equal", &["item()*", "item()*"], |call, a| Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone)?)));
     define(lib, fn_, "deep-equal", &["item()*", "item()*", "xs:string"], |call, a| {
         check_collation(call, &a[2])?;
-        Ok(boolean_value(deep_equal(&a[0], &a[1])?))
+        Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone)?))
     });
     define(lib, fn_, "zero-or-one", &["item()*"], |_, a| {
         if a[0].len() > 1 {
