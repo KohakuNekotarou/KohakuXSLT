@@ -133,6 +133,47 @@ fn match_long_inputs() {
     assert_eq!(bounded("^(ab)*$", &abab, &mut Bounded::new(1_000, Duration::from_secs(10))), Err("KXLM0005".into()));
 }
 
+/// Counts how often the matcher asks whether to go on.
+struct Counting {
+    checks: usize,
+}
+
+impl Budget for Counting {
+    fn check(&mut self) -> Result<(), XPathError> {
+        self.checks += 1;
+        Ok(())
+    }
+
+    fn max_states(&self) -> usize {
+        usize::MAX
+    }
+}
+
+#[test]
+fn match_back_reference_work_is_counted() {
+    // Comparing a back-reference's 400,000 characters is work like taking them: the budget hears of it.
+    let half = "a".repeat(400_000);
+    let text = format!("{half}b{half}");
+    let mut budget = Counting { checks: 0 };
+    assert!(Regex::new(r"^(a*)b\1$", "").unwrap().search(&text, 0, &mut budget).unwrap().is_some());
+    assert!(budget.checks >= 800_000 / 4096 - 1, "{} checks", budget.checks);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the stack a level costs is measured in the release build")]
+fn match_nesting_on_a_small_stack() {
+    // 256 groups, each repeated, one inside another: read, compiled and run on 512KB.
+    let mut pattern = "a".to_owned();
+    for _ in 0..256 {
+        pattern = format!("({pattern})*");
+    }
+    let run = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || Regex::new(&pattern, "").map(|regex| regex.search("aaa", 0, &mut Unlimited).map(|m| m.map(|m| (m.start, m.end)))))
+        .unwrap();
+    assert_eq!(run.join().unwrap().map_err(|e| e.code).and_then(|r| r.map_err(|e| e.code)), Ok(Some((0, 3))));
+}
+
 #[test]
 fn match_runaway() {
     // A backtracking matcher tries every way these could match: the time limit stops it.

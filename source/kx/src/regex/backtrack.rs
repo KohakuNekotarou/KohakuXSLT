@@ -14,6 +14,10 @@ pub const UNSET: usize = usize::MAX;
 
 const STEPS_PER_CHECK: u32 = 4096;
 
+/// The most checks one piece of work makes (each is a look at the clock): enough for a budget that counts work by
+/// its checks, few enough to stay cheap.
+const CHECKS_PER_WORK: usize = 1024;
+
 enum Frame {
     /// Another way: go on at pc from pos.
     Retry { pc: usize, pos: usize },
@@ -42,10 +46,19 @@ impl State {
     }
 
     fn step(&mut self, budget: &mut dyn Budget) -> Result<(), XPathError> {
-        self.steps += 1;
-        if self.steps >= STEPS_PER_CHECK {
-            self.steps = 0;
-            budget.check()?;
+        self.work(1, budget)
+    }
+
+    /// Counts work worth steps steps (comparing a back-reference costs its length).
+    fn work(&mut self, steps: usize, budget: &mut dyn Budget) -> Result<(), XPathError> {
+        let total = (self.steps as usize).saturating_add(steps);
+        if total >= STEPS_PER_CHECK as usize {
+            self.steps = (total % STEPS_PER_CHECK as usize) as u32;
+            for _ in 0..(total / STEPS_PER_CHECK as usize).min(CHECKS_PER_WORK) {
+                budget.check()?;
+            }
+        } else {
+            self.steps = total as u32;
         }
         Ok(())
     }
@@ -120,13 +133,19 @@ pub fn run(program: &Program, text: &str, start: usize, budget: &mut dyn Budget,
             Inst::TextEnd => pos == text.len(),
             Inst::LineStart => pos == 0 || (pos < text.len() && text.as_bytes()[pos - 1] == b'\n'),
             Inst::LineEnd => (pos < text.len() && text.as_bytes()[pos] == b'\n') || (pos == text.len() && !text.ends_with('\n')),
-            Inst::BackRef { group, fold } => match back_reference(text, pos, &s.slots, group, fold) {
-                Some(end) => {
-                    pos = end;
-                    true
+            Inst::BackRef { group, fold } => {
+                let (start, end) = (s.slots[2 * group], s.slots[2 * group + 1]);
+                if start != UNSET && end != UNSET {
+                    s.work(end.saturating_sub(start), budget)?;
                 }
-                None => false,
-            },
+                match back_reference(text, pos, &s.slots, group, fold) {
+                    Some(end) => {
+                        pos = end;
+                        true
+                    }
+                    None => false,
+                }
+            }
             Inst::Save(slot) => {
                 s.push(Frame::Slot { slot, old: s.slots[slot] }, max_states)?;
                 s.slots[slot] = pos;
