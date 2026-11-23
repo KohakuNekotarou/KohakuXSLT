@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use super::context::{ARRAY_NAMESPACE, CODEPOINT_COLLATION, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
+use super::context::{ARRAY_NAMESPACE, CODEPOINT_COLLATION, DecimalFormats, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use super::expr::NamespacesPtr;
 use super::sequence_types::{SeqTypeC, is_list_type, is_pending_atomic_type, parse_resolved_sequence_type};
 use super::spec_signatures::{SPEC_SIGNATURES, SpecSignature};
@@ -25,6 +25,8 @@ pub struct CallSite {
     pub at: Place,
     /// The functions the static context names (fn:function-lookup); None: the core functions.
     pub library: Option<Arc<FunctionLibrary>>,
+    /// The static context's decimal formats (fn:format-number); None: only the unnamed one, with the defaults.
+    pub decimal_formats: Option<Arc<DecimalFormats>>,
 }
 
 /// The dynamic context, the focus and the call site a function is called with.

@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use super::compiler::{compile_xpath, evaluate};
-use super::context::{DynamicContext, Limits, StaticContext};
+use super::context::{DecimalFormats, DynamicContext, Limits, StaticContext};
 use super::describe::describe_sequence;
 use crate::core::error::XPathError;
 use crate::tree::{NodeRef, parse_document};
@@ -28,6 +28,8 @@ pub(crate) struct EvalSetup {
     pub trace: Option<Arc<Mutex<Vec<String>>>>,
     /// The implicit timezone, in minutes (the specifications' examples take -05:00: -300).
     pub implicit_timezone: i16,
+    /// The static context's decimal formats (None: the default unnamed one).
+    pub decimal_formats: Option<Arc<DecimalFormats>>,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -38,6 +40,7 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     }
     sc.default_element_namespace.clone_from(&setup.default_element_namespace);
     sc.base_uri.clone_from(&setup.base_uri);
+    sc.decimal_formats.clone_from(&setup.decimal_formats);
     let compiled = compile_xpath(expression, &sc)?;
     let mut dc = DynamicContext::default();
     if !setup.xml.is_empty() {

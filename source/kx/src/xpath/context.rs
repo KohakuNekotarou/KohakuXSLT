@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::functions::FunctionLibrary;
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
+use crate::format::number::DecimalFormat;
 use crate::regex::Regex;
 use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
 use crate::xdm::item::{Item, QNameValue, Sequence};
@@ -35,6 +36,16 @@ pub struct StaticContext {
     pub variables: Vec<QNameValue>,
     /// The functions an expression may call by name; None: the core functions.
     pub functions: Option<Arc<FunctionLibrary>>,
+    /// The statically known decimal formats; None: only the unnamed one, with XPath 3.1's default properties.
+    pub decimal_formats: Option<Arc<DecimalFormats>>,
+}
+
+/// The statically known decimal formats (XPath 3.1 section 2.1.1): the unnamed one, and the named ones by
+/// (namespace URI, local name). Whoever makes them checks each (DecimalFormat::check).
+#[derive(Clone, Debug, Default)]
+pub struct DecimalFormats {
+    pub unnamed: DecimalFormat,
+    pub named: BTreeMap<(String, String), DecimalFormat>,
 }
 
 /// xml, xs, xsi, fn, math, map, array and err bound; fn the default function namespace; no default element
@@ -58,6 +69,7 @@ impl Default for StaticContext {
             base_uri: String::new(),
             variables: Vec::new(),
             functions: None,
+            decimal_formats: None,
         }
     }
 }

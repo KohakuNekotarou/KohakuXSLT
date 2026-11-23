@@ -15,7 +15,8 @@ use kx::xdm::deep_equal::deep_equal;
 use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_value};
 use kx::xdm::types::Type;
 use kx::xml::ParseOptions;
-use kx::xpath::context::CODEPOINT_COLLATION;
+use kx::format::number::DecimalFormat;
+use kx::xpath::context::{CODEPOINT_COLLATION, DecimalFormats};
 use kx::xpath::describe::describe_sequence_within;
 use kx::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
@@ -115,6 +116,8 @@ struct Environment {
     context_item: Option<Item>,
     variable_names: Vec<QNameValue>,
     variable_values: Vec<Sequence>,
+    /// Its <decimal-format> elements; None when it has none.
+    decimal_formats: Option<Arc<DecimalFormats>>,
 }
 
 type EnvPtr = Arc<Environment>;
@@ -130,7 +133,62 @@ fn static_context_of(env: &Environment) -> StaticContext {
             sc.namespaces.insert(prefix.clone(), uri.clone());
         }
     }
+    sc.decimal_formats.clone_from(&env.decimal_formats);
     sc
+}
+
+/// The namespace URI prefix is bound to at element (its in-scope namespaces), if any.
+fn uri_in_scope(element: &NodeRef, prefix: &str) -> Option<String> {
+    let names = element.doc.names();
+    in_scope_bindings(&element.doc, element.index).into_iter().find(|b| names.prefix(b.prefix) == prefix).map(|b| names.uri_text(b.uri).to_owned())
+}
+
+/// The one character of element's attribute name into field, when it has the attribute.
+fn read_character(element: &NodeRef, name: &str, field: &mut char) -> Result<(), String> {
+    if !has_attribute(element, name) {
+        return Ok(());
+    }
+    let value = attribute(element, name);
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => {
+            *field = c;
+            Ok(())
+        }
+        _ => Err(format!("{name}=\"{value}\" is not one character")),
+    }
+}
+
+/// An environment's <decimal-format>, added to formats: its properties (one character each, but infinity and NaN),
+/// checked; its name a lexical QName resolved with the element's own namespaces (the catalog declares them on it).
+fn read_decimal_format(element: &NodeRef, formats: &mut DecimalFormats) -> Result<(), String> {
+    let mut format = DecimalFormat::default();
+    read_character(element, "decimal-separator", &mut format.decimal_separator)?;
+    read_character(element, "grouping-separator", &mut format.grouping_separator)?;
+    read_character(element, "exponent-separator", &mut format.exponent_separator)?;
+    read_character(element, "minus-sign", &mut format.minus_sign)?;
+    read_character(element, "percent", &mut format.percent)?;
+    read_character(element, "per-mille", &mut format.per_mille)?;
+    read_character(element, "zero-digit", &mut format.zero_digit)?;
+    read_character(element, "digit", &mut format.digit)?;
+    read_character(element, "pattern-separator", &mut format.pattern_separator)?;
+    if has_attribute(element, "infinity") {
+        format.infinity = attribute(element, "infinity");
+    }
+    if has_attribute(element, "NaN") {
+        format.nan = attribute(element, "NaN");
+    }
+    format.check()?;
+    let name = attribute(element, "name");
+    let name = trim(&name);
+    if name.is_empty() {
+        formats.unnamed = format;
+        return Ok(());
+    }
+    let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+    let uri = if prefix.is_empty() { String::new() } else { uri_in_scope(element, prefix).ok_or_else(|| format!("the prefix {prefix} is not bound"))? };
+    formats.named.insert((uri, local.to_owned()), format);
+    Ok(())
 }
 
 /// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
@@ -159,6 +217,7 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
     let mut env = Environment { base_uri: file_uri(&folder.join("catalog.xml")), ..Environment::default() };
     let mut params = Vec::new();
     let mut context_item = None;
+    let mut decimal_formats: Option<DecimalFormats> = None;
     for child in child_elements(element) {
         match local_name(&child) {
             "namespace" => {
@@ -196,13 +255,20 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
                 env.unusable = format!("collation {}", attribute(&child, "uri"));
                 return Arc::new(env);
             }
-            tag @ ("schema" | "decimal-format" | "resource" | "collection" | "function-library") => {
+            "decimal-format" => {
+                if let Err(e) = read_decimal_format(&child, decimal_formats.get_or_insert_with(DecimalFormats::default)) {
+                    env.failed = format!("environment: decimal-format: {e}");
+                    return Arc::new(env);
+                }
+            }
+            tag @ ("schema" | "resource" | "collection" | "function-library") => {
                 env.unusable = format!("environment {tag}");
                 return Arc::new(env);
             }
             _ => {}
         }
     }
+    env.decimal_formats = decimal_formats.map(Arc::new);
     if let Err(e) = evaluate_parts(&mut env, &params, context_item.as_ref(), options) {
         env.failed = format!("environment: {}: {}", e.code, e.message);
     }
@@ -970,6 +1036,9 @@ mod tests {
   <test-case name="param"><environment><param name="x" select="40 + 2" declared="true"/></environment><test>$x</test><result><assert-eq>42</assert-eq></result></test-case>
   <test-case name="schema"><environment><schema uri="urn:s" file="s.xsd"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="environment-fails"><environment><param name="x" select="map { 1: 2 }"/></environment><test>$x</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="decimal-format"><environment><decimal-format minus-sign="_"/></environment><test>format-number(-1, '0')</test><result><assert-string-value>_1</assert-string-value></result></test-case>
+  <test-case name="decimal-format-named"><environment><decimal-format xmlns:x="urn:x" name="x:one" decimal-separator="," grouping-separator="."/></environment><test>format-number(12.34, '0.000,00', 'Q{urn:x}one')</test><result><assert-string-value>0.012,34</assert-string-value></result></test-case>
+  <test-case name="decimal-format-invalid"><environment><decimal-format decimal-separator="," grouping-separator=","/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
 </test-set>"#;
 
     #[test]
@@ -1021,6 +1090,11 @@ mod tests {
             ("schema", "n/a"),
             // What this processor cannot evaluate yet in an environment is its own failure, not a missing feature.
             ("environment-fails", "fail"),
+            ("decimal-format", "pass"),
+            // The name's prefix is declared on the <decimal-format> element itself, as the W3C catalog does.
+            ("decimal-format-named", "pass"),
+            // A decimal format whose separators coincide fails the case (as an XSLT stylesheet would not compile).
+            ("decimal-format-invalid", "fail"),
         ];
         for (case, verdict) in expected {
             assert_eq!(format!("{case} {}", v.get(case).map_or("", String::as_str)), format!("{case} {verdict}"));

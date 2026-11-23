@@ -457,7 +457,13 @@ impl<'a> Compiler<'a> {
             }
             return Err(static_error("XPST0017", format!("there is no function {}#{arity}", named.name), named));
         };
-        let site = CallSite { namespaces: self.namespaces.clone(), base_uri: self.sc.base_uri.clone(), at: place_of(named), library: self.sc.functions.clone() };
+        let site = CallSite {
+            namespaces: self.namespaces.clone(),
+            base_uri: self.sc.base_uri.clone(),
+            at: place_of(named),
+            library: self.sc.functions.clone(),
+            decimal_formats: self.sc.decimal_formats.clone(),
+        };
         Ok((def.clone(), name, site))
     }
 

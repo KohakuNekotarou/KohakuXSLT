@@ -6,10 +6,13 @@
 //! picture's length - except what a width modifier asks for, which MAX_WIDTH bounds.
 
 pub mod integer;
+pub mod number;
 pub mod numbering;
 pub mod words;
 #[cfg(test)]
 mod tests_integer;
+#[cfg(test)]
+mod tests_number;
 
 /// Why a picture string is refused (the caller names the error: FODF1310 for numbers, FOFD1340 for dates).
 #[derive(Clone, Debug, PartialEq, Eq)]
