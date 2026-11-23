@@ -74,6 +74,69 @@ fn regex_matches_case_insensitive() {
 }
 
 #[test]
+fn regex_replace() {
+    check(&[
+        (r#"replace("abracadabra", "bra", "*")"#, r#"string "a*cada*""#),
+        (r#"replace("abracadabra", "a.*a", "*")"#, r#"string "*""#),
+        (r#"replace("abracadabra", "a.*?a", "*")"#, r#"string "*c*bra""#),
+        (r#"replace("abracadabra", "a", "")"#, r#"string "brcdbr""#),
+        (r#"replace("abracadabra", "a(.)", "a$1$1")"#, r#"string "abbraccaddabbra""#),
+        (r#"replace("abracadabra", ".*?", "$1")"#, "FORX0003"),
+        (r#"replace("AAAA", "A+", "b")"#, r#"string "b""#),
+        (r#"replace("AAAA", "A+?", "b")"#, r#"string "bbbb""#),
+        (r#"replace("darted", "^(.*?)d(.*)$", "$1c$2")"#, r#"string "carted""#),
+        (r#"replace("abcd", "(ab)|(a)", "[1=$1][2=$2]")"#, r#"string "[1=ab][2=]cd""#),
+        (r#"replace("abcde", "(a)(b)(c)(d)(e)", "$23")"#, r#"string "b3""#),
+        (r#"replace("abcde", "(a)(b)(c)(d)(e)", "$7|$0|$00|$05")"#, r#"string "|abcde|abcde|e""#),
+        (r#"replace("abcde", "(a)(b)(c)(d)(e)(f)?(g)?(h)?(i)?(j)?", "$10$11")"#, r#"string "a1""#),
+        (r#"replace("a", "a", "\")"#, "FORX0004"),
+        (r#"replace("a", "a", "$x")"#, "FORX0004"),
+        (r#"replace("a", "a", "x$")"#, "FORX0004"),
+        (r#"replace("a", "a", "\n")"#, "FORX0004"),
+        (r#"replace("x", "a", "$")"#, "FORX0004"),
+        (r#"replace("a", "a", "\$\\")"#, r#"string "$\""#),
+        (r#"replace("a\b\c", "\", "\\", "q")"#, r#"string "a\\b\\c""#),
+        (r#"replace("a/b/c", "/", "$", "q")"#, r#"string "a$b$c""#),
+        (r#"replace("a.b.c", ".", "-", "q")"#, r#"string "a-b-c""#),
+        (r#"replace((), "a", "b")"#, r#"string """#),
+        (r#"replace("abc", "x", "y")"#, r#"string "abc""#),
+        (r#"replace("abc", "[", "y")"#, "FORX0002"),
+        (r#"replace("abc", "b", "y", "p")"#, "FORX0001"),
+        (r#"replace("Kaum", "k", "K", "i")"#, r#"string "Kaum""#),
+        ("replace('a\u{4E2D}b', '\u{4E2D}', '$0$0')", "string \"a\u{4E2D}\u{4E2D}b\""),
+    ]);
+}
+
+#[test]
+fn regex_tokenize() {
+    check(&[
+        (r#"tokenize(" red green blue ")"#, r#"string "red", string "green", string "blue""#),
+        ("tokenize(' red&#9;green\nblue  ')", r#"string "red&#9;green", string "blue""#),
+        (r#"tokenize("The cat sat on the mat", "\s+")"#, r#"string "The", string "cat", string "sat", string "on", string "the", string "mat""#),
+        (r#"tokenize(" red green blue ", "\s+")"#, r#"string "", string "red", string "green", string "blue", string """#),
+        (r#"tokenize("1, 15, 24, 50", ",\s*")"#, r#"string "1", string "15", string "24", string "50""#),
+        (r#"tokenize("1,15,,24,50,", ",")"#, r#"string "1", string "15", string "", string "24", string "50", string """#),
+        (r#"tokenize("abba", ".?")"#, "FORX0003"),
+        (r#"tokenize("Some unparsed <br> HTML <BR> text", "\s*<br>\s*", "i")"#, r#"string "Some unparsed", string "HTML", string "text""#),
+        (r#"tokenize("abracadabra", "(ab)|(a)")"#, r#"string "", string "r", string "c", string "d", string "r", string """#),
+        (r#"tokenize("12.3.5.6", ".", "q")"#, r#"string "12", string "3", string "5", string "6""#),
+        (r#"tokenize("", ",")"#, "()"),
+        (r#"tokenize((), ",")"#, "()"),
+        (r#"tokenize("")"#, "()"),
+        (r#"tokenize("  ")"#, "()"),
+        (r#"tokenize("abc", ",")"#, r#"string "abc""#),
+        ("tokenize(concat('Mary', codepoints-to-string(10), 'Jones'), '^', 'm')", "FORX0003"),
+        ("tokenize(concat('Mary', codepoints-to-string(10), 'Jones'), '$', 'm')", "FORX0003"),
+        (r#"tokenize("a", "(")"#, "FORX0002"),
+        (r#"tokenize("a", "a", "z")"#, "FORX0001"),
+    ]);
+    let words = EvalSetup { limits: Limits { time_limit_ms: 10_000, ..Limits::default() }, ..EvalSetup::default() };
+    assert_eq!(run_with("count(tokenize(string-join((1 to 200000) ! 'w', ' '), '\\s+'))", &words), "integer 200000");
+    let short = EvalSetup { limits: Limits { max_sequence_length: 10, ..Limits::default() }, ..EvalSetup::default() };
+    assert_eq!(run_with("tokenize('a,b,c,d,e,f,g,h,i,j,k', ',')", &short), "KXLM0001");
+}
+
+#[test]
 fn regex_runaway_stops() {
     let runaway = "matches(string-join((1 to 40) ! 'a'), '(a|aa)*c')";
     let started = Instant::now();
