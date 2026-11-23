@@ -2,7 +2,9 @@
 //! brackets, each naming a component of the value, how to present it and how wide. The whole picture's syntax is
 //! checked first (FOFD1340), then whether the value's type has each component it names (FOFD1350).
 
-use super::calendar::{Calendar, Name, calendar_name, day_in_year, day_name, era_name, half_day_name, iso_week, iso_weekday, month_name, week_in_month, year_and_era};
+use super::calendar::{
+    Calendar, Name, calendar_name, day_in_year, day_name, era_name, half_day_name, iso_week, iso_weekday, japanese_era, month_name, week_in_month, year_and_era,
+};
 use super::integer::{DigitPattern, Sign, Token, format_with_token, parse_token};
 use super::numbering::{Case, apply_case};
 use super::{Language, MAX_WIDTH, is_language_tag, language};
@@ -42,9 +44,10 @@ pub const CALENDAR_DESIGNATORS: &[&str] = &[
     "VE", "VS",
 ];
 
-/// Whether this processor formats in the calendar designator names (another is written in AD, said so).
+/// Whether this processor formats in the calendar designator names (another is written in AD, said so). JE, the
+/// Japanese calendar, from 1873-01-01 on.
 pub fn supports_calendar(designator: &str) -> bool {
-    matches!(designator, "AD" | "CE" | "ISO")
+    matches!(designator, "AD" | "CE" | "ISO" | "JE")
 }
 
 fn syntax(message: impl Into<String>) -> DateFormatError {
@@ -255,6 +258,7 @@ pub fn format_date_time(
         CalendarRequest::Designator("AD") => Calendar::Ad,
         CalendarRequest::Designator("CE") => Calendar::Ce,
         CalendarRequest::Designator("ISO") => Calendar::Iso,
+        CalendarRequest::Designator("JE") if japanese_era(value.year, value.month, value.day).is_some() => Calendar::Japanese,
         CalendarRequest::Designator(_) | CalendarRequest::Other => {
             out.push_str("[Calendar: AD]");
             Calendar::Ad
@@ -280,7 +284,7 @@ fn effective(m: &Marker) -> Presentation {
 /// One component written.
 fn component(m: &Marker, v: &DateTimeValue, language: Language, calendar: Calendar) -> String {
     let presentation = effective(m);
-    let (year, era) = year_and_era(calendar, v.year);
+    let (year, era) = year_and_era(calendar, v.year, v.month, v.day);
     let hour = u64::from(v.hour);
     let number = |value: u64| self::number(m, value, &presentation, language);
     match m.component {
@@ -329,10 +333,10 @@ fn pad(mut text: String, min: Option<u64>) -> String {
     text
 }
 
-/// A name in case, shortened to the width's most characters when it is longer - to the language's short form, or
-/// to three letters when three fit, or cut - and padded to its least.
+/// A name in case (an English one), shortened to the width's most characters when it is longer - to the language's
+/// short form, or to three letters when three fit, or cut - and padded to its least.
 fn name(n: &Name, case: Case, width: Width) -> String {
-    let text = apply_case(n.full, case);
+    let text = if n.cased { apply_case(n.full, case) } else { n.full.to_owned() };
     let fitted = match width.max {
         Some(max) if text.chars().count() as u64 > max => match n.short {
             Some(short) if short.chars().count() as u64 <= max => short.to_owned(),

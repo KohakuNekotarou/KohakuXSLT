@@ -84,6 +84,7 @@ fn has(kind: &str, value: &str) -> bool {
         "language" => kx::format::language(Some(value)).is_some(),
         "default-language" => value == "en",
         "format-integer-sequence" => kx::format::numbering::supports_numbering(value),
+        "calendar" => kx::format::datetime::supports_calendar(value),
         _ => false,
     }
 }

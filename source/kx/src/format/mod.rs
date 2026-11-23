@@ -16,6 +16,8 @@ mod tests_datetime;
 #[cfg(test)]
 mod tests_integer;
 #[cfg(test)]
+mod tests_japanese;
+#[cfg(test)]
 mod tests_number;
 
 /// Why a picture string is refused (the caller names the error: FODF1310 for numbers, FOFD1340 for dates).
