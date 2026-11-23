@@ -5,10 +5,14 @@
 //! Every picture is read once, left to right, and what is written is in proportion to the value's digits and the
 //! picture's length - except what a width modifier asks for, which MAX_WIDTH bounds.
 
+pub mod calendar;
+pub mod datetime;
 pub mod integer;
 pub mod number;
 pub mod numbering;
 pub mod words;
+#[cfg(test)]
+mod tests_datetime;
 #[cfg(test)]
 mod tests_integer;
 #[cfg(test)]

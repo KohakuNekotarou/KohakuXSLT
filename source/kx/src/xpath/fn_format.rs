@@ -7,6 +7,7 @@ use super::expr::StaticNamespaces;
 use super::functions::{CallContext, FunctionLibrary, define, optional_atomic, string_of};
 use crate::core::error::XPathError;
 use crate::core::xmlchars::is_ncname;
+use crate::format::datetime::{CalendarRequest, DateKind, format_date_time};
 use crate::format::integer::{format_integer, parse_integer_picture};
 use crate::format::number::{DecimalFormat, Numeric, format_number, parse_number_picture};
 use crate::format::{Language, PictureError, language};
@@ -35,24 +36,25 @@ fn format_integer_call(_: &mut CallContext<'_>, args: &mut [Sequence]) -> R {
     Ok(string_of(format_integer(value, &picture, language), Type::String))
 }
 
-/// A decimal format's name, its leading and trailing white space removed: a lexical QName (the prefix from the
-/// static context's namespaces; no prefix is no namespace - the default namespace is not used) or Q{uri}local
-/// (F&O 3.1 section 4.7.2); FODF1280 for anything else and for a prefix not bound.
-fn decimal_format_name(name: &str, namespaces: &StaticNamespaces) -> Result<(String, String), XPathError> {
-    let refuse = || XPathError::new("FODF1280", format!("{name} is not the name of a decimal format"));
+/// An EQName's (namespace URI, local name), its leading and trailing white space removed: Q{uri}local, or a lexical
+/// QName whose prefix the static context's namespaces bind (no prefix is no namespace - the default namespace is
+/// not used). None for anything else, and for a prefix not bound.
+fn eqname(name: &str, namespaces: &StaticNamespaces) -> Option<(String, String)> {
+    let name = name.trim();
     if let Some(rest) = name.strip_prefix("Q{") {
-        let (uri, local) = rest.split_once('}').ok_or_else(refuse)?;
-        if uri.contains('{') || !is_ncname(local) {
-            return Err(refuse());
-        }
-        return Ok((uri.to_owned(), local.to_owned()));
+        let (uri, local) = rest.split_once('}')?;
+        return (!uri.contains('{') && is_ncname(local)).then(|| (uri.to_owned(), local.to_owned()));
     }
-    let (prefix, local) = name.split_once(':').unwrap_or(("", name));
-    if !is_ncname(local) || (!prefix.is_empty() && !is_ncname(prefix)) {
-        return Err(refuse());
+    match name.split_once(':') {
+        Some((prefix, local)) if is_ncname(prefix) && is_ncname(local) => Some((namespaces.resolve(prefix)?, local.to_owned())),
+        Some(_) => None,
+        None => is_ncname(name).then(|| (String::new(), name.to_owned())),
     }
-    let uri = if prefix.is_empty() { String::new() } else { namespaces.resolve(prefix).ok_or_else(refuse)? };
-    Ok((uri, local.to_owned()))
+}
+
+/// A decimal format's name (F&O 3.1 section 4.7.2): FODF1280 when it is not an EQName or its prefix is not bound.
+fn decimal_format_name(name: &str, namespaces: &StaticNamespaces) -> Result<(String, String), XPathError> {
+    eqname(name, namespaces).ok_or_else(|| XPathError::new("FODF1280", format!("{name} is not the name of a decimal format")))
 }
 
 /// fn:format-number($value, $picture, $decimal-format-name?): the decimal format is found first (FODF1280), then
@@ -84,7 +86,34 @@ fn format_number_call(call: &mut CallContext<'_>, args: &mut [Sequence]) -> R {
     Ok(string_of(format_number(value, &picture, format), Type::String))
 }
 
+/// fn:format-dateTime, fn:format-date and fn:format-time ($value, $picture, $language?, $calendar?, $place?): the
+/// empty sequence for an empty value (the picture is not looked at); the calendar an EQName (FOFD1340 when it is
+/// not one, or its prefix is not bound).
+fn format_date_call(call: &mut CallContext<'_>, args: &mut [Sequence], kind: DateKind) -> R {
+    let Some(value) = optional_atomic(&args[0]).and_then(Atomic::as_date_time) else {
+        return Ok(Sequence::new());
+    };
+    let calendar_name = match string_arg(args, 3) {
+        None => None,
+        Some(name) => Some(
+            eqname(name, &call.site.namespaces).ok_or_else(|| XPathError::new("FOFD1340", format!("the calendar {name} is not an EQName with a bound prefix")))?,
+        ),
+    };
+    let calendar = match &calendar_name {
+        None => CalendarRequest::Default,
+        Some((uri, local)) if uri.is_empty() => CalendarRequest::Designator(local),
+        Some(_) => CalendarRequest::Other,
+    };
+    let text = format_date_time(value, kind, string_arg(args, 1).unwrap_or_default(), string_arg(args, 2), calendar, string_arg(args, 4))
+        .map_err(|e| XPathError::new(e.code, e.message))?;
+    Ok(string_of(text, Type::String))
+}
+
 pub fn register_format_functions(lib: &mut FunctionLibrary) {
+    for (local, param, kind) in [("format-dateTime", "xs:dateTime?", DateKind::DateTime), ("format-date", "xs:date?", DateKind::Date), ("format-time", "xs:time?", DateKind::Time)] {
+        define(lib, FN_NAMESPACE, local, &[param, "xs:string"], move |call, args| format_date_call(call, args, kind));
+        define(lib, FN_NAMESPACE, local, &[param, "xs:string", "xs:string?", "xs:string?", "xs:string?"], move |call, args| format_date_call(call, args, kind));
+    }
     define(lib, FN_NAMESPACE, "format-integer", &["xs:integer?", "xs:string"], format_integer_call);
     define(lib, FN_NAMESPACE, "format-integer", &["xs:integer?", "xs:string", "xs:string?"], format_integer_call);
     define(lib, FN_NAMESPACE, "format-number", &["xs:numeric?", "xs:string"], format_number_call);

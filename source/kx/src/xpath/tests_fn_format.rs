@@ -286,6 +286,8 @@ fn format_number_decimal_format_names() {
         ("format-number(-26931.4, '###,###.###')", "string \"_26,931.4\""),
         ("format-number(-26931.4, '###,###.###', 'one')", "string \"-26,931.4\""),
         ("format-number(-1, '0', '')", "string \"_1\""),
+        // "one" names a format, but ":one" is no lexical QName.
+        ("format-number(12.34, '0.000,00', ':one')", "FODF1280"),
     ] {
         assert_eq!(run_with(expression, &setup), expected, "{expression}");
     }
@@ -305,4 +307,75 @@ fn format_number_review_focus() {
         "integer 100000, boolean true",
     )]);
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+#[test]
+fn format_number_names_need_a_prefix_before_the_colon() {
+    // ":foo" is not a lexical QName (no prefix is written without its colon).
+    check(&[("format-number(1, '0', ':foo')", "FODF1280"), ("format-number(1, '0', 'foo:')", "FODF1280"), ("format-number(1, '0', 'a:b:c')", "FODF1280")]);
+}
+
+#[test]
+fn format_date_calls() {
+    check(&[
+        ("empty(format-date((), '[Y]'))", "boolean true"),
+        ("empty(format-time((), '[bla]'))", "boolean true"),
+        ("format-date('abc', '[bla]', 'en', (), ())", "XPTY0004"),
+        ("format-date(current-date(), '[bla]', 'en', (), 5)", "XPTY0004"),
+        ("format-date(current-date(), '[bla]', 'en', (), ())", "FOFD1340"),
+        ("format-date(current-date(), '[H]', 'en', (), ())", "FOFD1350"),
+        ("format-time(current-time(), '[Y]', 'en', (), ())", "FOFD1350"),
+        ("exists(format-dateTime#5)", "boolean true"),
+        ("exists(format-time#2)", "boolean true"),
+        ("matches(format-time(current-time(), \"[H01]:[m01]\"), \"[0-2][0-9]:[0-5][0-9]\")", "boolean true"),
+        (
+            "format-date(current-date(), \"[FNn] [D] [MNn] [Y]\") eq format-date(current-date(), \"[FNn] [D] [MNn] [Y]\", default-language(), (), ())",
+            "boolean true",
+        ),
+        ("format-dateTime(xs:dateTime('2012-01-01T00:00:00Z'), '[Y]')", "string \"2012\""),
+        ("format-time(xs:time('00:00:00Z'), '[H01]', 'en', (), ())", "string \"00\""),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', 'Q{}ZODIAC', ())", "FOFD1340"),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', 'ZODIAC', ())", "FOFD1340"),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', ':w', ())", "FOFD1340"),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', 'Q{}1', ())", "FOFD1340"),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', 'nope:CB', ())", "FOFD1340"),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', 'Q{http://calendar.example.com/non-existent-calendar}CB', ())", "string \"[Calendar: AD]03\""),
+        ("format-date(xs:date('2006-03-01'), '[M01]', 'en', 'CB', ())", "string \"[Calendar: AD]03\""),
+        ("format-date(xs:date('2004-01-01'), '[F01]', (), 'Q{}ISO', ())", "string \"04\""),
+        ("format-date(xs:date('2004-01-01'), '[F01]', (), ' ISO ', ())", "string \"04\""),
+        ("format-date(xs:date('2006-03-01'), '[MNn]', 'xib', (), ())", "string \"[Language: en]March\""),
+    ]);
+}
+
+#[test]
+fn format_date_loops() {
+    // fn/format-date.xml format-date-005, -014 and -017; format-time.xml format-time-004; format-dateTime.xml
+    // format-dateTime-012.
+    // A long string is described cut short: look at its ends in XPath.
+    check(&[
+        (
+            "let $r := string-join(for $i in 1 to 100 return format-date(xs:date('1950-01-01') + xs:yearMonthDuration('P1Y')*$i, '[YI]'), ' ') \
+             return (starts-with($r, 'MCMLI MCMLII MCMLIII MCMLIV '), ends-with($r, ' MMXLVIII MMXLIX MML'))",
+            "boolean true, boolean true",
+        ),
+        (
+            "let $r := string-join(for $i in 1 to 60 return format-dateTime(xs:dateTime('2011-07-01T09:15:06.456') + xs:dayTimeDuration('PT61S')*$i, '[mA].[sa]'), ' ') \
+             return (starts-with($r, 'P.g Q.h R.i '), contains($r, ' BG.ax 0.ay A.az '), contains($r, ' H.bg J.0 K.a '), ends-with($r, ' O.e P.f'))",
+            "boolean true, boolean true, boolean true, boolean true",
+        ),
+    ]);
+    check_strings(&[
+        (
+            "string-join(for $z in -4 to 4 return format-date(adjust-date-to-timezone(xs:date('1985-03-01Z'), $z*xs:dayTimeDuration('PT30M')), '[Z]'), ' ')",
+            "-02:00 -01:30 -01:00 -00:30 +00:00 +00:30 +01:00 +01:30 +02:00",
+        ),
+        (
+            "string-join(for $z in -12 to +12 return format-date(adjust-date-to-timezone(xs:date('1985-03-01Z'), $z*xs:dayTimeDuration('PT1H')), '[ZZ]'), ' ')",
+            "Y X W V U T S R Q P O N Z A B C D E F G H I K L M",
+        ),
+        (
+            "string-join(for $i in 1 to 24 return format-time(xs:time('09:15:06.456') + xs:dayTimeDuration('PT1H')*$i, '[h].[m]'), ' ')",
+            "10.15 11.15 12.15 1.15 2.15 3.15 4.15 5.15 6.15 7.15 8.15 9.15 10.15 11.15 12.15 1.15 2.15 3.15 4.15 5.15 6.15 7.15 8.15 9.15",
+        ),
+    ]);
 }
