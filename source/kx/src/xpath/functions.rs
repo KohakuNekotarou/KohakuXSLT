@@ -158,6 +158,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_map::register_map_functions(&mut library);
         super::fn_array::register_array_functions(&mut library);
         super::fn_constructors::register_constructor_functions(&mut library);
+        super::fn_datetime::register_datetime_functions(&mut library);
         library
     });
     &LIBRARY

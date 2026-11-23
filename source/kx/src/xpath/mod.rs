@@ -15,6 +15,7 @@ pub mod expr_types;
 pub mod fn_array;
 pub mod fn_constructors;
 pub mod fn_core;
+pub mod fn_datetime;
 pub mod fn_hof;
 pub mod fn_map;
 pub mod fn_node;
@@ -44,6 +45,8 @@ mod tests_eval_path;
 mod tests_eval_types;
 #[cfg(test)]
 mod tests_fn_core;
+#[cfg(test)]
+mod tests_fn_datetime;
 #[cfg(test)]
 mod tests_fn_hof;
 #[cfg(test)]

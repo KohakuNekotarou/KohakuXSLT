@@ -2,7 +2,8 @@
 //!   kxrun version                 the library's name and version
 //!   kxrun copy <in> <out>         reads an XML file and writes it back out as UTF-8 XML
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
-//!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item) and prints its value
+//!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
+//!                                 timezone its implicit timezone) and prints its value
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -58,6 +59,7 @@ fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
         }
     }
     dc.limits.time_limit_ms = 60_000;
+    dc.implicit_timezone = kx_win::local_timezone_minutes();
     match compile_xpath(expression, &StaticContext::default()).and_then(|compiled| evaluate(&compiled, &mut dc)) {
         Ok(value) => {
             print(&describe_sequence_within(&value, 100_000));

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::functions::FunctionLibrary;
+use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
+use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xdm::types::XS_NAMESPACE;
 use crate::xml::XML_NAMESPACE;
@@ -148,6 +150,8 @@ pub struct DynamicContext {
     call_depth: u32,
     /// The seed fn:random-number-generator takes when it is given none, chosen once an evaluation.
     implicit_seed: Option<u64>,
+    /// The current dateTime, read from the clock once an evaluation.
+    current: Option<DateTimeValue>,
 }
 
 impl DynamicContext {
@@ -187,6 +191,30 @@ impl DynamicContext {
     /// Counts a call of a function item ending.
     pub(crate) fn leave_call(&mut self) {
         self.call_depth = self.call_depth.saturating_sub(1);
+    }
+
+    /// The current dateTime (F&O 3.1 section 15.3): the clock read once for the whole evaluation (its execution scope),
+    /// to the millisecond, in the implicit timezone and with it as its timezone.
+    pub(crate) fn current_date_time(&mut self) -> DateTimeValue {
+        if let Some(v) = &self.current {
+            return v.clone();
+        }
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let local = i128::from(since.as_secs()) + i128::from(self.implicit_timezone) * 60;
+        let (days, second_of_day) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+        let (year, month, day) = civil_from_days(days);
+        let second = Decimal::parse(&format!("{}.{:03}", second_of_day % 60, since.subsec_millis())).unwrap_or_default();
+        let v = DateTimeValue {
+            year: i64::try_from(year).unwrap_or(REFERENCE_YEAR),
+            month,
+            day,
+            hour: (second_of_day / 3600) as u8,
+            minute: (second_of_day % 3600 / 60) as u8,
+            second,
+            timezone: Some(self.implicit_timezone),
+        };
+        self.current = Some(v.clone());
+        v
     }
 
     /// The seed of fn:random-number-generator called without one: the same for the whole evaluation (its execution
@@ -245,6 +273,7 @@ impl DynamicContext {
             self.ticks = 0;
             self.call_depth = 0;
             self.implicit_seed = None;
+            self.current = None;
             self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));
         }
         self.evaluations += 1;

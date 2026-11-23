@@ -1,5 +1,6 @@
 //! The only code of Kohaku XSLT that calls the Windows API: decoding the legacy encodings XML documents in Japan
-//! often use (Shift_JIS, EUC-JP) and others through the system's code pages. Every unsafe block says why it is sound.
+//! often use (Shift_JIS, EUC-JP) and others through the system's code pages, and the machine's timezone. Every unsafe
+//! block says why it is sound.
 
 /// The code pages of the encoding names this decodes (names in lower case).
 const CODE_PAGES: [(&str, u32); 34] = [
@@ -41,9 +42,53 @@ const CODE_PAGES: [(&str, u32); 34] = [
 
 const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
 
+/// TIME_ZONE_INFORMATION as timezoneapi.h lays it out: biases in minutes, UTC = local time + bias (+ the standard or
+/// daylight bias in effect). The names and dates (SYSTEMTIME, eight WORDs) are not read.
+#[repr(C)]
+struct TimeZoneInformation {
+    bias: i32,
+    _standard_name: [u16; 32],
+    _standard_date: [u16; 8],
+    standard_bias: i32,
+    _daylight_name: [u16; 32],
+    _daylight_date: [u16; 8],
+    daylight_bias: i32,
+}
+
+const TIME_ZONE_ID_STANDARD: u32 = 1;
+const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn MultiByteToWideChar(code_page: u32, flags: u32, multi_byte: *const u8, multi_byte_len: i32, wide: *mut u16, wide_len: i32) -> i32;
+    fn GetTimeZoneInformation(information: *mut TimeZoneInformation) -> u32;
+}
+
+/// The machine's offset from UTC now, in minutes east of it (540 in Japan), daylight saving time counted while it is
+/// in effect: the implicit timezone a host gives XPath. 0 (UTC) when Windows cannot say, or says something past
+/// +-14:00, which XPath has no timezone for.
+pub fn local_timezone_minutes() -> i16 {
+    let mut information = TimeZoneInformation {
+        bias: 0,
+        _standard_name: [0; 32],
+        _standard_date: [0; 8],
+        standard_bias: 0,
+        _daylight_name: [0; 32],
+        _daylight_date: [0; 8],
+        daylight_bias: 0,
+    };
+    // SAFETY: information is a writable TIME_ZONE_INFORMATION laid out as the C declaration (repr(C), 172 bytes).
+    let id = unsafe { GetTimeZoneInformation(&mut information) };
+    let in_effect = match id {
+        TIME_ZONE_ID_INVALID => return 0,
+        TIME_ZONE_ID_STANDARD => information.standard_bias,
+        TIME_ZONE_ID_DAYLIGHT => information.daylight_bias,
+        // TIME_ZONE_ID_UNKNOWN: a timezone without daylight saving time, the bias alone.
+        _ => 0,
+    };
+    let minutes = -(i64::from(information.bias) + i64::from(in_effect));
+    i16::try_from(minutes).ok().filter(|m| m.abs() <= 840).unwrap_or(0)
 }
 
 /// MultiByteToWideChar refuses MB_ERR_INVALID_CHARS for these code pages (its documentation lists them).
@@ -88,5 +133,14 @@ mod tests {
         assert_eq!(decode_code_page("x-unknown", b"abc"), None);
         assert_eq!(decode_code_page("shift_jis", b"\x93"), None); // a lead byte with nothing after it
         assert_eq!(decode_code_page("shift_jis", b"").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn local_timezone_is_a_timezone() {
+        // The size of TIME_ZONE_INFORMATION in timezoneapi.h: 4 + 64 + 16 + 4 + 64 + 16 + 4 bytes, no padding.
+        assert_eq!(std::mem::size_of::<TimeZoneInformation>(), 172);
+        // Every timezone in use is a whole number of quarter hours within +-14:00.
+        let minutes = local_timezone_minutes();
+        assert!(minutes.abs() <= 840 && minutes % 15 == 0, "{minutes}");
     }
 }
