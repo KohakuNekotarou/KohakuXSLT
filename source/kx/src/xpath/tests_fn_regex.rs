@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::context::Limits;
+use super::compiler::{compile_xpath, evaluate};
+use super::context::{DynamicContext, Limits, StaticContext};
 use super::test_helpers::{EvalSetup, run, run_on, run_with};
+use crate::serialize::{SerializeOptions, serialize_node};
+use crate::xdm::item::Item;
 
 fn check(cases: &[(&str, &str)]) {
     for (expression, expected) in cases {
@@ -134,6 +137,66 @@ fn regex_tokenize() {
     assert_eq!(run_with("count(tokenize(string-join((1 to 200000) ! 'w', ' '), '\\s+'))", &words), "integer 200000");
     let short = EvalSetup { limits: Limits { max_sequence_length: 10, ..Limits::default() }, ..EvalSetup::default() };
     assert_eq!(run_with("tokenize('a,b,c,d,e,f,g,h,i,j,k', ',')", &short), "KXLM0001");
+}
+
+/// The element fn:analyze-string gives, serialized; or the code of the error it raised.
+fn analyzed(expression: &str) -> String {
+    let compiled = compile_xpath(expression, &StaticContext::default()).unwrap_or_else(|e| panic!("{expression}: {}", e.describe()));
+    match evaluate(&compiled, &mut DynamicContext::default()) {
+        Ok(value) => match value.as_slice() {
+            [Item::Node(node)] => serialize_node(node, &SerializeOptions { omit_xml_declaration: true }),
+            other => format!("not one node: {other:?}"),
+        },
+        Err(e) => e.code,
+    }
+}
+
+/// An analyze-string-result element holding content.
+fn result(content: &str) -> String {
+    if content.is_empty() {
+        return format!("<fn:analyze-string-result xmlns:fn=\"{FN}\"/>");
+    }
+    format!("<fn:analyze-string-result xmlns:fn=\"{FN}\">{content}</fn:analyze-string-result>")
+}
+
+const FN: &str = "http://www.w3.org/2005/xpath-functions";
+
+#[test]
+fn regex_analyze_string() {
+    let m = |text: &str| format!("<fn:match>{text}</fn:match>");
+    let n = |text: &str| format!("<fn:non-match>{text}</fn:non-match>");
+    let g = |nr: u32, text: &str| if text.is_empty() { format!("<fn:group nr=\"{nr}\"/>") } else { format!("<fn:group nr=\"{nr}\">{text}</fn:group>") };
+    let words = ["The", "cat", "sat", "on", "the", "mat"].map(m).join(&n(" ")) + &n(".");
+    assert_eq!(analyzed(r#"analyze-string("The cat sat on the mat.", "\w+")"#), result(&words));
+    let date = m(&format!("{}-{}-{}", g(1, "2008"), g(2, "12"), g(3, "03")));
+    assert_eq!(analyzed(r#"analyze-string("2008-12-03", "^(\d+)\-(\d+)\-(\d+)$")"#), result(&date));
+    let pairs = [("A", "1", ","), ("C", "15", ",,"), ("D", "24", ", "), ("X", "50", ",")].map(|(l, d, sep)| m(&(g(1, l) + &g(2, d))) + &n(sep)).concat();
+    assert_eq!(analyzed(r#"analyze-string("A1,C15,,D24, X50,", "([A-Z])([0-9]+)")"#), result(&pairs));
+    let an = m(&g(1, &format!("a{}", g(2, "n"))));
+    let banana = n("b") + &an + &an + &m(&g(1, &format!("a{}", g(2, ""))));
+    assert_eq!(analyzed(r#"analyze-string("banana", "(a(n?))")"#), result(&banana));
+    assert_eq!(analyzed(r#"analyze-string("banana", "(b)(x?)")"#), result(&(m(&(g(1, "b") + &g(2, ""))) + &n("anana"))));
+    assert_eq!(analyzed(r#"analyze-string("how now brown cow", "(.*?ow\s+)+")"#), result(&(m(&format!("how {}", g(1, "now "))) + &n("brown cow"))));
+    assert_eq!(analyzed(r#"analyze-string("a", "(x?)(a)")"#), result(&m(&(g(1, "") + &g(2, "a")))));
+    assert_eq!(analyzed(r#"analyze-string("a", "(()a)")"#), result(&m(&g(1, &(g(2, "") + "a")))));
+    // Group 2's last capture ("a") lies outside group 1's ("b"): it is left out.
+    assert_eq!(analyzed(r#"analyze-string("ab", "((a)|b)+")"#), result(&m(&format!("a{}", g(1, "b")))));
+    assert_eq!(analyzed(r#"analyze-string("", "abc")"#), result(""));
+    assert_eq!(analyzed(r#"analyze-string((), "abc")"#), result(""));
+    assert_eq!(analyzed(r#"analyze-string("abc", "a|b|c?")"#), "FORX0003");
+    assert_eq!(analyzed(r#"analyze-string("abc", "(")"#), "FORX0002");
+    assert_eq!(analyzed(r#"analyze-string("abc", "abc", "w")"#), "FORX0001");
+    assert_eq!(analyzed(r#"analyze-string("((banana))", "(banana)", "q")"#), result(&(n("(") + &m("(banana)") + &n(")"))));
+    check(&[
+        (r#"string(analyze-string("banana", "(b)(anana)"))"#, r#"string "banana""#),
+        (r#"string(analyze-string("banana", "(b)(anana)")/fn:match[1])"#, r#"string "banana""#),
+        (r#"analyze-string("banana", "a")/.."#, "()"),
+        (r#"analyze-string("banana", "a") instance of element(fn:analyze-string-result)"#, "boolean true"),
+        (r#"count(analyze-string("banana", "a")/fn:match)"#, "integer 3"),
+        (r#"analyze-string("banana", "(a)")//fn:group/@nr/string()"#, r#"string "1", string "1", string "1""#),
+        (r#"let $r := analyze-string("banana", "a") return root($r) is $r"#, "boolean true"),
+        (r#"let $r := analyze-string("banana", "a") return $r/fn:match[1] << $r/fn:match[2]"#, "boolean true"),
+    ]);
 }
 
 #[test]

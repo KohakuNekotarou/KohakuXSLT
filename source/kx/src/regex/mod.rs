@@ -67,6 +67,8 @@ pub struct Regex {
     program: Program,
     groups: usize,
     last_descendant: Vec<usize>,
+    /// For each group, the group that immediately encloses it in the expression (0: none).
+    parents: Vec<usize>,
 }
 
 impl Regex {
@@ -75,7 +77,17 @@ impl Regex {
         let flags = Flags::parse(flags)?;
         let parsed = syntax::parse(pattern, &flags)?;
         let program = program::compile(&parsed.root, parsed.groups, &flags);
-        Ok(Regex { program, groups: parsed.groups, last_descendant: parsed.last_descendant })
+        // Groups are numbered in pre-order: the open ones, innermost last, are the enclosing ones.
+        let mut parents = vec![0; parsed.groups + 1];
+        let mut open: Vec<usize> = Vec::new();
+        for (g, parent) in parents.iter_mut().enumerate().skip(1) {
+            while open.last().is_some_and(|&a| parsed.last_descendant[a] < g) {
+                open.pop();
+            }
+            *parent = open.last().copied().unwrap_or(0);
+            open.push(g);
+        }
+        Ok(Regex { program, groups: parsed.groups, last_descendant: parsed.last_descendant, parents })
     }
 
     /// The capturing groups, numbered 1 to this.
@@ -86,6 +98,11 @@ impl Regex {
     /// Whether group a encloses group g in the expression (group 0, the whole expression, encloses them all).
     pub fn is_ancestor(&self, a: usize, g: usize) -> bool {
         a < g && self.last_descendant.get(a).is_some_and(|&last| g <= last)
+    }
+
+    /// The group that immediately encloses group g in the expression; 0 when none does.
+    pub fn parent_group(&self, g: usize) -> usize {
+        self.parents.get(g).copied().unwrap_or(0)
     }
 
     /// The leftmost match at or after from (a byte offset on a character boundary), or None.

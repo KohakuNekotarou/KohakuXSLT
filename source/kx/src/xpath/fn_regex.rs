@@ -1,5 +1,6 @@
-//! The functions on regular expressions (F&O 3.1 section 5.6): fn:matches, fn:replace and fn:tokenize. A search's
-//! work is counted against the dynamic context: its time limit and cancel flag, and Limits::max_regex_states.
+//! The functions on regular expressions (F&O 3.1 section 5.6): fn:matches, fn:replace, fn:tokenize and
+//! fn:analyze-string. A search's work is counted against the dynamic context: its time limit and cancel flag, and
+//! Limits::max_regex_states.
 
 use std::sync::Arc;
 
@@ -7,8 +8,10 @@ use super::context::{DynamicContext, FN_NAMESPACE};
 use super::functions::{CallContext, FunctionLibrary, boolean_value, define, optional_atomic, string_of};
 use crate::core::error::XPathError;
 use crate::regex::{Budget, Match, Regex};
+use crate::tree::{NodeRef, TreeBuilder};
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
+use crate::xml::{Name, NamespaceDecl, Receiver};
 
 type Args = [Sequence];
 type R = Result<Sequence, XPathError>;
@@ -197,6 +200,98 @@ fn tokenize(call: &mut CallContext<'_>, a: &Args) -> R {
     Ok(out)
 }
 
+fn fn_name(local: &str) -> Name<'_> {
+    Name { prefix: "fn", uri: FN_NAMESPACE, local }
+}
+
+fn text_element(out: &mut TreeBuilder, local: &str, text: &str) {
+    out.start_element(fn_name(local), &[]);
+    out.end_start_tag();
+    out.characters(text);
+    out.end_element();
+}
+
+/// The fn:match element of m (F&O 3.1 section 5.6.6): its text, with an fn:group element around each group's
+/// capture. A group goes inside the groups that enclose it in the expression; one whose capture is not inside the
+/// capture of the nearest enclosing group that captured anything (the two come from different iterations of a
+/// repetition) is left out, its text staying where it is.
+fn write_match(out: &mut TreeBuilder, regex: &Regex, input: &str, m: &Match) {
+    let captured: Vec<(usize, usize, usize)> = (1..=regex.group_count()).filter_map(|g| m.group(g).map(|(s, e)| (s, e, g))).collect();
+    let mut kept = vec![false; regex.group_count() + 1];
+    let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(captured.len());
+    for &(start, end, g) in &captured {
+        let mut a = regex.parent_group(g);
+        while a != 0 && m.group(a).is_none() {
+            a = regex.parent_group(a);
+        }
+        let (lo, hi) = if a == 0 { (m.start, m.end) } else { m.group(a).unwrap_or((m.start, m.end)) };
+        if lo <= start && end <= hi && (a == 0 || kept[a]) {
+            kept[g] = true;
+            groups.push((start, end, g));
+        }
+    }
+    // By where they start; at the same place, an enclosing group (numbered first) before what it encloses, and an
+    // empty group before a later one.
+    groups.sort_unstable_by_key(|&(start, _, g)| (start, g));
+    out.start_element(fn_name("match"), &[]);
+    out.end_start_tag();
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut at = m.start;
+    for (start, end, g) in groups {
+        while let Some(&(top, top_end)) = open.last() {
+            if regex.is_ancestor(top, g) {
+                break;
+            }
+            out.characters(&input[at..top_end]);
+            out.end_element();
+            at = top_end;
+            open.pop();
+        }
+        let limit = open.last().map_or(m.end, |&(_, top_end)| top_end);
+        if start < at || end > limit {
+            continue;
+        }
+        out.characters(&input[at..start]);
+        out.start_element(fn_name("group"), &[]);
+        out.attribute(Name { prefix: "", uri: "", local: "nr" }, &g.to_string(), 0);
+        out.end_start_tag();
+        open.push((g, end));
+        at = start;
+    }
+    while let Some((_, end)) = open.pop() {
+        out.characters(&input[at..end]);
+        out.end_element();
+        at = end;
+    }
+    out.characters(&input[at..m.end]);
+    out.end_element();
+}
+
+/// fn:analyze-string($input, $pattern[, $flags]): an fn:analyze-string-result element, of a tree of its own with
+/// no document node, holding the fn:match and fn:non-match elements that divide the input.
+fn analyze_string(call: &mut CallContext<'_>, a: &Args) -> R {
+    let input = text(&a[0]);
+    let regex = non_empty_regex(call.dynamic, text(&a[1]), flags(a, 2))?;
+    let mut out = TreeBuilder::default();
+    out.start_element(fn_name("analyze-string-result"), &[NamespaceDecl { prefix: "fn".into(), uri: FN_NAMESPACE.into() }]);
+    out.end_start_tag();
+    let mut copied = 0;
+    each_match(call.dynamic, &regex, input, |m| {
+        if m.start > copied {
+            text_element(&mut out, "non-match", &input[copied..m.start]);
+        }
+        write_match(&mut out, &regex, input, m);
+        copied = m.end;
+        Ok(())
+    })?;
+    if copied < input.len() {
+        text_element(&mut out, "non-match", &input[copied..]);
+    }
+    out.end_element();
+    let tree = out.take().map_err(|e| XPathError::new(e.code, e.message))?;
+    Ok(vec![Item::Node(NodeRef::root(&tree))])
+}
+
 pub fn register_regex_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
     define(lib, fn_, "matches", &["xs:string?", "xs:string"], |call, a| matches(call, a));
@@ -206,4 +301,6 @@ pub fn register_regex_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "tokenize", &["xs:string?"], |call, a| tokenize_words(call, a));
     define(lib, fn_, "tokenize", &["xs:string?", "xs:string"], |call, a| tokenize(call, a));
     define(lib, fn_, "tokenize", &["xs:string?", "xs:string", "xs:string"], |call, a| tokenize(call, a));
+    define(lib, fn_, "analyze-string", &["xs:string?", "xs:string"], |call, a| analyze_string(call, a));
+    define(lib, fn_, "analyze-string", &["xs:string?", "xs:string", "xs:string"], |call, a| analyze_string(call, a));
 }
