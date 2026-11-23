@@ -24,7 +24,7 @@ fn qname(prefix: &str, uri: &str, local: &str) -> QNameValue {
 fn atomic(item: &Item) -> &Atomic {
     match item {
         Item::Atomic(a) => a,
-        Item::Node(_) => panic!("a node"),
+        other => panic!("not an atomic value: {other:?}"),
     }
 }
 
@@ -91,7 +91,7 @@ fn xdm_atomize_nodes() {
     let d = doc("<a x='1'>t<!--c--><?p d?><b>u</b></a>");
     let a = NodeRef::document_element(&d);
     let mut out = Vec::new();
-    atomize(&Item::Node(a.clone()), &mut out);
+    atomize(&Item::Node(a.clone()), &mut out).unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(atomic(&out[0]).ty(), Type::UntypedAtomic);
     assert_eq!(atomic(&out[0]).as_str(), Some("tu"));
@@ -99,7 +99,7 @@ fn xdm_atomize_nodes() {
     assert_eq!(children.len(), 4);
     out.clear();
     for child in &children {
-        atomize(&Item::Node(child.clone()), &mut out);
+        atomize(&Item::Node(child.clone()), &mut out).unwrap();
     }
     assert_eq!(atomic(&out[0]).ty(), Type::UntypedAtomic); // text
     assert_eq!(atomic(&out[1]).ty(), Type::String); // comment
@@ -109,20 +109,20 @@ fn xdm_atomize_nodes() {
     assert_eq!(atomic(&out[3]).ty(), Type::UntypedAtomic); // element
     out.clear();
     let attribute = iterate_axis(&a, Axis::Attribute).next().unwrap();
-    atomize(&Item::Node(attribute), &mut out);
+    atomize(&Item::Node(attribute), &mut out).unwrap();
     assert_eq!(atomic(&out[0]).ty(), Type::UntypedAtomic);
     assert_eq!(atomic(&out[0]).as_str(), Some("1"));
     out.clear();
-    atomize(&Item::Node(NodeRef::root(&d)), &mut out);
+    atomize(&Item::Node(NodeRef::root(&d)), &mut out).unwrap();
     assert_eq!(atomic(&out[0]).as_str(), Some("tu"));
     out.clear();
-    atomize(&Item::Atomic(Atomic::integer(Integer::from(7))), &mut out); // an atomic value is itself
+    atomize(&Item::Atomic(Atomic::integer(Integer::from(7))), &mut out).unwrap(); // an atomic value is itself
     assert_eq!(atomic(&out[0]).as_integer(), Some(&Integer::from(7)));
 }
 
 #[test]
 fn xdm_string_value() {
-    let s = |atomic: Atomic| string_value(&Item::Atomic(atomic));
+    let s = |atomic: Atomic| string_value(&Item::Atomic(atomic)).unwrap();
     assert_eq!(s(Atomic::integer(Integer::from(-0))), "0");
     assert_eq!(s(Atomic::from_integer(Integer::from(255), Type::UnsignedByte)), "255");
     assert_eq!(s(Atomic::decimal(dec("1.50"))), "1.5");
@@ -133,5 +133,5 @@ fn xdm_string_value() {
     assert_eq!(s(Atomic::qname(qname("", "u", "l"))), "l");
     assert_eq!(s(Atomic::from_string("x y", Type::AnyUri)), "x y");
     let d = doc("<a>t<b>u</b></a>");
-    assert_eq!(string_value(&Item::Node(NodeRef::document_element(&d))), "tu");
+    assert_eq!(string_value(&Item::Node(NodeRef::document_element(&d))).as_deref(), Ok("tu"));
 }

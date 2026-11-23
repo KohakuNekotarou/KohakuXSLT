@@ -256,9 +256,10 @@ fn numbers(arg: &[Item], function: &str) -> R {
 }
 
 fn total(c: Sequence) -> Result<Atomic, XPathError> {
+    // The values were converted to xs:anyAtomicType*: atomic, all of them.
     let mut values = c.into_iter().filter_map(|item| match item {
         Item::Atomic(a) => Some(a),
-        Item::Node(_) => None,
+        _ => None,
     });
     let first = values.next().ok_or_else(|| XPathError::new("FORG0006", "there is nothing to add up"))?;
     values.try_fold(first, |total, a| arithmetic(ArithOp::Add, &total, &a))
@@ -387,14 +388,14 @@ fn trace(call: &mut CallContext<'_>, a: &mut Args) -> R {
     Ok(std::mem::take(&mut a[0]))
 }
 
-fn string_value_of(v: &[Item]) -> Sequence {
-    string_of(v.first().map(string_value).unwrap_or_default(), Type::String)
+fn string_value_of(v: &[Item]) -> R {
+    Ok(string_of(v.first().map(string_value).transpose()?.unwrap_or_default(), Type::String))
 }
 
-fn data(v: &[Item]) -> Sequence {
+fn data(v: &[Item]) -> R {
     let mut out = Sequence::new();
-    atomize_into(v, &mut out);
-    out
+    atomize_into(v, &mut out)?;
+    Ok(out)
 }
 
 pub fn register_core_functions(lib: &mut FunctionLibrary) {
@@ -423,10 +424,10 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], |call, a| distinct_values(call, a));
     define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], |call, a| index_of(call, a));
     define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], |call, a| index_of(call, a));
-    define(lib, fn_, "deep-equal", &["item()*", "item()*"], |_, a| Ok(boolean_value(deep_equal(&a[0], &a[1]))));
+    define(lib, fn_, "deep-equal", &["item()*", "item()*"], |_, a| Ok(boolean_value(deep_equal(&a[0], &a[1])?)));
     define(lib, fn_, "deep-equal", &["item()*", "item()*", "xs:string"], |call, a| {
         check_collation(call, &a[2])?;
-        Ok(boolean_value(deep_equal(&a[0], &a[1])))
+        Ok(boolean_value(deep_equal(&a[0], &a[1])?))
     });
     define(lib, fn_, "zero-or-one", &["item()*"], |_, a| {
         if a[0].len() > 1 {
@@ -476,10 +477,10 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "trace", &["item()*"], trace);
     define(lib, fn_, "trace", &["item()*", "xs:string"], trace);
     // Accessors.
-    define(lib, fn_, "string", &[], |call, _| Ok(string_value_of(std::slice::from_ref(call.focus.context_item()?))));
-    define(lib, fn_, "string", &["item()?"], |_, a| Ok(string_value_of(&a[0])));
-    define(lib, fn_, "data", &[], |call, _| Ok(data(std::slice::from_ref(call.focus.context_item()?))));
-    define(lib, fn_, "data", &["item()*"], |_, a| Ok(data(&a[0])));
+    define(lib, fn_, "string", &[], |call, _| string_value_of(std::slice::from_ref(call.focus.context_item()?)));
+    define(lib, fn_, "string", &["item()?"], |_, a| string_value_of(&a[0]));
+    define(lib, fn_, "data", &[], |call, _| data(std::slice::from_ref(call.focus.context_item()?)));
+    define(lib, fn_, "data", &["item()*"], |_, a| data(&a[0]));
     // The static context.
     define(lib, fn_, "static-base-uri", &[], |call, _| {
         Ok(if call.site.base_uri.is_empty() { Sequence::new() } else { string_of(call.site.base_uri.clone(), Type::AnyUri) })

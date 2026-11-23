@@ -1,13 +1,18 @@
-//! XDM 3.1 values: the built-in atomic types, atomic values, items and sequences, casting, XPath's operators on
-//! atomic values, and deep equality.
+//! XDM 3.1 values: the built-in atomic types, atomic values, items and sequences (maps, arrays and function items
+//! among them), casting, XPath's operators on atomic values, and deep equality.
 
+pub mod array;
 pub mod cast;
 pub mod deep_equal;
+pub mod function;
 pub mod item;
+pub mod map;
 pub mod operators;
 pub mod types;
 #[cfg(test)]
 mod tests_cast;
+#[cfg(test)]
+mod tests_containers;
 #[cfg(test)]
 mod tests_deep_equal;
 #[cfg(test)]

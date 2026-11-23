@@ -167,7 +167,11 @@ pub fn matches_item(item: &Item, ty: &ItemTypeC) -> bool {
         (ItemTypeCKind::Atomic, Item::Atomic(a)) => a.ty().is_subtype_of(ty.atomic),
         (ItemTypeCKind::Numeric, Item::Atomic(a)) => a.ty().is_numeric(),
         (ItemTypeCKind::Node, Item::Node(node)) => matches_node(&ty.node, node, NodeKind::Element),
-        _ => false, // xs:error; function, map and array tests
+        // Maps and arrays are functions (XPath 3.1 section 2.5.5.7).
+        (ItemTypeCKind::AnyFunction, Item::Function(_) | Item::Map(_) | Item::Array(_)) => true,
+        (ItemTypeCKind::AnyMap, Item::Map(_)) => true,
+        (ItemTypeCKind::AnyArray, Item::Array(_)) => true,
+        _ => false, // xs:error; the typed function, map and array tests (M1d Tasks 2 and 3)
     }
 }
 
@@ -230,6 +234,9 @@ fn type_of_item(item: &Item) -> String {
     match item {
         Item::Atomic(a) => format!("an xs:{}", a.ty().local_name()),
         Item::Node(_) => "a node".into(),
+        Item::Map(_) => "a map".into(),
+        Item::Array(_) => "an array".into(),
+        Item::Function(_) => "a function".into(),
     }
 }
 
@@ -255,7 +262,7 @@ pub fn coerce_argument(mut value: Sequence, expected: &SeqTypeC) -> Result<Seque
         if !value.iter().all(|item| matches!(item, Item::Atomic(_))) {
             let mut atoms = Vec::with_capacity(value.len());
             for item in &value {
-                atomize(item, &mut atoms);
+                atomize(item, &mut atoms)?;
             }
             value = atoms;
         }

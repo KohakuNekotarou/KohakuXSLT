@@ -1,5 +1,11 @@
-//! XDM 3.1 values: atomic values, items and sequences (functions, maps and arrays come later, M1d).
+//! XDM 3.1 values: atomic values, items and sequences. An item is a node, an atomic value, a map, an array or a
+//! function.
 
+use std::sync::Arc;
+
+use super::array::ArrayItem;
+use super::function::FunctionValue;
+use super::map::MapItem;
 use super::types::Type;
 use crate::core::decimal::Decimal;
 use crate::core::double::{format_double, format_float};
@@ -156,6 +162,9 @@ impl Atomic {
 pub enum Item {
     Node(NodeRef),
     Atomic(Atomic),
+    Map(Arc<MapItem>),
+    Array(Arc<ArrayItem>),
+    Function(Arc<dyn FunctionValue>),
 }
 
 pub type Sequence = Vec<Item>;
@@ -166,6 +175,9 @@ pub fn effective_boolean_value(sequence: &[Item]) -> Result<bool, XPathError> {
         None => return Ok(false),
         Some(Item::Node(_)) => return Ok(true),
         Some(Item::Atomic(a)) => a,
+        Some(Item::Map(_) | Item::Array(_) | Item::Function(_)) => {
+            return Err(XPathError::new("FORG0006", "a sequence that starts with a function, map or array has no effective boolean value"));
+        }
     };
     if sequence.len() > 1 {
         return Err(XPathError::new("FORG0006", "a sequence of two or more atomic values has no effective boolean value"));
@@ -181,9 +193,10 @@ pub fn effective_boolean_value(sequence: &[Item]) -> Result<bool, XPathError> {
     }
 }
 
-/// The typed value of item, appended to out: a node's (untyped: xs:untypedAtomic for documents, elements, attributes
-/// and text, xs:string for comments, processing instructions and namespace nodes), an atomic value itself.
-pub fn atomize(item: &Item, out: &mut Sequence) {
+/// The typed value of item, appended to out (XPath 3.1 section 2.4.2): a node's (untyped: xs:untypedAtomic for
+/// documents, elements, attributes and text, xs:string for comments, processing instructions and namespace nodes),
+/// an atomic value itself, an array's members atomized in order; FOTY0013 for a map or another function.
+pub fn atomize(item: &Item, out: &mut Sequence) -> Result<(), XPathError> {
     match item {
         Item::Atomic(_) => out.push(item.clone()),
         Item::Node(node) => {
@@ -193,13 +206,64 @@ pub fn atomize(item: &Item, out: &mut Sequence) {
             };
             out.push(Item::Atomic(Atomic::from_string(node.string_value(), ty)));
         }
+        Item::Array(array) => return atomize_array(array, out),
+        Item::Map(_) => return Err(XPathError::new("FOTY0013", "a map cannot be atomized")),
+        Item::Function(_) => return Err(XPathError::new("FOTY0013", "a function cannot be atomized")),
+    }
+    Ok(())
+}
+
+/// An array's members atomized in order, arrays among them in their turn - a list of our own, not recursion.
+fn atomize_array(array: &ArrayItem, out: &mut Sequence) -> Result<(), XPathError> {
+    let mut stack = vec![array.members().iter().flatten()];
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            None => {
+                stack.pop();
+            }
+            Some(Item::Array(inner)) => stack.push(inner.members().iter().flatten()),
+            Some(item) => atomize(item, out)?,
+        }
+    }
+    Ok(())
+}
+
+/// fn:string's value: a node's string value, an atomic value's canonical form; FOTY0014 for a map, an array or
+/// another function.
+pub fn string_value(item: &Item) -> Result<String, XPathError> {
+    match item {
+        Item::Node(node) => Ok(node.string_value()),
+        Item::Atomic(a) => Ok(a.canonical()),
+        Item::Map(_) => Err(XPathError::new("FOTY0014", "a map has no string value")),
+        Item::Array(_) => Err(XPathError::new("FOTY0014", "an array has no string value")),
+        Item::Function(_) => Err(XPathError::new("FOTY0014", "a function has no string value")),
     }
 }
 
-/// fn:string's value: a node's string value, an atomic value's canonical form.
-pub fn string_value(item: &Item) -> String {
-    match item {
-        Item::Node(node) => node.string_value(),
-        Item::Atomic(a) => a.canonical(),
+/// Frees sequences without recursion: an array, a map or a function value that nothing else holds gives what it
+/// holds to this loop before it is dropped, so a structure nested any number of levels deep is freed one level at a
+/// time. (What another value still holds is only released.)
+pub(crate) fn dismantle(mut pending: Vec<Sequence>) {
+    while let Some(sequence) = pending.pop() {
+        for item in sequence {
+            match item {
+                Item::Array(mut a) => {
+                    if let Some(inner) = Arc::get_mut(&mut a) {
+                        pending.extend(inner.take_members());
+                    }
+                }
+                Item::Map(mut m) => {
+                    if let Some(inner) = Arc::get_mut(&mut m) {
+                        pending.extend(inner.take_values());
+                    }
+                }
+                Item::Function(mut f) => {
+                    if let Some(inner) = Arc::get_mut(&mut f) {
+                        pending.extend(inner.take_contents());
+                    }
+                }
+                Item::Node(_) | Item::Atomic(_) => {}
+            }
+        }
     }
 }

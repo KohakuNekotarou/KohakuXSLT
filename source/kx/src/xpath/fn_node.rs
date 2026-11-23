@@ -15,6 +15,7 @@ fn context_node(call: &CallContext<'_>, function: &str) -> Result<NodeRef, XPath
     match call.focus.context_item()? {
         Item::Node(n) => Ok(n.clone()),
         Item::Atomic(a) => Err(XPathError::new("XPTY0004", format!("{function} needs a node as the context item, not an xs:{}", a.ty().local_name()))),
+        Item::Map(_) | Item::Array(_) | Item::Function(_) => Err(XPathError::new("XPTY0004", format!("{function} needs a node as the context item, not a function"))),
     }
 }
 

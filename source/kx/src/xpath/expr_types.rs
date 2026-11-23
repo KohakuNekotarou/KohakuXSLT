@@ -82,7 +82,7 @@ impl Expr for Cast {
             return Ok(vec![Item::Atomic(Atomic::boolean(self.truth(dc, focus)?))]);
         }
         let mut atoms = Sequence::new();
-        atomize_into(&self.operand.evaluate(dc, focus)?, &mut atoms);
+        atomize_into(&self.operand.evaluate(dc, focus)?, &mut atoms)?;
         match atoms.as_slice() {
             [] if self.target.allow_empty => Ok(Sequence::new()),
             [] => Err(XPathError::new("XPTY0004", "cast as a type without '?' needs a value, not an empty sequence")),
@@ -96,7 +96,7 @@ impl Expr for Cast {
             return crate::xdm::item::effective_boolean_value(&self.evaluate(dc, focus)?);
         }
         let mut atoms = Sequence::new();
-        atomize_into(&self.operand.evaluate(dc, focus)?, &mut atoms);
+        atomize_into(&self.operand.evaluate(dc, focus)?, &mut atoms)?;
         let resolver = |prefix: &str| self.namespaces.resolve(prefix);
         match atoms.as_slice() {
             [] => Ok(self.target.allow_empty),

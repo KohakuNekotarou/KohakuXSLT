@@ -9,7 +9,7 @@ use crate::core::integer::Integer;
 /// "<type> <canonical value>" of the cast's result, or the error's code.
 fn c_with(value: &Atomic, target: Type, resolver: Option<PrefixResolver<'_>>) -> String {
     match cast(value, target, resolver) {
-        Ok(a) => format!("{} {}", a.ty().local_name(), string_value(&Item::Atomic(a))),
+        Ok(a) => format!("{} {}", a.ty().local_name(), string_value(&Item::Atomic(a)).unwrap_or_default()),
         Err(e) => e.code,
     }
 }

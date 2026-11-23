@@ -33,7 +33,7 @@ fn string(value: impl Into<String>) -> Sequence {
 
 /// fn:string(.), what the zero-argument forms take (XPDY0002 when the context item is absent).
 fn context_string(call: &CallContext<'_>) -> Result<String, XPathError> {
-    Ok(string_value(call.focus.context_item()?))
+    string_value(call.focus.context_item()?)
 }
 
 // --- Code points ---

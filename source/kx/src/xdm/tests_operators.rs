@@ -9,7 +9,7 @@ use crate::core::integer::Integer;
 
 fn show(a: Result<Atomic, XPathError>) -> String {
     match a {
-        Ok(a) => format!("{} {}", a.ty().local_name(), string_value(&Item::Atomic(a))),
+        Ok(a) => format!("{} {}", a.ty().local_name(), string_value(&Item::Atomic(a)).unwrap_or_default()),
         Err(e) => e.code,
     }
 }

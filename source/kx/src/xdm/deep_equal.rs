@@ -3,6 +3,7 @@
 
 use super::item::{Atomic, AtomicValue, Item};
 use super::operators::{CompareOp, value_compare};
+use crate::core::error::XPathError;
 use crate::tree::{Document, NodeKind, NodeRef};
 
 fn is_nan(a: &Atomic) -> bool {
@@ -86,12 +87,12 @@ fn deep_equal_nodes(first: &NodeRef, second: &NodeRef) -> bool {
     true
 }
 
-fn deep_equal_items(a: &Item, b: &Item) -> bool {
-    match (a, b) {
-        (Item::Atomic(x), Item::Atomic(y)) => atomic_equal(x, y, true),
-        (Item::Node(m), Item::Node(n)) => deep_equal_nodes(m, n),
-        _ => false,
+/// FOTY0015 when a sequence deep-equal is to compare holds a function that is not a map or an array.
+fn check_no_function(sequence: &[Item]) -> Result<(), XPathError> {
+    if sequence.iter().any(|item| matches!(item, Item::Function(_))) {
+        return Err(XPathError::new("FOTY0015", "fn:deep-equal cannot compare a function that is not a map or an array"));
     }
+    Ok(())
 }
 
 /// a eq b (untyped atomic values as strings); with nan_equal, NaN is equal to NaN. Values eq cannot compare are not
@@ -103,9 +104,49 @@ pub fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool) -> bool {
     value_compare(CompareOp::Eq, a, b).unwrap_or(false)
 }
 
-/// fn:deep-equal (F&O 3.1 section 14.2.3): the same length, and each pair of items deep-equal - atomic values by
-/// atomic_equal with NaN equal to NaN, nodes by kind, name (namespace and local name), attributes (as a set), their
-/// element and text children in order (comments and processing instructions do not count), and text.
-pub fn deep_equal(a: &[Item], b: &[Item]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| deep_equal_items(x, y))
+/// fn:deep-equal (F&O 3.1 section 14.2.1): the same length, and each pair of items deep-equal - atomic values by
+/// atomic_equal with NaN equal to NaN; nodes by kind, name (namespace and local name), attributes (as a set), their
+/// element and text children in order (comments and processing instructions do not count), and text; maps by size
+/// and, for each entry, an entry of the other with the same key and a deep-equal value; arrays by size and their
+/// members in order. FOTY0015 for a function that is not a map or an array. The pairs of sequences still to compare
+/// are a list of our own, so values nested any number of levels deep are compared without recursion.
+pub fn deep_equal(a: &[Item], b: &[Item]) -> Result<bool, XPathError> {
+    let mut work: Vec<(&[Item], &[Item])> = vec![(a, b)];
+    while let Some((x, y)) = work.pop() {
+        check_no_function(x)?;
+        check_no_function(y)?;
+        if x.len() != y.len() {
+            return Ok(false);
+        }
+        for (i, j) in x.iter().zip(y) {
+            let equal = match (i, j) {
+                (Item::Atomic(p), Item::Atomic(q)) => atomic_equal(p, q, true),
+                (Item::Node(m), Item::Node(n)) => deep_equal_nodes(m, n),
+                (Item::Map(m), Item::Map(n)) => {
+                    if m.size() != n.size() {
+                        return Ok(false);
+                    }
+                    for (key, value) in m.entries() {
+                        let Some(other) = n.get(key) else {
+                            return Ok(false);
+                        };
+                        work.push((value, other));
+                    }
+                    true
+                }
+                (Item::Array(p), Item::Array(q)) => {
+                    if p.size() != q.size() {
+                        return Ok(false);
+                    }
+                    work.extend(p.members().iter().zip(q.members()).map(|(v, w)| (v.as_slice(), w.as_slice())));
+                    true
+                }
+                _ => false,
+            };
+            if !equal {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }

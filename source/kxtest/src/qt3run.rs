@@ -269,14 +269,21 @@ fn escape_text(s: &str) -> String {
 }
 
 /// The result serialized as XML (no declaration, no indentation): nodes as they are, a document as its children,
-/// adjacent atomic values separated by a space. None for what cannot be serialized (attribute and namespace nodes on
-/// their own: SENR0001).
+/// adjacent atomic values separated by a space, arrays flattened (Serialization 3.1, sequence normalization). None
+/// for what cannot be serialized (attribute and namespace nodes on their own, maps and functions: SENR0001).
 fn serialize_result(value: &[Item]) -> Option<String> {
     let options = SerializeOptions { omit_xml_declaration: true };
     let mut out = String::new();
     let mut previous_atomic = false;
-    for item in value {
-        match item {
+    let mut pending: Vec<Item> = value.iter().rev().cloned().collect();
+    while let Some(item) = pending.pop() {
+        match &item {
+            Item::Array(array) => {
+                for member in array.members().iter().rev() {
+                    pending.extend(member.iter().rev().cloned());
+                }
+            }
+            Item::Map(_) | Item::Function(_) => return None,
             Item::Node(node) => {
                 if matches!(node.kind(), NodeKind::Attribute | NodeKind::Namespace) {
                     return None;
@@ -288,7 +295,7 @@ fn serialize_result(value: &[Item]) -> Option<String> {
                 if previous_atomic {
                     out.push(' ');
                 }
-                out += &escape_text(&string_value(item));
+                out += &escape_text(&string_value(&item).ok()?);
                 previous_atomic = true;
             }
         }
@@ -508,8 +515,11 @@ impl Judge<'_> {
             },
             "assert-deep-eq" => match self.expected(&text, &what) {
                 None => Tri::False,
-                Some(expected) if deep_equal(r, &expected) => Tri::True,
-                Some(_) => self.note(&what),
+                Some(expected) => match deep_equal(r, &expected) {
+                    Ok(true) => Tri::True,
+                    Ok(false) => self.note(&what),
+                    Err(e) => self.note(&format!("{what} (not compared: {} {})", e.code, e.message)),
+                },
             },
             "assert-permutation" => match self.expected(&text, &what) {
                 None => Tri::False,
@@ -517,7 +527,10 @@ impl Judge<'_> {
                 Some(_) => self.note(&what),
             },
             "assert-string-value" => {
-                let mut actual = r.iter().map(string_value).collect::<Vec<_>>().join(" ");
+                let mut actual = match r.iter().map(string_value).collect::<Result<Vec<_>, _>>() {
+                    Ok(values) => values.join(" "),
+                    Err(e) => return self.note(&format!("{what} (no string value: {} {})", e.code, e.message)),
+                };
                 let mut expected = text.clone();
                 if is_true_attribute(assertion, "normalize-space") {
                     actual = collapse_space(&actual);
@@ -559,7 +572,7 @@ fn is_permutation(actual: &[Item], expected: &[Item]) -> bool {
     }
     let mut used = vec![false; expected.len()];
     actual.iter().all(|a| {
-        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j])));
+        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j])) == Ok(true));
         if let Some(j) = found {
             used[j] = true;
         }

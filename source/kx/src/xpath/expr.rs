@@ -68,11 +68,12 @@ pub type NamespacesPtr = Arc<StaticNamespaces>;
 
 // --- Helpers shared by the expression families. ---
 
-/// value's items atomized, appended to out.
-pub fn atomize_into(value: &[Item], out: &mut Sequence) {
+/// value's items atomized, appended to out (FOTY0013 for a map or a function that is not an array).
+pub fn atomize_into(value: &[Item], out: &mut Sequence) -> Result<(), XPathError> {
     for item in value {
-        atomize(item, out);
+        atomize(item, out)?;
     }
+    Ok(())
 }
 
 /// The single atomic value value atomizes to; None for an empty sequence; XPTY0004 (naming what) for more than one.
@@ -81,7 +82,7 @@ pub fn atomize_optional(value: Sequence, what: &str) -> Result<Option<Atomic>, X
         return Ok(None);
     }
     let mut atoms = Vec::with_capacity(value.len());
-    atomize_into(&value, &mut atoms);
+    atomize_into(&value, &mut atoms)?;
     if atoms.len() > 1 {
         return Err(XPathError::new("XPTY0004", format!("{what} is a sequence of {} items, not one", atoms.len())));
     }

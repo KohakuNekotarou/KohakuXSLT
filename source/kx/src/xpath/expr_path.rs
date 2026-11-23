@@ -240,7 +240,7 @@ impl Expr for IntersectExcept {
                 .iter()
                 .filter_map(|item| match item {
                     Item::Node(n) => Some(node_key(n)),
-                    Item::Atomic(_) => None,
+                    _ => None, // nodes_only let nothing else through
                 })
                 .collect();
             let keep = *op == SetOp::Intersect;
@@ -272,6 +272,7 @@ fn single_node(value: Sequence) -> Result<Option<NodeRef>, XPathError> {
         None => Ok(None),
         Some(Item::Node(n)) => Ok(Some(n)),
         Some(Item::Atomic(a)) => Err(XPathError::new("XPTY0004", format!("an operand of a node comparison is an xs:{}, not a node", a.ty().local_name()))),
+        Some(Item::Map(_) | Item::Array(_) | Item::Function(_)) => Err(XPathError::new("XPTY0004", "an operand of a node comparison is a function, not a node")),
     }
 }
 

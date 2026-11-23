@@ -312,12 +312,12 @@ impl Expr for GeneralComparison {
     }
     fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         let mut a = Sequence::new();
-        atomize_into(&self.left.evaluate(dc, focus)?, &mut a);
+        atomize_into(&self.left.evaluate(dc, focus)?, &mut a)?;
         if a.is_empty() {
             return Ok(false);
         }
         let mut b = Sequence::new();
-        atomize_into(&self.right.evaluate(dc, focus)?, &mut b);
+        atomize_into(&self.right.evaluate(dc, focus)?, &mut b)?;
         let resolver = |prefix: &str| self.namespaces.resolve(prefix);
         for x in &a {
             for y in &b {
