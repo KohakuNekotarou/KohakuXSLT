@@ -364,5 +364,10 @@ fn date_review_focus() {
     let start = Instant::now();
     let long = date("2002-12-31", &"[Y]".repeat(100_000));
     assert_eq!(long.len(), 400_000);
+    // Fractional seconds with a hundred thousand grouping separators, regular and not: in time proportional to them.
+    let regular = time("12:00:00.5", &format!("[f{}0]", "0'".repeat(100_000)));
+    assert_eq!(regular.len(), 200_001);
+    let irregular = time("12:00:00.5", &format!("[f{}0]", "0'0~".repeat(50_000)));
+    assert_eq!((irregular.len(), irregular.matches('~').count()), (200_001, 50_000));
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
 }

@@ -443,7 +443,8 @@ fn fraction(m: &Marker, presentation: &Presentation, second: &Decimal) -> String
     while (digits.len() as u64) < mandatory {
         digits.push(0);
     }
-    // The grouping separators, by the digit signs before them: regular ones repeat to the right.
+    // The grouping separators, by the digit signs before them (increasing: two are never next to each other):
+    // regular ones repeat to the right.
     let mut positions: Vec<(usize, char)> = Vec::new();
     let mut before = 0;
     for sign in &pattern.signs {
@@ -452,21 +453,17 @@ fn fraction(m: &Marker, presentation: &Presentation, second: &Decimal) -> String
             _ => before += 1,
         }
     }
+    let at = |position: usize| positions.binary_search_by_key(&position, |&(p, _)| p).ok().map(|k| positions[k].1);
     let regular = match positions.first() {
         Some(&(size, c)) if size > 0 => {
-            positions.iter().all(|&(p, ch)| ch == c && p.is_multiple_of(size))
-                && (1..).map(|k| k * size).take_while(|&p| p < before).all(|p| positions.iter().any(|&(q, _)| q == p))
+            positions.iter().all(|&(p, ch)| ch == c && p.is_multiple_of(size)) && (1..).map(|k| k * size).take_while(|&p| p < before).all(|p| at(p).is_some())
         }
         _ => false,
     };
     let mut out = String::with_capacity(digits.len() * 2);
     for (i, &d) in digits.iter().enumerate() {
         if i > 0 {
-            let separator = if regular {
-                positions.first().filter(|&&(size, _)| i.is_multiple_of(size)).map(|&(_, c)| c)
-            } else {
-                positions.iter().find(|&&(p, _)| p == i).map(|&(_, c)| c)
-            };
+            let separator = if regular { positions.first().filter(|&&(size, _)| i.is_multiple_of(size)).map(|&(_, c)| c) } else { at(i) };
             if let Some(c) = separator {
                 out.push(c);
             }
