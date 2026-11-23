@@ -21,7 +21,7 @@ use crate::xdm::operators::{CompareOp, value_compare};
 use crate::xdm::types::Type;
 
 /// The one function of an argument whose type is a function test (the conversion made it exactly one).
-fn take_function(arg: &mut Sequence) -> Result<Item, XPathError> {
+pub(crate) fn take_function(arg: &mut Sequence) -> Result<Item, XPathError> {
     let mut items = std::mem::take(arg).into_iter();
     match (items.next(), items.next()) {
         (Some(f), None) => Ok(f),
@@ -261,7 +261,7 @@ fn apply(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, 
     if arity != array.size() {
         return Err(XPathError::new("FOAP0001", format!("a function of {arity} arguments is applied to an array of {} members", array.size())));
     }
-    let members = array.members().to_vec();
+    let members = array.members().iter().map(|m| m.to_vec()).collect();
     call_function(&function, members, call.dynamic)
 }
 

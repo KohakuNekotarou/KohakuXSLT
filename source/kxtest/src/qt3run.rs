@@ -699,6 +699,8 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
     let mut total = Counts::default();
     let mut by_prefix: BTreeMap<String, Counts> = BTreeMap::new();
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    // The cases that took longest: milliseconds, "set\tcase\tverdict".
+    let mut slowest: Vec<(u128, String)> = Vec::new();
     let mut sets_run = 0;
     for set_ref in &sets {
         let set_name = attribute(set_ref, "name");
@@ -783,6 +785,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
             if verdict.is_none() && test.as_ref().is_none_or(|t| has_attribute(t, "file")) {
                 verdict = Some(Verdict::new("n/a", "expression in a file"));
             }
+            let case_started = Instant::now();
             let verdict = match (verdict, &result, &env) {
                 (Some(v), _, _) => v,
                 (None, None, _) => Verdict::new("n/a", "no result"),
@@ -796,6 +799,11 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                 },
                 (None, Some(_), None) => Verdict::new("n/a", "no environment"),
             };
+            slowest.push((case_started.elapsed().as_millis(), format!("{set_name}\t{case_name}\t{}", verdict.verdict)));
+            if slowest.len() > 2 * SLOWEST_SHOWN {
+                slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+                slowest.truncate(SLOWEST_SHOWN);
+            }
             total.add(&verdict.verdict);
             by_prefix.entry(prefix.clone()).or_default().add(&verdict.verdict);
             if verdict.verdict == "fail" {
@@ -826,9 +834,17 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
     for (n, r) in top.iter().take(30) {
         print(&format!("  {n}\t{r}"));
     }
+    slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+    print("slowest cases:");
+    for (ms, case) in slowest.iter().take(SLOWEST_SHOWN) {
+        print(&format!("  {ms} ms\t{case}"));
+    }
     print(&format!("time\t{:.1} s", started.elapsed().as_secs_f64()));
     0
 }
+
+/// How many of the slowest cases the counts name.
+const SLOWEST_SHOWN: usize = 10;
 
 /// "set\tcase" -> verdict, from a qt3run TSV (its header skipped); None when it cannot be read.
 fn read_verdicts(path: &str) -> Option<BTreeMap<String, String>> {

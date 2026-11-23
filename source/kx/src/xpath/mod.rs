@@ -12,9 +12,11 @@ pub mod expr_functions;
 pub mod expr_maps;
 pub mod expr_path;
 pub mod expr_types;
+pub mod fn_array;
 pub mod fn_constructors;
 pub mod fn_core;
 pub mod fn_hof;
+pub mod fn_map;
 pub mod fn_node;
 pub mod fn_qname;
 pub mod fn_string;
@@ -42,6 +44,8 @@ mod tests_eval_types;
 mod tests_fn_core;
 #[cfg(test)]
 mod tests_fn_hof;
+#[cfg(test)]
+mod tests_fn_map_array;
 #[cfg(test)]
 mod tests_fn_node;
 #[cfg(test)]

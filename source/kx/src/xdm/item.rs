@@ -213,15 +213,20 @@ pub fn atomize(item: &Item, out: &mut Sequence) -> Result<(), XPathError> {
     Ok(())
 }
 
+/// The items of an array's members, in order.
+fn member_items(array: &ArrayItem) -> impl Iterator<Item = &Item> {
+    array.members().iter().flat_map(|member| member.iter())
+}
+
 /// An array's members atomized in order, arrays among them in their turn - a list of our own, not recursion.
 fn atomize_array(array: &ArrayItem, out: &mut Sequence) -> Result<(), XPathError> {
-    let mut stack = vec![array.members().iter().flatten()];
+    let mut stack = vec![member_items(array)];
     while let Some(top) = stack.last_mut() {
         match top.next() {
             None => {
                 stack.pop();
             }
-            Some(Item::Array(inner)) => stack.push(inner.members().iter().flatten()),
+            Some(Item::Array(inner)) => stack.push(member_items(inner)),
             Some(item) => atomize(item, out)?,
         }
     }

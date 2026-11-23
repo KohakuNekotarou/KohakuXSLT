@@ -133,6 +133,16 @@ fn containers_same_key() {
     assert!(same_key(&Atomic::boolean(false), &Atomic::boolean(false)));
     let q = |p: &str| Atomic::qname(QNameValue { prefix: p.into(), uri: "u".into(), local: "a".into() });
     assert!(same_key(&q(""), &q("p"))); // prefixes are not part of the key
+    // Either side of what an i64 holds, a number is the same key as every other of its value.
+    let big = |t: &str| Atomic::integer(Integer::parse(t).unwrap());
+    assert!(same_key(&big("9223372036854775807"), &decimal("9223372036854775807.0")));
+    assert!(same_key(&big("9223372036854775808"), &decimal("9223372036854775808")));
+    assert!(same_key(&big("9223372036854775808"), &Atomic::double(9_223_372_036_854_775_808.0)));
+    assert!(same_key(&big("-9223372036854775808"), &Atomic::double(-9_223_372_036_854_775_808.0)));
+    assert!(same_key(&big("4611686018427387904"), &Atomic::float(4_611_686_018_427_387_904.0)));
+    assert!(same_key(&big("1180591620717411303424"), &Atomic::double(1_180_591_620_717_411_303_424.0)));
+    assert!(!same_key(&big("9223372036854775807"), &big("9223372036854775808")));
+    assert!(!same_key(&decimal("1.5"), &Atomic::integer(Integer::from(1))));
     // The exact values differ: the double nearest 0.1 is not one tenth.
     assert!(!same_key(&decimal("0.1"), &Atomic::double(0.1)));
     assert!(!same_key(&Atomic::float(0.1), &Atomic::double(0.1)));

@@ -155,6 +155,8 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_string::register_string_functions(&mut library);
         super::fn_qname::register_qname_functions(&mut library);
         super::fn_hof::register_hof_functions(&mut library);
+        super::fn_map::register_map_functions(&mut library);
+        super::fn_array::register_array_functions(&mut library);
         super::fn_constructors::register_constructor_functions(&mut library);
         library
     });
