@@ -1,0 +1,148 @@
+"""Writes source/kx/src/regex/unicode_tables.rs: the General Category of every assigned code point and the
+Unicode blocks, which the regular expressions' category escapes (\\p{Lu}) and block escapes (\\p{IsBasicLatin})
+denote. Read from a copy of the Unicode Character Database 16.0.0: the unicore folder of Perl (Git for Windows
+has one at C:\\Program Files\\Git\\usr\\share\\perl5\\core_perl\\unicore), whose To/Gc.pl is the General Category
+(made by Perl's mktables from UnicodeData.txt) and whose Blocks.txt is the database's own file.
+
+    py -X utf8 -I build/unicode-tables.py <unicore folder> source/kx/src/regex/unicode_tables.rs
+
+Stops, writing nothing, when a file is not in the form this script knows.
+"""
+import os
+import re
+import sys
+
+EXPECTED_VERSION = "16.0.0"
+# The two-letter General Category values a code point can have, in the order of the Rust enum (Cn, unassigned,
+# is what the table does not list).
+CATEGORIES = ["Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf",
+              "Po", "Zs", "Zl", "Zp", "Sm", "Sc", "Sk", "So", "Cc", "Cf", "Cs", "Co"]
+LAST_CODE_POINT = 0x10FFFF
+
+
+def fail(message):
+    sys.exit(f"unicode-tables.py: {message}")
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        fail(f"cannot read {path}: {e}")
+
+
+def check_ordered(ranges, what):
+    """ranges: (first, last, ...) in code point order, not overlapping, within the code space."""
+    previous = -1
+    for r in ranges:
+        first, last = r[0], r[1]
+        if not (previous < first <= last <= LAST_CODE_POINT):
+            fail(f"{what}: {first:04X}..{last:04X} is out of order, overlaps or is outside the code space")
+        previous = last
+
+
+def read_categories(path):
+    text = read(path)
+    missing = re.search(r"\$Unicode::UCD::SwashInfo\{'ToGc'\}\{'missing'\} = '([A-Za-z]+)';", text)
+    if not missing or missing.group(1) != "Cn":
+        fail(f"{path}: the value of unlisted code points is not Cn")
+    body = re.search(r"\nreturn <<'END';\n(.*?)\nEND\n", text, re.S)
+    if not body:
+        fail(f"{path}: no table between return <<'END'; and END")
+    ranges = []
+    for line in body.group(1).split("\n"):
+        m = re.fullmatch(r"([0-9A-F]+)\t([0-9A-F]*)\t([A-Z][a-z])", line)
+        if not m or m.group(3) not in CATEGORIES:
+            fail(f"{path}: a line not in the form <first> TAB [<last>] TAB <category>: {line!r}")
+        first = int(m.group(1), 16)
+        last = int(m.group(2), 16) if m.group(2) else first
+        if ranges and ranges[-1][2] == m.group(3) and ranges[-1][1] + 1 == first:
+            ranges[-1] = (ranges[-1][0], last, m.group(3))
+        else:
+            ranges.append((first, last, m.group(3)))
+    check_ordered(ranges, path)
+    return ranges
+
+
+def read_blocks(path):
+    text = read(path)
+    copyright_lines = [line[2:].strip() for line in text.split("\n")[:6] if line.startswith("# ©")]
+    if len(copyright_lines) != 1:
+        fail(f"{path}: no copyright line in the header")
+    blocks, names = [], set()
+    for line in text.split("\n"):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.fullmatch(r"([0-9A-F]+)\.\.([0-9A-F]+); (.+)", line)
+        if not m:
+            fail(f"{path}: a line not in the form <first>..<last>; <name>: {line!r}")
+        # XSD 1.1 section G.4.2.3: the normalized block name strips white space and underbars, keeping hyphens
+        # and case.
+        name = re.sub(r"[\s_]", "", m.group(3))
+        if not re.fullmatch(r"[A-Za-z0-9-]+", name) or name in names:
+            fail(f"{path}: the block name {m.group(3)!r} is not one IsBlock can name, or is there twice")
+        names.add(name)
+        blocks.append((int(m.group(1), 16), int(m.group(2), 16), name))
+    check_ordered(blocks, path)
+    return blocks, copyright_lines[0]
+
+
+def ascii_notice(line):
+    out = line.replace("\u00a9", "(c)").replace("\u00ae", "(R)")
+    if not out.isascii():
+        fail(f"the copyright line {line!r} has characters this script does not spell in ASCII")
+    return out
+
+
+def main():
+    if len(sys.argv) != 3:
+        fail("usage: unicode-tables.py <unicore folder> <output .rs>")
+    folder, output = sys.argv[1], sys.argv[2]
+    version = read(os.path.join(folder, "version")).strip()
+    if version != EXPECTED_VERSION:
+        fail(f"the database is version {version}, not {EXPECTED_VERSION}")
+    categories = read_categories(os.path.join(folder, "To", "Gc.pl"))
+    blocks, copyright_line = read_blocks(os.path.join(folder, "Blocks.txt"))
+    out = [
+        f"//! The Unicode Character Database {version} as the regular expressions need it: the General Category of",
+        "//! every assigned code point (a code point CATEGORIES does not list is Cn, unassigned) and the blocks, their",
+        "//! names normalized as XSD 1.1 section G.4.2.3 says (white space and underscores removed). Generated by",
+        "//! build/unicode-tables.py from Perl's copy of the database (unicore: To/Gc.pl and Blocks.txt); do not edit",
+        "//! by hand.",
+        "//!",
+        f"//! Unicode Character Database: {ascii_notice(copyright_line)}",
+        "//! For terms of use and license, see https://www.unicode.org/terms_of_use.html",
+        "",
+        f'pub const UNICODE_VERSION: &str = "{version}";',
+        "",
+        "/// A General Category value (Cn, unassigned, is every code point CATEGORIES does not list).",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+        "pub enum Gc {",
+    ]
+    out += [f"    {c}," for c in CATEGORIES]
+    out += [
+        "}",
+        "",
+        "/// (first, last, category): the assigned code points, in code point order, not overlapping.",
+        "pub const CATEGORIES: &[(u32, u32, Gc)] = &[",
+    ]
+    out += [f"    (0x{first:04X}, 0x{last:04X}, Gc::{gc})," for first, last, gc in categories]
+    out += [
+        "];",
+        "",
+        "/// (normalized name, first, last): the blocks, in code point order.",
+        "pub const BLOCKS: &[(&str, u32, u32)] = &[",
+    ]
+    out += [f'    ("{name}", 0x{first:04X}, 0x{last:04X}),' for first, last, name in blocks]
+    out += ["];", ""]
+    text = "\n".join(out)
+    if not text.isascii():
+        fail("the output is not ASCII")
+    with open(output, "w", encoding="ascii", newline="\n") as f:
+        f.write(text)
+    print(f"{output}: Unicode {version}, {len(categories)} category ranges, {len(blocks)} blocks")
+
+
+main()

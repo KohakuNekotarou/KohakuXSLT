@@ -5,6 +5,7 @@
 pub mod api;
 pub mod core;
 pub mod host;
+pub mod regex;
 pub mod serialize;
 pub mod tree;
 pub mod xdm;
