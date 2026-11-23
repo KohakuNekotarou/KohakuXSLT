@@ -112,6 +112,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
     static LIBRARY: LazyLock<FunctionLibrary> = LazyLock::new(|| {
         let mut library = FunctionLibrary::default();
         super::fn_core::register_core_functions(&mut library);
+        super::fn_node::register_node_functions(&mut library);
         super::fn_constructors::register_constructor_functions(&mut library);
         library
     });

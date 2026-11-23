@@ -176,7 +176,11 @@ pub fn resolve_node_test(ast: &NodeTest, sc: &StaticContext, principal_is_elemen
                 out.type_match = type_match_of(&ast.type_name, element, sc, at)?;
             }
         }
-        K::SchemaElement | K::SchemaAttribute => return Err(error("XPST0008", format!("there is no schema, so no declaration for {ast}"), at)),
+        K::SchemaElement | K::SchemaAttribute => {
+            // The name is expanded first: an unbound prefix is XPST0081 whether or not a declaration could exist.
+            resolve_uri(&ast.name, sc, element_default(ast.kind == K::SchemaElement), at)?;
+            return Err(error("XPST0008", format!("there is no schema, so no declaration for {ast}"), at));
+        }
         K::Pi => {
             out.kind = NodeTestCKind::Pi;
             if !ast.pi_target.is_empty() {

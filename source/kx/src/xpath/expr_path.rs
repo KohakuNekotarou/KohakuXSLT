@@ -1,0 +1,322 @@
+//! Paths (XPath 3.1 section 3.3): the root of the context node's tree, axis steps with their node tests and
+//! predicates, and the path operator "/"; the node set operators union, intersect and except (section 3.4.2); node
+//! comparisons (section 3.7.3). A path is one node holding all its steps, and a chain of set operators one node
+//! holding all its operands, so however long they are they are evaluated in loops.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use super::context::{DynamicContext, Focus};
+use super::expr::{Expr, ExprPtr, append_to, filter_by_predicate, placed};
+use super::node_test::{NameMode, NodeTestC, NodeTestCKind, matches_node};
+use crate::core::error::{Place, XPathError};
+use crate::tree::{Axis, Document, Fingerprint, NodeKind, NodeRef, compare_order, iterate_axis};
+use crate::xdm::item::{Atomic, Item, Sequence};
+
+/// The root of the tree node is in (for an attribute or namespace node, its element's).
+pub fn root_of(node: &NodeRef) -> NodeRef {
+    let doc = &node.doc;
+    let mut i = node.index;
+    loop {
+        let parent = doc.parent_of(i);
+        if parent == Document::NONE {
+            return NodeRef::node(doc, i);
+        }
+        i = parent;
+    }
+}
+
+/// Whether ancestor is an ancestor of node: a node above it in its tree (an element is one of its own attributes and
+/// namespace nodes).
+pub fn is_ancestor(ancestor: &NodeRef, node: &NodeRef) -> bool {
+    if !ancestor.is_tree_node() || !Arc::ptr_eq(&ancestor.doc, &node.doc) {
+        return false;
+    }
+    let doc = &node.doc;
+    let mut i = node.index;
+    if i == ancestor.index {
+        return !node.is_tree_node();
+    }
+    let depth = doc.depth_of(ancestor.index);
+    while doc.depth_of(i) > depth {
+        i = doc.parent_of(i);
+        if i == Document::NONE {
+            return false;
+        }
+    }
+    i == ancestor.index
+}
+
+/// items, which are nodes, in document order without duplicates (as they are when they already are).
+pub fn into_document_order(mut items: Sequence) -> Sequence {
+    let node_order = |x: &Item, y: &Item| match (x, y) {
+        (Item::Node(a), Item::Node(b)) => compare_order(a, b),
+        _ => Ordering::Equal,
+    };
+    if items.windows(2).all(|w| node_order(&w[0], &w[1]) == Ordering::Less) {
+        return items;
+    }
+    items.sort_by(node_order);
+    items.dedup_by(|x, y| node_order(x, y) == Ordering::Equal);
+    items
+}
+
+fn is_reverse(axis: Axis) -> bool {
+    matches!(axis, Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf | Axis::PrecedingSibling | Axis::Preceding)
+}
+
+// --- The root and axis steps ---
+
+/// A leading "/": (fn:root(self::node()) treat as document-node()).
+struct Root;
+
+impl Expr for Root {
+    fn evaluate(&self, _: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let Item::Node(node) = focus.context_item()? else {
+            return Err(XPathError::new("XPTY0020", "a path that starts with '/' needs a node as the context item"));
+        };
+        let root = root_of(node);
+        if root.kind() != NodeKind::Document {
+            return Err(XPathError::new("XPDY0050", "the root of the context node's tree is not a document node"));
+        }
+        Ok(vec![Item::Node(root)])
+    }
+}
+
+struct AxisStep {
+    axis: Axis,
+    test: NodeTestC,
+    /// The kind of node a name test selects on this axis.
+    principal: NodeKind,
+    predicates: Vec<ExprPtr>,
+}
+
+impl AxisStep {
+    /// For a test of one name (not on the namespace axis, where a name is a prefix): the kind of node it selects and
+    /// the name's fingerprint in doc, looked up once - None when no node of doc has that name.
+    fn exact_name(&self, doc: &Document) -> Option<(NodeKind, Option<Fingerprint>)> {
+        if self.axis == Axis::Namespace || self.test.name.mode != NameMode::Exact || self.test.kind != NodeTestCKind::Principal {
+            return None;
+        }
+        Some((self.principal, doc.find_name(&self.test.name.uri, &self.test.name.local)))
+    }
+
+    /// The nodes on the axis from origin that pass the test, in the axis's order.
+    fn select(&self, origin: &NodeRef) -> Sequence {
+        let nodes = iterate_axis(origin, self.axis);
+        match self.exact_name(&origin.doc) {
+            Some((_, None)) => Sequence::new(),
+            Some((kind, Some(fp))) => nodes.filter(|n| n.kind() == kind && n.name().fp == fp).map(Item::Node).collect(),
+            None => nodes.filter(|n| matches_node(&self.test, n, self.principal)).map(Item::Node).collect(),
+        }
+    }
+}
+
+impl Expr for AxisStep {
+    /// The predicates see the nodes in the axis's order (a reverse axis: nearest first); the value is in document
+    /// order.
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let Item::Node(origin) = focus.context_item()? else {
+            return Err(XPathError::new("XPTY0020", "an axis step needs a node as the context item"));
+        };
+        let mut nodes = self.select(origin);
+        dc.check_length(nodes.len())?;
+        for predicate in &self.predicates {
+            nodes = filter_by_predicate(nodes, predicate.as_ref(), dc)?;
+        }
+        if is_reverse(self.axis) {
+            nodes.reverse();
+        }
+        Ok(nodes)
+    }
+}
+
+// --- The path operator ---
+
+/// steps[0] / steps[1] / ..., grouped from the left.
+struct Path(Vec<ExprPtr>);
+
+impl Expr for Path {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let mut current = self.0[0].evaluate(dc, focus)?;
+        for step in &self.0[1..] {
+            if current.iter().any(|item| !matches!(item, Item::Node(_))) {
+                return Err(XPathError::new("XPTY0019", "the left-hand side of '/' is not a sequence of nodes"));
+            }
+            let size = current.len();
+            let mut out = Sequence::new();
+            let (mut nodes, mut others) = (false, false);
+            for (i, item) in current.iter().enumerate() {
+                let more = step.evaluate(dc, Focus::of(item, i + 1, size))?;
+                for x in &more {
+                    if matches!(x, Item::Node(_)) {
+                        nodes = true;
+                    } else {
+                        others = true;
+                    }
+                }
+                if nodes && others {
+                    return Err(XPathError::new("XPTY0018", "the right-hand side of '/' gave both nodes and items that are not nodes"));
+                }
+                append_to(&mut out, more, dc)?;
+                dc.tick()?;
+            }
+            current = if others { out } else { into_document_order(out) };
+        }
+        Ok(current)
+    }
+}
+
+// --- Combining node sequences ---
+
+/// value, which must be nodes only: XPTY0004 (naming the operator) otherwise.
+fn nodes_only(value: Sequence, operator: &str) -> Result<Sequence, XPathError> {
+    if value.iter().any(|item| !matches!(item, Item::Node(_))) {
+        return Err(XPathError::new("XPTY0004", format!("an operand of {operator} holds an item that is not a node")));
+    }
+    Ok(value)
+}
+
+/// a | b | ...
+struct Union(Vec<ExprPtr>);
+
+impl Expr for Union {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let mut out = Sequence::new();
+        for operand in &self.0 {
+            let value = nodes_only(operand.evaluate(dc, focus)?, "union")?;
+            append_to(&mut out, value, dc)?;
+            dc.tick()?;
+        }
+        Ok(into_document_order(out))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    Intersect,
+    Except,
+}
+
+impl SetOp {
+    fn name(self) -> &'static str {
+        match self {
+            SetOp::Intersect => "intersect",
+            SetOp::Except => "except",
+        }
+    }
+}
+
+/// A node's identity, to look it up in a set.
+fn node_key(node: &NodeRef) -> (u64, u32, i32) {
+    (node.doc.document_number(), node.index, node.slot)
+}
+
+/// operands[0] ops[0] operands[1] ops[1] ..., grouped from the left.
+struct IntersectExcept {
+    operands: Vec<ExprPtr>,
+    ops: Vec<SetOp>,
+}
+
+impl Expr for IntersectExcept {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let first = self.ops.first().copied().unwrap_or(SetOp::Intersect);
+        let mut current = into_document_order(nodes_only(self.operands[0].evaluate(dc, focus)?, first.name())?);
+        for (operand, op) in self.operands[1..].iter().zip(&self.ops) {
+            let right = nodes_only(operand.evaluate(dc, focus)?, op.name())?;
+            let keys: HashSet<(u64, u32, i32)> = right
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Node(n) => Some(node_key(n)),
+                    Item::Atomic(_) => None,
+                })
+                .collect();
+            let keep = *op == SetOp::Intersect;
+            current.retain(|item| matches!(item, Item::Node(n) if keys.contains(&node_key(n)) == keep));
+            dc.tick()?;
+        }
+        Ok(current)
+    }
+}
+
+// --- Node comparisons ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeOp {
+    /// is
+    Is,
+    /// <<
+    Precedes,
+    /// >>
+    Follows,
+}
+
+/// An operand of a node comparison: one node or none; XPTY0004 for anything else.
+fn single_node(value: Sequence) -> Result<Option<NodeRef>, XPathError> {
+    if value.len() > 1 {
+        return Err(XPathError::new("XPTY0004", format!("an operand of a node comparison is a sequence of {} items, not one node", value.len())));
+    }
+    match value.into_iter().next() {
+        None => Ok(None),
+        Some(Item::Node(n)) => Ok(Some(n)),
+        Some(Item::Atomic(a)) => Err(XPathError::new("XPTY0004", format!("an operand of a node comparison is an xs:{}, not a node", a.ty().local_name()))),
+    }
+}
+
+struct NodeComparison {
+    op: NodeOp,
+    left: ExprPtr,
+    right: ExprPtr,
+}
+
+impl Expr for NodeComparison {
+    /// Empty when an operand is (the right one is not evaluated when the left one is).
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let Some(a) = single_node(self.left.evaluate(dc, focus)?)? else {
+            return Ok(Sequence::new());
+        };
+        let Some(b) = single_node(self.right.evaluate(dc, focus)?)? else {
+            return Ok(Sequence::new());
+        };
+        let order = compare_order(&a, &b);
+        let result = match self.op {
+            NodeOp::Is => order == Ordering::Equal,
+            NodeOp::Precedes => order == Ordering::Less,
+            NodeOp::Follows => order == Ordering::Greater,
+        };
+        Ok(vec![Item::Atomic(Atomic::boolean(result))])
+    }
+}
+
+pub fn make_root(at: Place) -> ExprPtr {
+    placed(at, Root)
+}
+
+/// A step along axis: test (resolved for the axis's principal node kind) and the predicates in order.
+pub fn make_axis_step(axis: Axis, test: NodeTestC, predicates: Vec<ExprPtr>, at: Place) -> ExprPtr {
+    let principal = match axis {
+        Axis::Attribute => NodeKind::Attribute,
+        Axis::Namespace => NodeKind::Namespace,
+        _ => NodeKind::Element,
+    };
+    placed(at, AxisStep { axis, test, principal, predicates })
+}
+
+/// steps[0] / steps[1] / ... (two or more).
+pub fn make_path(steps: Vec<ExprPtr>, at: Place) -> ExprPtr {
+    placed(at, Path(steps))
+}
+
+pub fn make_union(operands: Vec<ExprPtr>, at: Place) -> ExprPtr {
+    placed(at, Union(operands))
+}
+
+/// operands[0] ops[0] operands[1] ops[1] ...
+pub fn make_intersect_except(operands: Vec<ExprPtr>, ops: Vec<SetOp>, at: Place) -> ExprPtr {
+    placed(at, IntersectExcept { operands, ops })
+}
+
+pub fn make_node_compare(op: NodeOp, left: ExprPtr, right: ExprPtr, at: Place) -> ExprPtr {
+    placed(at, NodeComparison { op, left, right })
+}

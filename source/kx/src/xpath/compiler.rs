@@ -4,20 +4,22 @@
 
 use std::sync::Arc;
 
-use super::ast::{Ast, AstKind, SequenceType};
+use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
 use super::context::{DynamicContext, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
 use super::expr_call::{ArrowCall, make_arrow_chain, make_function_call};
 use super::expr_core::*;
+use super::expr_path::{NodeOp, SetOp, make_axis_step, make_intersect_except, make_node_compare, make_path, make_root, make_union};
 use super::expr_types::{CastTarget, CastTargetKind, make_cast, make_instance_of, make_treat_as};
 use super::functions::{CallSite, FunctionDef, canonical_name, core_functions, is_spec_function};
-use super::node_test::resolve_uri;
+use super::node_test::{NodeTestC, resolve_node_test, resolve_uri};
 use super::parser::parse_xpath;
 use super::sequence_types::{is_list_type, is_pending_atomic_type, resolve_sequence_type};
 use crate::core::decimal::Decimal;
 use crate::core::double::parse_double;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
+use crate::tree::Axis;
 use crate::xdm::item::{Atomic, Sequence};
 use crate::xdm::operators::{ArithOp, CompareOp};
 use crate::xdm::types::{Type, XS_NAMESPACE};
@@ -109,6 +111,12 @@ impl<'a> Compiler<'a> {
             AstKind::InstanceOf | AstKind::TreatAs | AstKind::CastableAs | AstKind::CastAs => self.type_expression(ast),
             AstKind::FunctionCall => self.function_call(ast),
             AstKind::Arrow => self.arrow(ast),
+            AstKind::Root => Ok(make_root(place_of(ast))),
+            AstKind::Step => self.step(ast, ast.axis),
+            AstKind::Path => self.path(ast),
+            AstKind::Union => Ok(make_union(self.compile_all(&ast.children)?, place_of(ast))),
+            AstKind::IntersectExcept => self.intersect_except(ast),
+            AstKind::NodeCompare => self.node_comparison(ast),
             _ => Err(Self::not_yet_kind(ast)),
         }
     }
@@ -302,12 +310,74 @@ impl<'a> Compiler<'a> {
         Ok(make_arrow_chain(operand, calls, place_of(ast)))
     }
 
+    /// An axis step along axis (its own, or descendant where "//" and a child step are taken as one): its test
+    /// resolved for the axis's principal node kind (an unprefixed name takes the default element namespace unless
+    /// the axis is attribute or namespace), its predicates in order.
+    #[inline(never)]
+    fn step(&mut self, ast: &Ast, axis: Axis) -> C {
+        let at = place_of(ast);
+        let principal_is_element = !matches!(axis, Axis::Attribute | Axis::Namespace);
+        let test = match &ast.test {
+            Some(t) => resolve_node_test(t, self.sc, principal_is_element, at)?,
+            None => NodeTestC::default(),
+        };
+        let mut predicates = Vec::with_capacity(ast.children.len());
+        for predicate in &ast.children {
+            predicates.push(self.compile(&predicate.children[0])?);
+        }
+        Ok(make_axis_step(axis, test, predicates, at))
+    }
+
+    /// The steps of a path, one node. "descendant-or-self::node()/child::T" with no predicates on either step (what
+    /// "//T" is) becomes the one step descendant::T: the same nodes, without the sequence of every node in between.
+    #[inline(never)]
+    fn path(&mut self, ast: &Ast) -> C {
+        let is_any_descendant_or_self = |a: &Ast| {
+            a.kind == AstKind::Step && a.axis == Axis::DescendantOrSelf && a.children.is_empty() && a.test.as_ref().is_some_and(|t| t.kind == NodeTestKind::AnyKind)
+        };
+        let is_plain_child_step = |a: &Ast| a.kind == AstKind::Step && a.axis == Axis::Child && a.children.is_empty();
+        let mut steps = Vec::with_capacity(ast.children.len());
+        let mut i = 0;
+        while i < ast.children.len() {
+            let child = &ast.children[i];
+            if is_any_descendant_or_self(child)
+                && let Some(next) = ast.children.get(i + 1)
+                && is_plain_child_step(next)
+            {
+                steps.push(self.step(next, Axis::Descendant)?);
+                i += 2;
+                continue;
+            }
+            steps.push(self.compile(child)?);
+            i += 1;
+        }
+        if steps.len() == 1 {
+            return Ok(steps.remove(0));
+        }
+        Ok(make_path(steps, place_of(ast)))
+    }
+
+    fn intersect_except(&mut self, ast: &Ast) -> C {
+        let ops = ast.ops.iter().map(|op| if op == "intersect" { SetOp::Intersect } else { SetOp::Except }).collect();
+        Ok(make_intersect_except(self.compile_all(&ast.children)?, ops, place_of(ast)))
+    }
+
+    fn node_comparison(&mut self, ast: &Ast) -> C {
+        let left = self.compile(&ast.children[0])?;
+        let right = self.compile(&ast.children[1])?;
+        let op = match ast.text.as_str() {
+            "is" => NodeOp::Is,
+            "<<" => NodeOp::Precedes,
+            _ => NodeOp::Follows,
+        };
+        Ok(make_node_compare(op, left, right, place_of(ast)))
+    }
+
     #[cold]
     #[inline(never)]
     fn not_yet_kind(ast: &Ast) -> XPathError {
         not_yet(
             match ast.kind {
-                AstKind::Path | AstKind::Root | AstKind::Step | AstKind::Union | AstKind::IntersectExcept | AstKind::NodeCompare => "paths and node operators are",
                 AstKind::MapConstructor => "maps are",
                 AstKind::SquareArray | AstKind::CurlyArray => "arrays are",
                 AstKind::UnaryLookup => "lookups are",
