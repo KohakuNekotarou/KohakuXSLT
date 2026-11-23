@@ -7,12 +7,12 @@ use std::sync::{Arc, LazyLock};
 
 use super::context::{ARRAY_NAMESPACE, CODEPOINT_COLLATION, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use super::expr::NamespacesPtr;
-use super::sequence_types::{SeqTypeC, parse_resolved_sequence_type};
+use super::sequence_types::{SeqTypeC, is_list_type, is_pending_atomic_type, parse_resolved_sequence_type};
 use super::spec_signatures::{SPEC_SIGNATURES, SpecSignature};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
 use crate::core::uri::resolve_reference;
-use crate::xdm::item::{Atomic, Item, Sequence};
+use crate::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 
 /// What a function knows of the call that made it.
@@ -154,6 +154,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_node::register_node_functions(&mut library);
         super::fn_string::register_string_functions(&mut library);
         super::fn_qname::register_qname_functions(&mut library);
+        super::fn_hof::register_hof_functions(&mut library);
         super::fn_constructors::register_constructor_functions(&mut library);
         library
     });
@@ -178,13 +179,18 @@ pub fn is_spec_function(uri: &str, local: &str, arity: usize) -> bool {
     SPEC_SIGNATURES.iter().any(|s| s.prefix == prefix && s.local == local && (s.params.len() == arity || (s.variadic && arity > s.params.len())))
 }
 
-/// A function's name with the prefix its specification uses (fn:, math:, map:, array:), however it was written, so
-/// that the same missing function is always named the same way.
-pub fn canonical_name(uri: &str, name: &super::ast::QName) -> String {
-    match prefix_of(uri) {
-        Some(prefix) => format!("{prefix}:{}", name.local),
-        None => name.to_string(),
-    }
+/// For a name and arity the library has no function of: whether the specifications define one, so that it is a
+/// function this version does not have yet (KXNI0001) - one of F&O 3.1, or the constructor function of an atomic
+/// type not built yet or of a list type.
+pub fn is_not_built_yet(uri: &str, local: &str, arity: usize) -> bool {
+    is_spec_function(uri, local, arity) || (uri == XS_NAMESPACE && arity == 1 && (is_pending_atomic_type(local) || is_list_type(local)))
+}
+
+/// The name a function of the library carries as a function item: with the prefix its specification uses (fn,
+/// math, map, array, xs), and the prefix it was written with in any other namespace.
+pub fn function_item_name(uri: &str, local: &str, written_prefix: &str) -> QNameValue {
+    let prefix = if uri == XS_NAMESPACE { "xs" } else { prefix_of(uri).unwrap_or(written_prefix) };
+    QNameValue { prefix: prefix.to_owned(), uri: uri.to_owned(), local: local.to_owned() }
 }
 
 // --- Helpers for implementations. ---

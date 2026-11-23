@@ -6,7 +6,8 @@ use super::operators::{CompareOp, value_compare};
 use crate::core::error::XPathError;
 use crate::tree::{Document, NodeKind, NodeRef};
 
-fn is_nan(a: &Atomic) -> bool {
+/// Whether a is an xs:double or xs:float NaN.
+pub(crate) fn is_nan(a: &Atomic) -> bool {
     match a.value() {
         AtomicValue::Double(d) => d.is_nan(),
         AtomicValue::Float(f) => f.is_nan(),

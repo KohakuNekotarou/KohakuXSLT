@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
-use super::context::{ARRAY_NAMESPACE, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
+use super::context::{DynamicContext, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
 use super::expr_call::{ArrowStep, make_arrow_chain, make_function_call};
 use super::expr_core::*;
@@ -14,7 +14,7 @@ use super::expr_maps::{KeySpec, PostfixOp, make_curly_array, make_map_constructo
 use super::expr_path::{NodeOp, SetOp, make_axis_step, make_intersect_except, make_node_compare, make_path, make_root, make_union};
 use super::expr_types::{CastTarget, CastTargetKind, make_cast, make_instance_of, make_treat_as};
 use super::function_item::{FunctionSignature, InlineBody};
-use super::functions::{CallSite, FunctionDef, canonical_name, core_functions, is_spec_function};
+use super::functions::{CallSite, FunctionDef, core_functions, function_item_name, is_not_built_yet};
 use super::node_test::{NodeTestC, resolve_node_test, resolve_uri};
 use super::parser::parse_xpath;
 use super::sequence_types::{SeqTypeC, is_list_type, is_pending_atomic_type, resolve_sequence_type};
@@ -412,25 +412,13 @@ impl<'a> Compiler<'a> {
         let uri = self.uri_of(&named.name, &self.sc.default_function_namespace, named)?;
         let local = named.name.local.as_str();
         let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
+        let name = function_item_name(&uri, local, &named.name.prefix);
         let Some(def) = library.find(&uri, local, arity) else {
-            if is_spec_function(&uri, local, arity) {
-                return Err(not_yet(&format!("{}#{arity} is", canonical_name(&uri, &named.name)), named));
-            }
-            if uri == XS_NAMESPACE && arity == 1 && (is_pending_atomic_type(local) || is_list_type(local)) {
-                return Err(not_yet(&format!("xs:{local}#{arity} is"), named));
+            if is_not_built_yet(&uri, local, arity) {
+                return Err(not_yet(&format!("{}:{local}#{arity} is", name.prefix), named));
             }
             return Err(static_error("XPST0017", format!("there is no function {}#{arity}", named.name), named));
         };
-        let prefix = match uri.as_str() {
-            FN_NAMESPACE => "fn",
-            MATH_NAMESPACE => "math",
-            MAP_NAMESPACE => "map",
-            ARRAY_NAMESPACE => "array",
-            XS_NAMESPACE => "xs",
-            _ => named.name.prefix.as_str(),
-        }
-        .to_owned();
-        let name = QNameValue { prefix, uri, local: local.to_owned() };
         let site = CallSite { namespaces: self.namespaces.clone(), base_uri: self.sc.base_uri.clone(), at: place_of(named), library: self.sc.functions.clone() };
         Ok((def.clone(), name, site))
     }

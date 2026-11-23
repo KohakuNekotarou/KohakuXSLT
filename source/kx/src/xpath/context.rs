@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::functions::FunctionLibrary;
 use crate::core::error::XPathError;
@@ -143,6 +143,8 @@ pub struct DynamicContext {
     evaluations: u32,
     /// Calls of function items under way, one inside another.
     call_depth: u32,
+    /// The seed fn:random-number-generator takes when it is given none, chosen once an evaluation.
+    implicit_seed: Option<u64>,
 }
 
 impl DynamicContext {
@@ -182,6 +184,17 @@ impl DynamicContext {
     /// Counts a call of a function item ending.
     pub(crate) fn leave_call(&mut self) {
         self.call_depth = self.call_depth.saturating_sub(1);
+    }
+
+    /// The seed of fn:random-number-generator called without one: the same for the whole evaluation (its execution
+    /// scope, F&O 3.1 section 1.7.4), chosen from the clock and a count of the seeds chosen so far, so that two
+    /// evaluations seldom share it.
+    pub(crate) fn implicit_seed(&mut self) -> u64 {
+        *self.implicit_seed.get_or_insert_with(|| {
+            static CHOSEN: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+            nanos ^ CHOSEN.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        })
     }
 
     /// Counts a step of work: every so often looks at the clock and the cancel flag (KXLM0002).
@@ -228,6 +241,7 @@ impl DynamicContext {
         if self.evaluations == 0 {
             self.ticks = 0;
             self.call_depth = 0;
+            self.implicit_seed = None;
             self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));
         }
         self.evaluations += 1;
