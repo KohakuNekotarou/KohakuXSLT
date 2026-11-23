@@ -4,6 +4,9 @@
 
 pub mod case;
 pub mod charset;
+pub mod syntax;
 pub mod unicode_tables;
 #[cfg(test)]
 mod tests_charset;
+#[cfg(test)]
+mod tests_syntax;
