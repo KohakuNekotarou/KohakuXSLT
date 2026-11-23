@@ -222,6 +222,22 @@ impl From<i64> for Integer {
     }
 }
 
+impl Integer {
+    /// The value of an i128 (a named constructor: a second From would leave Integer::from(10) without a type).
+    pub fn from_i128(value: i128) -> Self {
+        if let Ok(small) = i64::try_from(value) {
+            return Self::from(small);
+        }
+        let mut magnitude = value.unsigned_abs();
+        let mut m = Limbs::new();
+        while magnitude != 0 {
+            m.push(magnitude as u32);
+            magnitude >>= 32;
+        }
+        Self::from_magnitude(value < 0, m)
+    }
+}
+
 impl Default for Integer {
     fn default() -> Self {
         Self::from(0)
@@ -329,6 +345,23 @@ impl Integer {
     /// The value as an i64, when it fits.
     pub fn as_i64(&self) -> Option<i64> {
         self.fits_i64().then_some(self.small)
+    }
+
+    /// The value as an i128, when it fits.
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.mag.is_empty() {
+            return Some(i128::from(self.small));
+        }
+        if self.mag.len() > 4 {
+            return None;
+        }
+        let magnitude = self.mag.iter().rev().fold(0u128, |acc, &limb| (acc << 32) | u128::from(limb));
+        if self.negative {
+            // -2^127 is the one magnitude past i128::MAX that is still an i128.
+            0i128.checked_sub_unsigned(magnitude)
+        } else {
+            i128::try_from(magnitude).ok()
+        }
     }
 
     /// The nearest double (a tie goes to even; beyond the range, an infinity).

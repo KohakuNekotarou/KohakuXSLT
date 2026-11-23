@@ -68,6 +68,99 @@ fn datetime_comparisons() {
 }
 
 #[test]
+fn datetime_arithmetic() {
+    // F&O 3.1 sections 8.4 and 9.7, implicit timezone -05:00.
+    for (expression, expected) in [
+        ("xs:yearMonthDuration('P2Y11M') * 2.3", "yearMonthDuration P6Y9M"),
+        ("2.3 * xs:yearMonthDuration('P2Y11M')", "yearMonthDuration P6Y9M"),
+        ("xs:yearMonthDuration('P2Y11M') div 1.5", "yearMonthDuration P1Y11M"),
+        ("xs:yearMonthDuration('P3Y4M') div xs:yearMonthDuration('-P1Y4M')", "decimal -2.5"),
+        ("xs:yearMonthDuration('P2Y11M') + xs:yearMonthDuration('P3Y3M')", "yearMonthDuration P6Y2M"),
+        ("xs:yearMonthDuration('P2Y11M') - xs:yearMonthDuration('P3Y3M')", "yearMonthDuration -P4M"),
+        ("xs:dayTimeDuration('PT2H10M') * 2.1", "dayTimeDuration PT4H33M"),
+        ("xs:dayTimeDuration('PT2H10M') * xs:double('2.1')", "dayTimeDuration PT4H33M"),
+        ("xs:dayTimeDuration('P1DT2H30M10.5S') div 1.5", "dayTimeDuration PT17H40M7S"),
+        ("round-half-to-even(xs:dayTimeDuration('P2DT53M11S') div xs:dayTimeDuration('P1DT10H'), 4)", "decimal 1.4378"),
+        ("xs:dayTimeDuration('P2DT53M11S') div xs:dayTimeDuration('PT1S')", "decimal 175991"),
+        ("xs:dayTimeDuration('P2DT12H5M') + xs:dayTimeDuration('P5DT12H')", "dayTimeDuration P8DT5M"),
+        ("xs:dayTimeDuration('P2DT12H') - xs:dayTimeDuration('P1DT10H30M')", "dayTimeDuration P1DT1H30M"),
+        ("xs:yearMonthDuration('P1Y') * 0", "yearMonthDuration P0M"),
+        ("xs:dayTimeDuration('P1D') div xs:double('INF')", "dayTimeDuration PT0S"),
+        ("xs:dateTime('2000-10-30T06:12:00') - xs:dateTime('1999-11-28T09:00:00Z')", "dayTimeDuration P337DT2H12M"),
+        ("xs:date('2000-10-30') - xs:date('1999-11-28')", "dayTimeDuration P337D"),
+        ("xs:time('11:12:00Z') - xs:time('04:00:00')", "dayTimeDuration PT2H12M"),
+        ("xs:time('11:00:00-05:00') - xs:time('21:30:00+05:30')", "dayTimeDuration PT0S"),
+        ("xs:time('17:00:00-06:00') - xs:time('08:00:00+09:00')", "dayTimeDuration P1D"),
+        ("xs:time('24:00:00') - xs:time('23:59:59')", "dayTimeDuration -PT23H59M59S"),
+        ("xs:dateTime('2000-10-30T11:12:00') + xs:yearMonthDuration('P1Y2M')", "dateTime 2001-12-30T11:12:00"),
+        ("xs:dateTime('2000-10-30T11:12:00') + xs:dayTimeDuration('P3DT1H15M')", "dateTime 2000-11-02T12:27:00"),
+        ("xs:dateTime('2000-10-30T11:12:00') - xs:yearMonthDuration('P1Y2M')", "dateTime 1999-08-30T11:12:00"),
+        ("xs:dateTime('2000-10-30T11:12:00') - xs:dayTimeDuration('P3DT1H15M')", "dateTime 2000-10-27T09:57:00"),
+        ("xs:yearMonthDuration('P1Y2M') + xs:dateTime('2000-10-30T11:12:00')", "dateTime 2001-12-30T11:12:00"),
+        ("xs:dateTime('2000-01-12T12:13:14Z') + xs:dayTimeDuration('P5DT7H10M3.3S') + xs:yearMonthDuration('P1Y3M')", "dateTime 2001-04-17T19:23:17.3Z"),
+        ("xs:date('2000-10-30') + xs:yearMonthDuration('P1Y2M')", "date 2001-12-30"),
+        ("xs:date('2004-10-30Z') + xs:dayTimeDuration('P2DT2H30M0S')", "date 2004-11-01Z"),
+        ("xs:date('2000-10-30') - xs:yearMonthDuration('P1Y2M')", "date 1999-08-30"),
+        ("xs:date('2000-02-29Z') - xs:yearMonthDuration('P1Y')", "date 1999-02-28Z"),
+        ("xs:date('2000-10-31-05:00') - xs:yearMonthDuration('P1Y1M')", "date 1999-09-30-05:00"),
+        ("xs:date('2000-10-30') - xs:dayTimeDuration('P3DT1H15M')", "date 2000-10-26"),
+        ("xs:date('2000-01-12') + xs:dayTimeDuration('PT33H')", "date 2000-01-13"),
+        ("xs:date('2000-01-31') + xs:yearMonthDuration('P1M')", "date 2000-02-29"),
+        ("xs:date('2000-02-29') + xs:yearMonthDuration('P1Y')", "date 2001-02-28"),
+        ("xs:date('1999-12-31') + xs:yearMonthDuration('P1M')", "date 2000-01-31"),
+        ("xs:time('11:12:00') + xs:dayTimeDuration('P3DT1H15M')", "time 12:27:00"),
+        ("xs:time('23:12:00+03:00') + xs:dayTimeDuration('P1DT3H15M')", "time 02:27:00+03:00"),
+        ("xs:time('11:12:00') - xs:dayTimeDuration('P3DT1H15M')", "time 09:57:00"),
+        ("xs:time('08:20:00-05:00') - xs:dayTimeDuration('P23DT10H10M')", "time 22:10:00-05:00"),
+        ("sum((xs:yearMonthDuration('P1Y'), xs:yearMonthDuration('P2M')))", "yearMonthDuration P1Y2M"),
+        ("sum((xs:dayTimeDuration('P1D'), xs:dayTimeDuration('PT1H')))", "dayTimeDuration P1DT1H"),
+        ("avg((xs:dayTimeDuration('PT1H'), xs:dayTimeDuration('PT2H')))", "dayTimeDuration PT1H30M"),
+        ("avg((xs:yearMonthDuration('P20Y'), xs:yearMonthDuration('P10M')))", "yearMonthDuration P10Y5M"),
+        ("avg((xs:dayTimeDuration('P1DT2H'), xs:dayTimeDuration('PT22H'), xs:dayTimeDuration('P1D')))", "dayTimeDuration P1D"),
+        ("max((xs:date('2001-01-01'), xs:date('2002-01-01')))", "date 2002-01-01"),
+        ("min((xs:time('12:00:00Z'), xs:time('06:00:00')))", "time 06:00:00"),
+        ("max((xs:yearMonthDuration('P1Y'), xs:yearMonthDuration('P13M')))", "yearMonthDuration P1Y1M"),
+    ] {
+        assert_eq!(at_minus_five(expression), expected, "{expression}");
+    }
+    for (expression, code) in [
+        ("xs:dayTimeDuration('PT1S') * xs:double('INF')", "FODT0002"),
+        ("xs:yearMonthDuration('P1Y') * xs:double('-INF')", "FODT0002"),
+        ("xs:yearMonthDuration('P1Y') * xs:double('NaN')", "FOCA0005"),
+        ("xs:dayTimeDuration('P1D') div xs:double('NaN')", "FOCA0005"),
+        ("xs:yearMonthDuration('P3Y36M') div 0", "FODT0002"),
+        ("xs:dayTimeDuration('P3D') div xs:double('-0')", "FODT0002"),
+        ("xs:dayTimeDuration('PT1S') div xs:dayTimeDuration('PT0S')", "FOAR0001"),
+        ("xs:yearMonthDuration('P2Y') div xs:yearMonthDuration('P0Y')", "FOAR0001"),
+        ("xs:duration('P1Y') + xs:duration('P1Y')", "XPTY0004"),
+        ("xs:duration('P1Y') * 2", "XPTY0004"),
+        ("xs:yearMonthDuration('P1Y') + xs:dayTimeDuration('PT1H')", "XPTY0004"),
+        ("xs:yearMonthDuration('P1Y') div xs:dayTimeDuration('PT1H')", "XPTY0004"),
+        ("xs:date('2001-01-01') + xs:date('2001-01-01')", "XPTY0004"),
+        ("xs:date('2001-01-01') - xs:dateTime('2001-01-01T00:00:00')", "XPTY0004"),
+        ("xs:time('12:00:00') + xs:yearMonthDuration('P1Y')", "XPTY0004"),
+        ("xs:dayTimeDuration('PT1H') - xs:time('12:00:00')", "XPTY0004"),
+        ("xs:gYear('2001') + xs:yearMonthDuration('P1Y')", "XPTY0004"),
+        ("sum((xs:yearMonthDuration('P1Y'), xs:dayTimeDuration('PT1H')))", "FORG0006"),
+        ("sum((1, xs:dayTimeDuration('PT1H')))", "FORG0006"),
+        ("max(xs:duration('P1Y1M1D'))", "FORG0006"),
+        ("max((xs:yearMonthDuration('P1Y'), xs:dayTimeDuration('PT1H')))", "FORG0006"),
+        ("min(xs:gYear('2001'))", "FORG0006"),
+        ("max((xs:date('2001-01-01'), xs:dateTime('2001-01-01T00:00:00')))", "FORG0006"),
+        // Overflow (Review Focus 4).
+        ("xs:yearMonthDuration('P768614336404564650Y') * 2", "FODT0002"),
+        ("avg((xs:yearMonthDuration('P768614336404564650Y'), xs:yearMonthDuration('P1Y')))", "FODT0002"),
+        ("xs:date('25252734927766554-07-27') + xs:dayTimeDuration('P1D')", "FODT0001"),
+        ("xs:dateTime('25252734927766554-07-27T00:00:00') + xs:yearMonthDuration('P1M')", "FODT0001"),
+    ] {
+        assert_eq!(at_minus_five(expression), code, "{expression}");
+    }
+    // The specification's example with the implicit timezone +05:00.
+    let plus_five = EvalSetup { implicit_timezone: 300, ..EvalSetup::default() };
+    assert_eq!(run_with("xs:date('2000-10-30') - xs:date('1999-11-28Z')", &plus_five), "dayTimeDuration P336DT19H");
+}
+
+#[test]
 fn datetime_lexical_round_trips() {
     assert_eq!(run("xs:dateTime('1999-05-31T13:20:00-05:00')"), "dateTime 1999-05-31T13:20:00-05:00");
     assert_eq!(run("xs:dateTime('1999-05-31T05:00:00')"), "dateTime 1999-05-31T05:00:00");

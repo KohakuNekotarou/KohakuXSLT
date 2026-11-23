@@ -6,6 +6,7 @@
 
 use super::types::Type;
 use crate::core::decimal::Decimal;
+use crate::core::integer::Integer;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DateTimeValue {
@@ -105,6 +106,55 @@ impl DateTimeValue {
             + i128::from(whole)
             - offset * 60;
         Instant { seconds, fraction: &self.second - &Decimal::from(whole) }
+    }
+
+    /// The value months later (XSD 1.1 Part 2 appendix E.3.3, dateTimePlusDuration with months only): the month
+    /// moved, the day pinned to the new month's last when it has fewer, the time and timezone kept. Overflow past the
+    /// dates held.
+    pub fn plus_months(&self, months: i64) -> Result<DateTimeValue, DateTimeError> {
+        let total = i128::from(self.year) * 12 + i128::from(self.month) - 1 + i128::from(months);
+        let year = i64::try_from(total.div_euclid(12)).map_err(|_| DateTimeError::Overflow)?;
+        let month = (total.rem_euclid(12) + 1) as u8;
+        let day = self.day.min(days_in_month(year, month));
+        if !date_in_range(year, month, day) {
+            return Err(DateTimeError::Overflow);
+        }
+        Ok(DateTimeValue { year, month, day, ..self.clone() })
+    }
+
+    /// The value seconds later (dateTimePlusDuration with seconds only): the local time moved, seconds carried into
+    /// minutes, hours and days, the timezone kept. Overflow past the dates held.
+    pub fn plus_seconds(&self, seconds: &Decimal) -> Result<DateTimeValue, DateTimeError> {
+        let day_start = (days_from_civil(self.year, self.month, self.day) + YEAR_ZERO_DAYS) * 86_400;
+        let local = day_start + i128::from(self.hour) * 3600 + i128::from(self.minute) * 60;
+        let total = &(&Decimal::from(Integer::from_i128(local)) + &self.second) + seconds;
+        let whole = total.floor();
+        let fraction = &total - &whole;
+        let whole = whole.to_integer().to_i128().ok_or(DateTimeError::Overflow)?;
+        let (days, second_of_day) = (whole.div_euclid(86_400) - YEAR_ZERO_DAYS, whole.rem_euclid(86_400));
+        let (year, month, day) = civil_from_days(days);
+        let year = i64::try_from(year).map_err(|_| DateTimeError::Overflow)?;
+        if !date_in_range(year, month, day) {
+            return Err(DateTimeError::Overflow);
+        }
+        let (hour, minute) = ((second_of_day / 3600) as u8, (second_of_day % 3600 / 60) as u8);
+        let second = &Decimal::from((second_of_day % 60) as i64) + &fraction;
+        Ok(DateTimeValue { year, month, day, hour, minute, second, timezone: self.timezone })
+    }
+
+    /// The time of day seconds later, wrapping round midnight (F&O 3.1 section 9.7.13): the day the template's.
+    pub fn time_plus_seconds(&self, seconds: &Decimal) -> DateTimeValue {
+        // Whole days do not move a time of day: only what is left of one is added.
+        let within_day = Decimal::modulo(seconds, &Decimal::from(86_400)).unwrap_or_default();
+        let moved = self.plus_seconds(&within_day).unwrap_or_else(|_| self.clone());
+        DateTimeValue { year: REFERENCE_YEAR, month: 12, day: 31, ..moved }
+    }
+
+    /// The seconds from other's starting instant to this one's, both in implicit_timezone when they have none (F&O 3.1
+    /// sections 9.7.2-9.7.4).
+    pub fn seconds_since(&self, other: &DateTimeValue, implicit_timezone: i16) -> Decimal {
+        let (a, b) = (self.instant(implicit_timezone), other.instant(implicit_timezone));
+        &Decimal::from(Integer::from_i128(a.seconds - b.seconds)) + &(&a.fraction - &b.fraction)
     }
 }
 

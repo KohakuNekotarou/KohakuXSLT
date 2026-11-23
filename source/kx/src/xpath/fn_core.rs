@@ -235,7 +235,9 @@ fn min_max(call: &CallContext<'_>, a: &mut Args, max: bool) -> R {
     if c.is_empty() {
         return Ok(c);
     }
-    unify(&mut c, if max { "fn:max" } else { "fn:min" })?;
+    let function = if max { "fn:max" } else { "fn:min" };
+    unify(&mut c, function)?;
+    ordered(&c, function)?;
     let mut best = 0;
     for i in 0..c.len() {
         let Item::Atomic(v) = &c[i] else {
@@ -254,44 +256,92 @@ fn min_max(call: &CallContext<'_>, a: &mut Args, max: bool) -> R {
     Ok(vec![c.swap_remove(best)])
 }
 
-/// The converted sequence of fn:sum and fn:avg, which must hold numbers (durations come with M2).
-fn numbers(arg: &[Item], function: &str) -> R {
-    let c = converted(arg)?;
-    for item in &c {
-        if let Item::Atomic(a) = item
-            && !a.ty().is_numeric()
-        {
+/// The families of values one call of fn:min, fn:max, fn:sum or fn:avg may hold together (F&O 3.1 section 14.4):
+/// numbers, yearMonthDurations, dayTimeDurations; for fn:min and fn:max one date/time type with an order too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Number,
+    YearMonth,
+    DayTime,
+    Ordered(Type),
+    Other,
+}
+
+fn family_of(a: &Atomic) -> Family {
+    let t = a.ty();
+    if t.is_numeric() {
+        Family::Number
+    } else if t.is_subtype_of(Type::YearMonthDuration) {
+        Family::YearMonth
+    } else if t.is_subtype_of(Type::DayTimeDuration) {
+        Family::DayTime
+    } else if matches!(t.primitive(), Type::DateTime | Type::Date | Type::Time) {
+        Family::Ordered(t.primitive())
+    } else {
+        Family::Other
+    }
+}
+
+/// FORG0006 unless the durations and date/time values among c (already unified) are of one family with an order:
+/// xs:duration itself and the g types have none, and yearMonthDurations and dayTimeDurations do not mix.
+fn ordered(c: &[Item], function: &str) -> Result<(), XPathError> {
+    let mut seen: Option<Family> = None;
+    for item in c {
+        let Item::Atomic(a) = item else { continue };
+        if !a.ty().is_duration() && !a.ty().is_date_time() {
+            continue;
+        }
+        let family = family_of(a);
+        if family == Family::Other || seen.is_some_and(|f| f != family) {
             return Err(incompatible(function, a));
         }
+        seen = Some(family);
+    }
+    Ok(())
+}
+
+/// The converted sequence of fn:sum and fn:avg: numbers, or yearMonthDurations, or dayTimeDurations (F&O 3.1
+/// sections 14.4.1 and 14.4.5); FORG0006 for anything else or a mixture.
+fn addable(arg: &[Item], function: &str) -> R {
+    let c = converted(arg)?;
+    let mut seen: Option<Family> = None;
+    for item in &c {
+        let Item::Atomic(a) = item else { continue };
+        let family = family_of(a);
+        if !matches!(family, Family::Number | Family::YearMonth | Family::DayTime) || seen.is_some_and(|f| f != family) {
+            return Err(incompatible(function, a));
+        }
+        seen = Some(family);
     }
     Ok(c)
 }
 
-fn total(c: Sequence) -> Result<Atomic, XPathError> {
+fn total(c: Sequence, implicit_timezone: i16) -> Result<Atomic, XPathError> {
     // The values were converted to xs:anyAtomicType*: atomic, all of them.
     let mut values = c.into_iter().filter_map(|item| match item {
         Item::Atomic(a) => Some(a),
         _ => None,
     });
     let first = values.next().ok_or_else(|| XPathError::new("FORG0006", "there is nothing to add up"))?;
-    values.try_fold(first, |total, a| arithmetic(ArithOp::Add, &total, &a))
+    values.try_fold(first, |total, a| arithmetic(ArithOp::Add, &total, &a, implicit_timezone))
 }
 
-fn sum(a: &mut Args) -> R {
-    let c = numbers(&a[0], "fn:sum")?;
+fn sum(call: &CallContext<'_>, a: &mut Args) -> R {
+    let c = addable(&a[0], "fn:sum")?;
     if c.is_empty() {
         return Ok(if a.len() > 1 { std::mem::take(&mut a[1]) } else { integer_value(0) });
     }
-    Ok(atom(total(c)?))
+    Ok(atom(total(c, call.dynamic.implicit_timezone)?))
 }
 
-fn avg(a: &mut Args) -> R {
-    let c = numbers(&a[0], "fn:avg")?;
+fn avg(call: &CallContext<'_>, a: &mut Args) -> R {
+    let c = addable(&a[0], "fn:avg")?;
     if c.is_empty() {
         return Ok(Sequence::new());
     }
+    let tz = call.dynamic.implicit_timezone;
     let count = Atomic::integer(Integer::from(c.len() as i64));
-    Ok(atom(arithmetic(ArithOp::Divide, &total(c)?, &count)?))
+    Ok(atom(arithmetic(ArithOp::Divide, &total(c, tz)?, &count, tz)?))
 }
 
 // --- Numbers ---
@@ -461,9 +511,9 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     });
     define(lib, fn_, "count", &["item()*"], |_, a| Ok(integer_value(a[0].len() as i64)));
     // Aggregates.
-    define(lib, fn_, "sum", &["xs:anyAtomicType*"], |_, a| sum(a));
-    define(lib, fn_, "sum", &["xs:anyAtomicType*", "xs:anyAtomicType?"], |_, a| sum(a));
-    define(lib, fn_, "avg", &["xs:anyAtomicType*"], |_, a| avg(a));
+    define(lib, fn_, "sum", &["xs:anyAtomicType*"], |call, a| sum(call, a));
+    define(lib, fn_, "sum", &["xs:anyAtomicType*", "xs:anyAtomicType?"], |call, a| sum(call, a));
+    define(lib, fn_, "avg", &["xs:anyAtomicType*"], |call, a| avg(call, a));
     define(lib, fn_, "max", &["xs:anyAtomicType*"], |call, a| min_max(call, a, true));
     define(lib, fn_, "max", &["xs:anyAtomicType*", "xs:string"], |call, a| min_max(call, a, true));
     define(lib, fn_, "min", &["xs:anyAtomicType*"], |call, a| min_max(call, a, false));

@@ -242,7 +242,7 @@ impl Expr for Arithmetic {
             let Some(next) = atomize_optional(operand.evaluate(dc, focus)?, ARITHMETIC_OPERAND)? else {
                 return Ok(Sequence::new());
             };
-            acc = arithmetic(*op, &acc, &next)?;
+            acc = arithmetic(*op, &acc, &next, dc.implicit_timezone)?;
         }
         Ok(vec![Item::Atomic(acc)])
     }

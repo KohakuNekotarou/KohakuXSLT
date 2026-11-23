@@ -16,7 +16,7 @@ fn show(a: Result<Atomic, XPathError>) -> String {
 
 /// "<type> <value>" of a op b, or the error's code.
 fn a(op: ArithOp, x: &Atomic, y: &Atomic) -> String {
-    show(arithmetic(op, x, y))
+    show(arithmetic(op, x, y, 0))
 }
 
 /// "true", "false" or the error's code.

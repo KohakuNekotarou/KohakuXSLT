@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::cast::{PrefixResolver, cast};
-use super::datetime::DateTimeValue;
+use super::datetime::{DateTimeError, DateTimeValue};
 use super::duration::DurationValue;
 use super::item::{Atomic, AtomicValue};
 use super::types::Type;
@@ -120,10 +120,193 @@ fn integer_divide_real(a: f64, b: f64, quotient: f64) -> Result<Atomic, XPathErr
     Ok(Atomic::integer(Integer::from_f64(q)))
 }
 
+// --- Durations, dates and times (F&O 3.1 sections 8.4 and 9.7; XPath 3.1 appendix B.2) ---
+
+/// What an operand of the arithmetic on durations, dates and times is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Temporal {
+    YearMonth,
+    DayTime,
+    /// An xs:duration that is neither subtype: it has no arithmetic.
+    Duration,
+    DateTime,
+    Date,
+    Time,
+    Number,
+    Other,
+}
+
+fn temporal_kind(a: &Atomic) -> Temporal {
+    let t = a.ty();
+    if t.is_subtype_of(Type::YearMonthDuration) {
+        Temporal::YearMonth
+    } else if t.is_subtype_of(Type::DayTimeDuration) {
+        Temporal::DayTime
+    } else if t.is_duration() {
+        Temporal::Duration
+    } else if t.is_numeric() {
+        Temporal::Number
+    } else {
+        match t.primitive() {
+            Type::DateTime => Temporal::DateTime,
+            Type::Date => Temporal::Date,
+            Type::Time => Temporal::Time,
+            _ => Temporal::Other,
+        }
+    }
+}
+
+/// What a duration is multiplied or divided by.
+enum Factor {
+    NaN,
+    Infinite,
+    Zero,
+    Finite(Decimal),
+}
+
+/// A number as a factor: an integer or decimal as it is, a double or float as the shortest decimal that reads back
+/// as it (2.1 is 2.1, not the binary value nearest it: F&O 3.1 section 8.4.8's example).
+fn factor_of(a: &Atomic) -> Factor {
+    let real = |v: f64, shortest: String| {
+        if v.is_nan() {
+            Factor::NaN
+        } else if v.is_infinite() {
+            Factor::Infinite
+        } else if v == 0.0 {
+            Factor::Zero
+        } else {
+            Decimal::parse(&shortest).map_or(Factor::NaN, Factor::Finite)
+        }
+    };
+    let exact = |d: Decimal| if d.sign() == 0 { Factor::Zero } else { Factor::Finite(d) };
+    match a.value() {
+        AtomicValue::Double(d) => real(*d, format!("{d}")),
+        AtomicValue::Float(f) => real(f64::from(*f), format!("{f}")),
+        AtomicValue::Integer(i) => exact(Decimal::from(i.clone())),
+        AtomicValue::Decimal(d) => exact(d.clone()),
+        AtomicValue::String(_) | AtomicValue::Boolean(_) | AtomicValue::QName(_) | AtomicValue::DateTime(_) | AtomicValue::Duration(_) => Factor::NaN,
+    }
+}
+
+fn duration_overflow() -> XPathError {
+    fail("FODT0002", "the duration is longer than the durations this processor holds")
+}
+
+fn date_overflow() -> XPathError {
+    fail("FODT0001", "the date is past the dates this processor holds")
+}
+
+fn date_result(r: Result<DateTimeValue, DateTimeError>, ty: Type) -> Result<Atomic, XPathError> {
+    r.map(|v| Atomic::date_time(v, ty)).map_err(|_| date_overflow())
+}
+
+fn months_value(months: Decimal) -> Result<Atomic, XPathError> {
+    let months = months.round(0).to_integer().as_i64().ok_or_else(duration_overflow)?;
+    Ok(Atomic::duration(DurationValue { months, seconds: Decimal::default() }, Type::YearMonthDuration))
+}
+
+fn seconds_value(seconds: Decimal) -> Atomic {
+    Atomic::duration(DurationValue { months: 0, seconds }, Type::DayTimeDuration)
+}
+
+/// A yearMonthDuration (months) or a dayTimeDuration (seconds) times or divided by factor: rounded to whole months
+/// (fn:round) for the first; NaN is FOCA0005, an infinity times or zero divided into overflow (FODT0002), an infinity
+/// divided into zero.
+fn scale(d: &DurationValue, year_month: bool, factor: Factor, divide: bool) -> Result<Atomic, XPathError> {
+    let zero = || if year_month { months_value(Decimal::default()) } else { Ok(seconds_value(Decimal::default())) };
+    let amount = if year_month { Decimal::from(d.months) } else { d.seconds.clone() };
+    match factor {
+        Factor::NaN => Err(fail("FOCA0005", "a duration is multiplied or divided by NaN")),
+        Factor::Infinite if divide => zero(),
+        Factor::Infinite => Err(duration_overflow()),
+        Factor::Zero if divide => Err(duration_overflow()),
+        Factor::Zero => zero(),
+        Factor::Finite(f) => {
+            let result = if divide { Decimal::divide(&amount, &f).ok_or_else(duration_overflow)? } else { &amount * &f };
+            if year_month { months_value(result) } else { Ok(seconds_value(result)) }
+        }
+    }
+}
+
+/// left op right for durations, dates and times (XPath 3.1 appendix B.2); XPTY0004 for any other pair.
+fn temporal_arithmetic(op: ArithOp, left: &Atomic, right: &Atomic, implicit_timezone: i16) -> Result<Atomic, XPathError> {
+    use Temporal as T;
+    let (a, b) = (operand_or_temporal(left)?, operand_or_temporal(right)?);
+    let (ka, kb) = (temporal_kind(&a), temporal_kind(&b));
+    let duration = |x: &Atomic| x.as_duration().cloned().unwrap_or_default();
+    let date_time = |x: &Atomic| x.as_date_time().cloned();
+    let result_type = |k: T| match k {
+        T::Date => Type::Date,
+        T::Time => Type::Time,
+        _ => Type::DateTime,
+    };
+    match (ka, op, kb) {
+        (T::YearMonth, ArithOp::Add | ArithOp::Subtract, T::YearMonth) => {
+            let (x, y) = (duration(&a).months, duration(&b).months);
+            let months = if op == ArithOp::Add { x.checked_add(y) } else { x.checked_sub(y) };
+            months_value(Decimal::from(months.ok_or_else(duration_overflow)?))
+        }
+        (T::DayTime, ArithOp::Add | ArithOp::Subtract, T::DayTime) => {
+            let (x, y) = (duration(&a).seconds, duration(&b).seconds);
+            Ok(seconds_value(if op == ArithOp::Add { &x + &y } else { &x - &y }))
+        }
+        (T::YearMonth | T::DayTime, ArithOp::Multiply | ArithOp::Divide, T::Number) => scale(&duration(&a), ka == T::YearMonth, factor_of(&b), op == ArithOp::Divide),
+        (T::Number, ArithOp::Multiply, T::YearMonth | T::DayTime) => scale(&duration(&b), kb == T::YearMonth, factor_of(&a), false),
+        (T::YearMonth, ArithOp::Divide, T::YearMonth) => {
+            let quotient = Decimal::divide(&Decimal::from(duration(&a).months), &Decimal::from(duration(&b).months));
+            Ok(Atomic::decimal(quotient.ok_or_else(|| fail("FOAR0001", "a duration is divided by a zero duration"))?))
+        }
+        (T::DayTime, ArithOp::Divide, T::DayTime) => {
+            let quotient = Decimal::divide(&duration(&a).seconds, &duration(&b).seconds);
+            Ok(Atomic::decimal(quotient.ok_or_else(|| fail("FOAR0001", "a duration is divided by a zero duration"))?))
+        }
+        (T::DateTime | T::Date, ArithOp::Add | ArithOp::Subtract, T::YearMonth) | (T::YearMonth, ArithOp::Add, T::DateTime | T::Date) => {
+            let (point, k, months) = if ka == T::YearMonth { (&b, kb, duration(&a).months) } else { (&a, ka, duration(&b).months) };
+            let months = if op == ArithOp::Subtract { months.checked_neg().ok_or_else(date_overflow)? } else { months };
+            date_result(date_time(point).ok_or_else(date_overflow)?.plus_months(months), result_type(k))
+        }
+        (T::DateTime | T::Date | T::Time, ArithOp::Add | ArithOp::Subtract, T::DayTime) | (T::DayTime, ArithOp::Add, T::DateTime | T::Date | T::Time) => {
+            let (point, k, seconds) = if ka == T::DayTime { (&b, kb, duration(&a).seconds) } else { (&a, ka, duration(&b).seconds) };
+            let seconds = if op == ArithOp::Subtract { -&seconds } else { seconds };
+            let v = date_time(point).ok_or_else(date_overflow)?;
+            match k {
+                T::Time => Ok(Atomic::date_time(v.time_plus_seconds(&seconds), Type::Time)),
+                // A date is its starting instant moved, its time dropped (F&O 3.1 section 9.7.10).
+                T::Date => date_result(v.plus_seconds(&seconds).map(|moved| DateTimeValue { hour: 0, minute: 0, second: Decimal::default(), ..moved }), Type::Date),
+                _ => date_result(v.plus_seconds(&seconds), Type::DateTime),
+            }
+        }
+        (T::DateTime, ArithOp::Subtract, T::DateTime) | (T::Date, ArithOp::Subtract, T::Date) | (T::Time, ArithOp::Subtract, T::Time) => {
+            let (x, y) = (date_time(&a).ok_or_else(date_overflow)?, date_time(&b).ok_or_else(date_overflow)?);
+            Ok(seconds_value(x.seconds_since(&y, implicit_timezone)))
+        }
+        _ => Err(fail("XPTY0004", format!("there is no {op:?} of an {} and an {}", type_name(a.ty()), type_name(b.ty())))),
+    }
+}
+
+/// An arithmetic operand where durations, dates and times may be: xs:untypedAtomic as xs:double, any other value as
+/// it is.
+fn operand_or_temporal(a: &Atomic) -> Result<Cow<'_, Atomic>, XPathError> {
+    if a.ty() == Type::UntypedAtomic {
+        return cast(a, Type::Double, None).map(Cow::Owned);
+    }
+    Ok(Cow::Borrowed(a))
+}
+
+/// Whether a is a duration, a date or a time: an operand of the arithmetic of F&O 3.1 sections 8.4 and 9.7.
+fn is_temporal(a: &Atomic) -> bool {
+    a.ty().is_duration() || a.ty().is_date_time()
+}
+
 /// a op b. An xs:untypedAtomic operand is cast to xs:double; the operands are promoted to a common type (integer,
-/// decimal, float, double). XPTY0004 (not numbers), FOAR0001 (an integer or decimal division by zero, idiv by zero),
-/// FOAR0002 (idiv of NaN, of an infinity, or past the integers), FORG0001.
-pub fn arithmetic(op: ArithOp, left: &Atomic, right: &Atomic) -> Result<Atomic, XPathError> {
+/// decimal, float, double). Durations, dates and times as F&O 3.1 sections 8.4 and 9.7 add, subtract, multiply and
+/// divide them, a date/time value without a timezone in implicit_timezone (minutes). XPTY0004 (not numbers),
+/// FOAR0001 (an integer or decimal division by zero, idiv by zero), FOAR0002 (idiv of NaN, of an infinity, or past
+/// the integers), FORG0001, FODT0001 / FODT0002 (a date or duration past what this processor holds), FOCA0005.
+pub fn arithmetic(op: ArithOp, left: &Atomic, right: &Atomic, implicit_timezone: i16) -> Result<Atomic, XPathError> {
+    if is_temporal(left) || is_temporal(right) {
+        return temporal_arithmetic(op, left, right, implicit_timezone);
+    }
     let a = operand(left)?;
     let b = operand(right)?;
     match kind_of(&a).max(kind_of(&b)) {
