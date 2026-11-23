@@ -80,6 +80,19 @@ fn path_operator_rules() {
 }
 
 #[test]
+fn path_empty_operands_and_unbound_prefixes() {
+    assert_eq!(on_doc("()/a"), "()");
+    assert_eq!(on_doc("() | ()"), "()");
+    assert_eq!(on_doc("() except //a"), "()");
+    assert_eq!(on_doc("() is ()"), "()");
+    assert_eq!(on_doc("//a[()]"), "()");
+    assert_eq!(on_doc("//zz:b"), "XPST0081");
+    assert_eq!(on_doc("@zz:id"), "XPST0081");
+    assert_eq!(on_doc("namespace::zz:p"), "XPST0081");
+    assert_eq!(super::test_helpers::error_at("//a/zz:b"), "XPST0081 at 1:5");
+}
+
+#[test]
 fn path_sets_and_node_compare() {
     assert_eq!(on_doc("//b | //c"), "element b, element b, element c");
     assert_eq!(on_doc("//b union //c"), "element b, element b, element c");
@@ -156,6 +169,19 @@ fn path_large_document() {
     assert_eq!(run_on(&xml, "count(//e)"), "integer 200000");
     if !cfg!(debug_assertions) {
         assert!(start.elapsed() < Duration::from_secs(2), "count(//e) took {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn path_long_axis_walks_look_at_the_clock() {
+    // Each predicate walks the following axis of a large document: the time limit is seen during the walks, not
+    // only between them.
+    let xml = format!("<r>{}</r>", "<e/>".repeat(200_000));
+    let timed = EvalSetup { xml, limits: Limits { time_limit_ms: 50, ..Limits::default() }, ..EvalSetup::default() };
+    let start = Instant::now();
+    assert_eq!(run_with("count(//e[count(following::e) ge 0])", &timed), "KXLM0002");
+    if !cfg!(debug_assertions) {
+        assert!(start.elapsed() < Duration::from_millis(500), "stopped after {:?}", start.elapsed());
     }
 }
 

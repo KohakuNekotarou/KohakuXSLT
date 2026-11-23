@@ -102,14 +102,26 @@ impl AxisStep {
         Some((self.principal, doc.find_name(&self.test.name.uri, &self.test.name.local)))
     }
 
-    /// The nodes on the axis from origin that pass the test, in the axis's order.
-    fn select(&self, origin: &NodeRef) -> Sequence {
-        let nodes = iterate_axis(origin, self.axis);
-        match self.exact_name(&origin.doc) {
-            Some((_, None)) => Sequence::new(),
-            Some((kind, Some(fp))) => nodes.filter(|n| n.kind() == kind && n.name().fp == fp).map(Item::Node).collect(),
-            None => nodes.filter(|n| matches_node(&self.test, n, self.principal)).map(Item::Node).collect(),
+    /// The nodes on the axis from origin that pass the test, in the axis's order. Each node walked past is a step of
+    /// work (one walk may cross a whole document), and the sequence is held to the length limit as it grows.
+    fn select(&self, origin: &NodeRef, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+        let name = self.exact_name(&origin.doc);
+        let mut out = Sequence::new();
+        if let Some((_, None)) = name {
+            return Ok(out);
         }
+        for n in iterate_axis(origin, self.axis) {
+            let passes = match name {
+                Some((kind, Some(fp))) => n.kind() == kind && n.name().fp == fp,
+                _ => matches_node(&self.test, &n, self.principal),
+            };
+            if passes {
+                dc.check_length(out.len() + 1)?;
+                out.push(Item::Node(n));
+            }
+            dc.tick()?;
+        }
+        Ok(out)
     }
 }
 
@@ -120,8 +132,7 @@ impl Expr for AxisStep {
         let Item::Node(origin) = focus.context_item()? else {
             return Err(XPathError::new("XPTY0020", "an axis step needs a node as the context item"));
         };
-        let mut nodes = self.select(origin);
-        dc.check_length(nodes.len())?;
+        let mut nodes = self.select(origin, dc)?;
         for predicate in &self.predicates {
             nodes = filter_by_predicate(nodes, predicate.as_ref(), dc)?;
         }
