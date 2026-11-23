@@ -49,7 +49,7 @@ fn functions_named_references() {
     assert_eq!(run("Q{http://www.w3.org/2005/xpath-functions/math}pi#0 instance of function(*)"), "KXNI0001");
     assert_eq!(run("fn:nosuch#1"), "XPST0017");
     assert_eq!(run("fn:abs#2"), "XPST0017");
-    assert_eq!(run("fn:matches#2"), "KXNI0001");
+    assert_eq!(run("fn:transform#1"), "KXNI0001");
     assert_eq!(run("nosuch:f#1"), "XPST0081");
     assert_eq!(run("count#1((1, 2, 3))"), "integer 3");
     // A variadic function is named with any arity from its least up, and its signature does not grow with the

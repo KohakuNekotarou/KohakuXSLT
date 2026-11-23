@@ -96,7 +96,7 @@ fn eval_static_errors() {
     assert_eq!(run("$Q{http://www.w3.org/2000/xmlns/}a"), "XQST0070");
     // Maps, arrays and function items came in M1d (tests_eval_maps, tests_eval_functions); a function of the
     // specifications not built yet is KXNI0001.
-    assert_eq!(run("fn:matches('a', 'a')"), "KXNI0001");
+    assert_eq!(run("fn:transform(map{})"), "KXNI0001");
     // An operator's error is placed at the operator.
     assert_eq!(error_at("1 +\n (2 div 0)"), "FOAR0001 at 2:5");
     assert_eq!(error_at("1 + $nope"), "XPST0008 at 1:5");

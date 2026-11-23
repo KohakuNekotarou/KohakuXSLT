@@ -20,6 +20,7 @@ pub mod fn_hof;
 pub mod fn_map;
 pub mod fn_node;
 pub mod fn_qname;
+pub mod fn_regex;
 pub mod fn_string;
 pub mod function_item;
 pub mod functions;
@@ -53,6 +54,8 @@ mod tests_fn_hof;
 mod tests_fn_map_array;
 #[cfg(test)]
 mod tests_fn_node;
+#[cfg(test)]
+mod tests_fn_regex;
 #[cfg(test)]
 mod tests_fn_string;
 #[cfg(test)]

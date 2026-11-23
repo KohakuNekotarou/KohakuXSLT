@@ -1,7 +1,7 @@
 //! The static context an XPath expression is compiled in and the dynamic context it is evaluated in (XPath 3.1
 //! section 2.1), and the focus an expression is evaluated with.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::functions::FunctionLibrary;
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
+use crate::regex::Regex;
 use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xdm::types::XS_NAMESPACE;
@@ -85,11 +86,14 @@ pub struct Limits {
     /// The most calls of function items that may be under way at once, one inside another (KXLM0004 beyond it).
     /// Each level takes stack: the thread an evaluation runs on needs room for this many.
     pub max_call_depth: u32,
+    /// The most frames a regular expression's search may hold to come back to (KXLM0005 beyond it): a few tens
+    /// of bytes each. A repetition of one character holds one; a repetition of a group, a few an iteration.
+    pub max_regex_states: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000 }
+        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000, max_regex_states: 2_000_000 }
     }
 }
 
@@ -152,7 +156,12 @@ pub struct DynamicContext {
     implicit_seed: Option<u64>,
     /// The current dateTime, read from the clock once an evaluation.
     current: Option<DateTimeValue>,
+    /// The regular expressions compiled so far, by (pattern, flags): a few, emptied when full.
+    regexes: HashMap<(String, String), Arc<Regex>>,
 }
+
+/// The most compiled regular expressions a dynamic context keeps.
+const REGEXES_KEPT: usize = 64;
 
 impl DynamicContext {
     /// The initial focus: item, at position 1 of 1.
@@ -232,6 +241,21 @@ impl DynamicContext {
     pub fn tick(&mut self) -> Result<(), XPathError> {
         self.ticks += 1;
         if self.ticks >= TICKS_PER_CHECK { self.check_time() } else { Ok(()) }
+    }
+
+    /// The regular expression pattern under flags, compiled (FORX0001, FORX0002), from the ones kept when it is
+    /// there: a call in a loop or a predicate compiles its expression once.
+    pub fn regex(&mut self, pattern: &str, flags: &str) -> Result<Arc<Regex>, XPathError> {
+        let key = (pattern.to_owned(), flags.to_owned());
+        if let Some(regex) = self.regexes.get(&key) {
+            return Ok(regex.clone());
+        }
+        let regex = Arc::new(Regex::new(pattern, flags)?);
+        if self.regexes.len() >= REGEXES_KEPT {
+            self.regexes.clear();
+        }
+        self.regexes.insert(key, regex.clone());
+        Ok(regex)
     }
 
     /// KXLM0001 when a sequence of length items would be too long.
