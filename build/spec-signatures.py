@@ -89,7 +89,7 @@ def parse_signature(chunk):
         if p == "...":
             variadic = True
             continue
-        # A parameter's name may be any NCName, written with a space after "$" ("$ θ" in math:sin).
+        # A parameter's name may be any NCName, written with a space after "$" (math:sin's is the Greek letter theta).
         pm = re.match(r"\$\s*\S+ as (.+)$", p)
         if not pm:
             raise ValueError(f"not a parameter: {p!r} in {chunk[:120]}")

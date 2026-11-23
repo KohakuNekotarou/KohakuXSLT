@@ -183,18 +183,15 @@ fn entry(_: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPa
     Ok(map_value(map))
 }
 
-/// map:remove($map, $keys): a new map without the entries of those keys (keys it does not have are ignored).
+/// map:remove($map, $keys): a new map without the entries of those keys (keys it does not have are ignored); the map
+/// itself when it has none of them.
 fn remove(_: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
     let source = map_of(&args[0])?;
-    let keys: Vec<&Atomic> = args[1].iter().filter_map(|k| if let Item::Atomic(a) = k { Some(a) } else { None }).collect();
-    if !keys.iter().any(|k| source.contains(k)) {
-        return Ok(vec![Item::Map(source.clone())]);
-    }
-    let mut map = MapItem::clone(source);
-    for key in keys {
-        map.remove(key);
-    }
-    Ok(map_value(map))
+    let keys = args[1].iter().filter_map(|k| if let Item::Atomic(a) = k { Some(a) } else { None });
+    Ok(match source.without(keys) {
+        Some(map) => map_value(map),
+        None => vec![Item::Map(source.clone())],
+    })
 }
 
 /// map:for-each($map, $action): $action of each entry's key and value, in the entries' order.

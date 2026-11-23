@@ -146,6 +146,32 @@ impl MapItem {
         true
     }
 
+    /// A copy without the entries whose keys are the same keys as any of keys (keys it does not have are ignored),
+    /// the others in their order - one pass over the map, however many keys; None when it has none of them.
+    pub fn without<'k>(&self, keys: impl IntoIterator<Item = &'k Atomic>) -> Option<MapItem> {
+        let mut removed = vec![false; self.entries.len()];
+        let mut any = false;
+        for key in keys {
+            if let Some(&i) = self.index.get(&map_key(key)) {
+                removed[i] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return None;
+        }
+        let mut position = vec![0; self.entries.len()];
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for (i, entry) in self.entries.iter().enumerate() {
+            if !removed[i] {
+                position[i] = entries.len();
+                entries.push(entry.clone());
+            }
+        }
+        let index = self.index.iter().filter(|&(_, &i)| !removed[i]).map(|(k, &i)| (k.clone(), position[i])).collect();
+        Some(MapItem { entries, index })
+    }
+
     /// The values of the entries no copy of the map shares any more, taken out (the map is left empty; a shared
     /// entry is only released, and its last holder gives its value up).
     pub(crate) fn take_values(&mut self) -> Vec<Sequence> {

@@ -17,7 +17,7 @@ use crate::host::run_with_stack;
 use crate::tree::{NodeRef, parse_document};
 use crate::xml::ParseOptions;
 use crate::xpath::context::FN_NAMESPACE;
-use crate::xpath::describe::describe_sequence;
+use crate::xpath::describe::{describe_sequence, describe_sequence_within};
 
 /// A function value for these tests: an arity, perhaps a name, and sequences it holds.
 #[derive(Debug)]
@@ -231,6 +231,9 @@ fn containers_deep_nesting_is_never_recursive() {
         assert_eq!(deep_equal(std::slice::from_ref(&a), std::slice::from_ref(&b)), Ok(true));
         let text = describe_sequence(std::slice::from_ref(&a));
         assert!(text.starts_with("[[[[") && text.ends_with("..."), "{text}");
+        // With room for all of it: every level written, none of them by recursion.
+        let whole = describe_sequence_within(std::slice::from_ref(&a), 1_000_000);
+        assert!(whole.len() == 400_002 && whole.starts_with("[[[[") && whole.ends_with("]]]]"), "{} bytes", whole.len());
         drop(a);
         drop(b);
         let mut m = map_of(vec![]);

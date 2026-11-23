@@ -123,6 +123,18 @@ fn map_array_built_up_incrementally() {
 }
 
 #[test]
+fn map_remove_many_keys_in_one_pass() {
+    assert_eq!(run("map:remove(map{1:'a', 2:'b', 3:'c'}, (3, 1, 3, 9))"), "map {integer 2: string \"b\"}");
+    assert_eq!(run("map:keys(map:remove(map{1:'a', 2:'b', 3:'c', 4:'d'}, 2))"), "integer 1, integer 3, integer 4");
+    // Every key of 40,000 entries removed at once: one pass over the map, not one per key.
+    let start = Instant::now();
+    assert_eq!(run("map:size(map:remove(map:merge((1 to 40000) ! map:entry(., .)), 1 to 40000))"), "integer 0");
+    if !cfg!(debug_assertions) {
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+}
+
+#[test]
 fn map_array_deep_nesting_on_half_a_megabyte() {
     let forms = [
         ("count(array:flatten(fold-left(1 to 100000, [], function($a, $i) { [$a, $i] })))", "integer 100000"),

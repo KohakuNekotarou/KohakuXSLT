@@ -1,8 +1,10 @@
 //! A sequence as one line of text, for tests and diagnostics.
 
+use std::sync::Arc;
+
 use super::context::{ARRAY_NAMESPACE, FN_NAMESPACE, MAP_NAMESPACE, MATH_NAMESPACE};
 use crate::tree::{NodeKind, NodeRef};
-use crate::xdm::item::{Atomic, Item, QNameValue};
+use crate::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 
 /// prefix:local, or local when there is no prefix (a namespace node: its prefix).
@@ -52,72 +54,99 @@ fn function_name_text(name: &QNameValue) -> String {
     format!("{prefix}:{}", name.local)
 }
 
-/// A member of an array or a value in a map: "()" when empty, one item as itself, more in parentheses.
-fn write_member(member: &[Item], out: &mut String, max_bytes: usize) {
-    match member {
-        [] => *out += "()",
-        [item] => write_item(item, out, max_bytes),
-        items => {
-            out.push('(');
-            write_items(items, out, max_bytes);
-            out.push(')');
-        }
-    }
+/// Where the writing of one sequence, array or map has got to: the rest of it, and whether a separator comes before
+/// the next part.
+enum Frame<'a> {
+    /// Items with ", " between them, then close: the sequence itself (close "") or a member of several items (")").
+    Items { items: std::slice::Iter<'a, Item>, first: bool, close: &'static str },
+    /// An array's members, then "]".
+    Members { members: std::slice::Iter<'a, Arc<Sequence>>, first: bool },
+    /// A map's entries, then "}".
+    Entries { entries: std::slice::Iter<'a, Arc<(Atomic, Sequence)>>, first: bool },
 }
 
-fn write_items(items: &[Item], out: &mut String, max_bytes: usize) {
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            *out += ", ";
-        }
-        write_item(item, out, max_bytes);
-        if out.len() > max_bytes {
-            return;
-        }
-    }
+/// What a frame gives next.
+enum Next<'a> {
+    Item(&'a Item),
+    /// A member of an array or a value in a map: "()" when empty, one item as itself, more in parentheses.
+    Member(&'a [Item]),
+    End(&'static str),
 }
 
-/// An item's description appended to out. A nested array or map is entered only while out is within max_bytes,
-/// and each level adds at least a character, so this goes no deeper than max_bytes levels.
-fn write_item(item: &Item, out: &mut String, max_bytes: usize) {
-    if out.len() > max_bytes {
-        return;
-    }
+/// An item written to out; an array or a map is begun, its frame pushed.
+fn begin_item<'a>(item: &'a Item, out: &mut String, frames: &mut Vec<Frame<'a>>) {
     match item {
         Item::Node(node) => *out += &describe_node(node),
         Item::Atomic(a) => *out += &describe_atomic(a),
         Item::Array(array) => {
             out.push('[');
-            for (i, member) in array.members().iter().enumerate() {
-                if i > 0 {
-                    *out += ", ";
-                }
-                write_member(member, out, max_bytes);
-                if out.len() > max_bytes {
-                    return;
-                }
-            }
-            out.push(']');
+            frames.push(Frame::Members { members: array.members().iter(), first: true });
         }
         Item::Map(map) => {
             *out += "map {";
-            for (i, (key, value)) in map.entries().enumerate() {
-                if i > 0 {
-                    *out += ", ";
-                }
-                *out += &describe_atomic(key);
-                *out += ": ";
-                write_member(value, out, max_bytes);
-                if out.len() > max_bytes {
-                    return;
-                }
-            }
-            out.push('}');
+            frames.push(Frame::Entries { entries: map.shared_entries().iter(), first: true });
         }
         Item::Function(f) => match f.name() {
             Some(name) => *out += &format!("function {}#{}", function_name_text(name), f.arity()),
             None => *out += &format!("function (anonymous)#{}", f.arity()),
         },
+    }
+}
+
+/// The items' descriptions appended to out, until out is past max_bytes. Arrays and maps nested in them are written
+/// from a list of frames of our own, so values nested any number of levels deep are written without recursion.
+fn write_items(sequence: &[Item], out: &mut String, max_bytes: usize) {
+    let mut frames = vec![Frame::Items { items: sequence.iter(), first: true, close: "" }];
+    while let Some(top) = frames.last_mut() {
+        if out.len() > max_bytes {
+            return;
+        }
+        let next = match top {
+            Frame::Items { items, first, close } => match items.next() {
+                Some(item) => {
+                    if !std::mem::take(first) {
+                        *out += ", ";
+                    }
+                    Next::Item(item)
+                }
+                None => Next::End(close),
+            },
+            Frame::Members { members, first } => match members.next() {
+                Some(member) => {
+                    if !std::mem::take(first) {
+                        *out += ", ";
+                    }
+                    Next::Member(member)
+                }
+                None => Next::End("]"),
+            },
+            Frame::Entries { entries, first } => match entries.next() {
+                Some(entry) => {
+                    if !std::mem::take(first) {
+                        *out += ", ";
+                    }
+                    *out += &describe_atomic(&entry.0);
+                    *out += ": ";
+                    Next::Member(&entry.1)
+                }
+                None => Next::End("}"),
+            },
+        };
+        match next {
+            Next::End(close) => {
+                *out += close;
+                frames.pop();
+            }
+            Next::Item(item) => begin_item(item, out, &mut frames),
+            Next::Member(member) => match member {
+                [] => *out += "()",
+                [item] => begin_item(item, out, &mut frames),
+                items => {
+                    out.push('(');
+                    frames.push(Frame::Items { items: items.iter(), first: true, close: ")" });
+                }
+            },
+        }
     }
 }
 
