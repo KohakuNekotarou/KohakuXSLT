@@ -3,7 +3,9 @@
 
 pub mod array;
 pub mod cast;
+pub mod datetime;
 pub mod deep_equal;
+pub mod duration;
 pub mod function;
 pub mod item;
 pub mod map;

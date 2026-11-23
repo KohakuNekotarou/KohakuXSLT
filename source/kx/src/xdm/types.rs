@@ -1,5 +1,4 @@
-//! The built-in atomic types XPath 3.1 needs (XSD 1.1), with their derivation. Dates, durations and the binary
-//! types come later (M2).
+//! The built-in atomic types XPath 3.1 needs (XSD 1.1), with their derivation. The binary types come later (M2d).
 
 pub const XS_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
 
@@ -36,13 +35,28 @@ pub enum Type {
     Float,
     AnyUri,
     QName,
-    /// The last one.
     Notation,
+    Duration,
+    YearMonthDuration,
+    DayTimeDuration,
+    DateTime,
+    DateTimeStamp,
+    Date,
+    Time,
+    GYearMonth,
+    GYear,
+    GMonthDay,
+    GDay,
+    /// The last one.
+    GMonth,
 }
+
+/// How many types there are.
+const COUNT: usize = 44;
 
 /// Each type's name in the xs namespace and the type it is derived from, in the enumeration's order (XSD 1.1 Part
 /// 2, section 3: the built-in derivations).
-const TYPES: [(Type, &str, Type); 32] = [
+const TYPES: [(Type, &str, Type); COUNT] = [
     (Type::AnyAtomic, "anyAtomicType", Type::AnyAtomic),
     (Type::UntypedAtomic, "untypedAtomic", Type::AnyAtomic),
     (Type::String, "string", Type::AnyAtomic),
@@ -75,6 +89,18 @@ const TYPES: [(Type, &str, Type); 32] = [
     (Type::AnyUri, "anyURI", Type::AnyAtomic),
     (Type::QName, "QName", Type::AnyAtomic),
     (Type::Notation, "NOTATION", Type::AnyAtomic),
+    (Type::Duration, "duration", Type::AnyAtomic),
+    (Type::YearMonthDuration, "yearMonthDuration", Type::Duration),
+    (Type::DayTimeDuration, "dayTimeDuration", Type::Duration),
+    (Type::DateTime, "dateTime", Type::AnyAtomic),
+    (Type::DateTimeStamp, "dateTimeStamp", Type::DateTime),
+    (Type::Date, "date", Type::AnyAtomic),
+    (Type::Time, "time", Type::AnyAtomic),
+    (Type::GYearMonth, "gYearMonth", Type::AnyAtomic),
+    (Type::GYear, "gYear", Type::AnyAtomic),
+    (Type::GMonthDay, "gMonthDay", Type::AnyAtomic),
+    (Type::GDay, "gDay", Type::AnyAtomic),
+    (Type::GMonth, "gMonth", Type::AnyAtomic),
 ];
 
 // The table follows the enumeration.
@@ -88,8 +114,8 @@ const _: () = {
 
 impl Type {
     /// Every type, in the enumeration's order.
-    pub const ALL: [Type; 32] = {
-        let mut all = [Type::AnyAtomic; 32];
+    pub const ALL: [Type; COUNT] = {
+        let mut all = [Type::AnyAtomic; COUNT];
         let mut i = 0;
         while i < TYPES.len() {
             all[i] = TYPES[i].0;
@@ -142,5 +168,15 @@ impl Type {
     /// decimal, float, double and their subtypes.
     pub fn is_numeric(self) -> bool {
         self == Type::Double || self == Type::Float || self.is_subtype_of(Type::Decimal)
+    }
+
+    /// duration and its subtypes.
+    pub fn is_duration(self) -> bool {
+        self.is_subtype_of(Type::Duration)
+    }
+
+    /// The date/time types (F&O 3.1 section 9.1: dateTime, date, time and the five g types) and their subtypes.
+    pub fn is_date_time(self) -> bool {
+        matches!(self.primitive(), Type::DateTime | Type::Date | Type::Time | Type::GYearMonth | Type::GYear | Type::GMonthDay | Type::GDay | Type::GMonth)
     }
 }

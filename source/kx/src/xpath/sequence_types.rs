@@ -76,10 +76,7 @@ impl SeqTypeC {
 /// Atomic types of the specifications this version does not have yet (dates, durations, the binary types): naming
 /// one is KXNI0001, not XPST0051.
 pub fn is_pending_atomic_type(local: &str) -> bool {
-    matches!(
-        local,
-        "dateTime" | "dateTimeStamp" | "date" | "time" | "duration" | "dayTimeDuration" | "yearMonthDuration" | "gYearMonth" | "gYear" | "gMonthDay" | "gDay" | "gMonth" | "hexBinary" | "base64Binary"
-    )
+    matches!(local, "hexBinary" | "base64Binary")
 }
 
 /// The list types xs:NMTOKENS, xs:IDREFS and xs:ENTITIES: a cast may target one (not yet: KXNI0001), a sequence type

@@ -33,6 +33,8 @@ mod test_helpers;
 #[cfg(test)]
 mod tests_eval_core;
 #[cfg(test)]
+mod tests_eval_dates;
+#[cfg(test)]
 mod tests_eval_functions;
 #[cfg(test)]
 mod tests_eval_maps;

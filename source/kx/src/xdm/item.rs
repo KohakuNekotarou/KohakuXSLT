@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use super::array::ArrayItem;
+use super::datetime::{DateTimeValue, format_date_time};
+use super::duration::{DurationValue, format_duration};
 use super::function::FunctionValue;
 use super::map::MapItem;
 use super::types::Type;
@@ -33,6 +35,10 @@ pub enum AtomicValue {
     Float(f32),
     /// QName or NOTATION
     QName(QNameValue),
+    /// dateTime, dateTimeStamp, date, time and the g types
+    DateTime(DateTimeValue),
+    /// duration and its subtypes
+    Duration(DurationValue),
 }
 
 /// An atomic value: its type and its value.
@@ -84,6 +90,16 @@ impl Atomic {
     /// A value of QName or NOTATION.
     pub fn from_qname(value: QNameValue, ty: Type) -> Self {
         Self { ty, value: AtomicValue::QName(value) }
+    }
+
+    /// A value of one of the date/time types.
+    pub fn date_time(value: DateTimeValue, ty: Type) -> Self {
+        Self { ty, value: AtomicValue::DateTime(value) }
+    }
+
+    /// A value of duration or one of its subtypes.
+    pub fn duration(value: DurationValue, ty: Type) -> Self {
+        Self { ty, value: AtomicValue::Duration(value) }
     }
 
     pub fn ty(&self) -> Type {
@@ -143,6 +159,20 @@ impl Atomic {
         }
     }
 
+    pub fn as_date_time(&self) -> Option<&DateTimeValue> {
+        match &self.value {
+            AtomicValue::DateTime(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_duration(&self) -> Option<&DurationValue> {
+        match &self.value {
+            AtomicValue::Duration(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// The canonical form: fn:string of the value.
     pub fn canonical(&self) -> String {
         match &self.value {
@@ -154,6 +184,8 @@ impl Atomic {
             AtomicValue::Float(f) => format_float(*f),
             AtomicValue::QName(q) if q.prefix.is_empty() => q.local.clone(),
             AtomicValue::QName(q) => format!("{}:{}", q.prefix, q.local),
+            AtomicValue::DateTime(v) => format_date_time(v, self.ty),
+            AtomicValue::Duration(v) => format_duration(v, self.ty),
         }
     }
 }
@@ -189,7 +221,9 @@ pub fn effective_boolean_value(sequence: &[Item]) -> Result<bool, XPathError> {
         AtomicValue::Decimal(d) => Ok(d.sign() != 0),
         AtomicValue::Double(d) => Ok(*d != 0.0 && !d.is_nan()),
         AtomicValue::Float(f) => Ok(*f != 0.0 && !f.is_nan()),
-        AtomicValue::QName(_) => Err(XPathError::new("FORG0006", format!("xs:{} has no effective boolean value", a.ty.local_name()))),
+        AtomicValue::QName(_) | AtomicValue::DateTime(_) | AtomicValue::Duration(_) => {
+            Err(XPathError::new("FORG0006", format!("xs:{} has no effective boolean value", a.ty.local_name())))
+        }
     }
 }
 

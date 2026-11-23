@@ -27,6 +27,11 @@ enum MapKey {
     Boolean(bool),
     /// xs:QName (false) or xs:NOTATION (true): namespace and local name.
     QName(bool, Arc<str>, Arc<str>),
+    /// A date/time value: its primitive type, whether it has a timezone, and its starting instant (a value without
+    /// a timezone taken as UTC: two such values compare the same whatever the implicit timezone is).
+    DateTime(Type, bool, i128, Arc<str>),
+    /// A duration of any of the three types: its months and its seconds (P0M is the same key as PT0S).
+    Duration(i64, Arc<str>),
 }
 
 /// 2^63: the integers an i64 holds are those at least -2^63 and less than this.
@@ -69,6 +74,11 @@ fn map_key(a: &Atomic) -> MapKey {
         AtomicValue::Double(d) => binary_number_key(*d),
         AtomicValue::Float(f) => binary_number_key(f64::from(*f)),
         AtomicValue::QName(q) => MapKey::QName(a.ty().primitive() == Type::Notation, q.uri.as_str().into(), q.local.as_str().into()),
+        AtomicValue::DateTime(v) => {
+            let instant = v.instant(0);
+            MapKey::DateTime(a.ty().primitive(), v.timezone.is_some(), instant.seconds, instant.fraction.to_string().into())
+        }
+        AtomicValue::Duration(v) => MapKey::Duration(v.months, v.seconds.to_string().into()),
     }
 }
 

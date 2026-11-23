@@ -3,6 +3,8 @@
 //! normalization), then, for a derived target, a check of the derived type's facets (the integer ranges, the string
 //! patterns).
 
+use super::datetime::{DateTimeError, parse_date_time};
+use super::duration::parse_duration;
 use super::item::{Atomic, AtomicValue, QNameValue};
 use super::types::Type;
 use crate::core::decimal::Decimal;
@@ -165,6 +167,16 @@ fn from_lexical(text: &str, target: Type, resolver: Option<PrefixResolver<'_>>) 
         Type::Double => parse_double(&value).map(Atomic::double).ok_or_else(|| invalid(&value, target)),
         Type::Float => parse_float(&value).map(Atomic::float).ok_or_else(|| invalid(&value, target)),
         Type::QName => qname_from_lexical(&value, resolver),
+        Type::Duration => match parse_duration(&value, target) {
+            Ok(v) => Ok(Atomic::duration(v, target)),
+            Err(DateTimeError::Invalid) => Err(invalid(&value, target)),
+            Err(DateTimeError::Overflow) => Err(fail("FODT0002", format!("{} is longer than the durations this processor holds", shown(&value)))),
+        },
+        _ if target.is_date_time() => match parse_date_time(&value, target) {
+            Ok(v) => Ok(Atomic::date_time(v, target)),
+            Err(DateTimeError::Invalid) => Err(invalid(&value, target)),
+            Err(DateTimeError::Overflow) => Err(fail("FODT0001", format!("{} has a year past those this processor holds", shown(&value)))),
+        },
         _ => Err(fail("XPTY0004", format!("an xs:string cannot be cast as {}", type_name(target)))),
     }
 }
