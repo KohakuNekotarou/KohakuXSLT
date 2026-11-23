@@ -74,17 +74,20 @@ impl StaticContext {
 
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// The most items one sequence may hold (KXLM0001 beyond it).
+    /// The most items one sequence (or map, or array) may hold (KXLM0001 beyond it).
     pub max_sequence_length: usize,
     /// How long one evaluation may run; 0 is no limit (KXLM0002 once it has passed).
     pub time_limit_ms: u32,
     /// When it is or becomes true, the evaluation stops (KXLM0002).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The most calls of function items that may be under way at once, one inside another (KXLM0004 beyond it).
+    /// Each level takes stack: the thread an evaluation runs on needs room for this many.
+    pub max_call_depth: u32,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None }
+        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000 }
     }
 }
 
@@ -138,6 +141,8 @@ pub struct DynamicContext {
     deadline: Option<Instant>,
     /// Evaluations under way (one may start another).
     evaluations: u32,
+    /// Calls of function items under way, one inside another.
+    call_depth: u32,
 }
 
 impl DynamicContext {
@@ -157,6 +162,26 @@ impl DynamicContext {
 
     pub(crate) fn slot_value(&self, slot: u32) -> &Sequence {
         &self.slots[slot as usize]
+    }
+
+    /// Puts frame in place of the slots of the function being evaluated, and gives those back (a call of an inline
+    /// function evaluates its body in a frame of its own).
+    pub(crate) fn swap_slots(&mut self, frame: Vec<Sequence>) -> Vec<Sequence> {
+        std::mem::replace(&mut self.slots, frame)
+    }
+
+    /// Counts a call of a function item beginning: KXLM0004 past Limits::max_call_depth.
+    pub(crate) fn enter_call(&mut self) -> Result<(), XPathError> {
+        if self.call_depth >= self.limits.max_call_depth {
+            return Err(XPathError::new("KXLM0004", format!("function calls nest deeper than the limit of {}", self.limits.max_call_depth)));
+        }
+        self.call_depth += 1;
+        Ok(())
+    }
+
+    /// Counts a call of a function item ending.
+    pub(crate) fn leave_call(&mut self) {
+        self.call_depth = self.call_depth.saturating_sub(1);
     }
 
     /// Counts a step of work: every so often looks at the clock and the cancel flag (KXLM0002).
@@ -202,6 +227,7 @@ impl DynamicContext {
         }
         if self.evaluations == 0 {
             self.ticks = 0;
+            self.call_depth = 0;
             self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));
         }
         self.evaluations += 1;

@@ -29,8 +29,24 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// The expression's value, the document (when one is named) its context item, as one line; or the error.
+/// The stack an evaluation runs on: room for Limits::max_call_depth nested function calls (2.6 to 3.5KB each in a
+/// release build - a 1MB stack held 300 of them and not 400) and the deepest nesting of expressions, with a margin.
+const EVALUATION_STACK: usize = 16 * 1024 * 1024;
+
+/// The expression's value, the document (when one is named) its context item, as one line; or the error. The
+/// evaluation runs on a thread of its own with EVALUATION_STACK.
 fn xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
+    let (xml_path, expression) = (xml_path.map(str::to_owned), expression.to_owned());
+    match kx::host::run_with_stack(EVALUATION_STACK, move || evaluate_xpath(xml_path.as_deref(), &expression)) {
+        Ok(code) => code,
+        Err(e) => {
+            print(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     let mut dc = DynamicContext::default();
     if let Some(path) = xml_path {
         match kx::api::read_document(path, &host()) {

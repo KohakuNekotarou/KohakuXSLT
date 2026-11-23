@@ -3,6 +3,7 @@
 
 use super::ast::{QName, SequenceType, SequenceTypeKind};
 use super::context::StaticContext;
+use super::function_item::{coerce_function, matches_function_type};
 use super::node_test::{NodeTestC, NodeTestCKind, matches_node, resolve_node_test, resolve_uri};
 use super::parser::parse_sequence_type;
 use crate::core::error::{Place, XPathError};
@@ -44,11 +45,15 @@ pub struct ItemTypeC {
     pub key: Option<Box<ItemTypeC>>,
     /// Map: the type of the values; Array: the type of the members.
     pub member: Option<Box<SeqTypeC>>,
+    /// Function (a typed function test): the parameters' types.
+    pub params: Vec<SeqTypeC>,
+    /// Function: the result's type.
+    pub result: Option<Box<SeqTypeC>>,
 }
 
 impl Default for ItemTypeC {
     fn default() -> Self {
-        Self { kind: ItemTypeCKind::AnyItem, atomic: Type::AnyAtomic, node: NodeTestC::default(), key: None, member: None }
+        Self { kind: ItemTypeCKind::AnyItem, atomic: Type::AnyAtomic, node: NodeTestC::default(), key: None, member: None, params: Vec::new(), result: None }
     }
 }
 
@@ -120,17 +125,6 @@ fn member_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<Opti
     }
 }
 
-/// The member, value and result types of function, map and array tests are resolved for their static errors.
-fn resolve_nested(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<(), XPathError> {
-    for p in &ast.params {
-        resolve_sequence_type(p, sc, at)?;
-    }
-    if let Some(r) = &ast.result {
-        resolve_sequence_type(r, sc, at)?;
-    }
-    Ok(())
-}
-
 /// The type ast writes, resolved in sc. Errors at at: XPST0051 (a name that is not a generalized atomic type:
 /// unknown, a list type, xs:anyType ...), XPST0081, XPST0008, XQST0070, and KXNI0001 for an atomic type of the
 /// specifications this version does not have yet (dates, durations, binary types).
@@ -150,8 +144,12 @@ pub fn resolve_sequence_type(ast: &SequenceType, sc: &StaticContext, at: Place) 
         K::Atomic => atomic_item_type(&ast.atomic, sc, at)?,
         K::AnyFunction => kind(ItemTypeCKind::AnyFunction),
         K::TypedFunction => {
-            resolve_nested(ast, sc, at)?;
-            kind(ItemTypeCKind::Function)
+            let params = ast.params.iter().map(|p| resolve_sequence_type(p, sc, at)).collect::<Result<Vec<_>, _>>()?;
+            let result = match &ast.result {
+                Some(r) => Some(Box::new(resolve_sequence_type(r, sc, at)?)),
+                None => None,
+            };
+            ItemTypeC { kind: ItemTypeCKind::Function, params, result, ..ItemTypeC::default() }
         }
         K::AnyMap => kind(ItemTypeCKind::AnyMap),
         K::TypedMap => {
@@ -186,7 +184,9 @@ pub fn matches_item(item: &Item, ty: &ItemTypeC) -> bool {
         }),
         // array(T): every member of T (section 2.5.5.9).
         (ItemTypeCKind::Array, Item::Array(array)) => array.members().iter().all(|member| ty.member.as_ref().is_none_or(|t| matches_sequence(member, t))),
-        _ => false, // xs:error; the typed function tests (M1d Task 3)
+        // function(...) as R: by the function's signature (section 2.5.5.7).
+        (ItemTypeCKind::Function, _) => matches_function_type(item, ty),
+        _ => false, // xs:error
     }
 }
 
@@ -296,6 +296,10 @@ pub fn coerce_argument(mut value: Sequence, expected: &SeqTypeC) -> Result<Seque
                 convert(a, &expected.item)?;
             }
         }
+    }
+    // Function coercion (section 3.1.5.3) of each function, map and array to a typed function test.
+    if !expected.empty_sequence && expected.item.kind == ItemTypeCKind::Function {
+        value = value.into_iter().map(|item| coerce_function(item, &expected.item)).collect::<Result<Sequence, _>>()?;
     }
     if !matches_sequence(&value, expected) {
         return Err(XPathError::new("XPTY0004", mismatch(&value, expected)));

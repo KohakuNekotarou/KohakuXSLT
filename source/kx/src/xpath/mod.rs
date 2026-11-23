@@ -8,6 +8,7 @@ pub mod describe;
 pub mod expr;
 pub mod expr_call;
 pub mod expr_core;
+pub mod expr_functions;
 pub mod expr_maps;
 pub mod expr_path;
 pub mod expr_types;
@@ -16,15 +17,20 @@ pub mod fn_core;
 pub mod fn_node;
 pub mod fn_qname;
 pub mod fn_string;
+pub mod function_item;
 pub mod functions;
 pub mod lexer;
 pub mod node_test;
 pub mod parser;
 pub mod sequence_types;
+pub mod spec_signatures;
+pub mod subtype;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
 mod tests_eval_core;
+#[cfg(test)]
+mod tests_eval_functions;
 #[cfg(test)]
 mod tests_eval_maps;
 #[cfg(test)]

@@ -5,23 +5,25 @@
 use std::sync::Arc;
 
 use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
-use super::context::{DynamicContext, Focus, StaticContext};
+use super::context::{ARRAY_NAMESPACE, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
-use super::expr_call::{ArrowCall, make_arrow_chain, make_function_call};
+use super::expr_call::{ArrowStep, make_arrow_chain, make_function_call};
 use super::expr_core::*;
+use super::expr_functions::{CaptureSource, make_inline_function, make_named_function_ref, make_partial_static_call, make_raise};
 use super::expr_maps::{KeySpec, PostfixOp, make_curly_array, make_map_constructor, make_postfix, make_square_array, make_unary_lookup};
 use super::expr_path::{NodeOp, SetOp, make_axis_step, make_intersect_except, make_node_compare, make_path, make_root, make_union};
 use super::expr_types::{CastTarget, CastTargetKind, make_cast, make_instance_of, make_treat_as};
+use super::function_item::{FunctionSignature, InlineBody};
 use super::functions::{CallSite, FunctionDef, canonical_name, core_functions, is_spec_function};
 use super::node_test::{NodeTestC, resolve_node_test, resolve_uri};
 use super::parser::parse_xpath;
-use super::sequence_types::{is_list_type, is_pending_atomic_type, resolve_sequence_type};
+use super::sequence_types::{SeqTypeC, is_list_type, is_pending_atomic_type, resolve_sequence_type};
 use crate::core::decimal::Decimal;
 use crate::core::double::parse_double;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
 use crate::tree::Axis;
-use crate::xdm::item::{Atomic, Sequence};
+use crate::xdm::item::{Atomic, QNameValue, Sequence};
 use crate::xdm::operators::{ArithOp, CompareOp};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 use crate::xml::XML_NAMESPACE;
@@ -72,24 +74,90 @@ struct Binding {
     uri: String,
     local: String,
     slot: u32,
+    /// Which variable it is (a capture of it in an inner function is found by this).
+    id: u32,
 }
+
+/// A variable of an outer frame that an inner function's body uses: the slot it takes in the inner frame, and
+/// where its value is in the frame around (or the host's variable) when the function is made.
+struct Capture {
+    id: u32,
+    slot: u32,
+    source: CaptureSource,
+}
+
+/// The variables of the expression itself (the first frame) or of an inline function's body: their slots.
+#[derive(Default)]
+struct Frame {
+    /// The local variables in scope, innermost last.
+    scope: Vec<Binding>,
+    slot_count: u32,
+    captures: Vec<Capture>,
+}
+
+/// The binding ids of the host's variables, apart from those of local ones.
+const EXTERNAL_IDS: u32 = u32::MAX / 2;
 
 struct Compiler<'a> {
     sc: &'a StaticContext,
     namespaces: NamespacesPtr,
-    /// The local variables in scope, innermost last.
-    scope: Vec<Binding>,
-    slot_count: u32,
+    /// The expression's frame, then the frame of each inline function being compiled inside it, innermost last.
+    frames: Vec<Frame>,
+    next_id: u32,
 }
 
 type C = Result<ExprPtr, XPathError>;
+
+fn any_sequence() -> SeqTypeC {
+    super::function_item::any_sequence()
+}
 
 impl<'a> Compiler<'a> {
     fn new(sc: &'a StaticContext) -> Self {
         let mut bindings = sc.namespaces.clone();
         bindings.insert("xml".to_owned(), XML_NAMESPACE.to_owned());
         let namespaces = Arc::new(StaticNamespaces { bindings, default_element_namespace: sc.default_element_namespace.clone() });
-        Self { sc, namespaces, scope: Vec::new(), slot_count: 0 }
+        Self { sc, namespaces, frames: vec![Frame::default()], next_id: 0 }
+    }
+
+    fn frame(&mut self) -> &mut Frame {
+        let last = self.frames.len() - 1;
+        &mut self.frames[last]
+    }
+
+    /// A new local variable in the current frame: its slot.
+    fn bind(&mut self, uri: String, local: String) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = self.frame();
+        let slot = frame.slot_count;
+        frame.slot_count += 1;
+        frame.scope.push(Binding { uri, local, slot, id });
+        slot
+    }
+
+    /// The slot in the current frame of the variable `id`, whose value is at `source` in frame `owner`: each frame
+    /// after the owner captures it (once) from the frame before.
+    fn capture(&mut self, owner: usize, id: u32, source: CaptureSource) -> u32 {
+        let mut source = source;
+        let mut slot = match source {
+            CaptureSource::Slot(s) => s,
+            CaptureSource::External(_) => 0,
+        };
+        for f in owner + 1..self.frames.len() {
+            let frame = &mut self.frames[f];
+            slot = match frame.captures.iter().find(|c| c.id == id) {
+                Some(c) => c.slot,
+                None => {
+                    let s = frame.slot_count;
+                    frame.slot_count += 1;
+                    frame.captures.push(Capture { id, slot: s, source });
+                    s
+                }
+            };
+            source = CaptureSource::Slot(slot);
+        }
+        slot
     }
 
     fn compile(&mut self, ast: &Ast) -> C {
@@ -128,6 +196,8 @@ impl<'a> Compiler<'a> {
                 Ok(make_curly_array(content, place_of(ast)))
             }
             AstKind::UnaryLookup => Ok(make_unary_lookup(self.key_spec(ast)?, place_of(ast))),
+            AstKind::InlineFunction => self.inline_function(ast),
+            AstKind::NamedFunctionRef => self.named_function_ref(ast),
             _ => Err(Self::not_yet_kind(ast)),
         }
     }
@@ -184,14 +254,27 @@ impl<'a> Compiler<'a> {
         Ok(make_literal(value, at))
     }
 
+    /// A variable reference: a local variable of this frame or of a frame around it (captured into this one), or a
+    /// variable of the host (captured too, inside an inline function, so a function item needs nothing of the
+    /// evaluation it was made in).
     #[inline(never)]
-    fn variable(&self, ast: &Ast) -> C {
+    fn variable(&mut self, ast: &Ast) -> C {
         let uri = self.uri_of(&ast.name, "", ast)?;
-        if let Some(b) = self.scope.iter().rev().find(|b| b.local == ast.name.local && b.uri == uri) {
-            return Ok(make_local_variable(b.slot, place_of(ast)));
+        let local = ast.name.local.as_str();
+        let innermost = self.frames.len() - 1;
+        for f in (0..self.frames.len()).rev() {
+            if let Some(b) = self.frames[f].scope.iter().rev().find(|b| b.local == local && b.uri == uri) {
+                let (id, slot) = (b.id, b.slot);
+                let slot = if f == innermost { slot } else { self.capture(f, id, CaptureSource::Slot(slot)) };
+                return Ok(make_local_variable(slot, place_of(ast)));
+            }
         }
-        if let Some(i) = self.sc.variables.iter().position(|v| v.local == ast.name.local && v.uri == uri) {
-            return Ok(make_external_variable(i, place_of(ast)));
+        if let Some(i) = self.sc.variables.iter().position(|v| v.local == local && v.uri == uri) {
+            if innermost == 0 {
+                return Ok(make_external_variable(i, place_of(ast)));
+            }
+            let slot = self.capture(0, EXTERNAL_IDS + i as u32, CaptureSource::External(i));
+            return Ok(make_local_variable(slot, place_of(ast)));
         }
         Err(static_error("XPST0008", format!("the variable ${} is not declared", ast.name), ast))
     }
@@ -201,11 +284,9 @@ impl<'a> Compiler<'a> {
     fn binding(&mut self, ast: &Ast) -> C {
         let bound = self.compile(&ast.children[0])?;
         let uri = self.uri_of(&ast.name, "", ast)?;
-        let slot = self.slot_count;
-        self.slot_count += 1;
-        self.scope.push(Binding { uri, local: ast.name.local.clone(), slot });
+        let slot = self.bind(uri, ast.name.local.clone());
         let body = self.compile(&ast.children[1]);
-        self.scope.pop();
+        self.frame().scope.pop();
         let body = body?;
         let at = place_of(ast);
         Ok(match ast.kind {
@@ -247,8 +328,7 @@ impl<'a> Compiler<'a> {
         Ok(make_unary(ast.text == "-", self.compile(&ast.children[0])?, place_of(ast)))
     }
 
-    /// A primary followed by predicates and lookups, one node applying them in turn (argument lists: the dynamic
-    /// calls of function items, M1d Task 3).
+    /// A primary followed by predicates, lookups and argument lists (dynamic calls), one node applying them in turn.
     fn postfix(&mut self, ast: &Ast) -> C {
         let base = self.compile(&ast.children[0])?;
         let mut ops = Vec::with_capacity(ast.children.len() - 1);
@@ -256,10 +336,20 @@ impl<'a> Compiler<'a> {
             ops.push(match part.kind {
                 AstKind::Predicate => PostfixOp::Predicate(self.compile(&part.children[0])?),
                 AstKind::Lookup => PostfixOp::Lookup(self.key_spec(part)?),
-                _ => return Err(not_yet("dynamic function calls are", part)),
+                AstKind::Arguments => PostfixOp::Call(self.arguments(&part.children)?),
+                _ => return Err(Self::not_yet_kind(part)),
             });
         }
         Ok(make_postfix(base, ops, place_of(ast)))
+    }
+
+    /// The arguments of a call, compiled; a placeholder ("?") is None.
+    fn arguments(&mut self, children: &[Box<Ast>]) -> Result<Vec<Option<ExprPtr>>, XPathError> {
+        let mut args = Vec::with_capacity(children.len());
+        for child in children {
+            args.push(if child.kind == AstKind::Placeholder { None } else { Some(self.compile(child)?) });
+        }
+        Ok(args)
     }
 
     /// The key specifier of a lookup: "*", an integer literal, an NCName, or a parenthesized expression.
@@ -304,52 +394,117 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// A static function call.
+    /// A static function call; with a placeholder among its arguments, a partial application.
     fn function_call(&mut self, call: &Ast) -> C {
-        let (def, args, site) = self.resolve_call(call, 0)?;
-        Ok(make_function_call(def, args, site, place_of(call)))
+        let args = self.arguments(&call.children)?;
+        let (def, name, site) = self.find_function(call, args.len())?;
+        if args.iter().any(Option::is_none) {
+            return Ok(make_partial_static_call(def, name, args, site, place_of(call)));
+        }
+        Ok(make_function_call(def, args.into_iter().flatten().collect(), site, place_of(call)))
     }
 
-    /// The function a static call names and the call's own arguments, compiled; `before` more arguments come ahead
-    /// of them (an arrow's operand) and count in the arity the name is looked up with.
+    /// The function name names with arity arguments (the name as the specification's prefix writes it, for a
+    /// function item), and the call site: XPST0081, XPST0017, or KXNI0001 for a function of the specifications this
+    /// version does not have yet.
     #[inline(never)]
-    fn resolve_call(&mut self, call: &Ast, before: usize) -> Result<(Arc<FunctionDef>, Vec<ExprPtr>, CallSite), XPathError> {
-        let mut args = Vec::with_capacity(call.children.len());
-        for child in &call.children {
-            if child.kind == AstKind::Placeholder {
-                return Err(not_yet("partial function applications are", child));
-            }
-            args.push(self.compile(child)?);
-        }
-        let arity = before + args.len();
-        let uri = self.uri_of(&call.name, &self.sc.default_function_namespace, call)?;
-        let local = call.name.local.as_str();
+    fn find_function(&self, named: &Ast, arity: usize) -> Result<(Arc<FunctionDef>, QNameValue, CallSite), XPathError> {
+        let uri = self.uri_of(&named.name, &self.sc.default_function_namespace, named)?;
+        let local = named.name.local.as_str();
         let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
         let Some(def) = library.find(&uri, local, arity) else {
             if is_spec_function(&uri, local, arity) {
-                return Err(not_yet(&format!("{}#{arity} is", canonical_name(&uri, &call.name)), call));
+                return Err(not_yet(&format!("{}#{arity} is", canonical_name(&uri, &named.name)), named));
             }
             if uri == XS_NAMESPACE && arity == 1 && (is_pending_atomic_type(local) || is_list_type(local)) {
-                return Err(not_yet(&format!("xs:{local}#{arity} is"), call));
+                return Err(not_yet(&format!("xs:{local}#{arity} is"), named));
             }
-            return Err(static_error("XPST0017", format!("there is no function {}#{arity}", call.name), call));
+            return Err(static_error("XPST0017", format!("there is no function {}#{arity}", named.name), named));
         };
-        let site = CallSite { namespaces: self.namespaces.clone(), base_uri: self.sc.base_uri.clone(), at: place_of(call) };
-        Ok((def.clone(), args, site))
+        let prefix = match uri.as_str() {
+            FN_NAMESPACE => "fn",
+            MATH_NAMESPACE => "math",
+            MAP_NAMESPACE => "map",
+            ARRAY_NAMESPACE => "array",
+            XS_NAMESPACE => "xs",
+            _ => named.name.prefix.as_str(),
+        }
+        .to_owned();
+        let name = QNameValue { prefix, uri, local: local.to_owned() };
+        let site = CallSite { namespaces: self.namespaces.clone(), base_uri: self.sc.base_uri.clone(), at: place_of(named), library: self.sc.functions.clone() };
+        Ok((def.clone(), name, site))
     }
 
-    /// E => f(a) => g(): f(E, a), then g of that - one chain, evaluated call after call.
+    /// E => f(a) => $g() => (expr)(b): each step given the value so far as its first argument - one chain,
+    /// evaluated step after step.
     fn arrow(&mut self, ast: &Ast) -> C {
         let operand = self.compile(&ast.children[0])?;
-        let mut calls = Vec::with_capacity(ast.children.len() - 1);
+        let mut steps = Vec::with_capacity(ast.children.len() - 1);
         for call in &ast.children[1..] {
-            if call.kind != AstKind::FunctionCall {
-                return Err(not_yet("dynamic function calls are", call));
+            if call.kind == AstKind::FunctionCall {
+                let args = self.arguments(&call.children)?;
+                let (def, name, site) = self.find_function(call, args.len() + 1)?;
+                steps.push(ArrowStep::Static { def, name, args, site });
+            } else {
+                // DynamicCall: the function expression, then the arguments.
+                let function = self.compile(&call.children[0])?;
+                let args = self.arguments(&call.children[1..])?;
+                steps.push(ArrowStep::Dynamic { function, args, at: place_of(call) });
             }
-            let (def, args, site) = self.resolve_call(call, 1)?;
-            calls.push(ArrowCall { def, args, site });
         }
-        Ok(make_arrow_chain(operand, calls, place_of(ast)))
+        Ok(make_arrow_chain(operand, steps, place_of(ast)))
+    }
+
+    /// name#arity. An arity past what the processor can count names a function only if it is variadic (it takes
+    /// every arity from its least up): FOAR0002, raised when the reference is evaluated.
+    #[inline(never)]
+    fn named_function_ref(&mut self, ast: &Ast) -> C {
+        let at = place_of(ast);
+        if let Ok(arity) = ast.text.parse::<usize>() {
+            let (def, name, site) = self.find_function(ast, arity)?;
+            return Ok(make_named_function_ref(def, name, arity, site, at));
+        }
+        let uri = self.uri_of(&ast.name, &self.sc.default_function_namespace, ast)?;
+        let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
+        if library.find(&uri, &ast.name.local, usize::MAX).is_none() {
+            return Err(static_error("XPST0017", format!("there is no function {}#{}", ast.name, ast.text), ast));
+        }
+        let error = XPathError::new("FOAR0002", format!("the arity {} of {} is more than this processor can count", ast.text, ast.name));
+        Ok(make_raise(error, at))
+    }
+
+    /// function($p as T, ...) as R { body }: the body compiled in a frame of its own - the parameters its first
+    /// slots, the variables of the frames around that it uses captured into it.
+    #[inline(never)]
+    fn inline_function(&mut self, ast: &Ast) -> C {
+        let at = place_of(ast);
+        let (params_ast, body_ast) = ast.children.split_at(ast.children.len() - 1);
+        let mut names: Vec<(String, String)> = Vec::with_capacity(params_ast.len());
+        let mut params = Vec::with_capacity(params_ast.len());
+        for p in params_ast {
+            let uri = self.uri_of(&p.name, "", p)?;
+            if names.iter().any(|(u, l)| *u == uri && *l == p.name.local) {
+                return Err(static_error("XQST0039", format!("the inline function has two parameters named ${}", p.name), p));
+            }
+            names.push((uri, p.name.local.clone()));
+            params.push(match &p.seq_type {
+                Some(t) => resolve_sequence_type(t, self.sc, place_of(p))?,
+                None => any_sequence(),
+            });
+        }
+        let result = match &ast.seq_type {
+            Some(t) => resolve_sequence_type(t, self.sc, at)?,
+            None => any_sequence(),
+        };
+        self.frames.push(Frame::default());
+        for (uri, local) in names {
+            self.bind(uri, local);
+        }
+        let body = self.compile(&body_ast[0]);
+        let frame = self.frames.pop().unwrap_or_default();
+        let body = Arc::new(InlineBody { expr: body?, slot_count: frame.slot_count, param_count: params.len() as u32 });
+        let captures = frame.captures.into_iter().map(|c| (c.slot, c.source)).collect();
+        Ok(make_inline_function(FunctionSignature::new(params, result), body, captures, at))
     }
 
     /// An axis step along axis (its own, or descendant where "//" and a child step are taken as one): its test
@@ -418,13 +573,7 @@ impl<'a> Compiler<'a> {
     #[cold]
     #[inline(never)]
     fn not_yet_kind(ast: &Ast) -> XPathError {
-        not_yet(
-            match ast.kind {
-                AstKind::InlineFunction | AstKind::NamedFunctionRef | AstKind::DynamicCall | AstKind::Placeholder => "function items are",
-                _ => "this kind of expression is",
-            },
-            ast,
-        )
+        not_yet("this kind of expression is", ast)
     }
 }
 
@@ -434,7 +583,7 @@ pub fn compile_xpath(text: &str, sc: &StaticContext) -> Result<Arc<CompiledXPath
     let ast = parse_xpath(text)?;
     let mut compiler = Compiler::new(sc);
     let root = compiler.compile(&ast)?;
-    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.slot_count, external_count: sc.variables.len() }))
+    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len() }))
 }
 
 /// The value of expr in dc. An error that names no place gets the place of the innermost expression being evaluated.

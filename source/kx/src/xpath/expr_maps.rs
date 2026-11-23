@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::context::{DynamicContext, Focus};
 use super::expr::{Expr, ExprPtr, atomize_into, atomize_optional, filter_by_predicate, placed};
+use super::expr_functions::{dynamic_call, evaluate_arguments};
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
@@ -166,9 +167,11 @@ impl Expr for UnaryLookup {
 pub enum PostfixOp {
     Predicate(ExprPtr),
     Lookup(KeySpec),
+    /// An argument list: a dynamic call of the function so far (a placeholder is None).
+    Call(Vec<Option<ExprPtr>>),
 }
 
-/// A primary expression followed by predicates and lookups, applied in turn.
+/// A primary expression followed by predicates, lookups and argument lists, applied in turn.
 struct Postfix {
     base: ExprPtr,
     ops: Vec<PostfixOp>,
@@ -188,6 +191,10 @@ impl Expr for Postfix {
                         look_up(item, &keys, &mut out, dc)?;
                     }
                     out
+                }
+                PostfixOp::Call(args) => {
+                    let values = evaluate_arguments(args, None, dc, focus)?;
+                    dynamic_call(current, values, dc)?
                 }
             };
         }
