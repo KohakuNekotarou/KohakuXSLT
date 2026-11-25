@@ -75,6 +75,20 @@ impl Resources {
         self.read_document(absolute_uri, static_base, absolute_uri)
     }
 
+    /// The text resource at absolute_uri: one the host prepared, or the octets read through the resolver. Why not.
+    pub fn load_text(&self, absolute_uri: &str, static_base: &str) -> Result<TextResource, String> {
+        if let Some(text) = self.texts.get(absolute_uri) {
+            return Ok(text.clone());
+        }
+        let Some(resolver) = &self.resolver else {
+            return Err(format!("{absolute_uri} is not among the text resources available"));
+        };
+        match resolver.fetch(absolute_uri, static_base) {
+            Fetched::Read { bytes, .. } => Ok(TextResource { bytes, encoding: None, media_type: None }),
+            Fetched::Refused(why) | Fetched::Failed(why) => Err(why),
+        }
+    }
+
     /// The document at location (an absolute URI) read through the resolver and parsed - its base URI location -
     /// with document_uri as its document URI (a host preparing a document to be found under another URI). Why not.
     pub fn read_document(&self, location: &str, static_base: &str, document_uri: &str) -> Result<Arc<Document>, String> {

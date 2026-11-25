@@ -87,7 +87,12 @@ fn parse_json(call: &mut CallContext<'_>, a: &Args) -> R {
     let Some(text) = a[0].first().and_then(|i| if let Item::Atomic(x) = i { x.as_str() } else { None }) else {
         return Ok(Sequence::new());
     };
-    let options = match a.get(1) {
+    parse_json_text(call, text, a.get(1))
+}
+
+/// parse_json's value for text, with the options map options_arg (fn:json-doc's too).
+pub(super) fn parse_json_text(call: &mut CallContext<'_>, text: &str, options_arg: Option<&Sequence>) -> R {
+    let options = match options_arg {
         Some(arg) => Some(options_map(arg)?),
         None => None,
     };

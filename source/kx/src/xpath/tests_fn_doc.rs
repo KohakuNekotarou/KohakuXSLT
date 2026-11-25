@@ -17,6 +17,8 @@ use crate::xpath::describe::describe_sequence;
 fn folder(files: &[(&str, &str)]) -> (String, String) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!("kx-doc-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    // Empty: an earlier run with the same process id leaves its files behind.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.to_string_lossy().into_owned();
     for (name, content) in files {

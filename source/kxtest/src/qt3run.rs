@@ -19,7 +19,7 @@ use kx::format::number::DecimalFormat;
 use kx::xpath::context::{CODEPOINT_COLLATION, DecimalFormats};
 use kx::xpath::describe::describe_sequence_within;
 use kx::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
-use kx::xpath::resources::Resources;
+use kx::xpath::resources::{Resources, TextResource};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::core::uri::resolve_reference;
 
@@ -284,7 +284,24 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
                     return Arc::new(env);
                 }
             }
-            tag @ ("schema" | "resource" | "collection" | "function-library") => {
+            "resource" => {
+                // Found by fn:unparsed-text and fn:json-doc under its uri (or its file's), its encoding and
+                // media-type the external information about it.
+                let path = folder.join(attribute(&child, "file"));
+                let uri = attribute(&child, "uri");
+                let uri = trim(&uri);
+                let key = if uri.is_empty() { file_uri(&path) } else { resolve_reference(uri, &env.base_uri).unwrap_or_else(|| uri.to_owned()) };
+                let bytes = match read_file(&path.to_string_lossy()) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        env.unusable = format!("resource not read: {e}");
+                        return Arc::new(env);
+                    }
+                };
+                let given = |name: &str| Some(attribute(&child, name)).filter(|v| !trim(v).is_empty()).map(|v| trim(&v).to_owned());
+                resources.texts.insert(key, TextResource { bytes, encoding: given("encoding"), media_type: given("media-type") });
+            }
+            tag @ ("schema" | "collection" | "function-library") => {
                 env.unusable = format!("environment {tag}");
                 return Arc::new(env);
             }
@@ -1074,6 +1091,8 @@ mod tests {
   <test-case name="source-relative-uri"><environment><source role="$d" file="doc1.xml" uri="sub/d.xml"/></environment><test>doc('sub/d.xml') is $d</test><result><assert-true/></result></test-case>
   <test-case name="source-base-uri"><environment><source role="." file="doc1.xml"/></environment><test>starts-with(string(base-uri(.)), 'file:///') and ends-with(string(base-uri(.)), '/doc1.xml') and doc(document-uri(.)) is .</test><result><assert-true/></result></test-case>
   <test-case name="doc-file"><test>doc('doc1.xml')/*/b = 'y'</test><result><assert-true/></result></test-case>
+  <test-case name="resource"><environment><resource file="t.txt" uri="http://x/t.txt" media-type="text/plain" encoding="iso-8859-1"/></environment><test>unparsed-text('http://x/t.txt')</test><result><assert-string-value>caf&#xE9;</assert-string-value></result></test-case>
+  <test-case name="resource-json"><environment><resource file="j.json" uri="http://x/j.json"/></environment><test>json-doc('http://x/j.json')?a</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="source-unreadable"><environment><source file="bad.xml" uri="bad.xml"/></environment><test>doc('bad.xml')</test><result><error code="FODC0002"/></result></test-case>
   <test-case name="source-unreadable-role"><environment><source role="." file="bad.xml"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="param"><environment><param name="x" select="40 + 2" declared="true"/></environment><test>$x</test><result><assert-eq>42</assert-eq></result></test-case>
@@ -1090,6 +1109,8 @@ mod tests {
         write(&format!("{dir}\\catalog.xml"), CATALOG);
         write(&format!("{dir}\\doc1.xml"), DOC1);
         write(&format!("{dir}\\bad.xml"), "<r>");
+        std::fs::write(format!("{dir}\\t.txt"), b"caf\xE9").unwrap();
+        write(&format!("{dir}\\j.json"), r#"{"a":1}"#);
         write(&format!("{dir}\\mini.xml"), MINI);
         let tsv = format!("{dir}\\out.tsv");
         let _ = std::fs::remove_file(&tsv);
@@ -1141,6 +1162,9 @@ mod tests {
             ("doc-file", "pass"),
             // A source only for fn:doc that cannot be read is left out (fn:doc then fails on it); one with a role
             // leaves the case without its context.
+            // A resource is found under its uri, its encoding the external encoding information.
+            ("resource", "pass"),
+            ("resource-json", "pass"),
             ("source-unreadable", "pass"),
             ("source-unreadable-role", "n/a"),
             ("param", "pass"),

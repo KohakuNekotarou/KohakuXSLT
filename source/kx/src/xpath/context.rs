@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::functions::FunctionLibrary;
-use super::resources::Resources;
+use super::resources::{Resources, TextResource};
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
 use crate::format::number::DecimalFormat;
@@ -176,6 +176,8 @@ pub struct DynamicContext {
     pub resources: Arc<Resources>,
     /// What fn:doc has read (or failed to), by absolute URI: the same URI is the same answer from then on.
     loaded_documents: HashMap<String, Result<Arc<Document>, String>>,
+    /// What fn:unparsed-text and fn:json-doc have read (or failed to), by absolute URI, the same way.
+    loaded_texts: HashMap<String, Result<Arc<TextResource>, String>>,
 }
 
 /// The most compiled regular expressions a dynamic context keeps.
@@ -192,6 +194,17 @@ impl DynamicContext {
         }
         let answer = self.resources.load_document(absolute_uri, static_base);
         self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
+        answer
+    }
+
+    /// The text resource at absolute_uri (XPath 3.1's available text resources), its octets as they were the first
+    /// time it was asked for in this context; why not, likewise.
+    pub fn text_resource(&mut self, absolute_uri: &str, static_base: &str) -> Result<Arc<TextResource>, String> {
+        if let Some(answer) = self.loaded_texts.get(absolute_uri) {
+            return answer.clone();
+        }
+        let answer = self.resources.load_text(absolute_uri, static_base).map(Arc::new);
+        self.loaded_texts.insert(absolute_uri.to_owned(), answer.clone());
         answer
     }
 

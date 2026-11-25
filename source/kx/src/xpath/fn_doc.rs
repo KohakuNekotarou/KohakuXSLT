@@ -2,11 +2,16 @@
 //! of nodes (sections 2.5, 2.6): fn:doc, fn:doc-available, fn:document-uri, fn:base-uri. URIs are resolved against
 //! the static base URI; what may be read is DynamicContext::resources' business.
 
+use std::sync::Arc;
+
 use super::context::FN_NAMESPACE;
+use super::fn_json::parse_json_text;
 use super::fn_node::{context_node, node_of};
 use super::functions::{CallContext, FunctionLibrary, boolean_value, define, optional_atomic, string_of};
+use super::resources::TextResource;
+use super::text_decode::{TextError, check_encoding, decode_json, decode_text};
 use crate::core::error::XPathError;
-use crate::core::uri::{check_reference, is_absolute, resolve_reference};
+use crate::core::uri::{check_reference, is_absolute, resolve_reference, scheme};
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
@@ -26,17 +31,103 @@ pub(super) enum Unresolved {
     NoBase,
 }
 
-/// uri resolved against the static base URI.
+/// uri resolved against the static base URI. A one-letter scheme is a Windows drive, not a URI: a file is named by
+/// a file: URI (file:///C:/...).
 pub(super) fn absolute_uri(call: &CallContext<'_>, uri: &str) -> Result<String, Unresolved> {
     check_reference(uri).map_err(Unresolved::Invalid)?;
-    if is_absolute(uri) {
+    if let Some(s) = scheme(uri) {
+        if s.len() == 1 {
+            return Err(Unresolved::Invalid(format!("{s}: is a drive, not a URI scheme (a file is named file:///{s}:/...)")));
+        }
         return Ok(uri.to_owned());
     }
     resolve_reference(uri, &call.site.base_uri).ok_or(Unresolved::NoBase)
 }
 
+/// The text resource of fn:unparsed-text and fn:json-doc at href (14.6.5): FOUT1170 for a URI that is not one, or
+/// has a fragment, or cannot be resolved or read.
+fn text_resource(call: &mut CallContext<'_>, href: &str) -> Result<Arc<TextResource>, TextError> {
+    let unread = |message: String| TextError { code: "FOUT1170", message };
+    let absolute = match absolute_uri(call, href) {
+        Ok(a) => a,
+        Err(Unresolved::Invalid(why)) => return Err(unread(format!("\"{href}\" is not a valid URI: {why}"))),
+        Err(Unresolved::NoBase) => return Err(unread(format!("\"{href}\" is relative, and there is no static base URI to resolve it against"))),
+    };
+    if absolute.contains('#') {
+        return Err(unread(format!("{absolute}: a URI with a fragment identifier (#) is not read")));
+    }
+    let base = call.site.base_uri.clone();
+    call.dynamic.text_resource(&absolute, &base).map_err(|why| unread(format!("cannot read {absolute}: {why}")))
+}
+
+/// fn:unparsed-text's string for href, in encoding when given.
+fn unparsed(call: &mut CallContext<'_>, href: &str, encoding: Option<&str>) -> Result<String, TextError> {
+    if let Some(name) = encoding {
+        check_encoding(name, call.dynamic.resources.decoder.as_ref())?;
+    }
+    let resource = text_resource(call, href)?;
+    decode_text(&resource, encoding, call.dynamic.resources.decoder.as_ref())
+}
+
+fn raised(e: TextError) -> XPathError {
+    XPathError::new(e.code, e.message)
+}
+
+fn encoding_argument(a: &Args) -> Option<&str> {
+    a.get(1).and_then(|arg| text(arg))
+}
+
+fn unparsed_text(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let Some(href) = text(&a[0]) else {
+        return Ok(Sequence::new());
+    };
+    Ok(string_of(unparsed(call, href, encoding_argument(a)).map_err(raised)?, Type::String))
+}
+
+/// fn:unparsed-text-lines (14.6.6): the lines, split at x0A, x0D and x0Dx0A; no empty line after a final newline.
+fn unparsed_text_lines(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let Some(href) = text(&a[0]) else {
+        return Ok(Sequence::new());
+    };
+    let text = unparsed(call, href, encoding_argument(a)).map_err(raised)?;
+    let mut lines = Sequence::new();
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        call.dynamic.tick()?;
+        let (line, after) = match rest.find(['\n', '\r']) {
+            Some(i) => {
+                let newline = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                (&rest[..i], &rest[i + newline..])
+            }
+            None => (rest, ""),
+        };
+        lines.push(Item::Atomic(Atomic::string(line)));
+        call.dynamic.check_length(lines.len())?;
+        rest = after;
+    }
+    Ok(lines)
+}
+
+/// fn:unparsed-text-available (14.6.7): whether fn:unparsed-text would return a string.
+fn unparsed_text_available(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let Some(href) = text(&a[0]) else {
+        return Ok(boolean_value(false));
+    };
+    Ok(boolean_value(unparsed(call, href, encoding_argument(a)).is_ok()))
+}
+
+/// fn:json-doc (17.5.2): fn:parse-json of the resource, read as JSON is.
+fn json_doc(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let Some(href) = text(&a[0]) else {
+        return Ok(Sequence::new());
+    };
+    let resource = text_resource(call, href).map_err(raised)?;
+    let json = decode_json(&resource, call.dynamic.resources.decoder.as_ref()).map_err(raised)?;
+    parse_json_text(call, &json, a.get(1))
+}
+
 /// The document fn:doc returns for uri; the error it raises.
-fn document(call: &mut CallContext<'_>, uri: &str) -> Result<std::sync::Arc<Document>, XPathError> {
+fn document(call: &mut CallContext<'_>, uri: &str) -> Result<Arc<Document>, XPathError> {
     let absolute = match absolute_uri(call, uri) {
         Ok(a) => a,
         Err(Unresolved::Invalid(why)) => return Err(XPathError::new("FODC0005", format!("\"{uri}\" is not a valid URI: {why}"))),
@@ -134,4 +225,12 @@ pub fn register_doc_functions(lib: &mut FunctionLibrary) {
         base_uri_value(call, Some(&node))
     });
     define(lib, fn_, "base-uri", &["node()?"], |call, a| base_uri_value(call, node_of(&a[0])));
+    define(lib, fn_, "unparsed-text", &["xs:string?"], |call, a| unparsed_text(call, a));
+    define(lib, fn_, "unparsed-text", &["xs:string?", "xs:string"], |call, a| unparsed_text(call, a));
+    define(lib, fn_, "unparsed-text-lines", &["xs:string?"], |call, a| unparsed_text_lines(call, a));
+    define(lib, fn_, "unparsed-text-lines", &["xs:string?", "xs:string"], |call, a| unparsed_text_lines(call, a));
+    define(lib, fn_, "unparsed-text-available", &["xs:string?"], |call, a| unparsed_text_available(call, a));
+    define(lib, fn_, "unparsed-text-available", &["xs:string?", "xs:string"], |call, a| unparsed_text_available(call, a));
+    define(lib, fn_, "json-doc", &["xs:string?"], |call, a| json_doc(call, a));
+    define(lib, fn_, "json-doc", &["xs:string?", "map(*)"], |call, a| json_doc(call, a));
 }

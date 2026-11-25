@@ -84,7 +84,7 @@ fn merge(base: &Parts<'_>, path: &str) -> String {
 
 /// The scheme of reference - ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) before its first ':', and before any '/',
 /// '?' or '#' - when it has one.
-fn scheme(reference: &str) -> Option<&str> {
+pub fn scheme(reference: &str) -> Option<&str> {
     let end = reference.find([':', '/', '?', '#'])?;
     let candidate = &reference[..end];
     let mut chars = candidate.chars();

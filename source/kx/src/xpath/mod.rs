@@ -38,6 +38,7 @@ pub mod resources;
 pub mod sequence_types;
 pub mod spec_signatures;
 pub mod subtype;
+pub mod text_decode;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
@@ -80,6 +81,8 @@ mod tests_fn_node_ids;
 mod tests_fn_regex;
 #[cfg(test)]
 mod tests_fn_string;
+#[cfg(test)]
+mod tests_fn_text;
 #[cfg(test)]
 mod tests_fn_uri;
 #[cfg(test)]
