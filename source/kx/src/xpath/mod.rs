@@ -88,6 +88,8 @@ mod tests_fn_serialize;
 #[cfg(test)]
 mod tests_fn_serialize_html;
 #[cfg(test)]
+mod tests_fn_serialize_methods;
+#[cfg(test)]
 mod tests_fn_serialize_xml;
 #[cfg(test)]
 mod tests_fn_string;

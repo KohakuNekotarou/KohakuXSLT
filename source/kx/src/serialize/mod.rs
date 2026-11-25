@@ -2,11 +2,14 @@
 //! (`normalize`) and the output methods (`markup` for xml). Independent of XPath: fn:serialize and XSLT's outputs
 //! both call `serialize`.
 
+pub mod adaptive;
 pub mod encoding;
 pub mod html;
+pub mod json;
 pub mod markup;
 pub mod normalize;
 pub mod params;
+pub mod text;
 pub mod xml;
 #[cfg(test)]
 mod tests;
@@ -80,6 +83,11 @@ pub fn serialize(items: &[Item], params: &SerializationParams, tick: &mut dyn Fn
             let normal = normalize(items, params.item_separator.as_deref(), tick)?;
             write_markup(&normal, params, method, tick)
         }
-        other => Err(XPathError::new("KXNI0001", format!("the {other:?} output method is not implemented yet"))),
+        Method::Text => {
+            let normal = normalize(items, params.item_separator.as_deref(), tick)?;
+            text::write_text(&normal, params, Encoding::from_name(&params.encoding)?, tick)
+        }
+        Method::Json => json::write_json(items, params, Encoding::from_name(&params.encoding)?, tick),
+        Method::Adaptive => adaptive::write_adaptive(items, params, Encoding::from_name(&params.encoding)?, tick),
     }
 }
