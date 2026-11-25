@@ -27,6 +27,7 @@ pub mod fn_node;
 pub mod fn_parse_xml;
 pub mod fn_qname;
 pub mod fn_regex;
+pub mod fn_serialize;
 pub mod fn_string;
 pub mod fn_uri;
 pub mod function_item;
@@ -82,6 +83,8 @@ mod tests_fn_node_ids;
 mod tests_fn_parse;
 #[cfg(test)]
 mod tests_fn_regex;
+#[cfg(test)]
+mod tests_fn_serialize;
 #[cfg(test)]
 mod tests_fn_string;
 #[cfg(test)]
