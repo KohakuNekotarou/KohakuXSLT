@@ -1,6 +1,8 @@
-//! The functions that read what the dynamic context makes available (F&O 3.1 section 14.6) and the ones on the URIs
-//! of nodes (sections 2.5, 2.6): fn:doc, fn:doc-available, fn:document-uri, fn:base-uri. URIs are resolved against
-//! the static base URI; what may be read is DynamicContext::resources' business.
+//! The functions that read what the dynamic context makes available (F&O 3.1 section 14.6, and fn:json-doc of
+//! 17.5.2) and the ones on the URIs of nodes (sections 2.5, 2.6): fn:doc, fn:doc-available, fn:unparsed-text and its
+//! -lines and -available, fn:json-doc, fn:collection, fn:uri-collection, the environment variables, fn:document-uri
+//! and fn:base-uri. URIs are resolved against the static base URI; what may be read is DynamicContext::resources'
+//! business, and what was read is kept there for the rest of the execution.
 
 use std::sync::Arc;
 
