@@ -19,6 +19,7 @@ pub mod fn_datetime;
 pub mod fn_format;
 pub mod fn_hof;
 pub mod fn_id;
+pub mod fn_json;
 pub mod fn_map;
 pub mod fn_math;
 pub mod fn_node;
@@ -29,6 +30,7 @@ pub mod function_item;
 pub mod functions;
 pub mod lexer;
 pub mod node_test;
+pub mod options;
 pub mod parser;
 pub mod sequence_types;
 pub mod spec_signatures;
@@ -59,6 +61,8 @@ mod tests_fn_datetime;
 mod tests_fn_format;
 #[cfg(test)]
 mod tests_fn_hof;
+#[cfg(test)]
+mod tests_fn_json;
 #[cfg(test)]
 mod tests_fn_map_array;
 #[cfg(test)]

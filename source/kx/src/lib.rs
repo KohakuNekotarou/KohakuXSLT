@@ -6,6 +6,7 @@ pub mod api;
 pub mod core;
 pub mod format;
 pub mod host;
+pub mod json;
 pub mod regex;
 pub mod serialize;
 pub mod tree;
