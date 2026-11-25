@@ -82,6 +82,47 @@ fn merge(base: &Parts<'_>, path: &str) -> String {
     }
 }
 
+/// The scheme of reference - ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) before its first ':', and before any '/',
+/// '?' or '#' - when it has one.
+fn scheme(reference: &str) -> Option<&str> {
+    let end = reference.find([':', '/', '?', '#'])?;
+    let candidate = &reference[..end];
+    let mut chars = candidate.chars();
+    let starts_well = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    (reference.as_bytes()[end] == b':' && starts_well && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).then_some(candidate)
+}
+
+/// Whether reference is an absolute URI (it has a scheme).
+pub fn is_absolute(reference: &str) -> bool {
+    scheme(reference).is_some()
+}
+
+/// Whether reference has the form of an IRI reference, as resolve-uri reads them (RFC 3987, with the characters of
+/// Legacy Extended IRIs - spaces, say - taken like unreserved ones): each '%' begins a %HH escape, and a reference
+/// without a scheme has no ':' in its first segment. Why not, when it does not.
+pub fn check_reference(reference: &str) -> Result<(), String> {
+    let bytes = reference.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'%' && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)) {
+            return Err(format!("'%' at {} does not begin a %HH escape", i + 1));
+        }
+    }
+    if scheme(reference).is_none() {
+        let first_segment = &reference[..reference.find(['/', '?', '#']).unwrap_or(reference.len())];
+        if first_segment.contains(':') {
+            return Err("a relative reference has a ':' in its first segment (or a scheme that is not one)".into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether an absolute URI is hierarchical - an authority, or a path from the root - so that a relative reference
+/// can be resolved against it.
+pub fn is_hierarchical(uri: &str) -> bool {
+    let p = split(uri);
+    p.authority.is_some() || p.path.starts_with('/')
+}
+
 /// reference resolved against base (RFC 3986 section 5.2.2, the strict parser); None when the reference is relative
 /// and base is not an absolute URI.
 pub fn resolve_reference(reference: &str, base: &str) -> Option<String> {

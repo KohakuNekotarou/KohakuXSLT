@@ -170,6 +170,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_format::register_format_functions(&mut library);
         super::fn_math::register_math_functions(&mut library);
         super::fn_json::register_json_functions(&mut library);
+        super::fn_uri::register_uri_functions(&mut library);
         library
     });
     &LIBRARY
