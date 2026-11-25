@@ -184,7 +184,12 @@ fn factor_of(a: &Atomic) -> Factor {
         AtomicValue::Float(f) => real(f64::from(*f), format!("{f}")),
         AtomicValue::Integer(i) => exact(Decimal::from(i.clone())),
         AtomicValue::Decimal(d) => exact(d.clone()),
-        AtomicValue::String(_) | AtomicValue::Boolean(_) | AtomicValue::QName(_) | AtomicValue::DateTime(_) | AtomicValue::Duration(_) => Factor::NaN,
+        AtomicValue::String(_)
+        | AtomicValue::Boolean(_)
+        | AtomicValue::QName(_)
+        | AtomicValue::DateTime(_)
+        | AtomicValue::Duration(_)
+        | AtomicValue::Binary(_) => Factor::NaN,
     }
 }
 
@@ -461,6 +466,11 @@ pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic, implicit_time
         (a.as_str().unwrap_or_default().cmp(b.as_str().unwrap_or_default()), false)
     } else if pa == Type::Boolean && pb == Type::Boolean {
         (a.as_bool().cmp(&b.as_bool()), false)
+    } else if let (Some(x), Some(y)) = (a.as_binary(), b.as_binary())
+        && pa == pb
+    {
+        // F&O 3.1 section 11.1: octet by octet, unsigned; a value that runs out first is the smaller.
+        (x.cmp(y), false)
     } else if matches!(pa, Type::QName | Type::Notation) && pa == pb {
         if op != CompareOp::Eq && op != CompareOp::Ne {
             return Err(fail("XPTY0004", format!("{} values have no order", type_name(a.ty()))));

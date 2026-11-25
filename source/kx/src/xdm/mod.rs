@@ -2,6 +2,7 @@
 //! among them), casting, XPath's operators on atomic values, and deep equality.
 
 pub mod array;
+pub mod binary;
 pub mod cast;
 pub mod datetime;
 pub mod deep_equal;
@@ -11,6 +12,8 @@ pub mod item;
 pub mod map;
 pub mod operators;
 pub mod types;
+#[cfg(test)]
+mod tests_binary;
 #[cfg(test)]
 mod tests_cast;
 #[cfg(test)]

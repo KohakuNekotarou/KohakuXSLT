@@ -63,7 +63,7 @@ fn types_instance_of() {
     assert_eq!(run("1 instance of xs:anyType"), "XPST0051");
     assert_eq!(run("1 instance of xs:NMTOKENS"), "XPST0051");
     assert_eq!(run("1 instance of xs:date"), "boolean false");
-    assert_eq!(run("1 instance of xs:hexBinary"), "KXNI0001");
+    assert_eq!(run("1 instance of xs:hexBinary"), "boolean false");
     assert_eq!(run("1 instance of p:t"), "XPST0081");
     assert_eq!(run_on("<r/>", ". instance of document-node(element(r))"), "boolean true");
     assert_eq!(run_on("<r/>", ". instance of document-node(element(x))"), "boolean false");
@@ -94,7 +94,7 @@ fn types_cast() {
     assert_eq!(run("1 cast as xs:anyType"), "XQST0052");
     assert_eq!(run("1 cast as xs:foo"), "XPST0051");
     assert_eq!(run("1 cast as xs:date"), "XPTY0004");
-    assert_eq!(run("1 cast as xs:hexBinary"), "KXNI0001");
+    assert_eq!(run("1 cast as xs:hexBinary"), "XPTY0004");
     assert_eq!(run("'1' cast as xs:numeric"), "double 1");
     assert_eq!(run("1 cast as xs:numeric"), "integer 1");
     assert_eq!(run("'x' cast as xs:numeric"), "FORG0001");

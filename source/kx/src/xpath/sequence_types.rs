@@ -73,12 +73,6 @@ impl SeqTypeC {
     }
 }
 
-/// Atomic types of the specifications this version does not have yet (dates, durations, the binary types): naming
-/// one is KXNI0001, not XPST0051.
-pub fn is_pending_atomic_type(local: &str) -> bool {
-    matches!(local, "hexBinary" | "base64Binary")
-}
-
 /// The list types xs:NMTOKENS, xs:IDREFS and xs:ENTITIES: a cast may target one (not yet: KXNI0001), a sequence type
 /// may not (XPST0051).
 pub fn is_list_type(local: &str) -> bool {
@@ -88,7 +82,6 @@ pub fn is_list_type(local: &str) -> bool {
 /// Whether XSD 1.1 or XPath 3.1 defines a type of this name in the xs namespace.
 pub fn is_known_xs_type_name(local: &str) -> bool {
     Type::named(local).is_some()
-        || is_pending_atomic_type(local)
         || is_list_type(local)
         || matches!(local, "anyType" | "untyped" | "anySimpleType" | "numeric" | "error")
 }
@@ -107,7 +100,6 @@ fn atomic_item_type(name: &QName, sc: &StaticContext, at: Place) -> Result<ItemT
         match name.local.as_str() {
             "numeric" => return Ok(ItemTypeC { kind: ItemTypeCKind::Numeric, ..ItemTypeC::default() }),
             "error" => return Ok(ItemTypeC { kind: ItemTypeCKind::Error, ..ItemTypeC::default() }),
-            local if is_pending_atomic_type(local) => return Err(error("KXNI0001", format!("the type xs:{local} is not implemented yet"), at)),
             _ => {}
         }
     }
@@ -123,8 +115,7 @@ fn member_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<Opti
 }
 
 /// The type ast writes, resolved in sc. Errors at at: XPST0051 (a name that is not a generalized atomic type:
-/// unknown, a list type, xs:anyType ...), XPST0081, XPST0008, XQST0070, and KXNI0001 for an atomic type of the
-/// specifications this version does not have yet (dates, durations, binary types).
+/// unknown, a list type, xs:anyType ...), XPST0081, XPST0008, XQST0070.
 pub fn resolve_sequence_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<SeqTypeC, XPathError> {
     use SequenceTypeKind as K;
     let kind = |kind| ItemTypeC { kind, ..ItemTypeC::default() };

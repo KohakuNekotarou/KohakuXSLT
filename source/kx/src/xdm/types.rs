@@ -1,4 +1,4 @@
-//! The built-in atomic types XPath 3.1 needs (XSD 1.1), with their derivation. The binary types come later (M2d).
+//! The built-in atomic types XPath 3.1 needs (XSD 1.1), with their derivation.
 
 pub const XS_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
 
@@ -47,12 +47,14 @@ pub enum Type {
     GYear,
     GMonthDay,
     GDay,
-    /// The last one.
     GMonth,
+    HexBinary,
+    /// The last one.
+    Base64Binary,
 }
 
 /// How many types there are.
-const COUNT: usize = 44;
+const COUNT: usize = 46;
 
 /// Each type's name in the xs namespace and the type it is derived from, in the enumeration's order (XSD 1.1 Part
 /// 2, section 3: the built-in derivations).
@@ -101,6 +103,8 @@ const TYPES: [(Type, &str, Type); COUNT] = [
     (Type::GMonthDay, "gMonthDay", Type::AnyAtomic),
     (Type::GDay, "gDay", Type::AnyAtomic),
     (Type::GMonth, "gMonth", Type::AnyAtomic),
+    (Type::HexBinary, "hexBinary", Type::AnyAtomic),
+    (Type::Base64Binary, "base64Binary", Type::AnyAtomic),
 ];
 
 // The table follows the enumeration.
@@ -173,6 +177,11 @@ impl Type {
     /// duration and its subtypes.
     pub fn is_duration(self) -> bool {
         self.is_subtype_of(Type::Duration)
+    }
+
+    /// xs:hexBinary and xs:base64Binary.
+    pub fn is_binary(self) -> bool {
+        matches!(self, Type::HexBinary | Type::Base64Binary)
     }
 
     /// The date/time types (F&O 3.1 section 9.1: dateTime, date, time and the five g types) and their subtypes.

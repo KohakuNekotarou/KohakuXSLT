@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::context::{ARRAY_NAMESPACE, CODEPOINT_COLLATION, DecimalFormats, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use super::expr::NamespacesPtr;
-use super::sequence_types::{SeqTypeC, is_list_type, is_pending_atomic_type, parse_resolved_sequence_type};
+use super::sequence_types::{SeqTypeC, is_list_type, parse_resolved_sequence_type};
 use super::spec_signatures::{SPEC_SIGNATURES, SpecSignature};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
@@ -190,7 +190,7 @@ pub fn is_spec_function(uri: &str, local: &str, arity: usize) -> bool {
 /// function this version does not have yet (KXNI0001) - one of F&O 3.1, or the constructor function of an atomic
 /// type not built yet or of a list type.
 pub fn is_not_built_yet(uri: &str, local: &str, arity: usize) -> bool {
-    is_spec_function(uri, local, arity) || (uri == XS_NAMESPACE && arity == 1 && (is_pending_atomic_type(local) || is_list_type(local)))
+    is_spec_function(uri, local, arity) || (uri == XS_NAMESPACE && arity == 1 && is_list_type(local))
 }
 
 /// The name a function of the library carries as a function item: with the prefix its specification uses (fn,

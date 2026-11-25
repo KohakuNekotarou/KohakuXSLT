@@ -3,6 +3,7 @@
 //! normalization), then, for a derived target, a check of the derived type's facets (the integer ranges, the string
 //! patterns).
 
+use super::binary::{parse_base64_binary, parse_hex_binary};
 use super::datetime::{DateTimeError, DateTimeValue, REFERENCE_YEAR, parse_date_time};
 use super::duration::{DurationValue, parse_duration};
 use super::item::{Atomic, AtomicValue, QNameValue};
@@ -172,6 +173,8 @@ fn from_lexical(text: &str, target: Type, resolver: Option<PrefixResolver<'_>>) 
             Err(DateTimeError::Invalid) => Err(invalid(&value, target)),
             Err(DateTimeError::Overflow) => Err(fail("FODT0002", format!("{} is longer than the durations this processor holds", shown(&value)))),
         },
+        Type::HexBinary => parse_hex_binary(&value).map(|octets| Atomic::binary(octets, target)).ok_or_else(|| invalid(&value, target)),
+        Type::Base64Binary => parse_base64_binary(&value).map(|octets| Atomic::binary(octets, target)).ok_or_else(|| invalid(&value, target)),
         _ if target.is_date_time() => match parse_date_time(&value, target) {
             Ok(v) => Ok(Atomic::date_time(v, target)),
             Err(DateTimeError::Invalid) => Err(invalid(&value, target)),
@@ -305,6 +308,12 @@ pub fn cast(value: &Atomic, target: Type, resolver: Option<PrefixResolver<'_>>) 
     {
         return Ok(duration_to(v, target));
     }
+    // hexBinary and base64Binary share their value space (F&O 3.1 section 19.1.6).
+    if let AtomicValue::Binary(octets) = value.value()
+        && target.is_binary()
+    {
+        return Ok(Atomic::binary(octets.clone(), target));
+    }
     let target_primitive = target.primitive();
     if target_primitive == Type::Boolean && is_numeric_or_boolean(source_primitive) {
         return Ok(Atomic::boolean(match value.value() {
@@ -353,6 +362,9 @@ pub fn is_cast_allowed(from: Type, to: Type) -> bool {
     }
     if from.is_date_time() && to.is_date_time() {
         return date_time_cast_allowed(fp, tp);
+    }
+    if from.is_binary() && to.is_binary() {
+        return true;
     }
     fp == tp || (fp == Type::Notation && tp == Type::QName)
 }

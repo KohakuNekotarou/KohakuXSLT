@@ -79,7 +79,14 @@ fn format_number_call(call: &mut CallContext<'_>, args: &mut [Sequence]) -> R {
         Some(AtomicValue::Decimal(d)) => Numeric::Decimal(d),
         Some(AtomicValue::Double(v)) => Numeric::Double(*v),
         Some(AtomicValue::Float(v)) => Numeric::Float(*v),
-        Some(AtomicValue::String(_) | AtomicValue::Boolean(_) | AtomicValue::QName(_) | AtomicValue::DateTime(_) | AtomicValue::Duration(_)) => {
+        Some(
+            AtomicValue::String(_)
+            | AtomicValue::Boolean(_)
+            | AtomicValue::QName(_)
+            | AtomicValue::DateTime(_)
+            | AtomicValue::Duration(_)
+            | AtomicValue::Binary(_),
+        ) => {
             return Err(not_numeric());
         }
     };

@@ -29,7 +29,7 @@ fn fn_static_errors() {
     assert_eq!(run("fn:matches('a')"), "XPST0017"); // not an arity the specification has
     assert_eq!(run("math:pi()"), "KXNI0001");
     assert_eq!(run("xs:date('2000-01-01')"), "date 2000-01-01");
-    assert_eq!(run("xs:hexBinary('00')"), "KXNI0001");
+    assert_eq!(run("xs:hexBinary('00')"), "hexBinary 00");
     assert_eq!(run("xs:NOTATION('a')"), "XPST0017");
     assert_eq!(run("xs:integer(1, 2)"), "XPST0017");
     assert_eq!(error_at("1 +\n  fn:nosuch()"), "XPST0017 at 2:3");

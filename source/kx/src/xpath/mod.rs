@@ -34,6 +34,8 @@ pub mod subtype;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
+mod tests_eval_binary;
+#[cfg(test)]
 mod tests_eval_core;
 #[cfg(test)]
 mod tests_eval_dates;

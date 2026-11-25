@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use super::array::ArrayItem;
+use super::binary::{format_base64_binary, format_hex_binary};
 use super::datetime::{DateTimeValue, format_date_time};
 use super::duration::{DurationValue, format_duration};
 use super::function::FunctionValue;
@@ -39,6 +40,8 @@ pub enum AtomicValue {
     DateTime(DateTimeValue),
     /// duration and its subtypes
     Duration(DurationValue),
+    /// hexBinary or base64Binary: the octets, shared by the copies of the value
+    Binary(Arc<[u8]>),
 }
 
 /// An atomic value: its type and its value.
@@ -100,6 +103,11 @@ impl Atomic {
     /// A value of duration or one of its subtypes.
     pub fn duration(value: DurationValue, ty: Type) -> Self {
         Self { ty, value: AtomicValue::Duration(value) }
+    }
+
+    /// A value of xs:hexBinary or xs:base64Binary.
+    pub fn binary(octets: impl Into<Arc<[u8]>>, ty: Type) -> Self {
+        Self { ty, value: AtomicValue::Binary(octets.into()) }
     }
 
     pub fn ty(&self) -> Type {
@@ -173,6 +181,13 @@ impl Atomic {
         }
     }
 
+    pub fn as_binary(&self) -> Option<&[u8]> {
+        match &self.value {
+            AtomicValue::Binary(octets) => Some(octets),
+            _ => None,
+        }
+    }
+
     /// The canonical form: fn:string of the value.
     pub fn canonical(&self) -> String {
         match &self.value {
@@ -186,6 +201,8 @@ impl Atomic {
             AtomicValue::QName(q) => format!("{}:{}", q.prefix, q.local),
             AtomicValue::DateTime(v) => format_date_time(v, self.ty),
             AtomicValue::Duration(v) => format_duration(v, self.ty),
+            AtomicValue::Binary(octets) if self.ty == Type::Base64Binary => format_base64_binary(octets),
+            AtomicValue::Binary(octets) => format_hex_binary(octets),
         }
     }
 }
@@ -221,7 +238,7 @@ pub fn effective_boolean_value(sequence: &[Item]) -> Result<bool, XPathError> {
         AtomicValue::Decimal(d) => Ok(d.sign() != 0),
         AtomicValue::Double(d) => Ok(*d != 0.0 && !d.is_nan()),
         AtomicValue::Float(f) => Ok(*f != 0.0 && !f.is_nan()),
-        AtomicValue::QName(_) | AtomicValue::DateTime(_) | AtomicValue::Duration(_) => {
+        AtomicValue::QName(_) | AtomicValue::DateTime(_) | AtomicValue::Duration(_) | AtomicValue::Binary(_) => {
             Err(XPathError::new("FORG0006", format!("xs:{} has no effective boolean value", a.ty.local_name())))
         }
     }

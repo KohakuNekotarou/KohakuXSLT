@@ -32,6 +32,8 @@ enum MapKey {
     DateTime(Type, bool, i128, Arc<str>),
     /// A duration of any of the three types: its months and its seconds (P0M is the same key as PT0S).
     Duration(i64, Arc<str>),
+    /// xs:hexBinary (false) or xs:base64Binary (true): the octets (the two types are never the same key).
+    Binary(bool, Arc<[u8]>),
 }
 
 /// 2^63: the integers an i64 holds are those at least -2^63 and less than this.
@@ -79,6 +81,7 @@ fn map_key(a: &Atomic) -> MapKey {
             MapKey::DateTime(a.ty().primitive(), v.timezone.is_some(), instant.seconds, instant.fraction.to_string().into())
         }
         AtomicValue::Duration(v) => MapKey::Duration(v.months, v.seconds.to_string().into()),
+        AtomicValue::Binary(octets) => MapKey::Binary(a.ty() == Type::Base64Binary, octets.clone()),
     }
 }
 

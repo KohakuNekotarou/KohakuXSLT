@@ -17,7 +17,7 @@ use super::function_item::{FunctionSignature, InlineBody};
 use super::functions::{CallSite, FunctionDef, core_functions, function_item_name, is_not_built_yet};
 use super::node_test::{NodeTestC, resolve_node_test, resolve_uri};
 use super::parser::parse_xpath;
-use super::sequence_types::{SeqTypeC, is_list_type, is_pending_atomic_type, resolve_sequence_type};
+use super::sequence_types::{SeqTypeC, is_list_type, resolve_sequence_type};
 use crate::core::decimal::Decimal;
 use crate::core::double::parse_double;
 use crate::core::error::{Place, XPathError};
@@ -265,7 +265,7 @@ impl<'a> Compiler<'a> {
                     target.kind = CastTargetKind::Error;
                     return Ok(target);
                 }
-                _ if is_pending_atomic_type(local) || is_list_type(local) => return Err(not_yet(&format!("casts to xs:{local} are"), at)),
+                _ if is_list_type(local) => return Err(not_yet(&format!("casts to xs:{local} are"), at)),
                 _ => {}
             }
         }
