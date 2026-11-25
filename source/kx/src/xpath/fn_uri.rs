@@ -4,7 +4,7 @@
 use super::context::FN_NAMESPACE;
 use super::functions::{CallContext, FunctionLibrary, define, optional_atomic, string_of};
 use crate::core::error::XPathError;
-use crate::core::uri::{check_reference, is_absolute, is_hierarchical, resolve_reference};
+use crate::core::uri::{check_reference, escape_html_uri, is_absolute, is_hierarchical, resolve_reference};
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
 
@@ -79,7 +79,5 @@ pub fn register_uri_functions(lib: &mut FunctionLibrary) {
         Ok(string_of(escape(text(&a[0]).unwrap_or_default(), keep), Type::String))
     });
     // 6.4: all but the printable ASCII characters, x20-x7E.
-    define(lib, fn_, "escape-html-uri", &["xs:string?"], |_, a| {
-        Ok(string_of(escape(text(&a[0]).unwrap_or_default(), |c| matches!(c, '\u{20}'..='\u{7E}')), Type::String))
-    });
+    define(lib, fn_, "escape-html-uri", &["xs:string?"], |_, a| Ok(string_of(escape_html_uri(text(&a[0]).unwrap_or_default()), Type::String)));
 }

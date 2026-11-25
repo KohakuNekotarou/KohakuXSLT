@@ -3,6 +3,7 @@
 //! both call `serialize`.
 
 pub mod encoding;
+pub mod html;
 pub mod markup;
 pub mod normalize;
 pub mod params;
@@ -40,14 +41,14 @@ pub(crate) fn xml_declaration(params: &SerializationParams) -> String {
 /// or a standalone declaration is asked for something that is not a document: text, or more than one element, at
 /// the top.
 pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Method, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
-    if params.doctype_system.is_some() || params.standalone.is_some() {
+    if method != Method::Html && (params.doctype_system.is_some() || params.standalone.is_some()) {
         let elements = items.iter().filter(|i| matches!(i, Normal::Node(n) if n.kind() == NodeKind::Element)).count();
         if elements > 1 || items.iter().any(|i| matches!(i, Normal::Text(_))) {
             return Err(XPathError::new("SEPM0004", "doctype-system and standalone need a single element and no text at the top"));
         }
     }
     let encoding = Encoding::from_name(&params.encoding)?;
-    let mut out = xml_declaration(params);
+    let mut out = if method == Method::Html { String::new() } else { xml_declaration(params) };
     let mut writer = MarkupWriter::new(&mut out, params, encoding, method);
     writer.start_document("");
     for item in items {
@@ -75,9 +76,9 @@ pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Meth
 pub fn serialize(items: &[Item], params: &SerializationParams, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
     params.check()?;
     match params.method {
-        Method::Xml => {
+        method @ (Method::Xml | Method::Xhtml | Method::Html) => {
             let normal = normalize(items, params.item_separator.as_deref(), tick)?;
-            write_markup(&normal, params, Method::Xml, tick)
+            write_markup(&normal, params, method, tick)
         }
         other => Err(XPathError::new("KXNI0001", format!("the {other:?} output method is not implemented yet"))),
     }

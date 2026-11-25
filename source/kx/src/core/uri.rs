@@ -116,6 +116,23 @@ pub fn check_reference(reference: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// fn:escape-html-uri's escaping (F&O 3.1 section 6.4), which the HTML and XHTML output methods also apply to URI
+/// attributes: each character outside x20-x7E written as %HH escapes (upper case) of its UTF-8 octets.
+pub fn escape_html_uri(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\u{20}'..='\u{7E}') {
+            out.push(c);
+        } else {
+            let mut buffer = [0u8; 4];
+            for b in c.encode_utf8(&mut buffer).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
 /// Whether an absolute URI is hierarchical - an authority, or a path from the root - so that a relative reference
 /// can be resolved against it.
 pub fn is_hierarchical(uri: &str) -> bool {

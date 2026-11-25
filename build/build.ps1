@@ -1,11 +1,14 @@
 # Builds Kohaku XSLT (Rust, release) and runs its unit tests, then builds and runs source/kx-capi/cpp/capi_test.cpp,
 # which calls the C entry points the way an InDesign plug-in does (MSVC 14.42, /MD /EHsc /vmg /std:c++17).
 # Exit code 1 when a build or a test failed.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File build/build.ps1 [-Filter <substring>] [-NoTest]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File build/build.ps1 [-Filter <substring>] [-NoTest] [-TestTarget <folder>]
+# -TestTarget builds the unit tests' executables in another folder (the library stays in target\release): for a
+# machine whose antivirus holds new executables under target\ but lets them run in a folder it excludes.
 # The C++ processor this replaced is kept under the git tag cpp-m1c-t4.
 param(
     [string]$Filter = "",
-    [switch]$NoTest
+    [switch]$NoTest,
+    [string]$TestTarget = ""
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -19,7 +22,9 @@ try {
     & $cargo build --release --workspace --quiet
     if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED: cargo build"; exit 1 }
     if ($NoTest) { exit 0 }
-    if ($Filter -ne "") { & $cargo test --release --workspace --quiet -- $Filter } else { & $cargo test --release --workspace --quiet }
+    $targetArgs = @()
+    if ($TestTarget -ne "") { $targetArgs = @("--target-dir", $TestTarget) }
+    if ($Filter -ne "") { & $cargo test --release --workspace --quiet @targetArgs -- $Filter } else { & $cargo test --release --workspace --quiet @targetArgs }
     if ($LASTEXITCODE -ne 0) { Write-Host "TESTS FAILED: cargo test"; exit 1 }
 
     # The C entry points from C++, built as the plug-ins are built.
