@@ -632,6 +632,12 @@ impl Judge<'_> {
         let Some(actual) = serialize_result(&self.outcome.value) else {
             return self.note("assert-xml (the result cannot be serialized)");
         };
+        // The expected XML is a document (or a fragment): white space before its first markup and after its last is
+        // not content (qt3 json-to-xml-039 puts a line break after the element). Text at either end is kept.
+        let trimmed = expected.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+        if trimmed.starts_with('<') && trimmed.ends_with('>') {
+            expected = trimmed.to_owned();
+        }
         if actual == expected || same_xml(&actual, &expected, is_true_attribute(assertion, "ignore-prefixes")) {
             return Tri::True;
         }
@@ -1018,6 +1024,10 @@ mod tests {
   <test-case name="xml"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[<r xmlns:p="urn:p"><p:a>x</p:a><b>y</b></r>]]></assert-xml></result></test-case>
   <test-case name="xml-as-tree"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[<r xmlns:p='urn:p'><p:a>x</p:a><b>y</b></r>]]></assert-xml></result></test-case>
   <test-case name="xml-fails"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[<r><b>z</b></r>]]></assert-xml></result></test-case>
+  <test-case name="xml-spaced"><environment ref="doc1"/><test>.</test><result><assert-xml><![CDATA[
+      <r xmlns:p="urn:p"><p:a>x</p:a><b>y</b></r>
+      ]]></assert-xml></result></test-case>
+  <test-case name="xml-text-spaced"><test>' a '</test><result><assert-xml><![CDATA[ a ]]></assert-xml></result></test-case>
   <test-case name="error"><test>(1, 2) + 1</test><result><error code="XPTY0004"/></result></test-case>
   <test-case name="error-any"><test>1 div 0</test><result><error code="*"/></result></test-case>
   <test-case name="wrong-error"><test>1 div 0</test><result><error code="XPTY0004"/></result></test-case>
@@ -1071,6 +1081,8 @@ mod tests {
             ("xml", "pass"),
             ("xml-as-tree", "pass"),
             ("xml-fails", "fail"),
+            ("xml-spaced", "pass"),
+            ("xml-text-spaced", "pass"),
             ("error", "pass"),
             ("error-any", "pass"),
             ("wrong-error", "wrongError"),

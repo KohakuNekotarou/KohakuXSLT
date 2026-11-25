@@ -5,8 +5,10 @@
 
 use std::time::{Duration, Instant};
 
-use super::context::Limits;
+use super::compiler::{compile_xpath, evaluate};
+use super::context::{DynamicContext, Limits, StaticContext};
 use super::test_helpers::{EvalSetup, run, run_with};
+use crate::xdm::item::Item;
 
 /// s with each "%u" made a JSON backslash-u escape.
 fn j(s: &str) -> String {
@@ -126,4 +128,83 @@ fn parse_json_review_focus() {
     assert_eq!(run_with(&format!("map:size(parse-json('{{{keys}}}'))"), &short), "KXLM0001");
     let ten = ["1"; 10].join(",");
     assert_eq!(run_with(&format!("array:size(parse-json('[{ten}]'))"), &short), "integer 10");
+}
+
+const FN: &str = "http://www.w3.org/2005/xpath-functions";
+
+#[test]
+fn json_to_xml_values() {
+    holds(&[
+        "json-to-xml('[\"a\"]')//*:string = 'a'",
+        "json-to-xml('[true]')//*:boolean = 'true'",
+        "count(json-to-xml('[null]')//*:null) = 1 and empty(json-to-xml('[null]')//*:null/node())",
+        "json-to-xml('[1]') instance of document-node()",
+        "json-to-xml('[1]')/*/namespace::*[name()=''] = 'http://www.w3.org/2005/xpath-functions'",
+        r#"json-to-xml('{"cities":{"Brussels":[{"to":"London","distance":322}]}}')//*:number[@key='distance'][1] = 322"#,
+        r#"json-to-xml('{"cities":{"Brussels":[{"to":"London","distance":322}]}}')/*:map/*:map[@key='cities']/*:array[@key='Brussels']/*:map/*:string[@key='to'] = 'London'"#,
+    ]);
+    check(&[
+        ("json-to-xml('{}')/*", "element map"),
+        ("string(namespace-uri(json-to-xml('[]')/*))", &format!("string \"{FN}\"")),
+        ("json-to-xml('[1]')/*/*", "element number"),
+        ("string(json-to-xml('[1]')/*/*)", "string \"1\""),
+        ("string(json-to-xml('23E0')/*)", "string \"23E0\""),
+        ("string(json-to-xml('0.23e+02')/*)", "string \"0.23e+02\""),
+        ("string(json-to-xml('-0')/*)", "string \"-0\""),
+        (r#"json-to-xml('{"":"", "0":"0"}')/*/*/@key ! string()"#, r#"string "", string "0""#),
+        ("json-to-xml(())", "()"),
+        ("json-to-xml(codepoints-to-string(65279)||'[1]')/*/*", "element number"),
+        (r#"json-to-xml('{"a":3, "b":4, "a":5}')/*/* ! string(@key)"#, r#"string "a", string "b", string "a""#),
+        (r#"json-to-xml('{"a":3, "b":4, "a":5}', map{"duplicates":"use-first"})/*/* ! string(@key)"#, r#"string "a", string "b""#),
+        (r#"json-to-xml('{"a":3, "b":4, "a":[5, {"x":6}], "c":5}', map{'duplicates':'use-first'})/*/* ! string(@key)"#, r#"string "a", string "b", string "c""#),
+        (r#"json-to-xml('{"a":3, "b":4, "a":5}', map{'duplicates':'reject'})"#, "FOJS0003"),
+        (r#"json-to-xml('{"a":3}', map{'duplicates':'use-last'})"#, "FOJS0005"),
+        ("json-to-xml('[1]', map{'validate':true()})", "FOJS0004"),
+        ("json-to-xml('[1]', map{'validate':false()})/*/*", "element number"),
+        ("count(json-to-xml('[1, 2]')//text())", "integer 2"),
+        ("json-to-xml('[1, }')", "FOJS0001"),
+        ("json-to-xml('[\"String\",]', map{'liberal':()})", "XPTY0004"),
+        ("json-to-xml('[\"String\"]', map{'liberal':'something'})", "XPTY0004"),
+    ]);
+    // The document's base URI is the static base URI (fn:base-uri comes in M2f: read it from the tree).
+    let sc = StaticContext { base_uri: "http://example.com/base/q.xq".into(), ..StaticContext::default() };
+    let compiled = compile_xpath("json-to-xml('true')", &sc).unwrap();
+    let value = evaluate(&compiled, &mut DynamicContext::default()).unwrap();
+    let Some(Item::Node(document)) = value.first() else { panic!("not a node: {value:?}") };
+    assert_eq!(document.doc.base_uri(), "http://example.com/base/q.xq");
+}
+
+#[test]
+fn json_to_xml_escapes() {
+    check(&[
+        (r#"json-to-xml('{"a\\":3, "b\\":4}', map{'escape':true()})/*/* ! (string(@key) || '|' || string(@escaped-key))"#, r#"string "a\\|true", string "b\\|true""#),
+        (r#"json-to-xml('{"a\\":3, "b\\":4}', map{'escape':false()})/*/* ! (string(@key) || '|' || exists(@escaped-key))"#, r#"string "a\|false", string "b\|false""#),
+        (r#"json-to-xml('{"a":"%u000C", "%u0007":"bell"}', map{'escape':true()})/*/*[1] ! (string(.) || '|' || string(@escaped))"#, r#"string "\f|true""#),
+        (r#"json-to-xml('{"a":"%u000C", "%u0007":"bell"}', map{'escape':true()})/*/*[2] ! (string(@key) || '|' || string(@escaped-key))"#, r#"string "%u0007|true""#),
+        (r#"json-to-xml('{"a":"%u000C", "%u0007":"bell"}', map{'escape':false()})/*/* ! (string-to-codepoints(string(.))[1], string-to-codepoints(@key))"#, "integer 65533, integer 97, integer 98, integer 65533"),
+        (r#"json-to-xml('{"a":"%uDA00", "%uDD00":"bell"}', map{'escape':false()})/*/*[1] ! string-to-codepoints(string(.))"#, "integer 65533"),
+        (r#"json-to-xml('{"a":"%uDA00", "%uDD00":"bell"}', map{'escape':true()})/*/* ! (string(.) || '|' || string(@key))"#, r#"string "%uDA00|a", string "bell|%uDD00""#),
+        (
+            r#"json-to-xml('{"a":"%uDA00", "%uDD00":"bell"}', map{'escape':false(), 'fallback':function($s){'??' || translate($s, 'abcdef', 'ABCDEF') || '??'}})/*/* ! (string(.) || '|' || string(@key))"#,
+            r#"string "??%uDA00??|a", string "bell|??%uDD00??""#,
+        ),
+        (r#"json-to-xml('{"a":"%uDA00"}', map{'escape':true(), 'fallback':function($s){'??'}})"#, "FOJS0005"),
+        (r#"json-to-xml('"%u005c"')/* ! (string(.) || '|' || exists(@escaped))"#, r#"string "\|false""#),
+        (r#"string-to-codepoints(string(json-to-xml('"\\\/\"\r\t%u0020"')/*))"#, "integer 92, integer 47, integer 34, integer 13, integer 9, integer 32"),
+        (r#"json-to-xml('"\\\/\"\r\t%u0020"', map{'escape':true()})/* ! (string(.) || '|' || string(@escaped))"#, r#"string "\\/"\r\t |true""#),
+        (r#"json-to-xml('{"\n":1, "%u000A":2}', map{'escape':true(), 'duplicates':'reject'})"#, "FOJS0003"),
+        (r#"string(json-to-xml('"oh dear %uDEAD"', map{'fallback':function($s){upper-case($s) => substring(3)}})/*)"#, r#"string "oh dear DEAD""#),
+        (r#"string(json-to-xml('["Data with \" within it"]')//*:string)"#, r#"string "Data with " within it""#),
+    ]);
+}
+
+#[test]
+fn json_to_xml_review_focus() {
+    let started = Instant::now();
+    assert_eq!(run(&format!("count(json-to-xml('{}')//*:array)", nested_arrays(100_000))), "integer 100000");
+    check(&[("count(json-to-xml('[' || string-join((1 to 200000) ! '1', ',') || ']')/*/*)", "integer 200000")]);
+    let duplicates = format!("{{{}}}", (1..=100_000).map(|n| format!("\"k\":[{n}]")).collect::<Vec<_>>().join(","));
+    assert_eq!(run(&format!("count(json-to-xml('{duplicates}', map{{'duplicates':'use-first'}})/*/*)")), "integer 1");
+    assert_eq!(run(&format!("count(json-to-xml('{duplicates}')/*/*)")), "integer 100000");
+    within_ten_seconds(started);
 }
