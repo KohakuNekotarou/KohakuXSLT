@@ -19,6 +19,7 @@ pub mod fn_datetime;
 pub mod fn_format;
 pub mod fn_hof;
 pub mod fn_map;
+pub mod fn_math;
 pub mod fn_node;
 pub mod fn_qname;
 pub mod fn_regex;
@@ -57,6 +58,8 @@ mod tests_fn_format;
 mod tests_fn_hof;
 #[cfg(test)]
 mod tests_fn_map_array;
+#[cfg(test)]
+mod tests_fn_math;
 #[cfg(test)]
 mod tests_fn_node;
 #[cfg(test)]
