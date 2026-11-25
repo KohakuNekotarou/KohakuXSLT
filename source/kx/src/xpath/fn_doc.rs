@@ -204,6 +204,41 @@ fn document_uri_value(node: Option<&NodeRef>) -> Sequence {
     }
 }
 
+/// The absolute URI of a collection (14.6.3, 14.6.4): "" for the default collection (no argument, or the empty
+/// sequence); FODC0004 for a URI that is not one, FODC0002 for a relative one without a static base URI.
+fn collection_uri(call: &CallContext<'_>, a: &Args) -> Result<String, XPathError> {
+    let Some(uri) = a.first().and_then(|arg| text(arg)) else {
+        return Ok(String::new());
+    };
+    match absolute_uri(call, uri) {
+        Ok(absolute) => Ok(absolute),
+        Err(Unresolved::Invalid(why)) => Err(XPathError::new("FODC0004", format!("\"{uri}\" is not a valid URI: {why}"))),
+        Err(Unresolved::NoBase) => Err(XPathError::new("FODC0002", format!("\"{uri}\" is relative, and there is no static base URI to resolve it against"))),
+    }
+}
+
+fn no_collection(uri: &str) -> XPathError {
+    XPathError::new("FODC0002", if uri.is_empty() { "there is no default collection".to_owned() } else { format!("there is no collection {uri}") })
+}
+
+/// fn:collection: the items the host made the collection.
+fn collection(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let uri = collection_uri(call, a)?;
+    let resources = call.dynamic.resources.clone();
+    let items = resources.collections.get(&uri).ok_or_else(|| no_collection(&uri))?;
+    call.dynamic.check_length(items.len())?;
+    Ok(items.clone())
+}
+
+/// fn:uri-collection: the URIs the host gave for the collection.
+fn uri_collection(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let uri = collection_uri(call, a)?;
+    let resources = call.dynamic.resources.clone();
+    let uris = resources.uri_collections.get(&uri).ok_or_else(|| no_collection(&uri))?;
+    call.dynamic.check_length(uris.len())?;
+    Ok(uris.iter().map(|u| Item::Atomic(Atomic::from_string(u.as_str(), Type::AnyUri))).collect())
+}
+
 pub fn register_doc_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
     define(lib, fn_, "doc", &["xs:string?"], |call, a| doc(call, a));
@@ -233,4 +268,16 @@ pub fn register_doc_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "unparsed-text-available", &["xs:string?", "xs:string"], |call, a| unparsed_text_available(call, a));
     define(lib, fn_, "json-doc", &["xs:string?"], |call, a| json_doc(call, a));
     define(lib, fn_, "json-doc", &["xs:string?", "map(*)"], |call, a| json_doc(call, a));
+    define(lib, fn_, "collection", &[], |call, a| collection(call, a));
+    define(lib, fn_, "collection", &["xs:string?"], |call, a| collection(call, a));
+    define(lib, fn_, "uri-collection", &[], |call, a| uri_collection(call, a));
+    define(lib, fn_, "uri-collection", &["xs:string?"], |call, a| uri_collection(call, a));
+    // 14.6.8, 14.6.9: the (name, value) pairs the host gives - none by default; names compared as they are.
+    define(lib, fn_, "environment-variable", &["xs:string"], |call, a| {
+        let name = text(&a[0]).unwrap_or_default();
+        Ok(call.dynamic.resources.environment.iter().find(|(n, _)| n == name).map_or_else(Sequence::new, |(_, value)| string_of(value.as_str(), Type::String)))
+    });
+    define(lib, fn_, "available-environment-variables", &[], |call, _| {
+        Ok(call.dynamic.resources.environment.iter().map(|(name, _)| Item::Atomic(Atomic::string(name.as_str()))).collect())
+    });
 }

@@ -53,7 +53,7 @@ fn builtin(name: &str) -> Option<Builtin> {
 }
 
 /// EncName (XML 1.0 production 81): [A-Za-z] ([A-Za-z0-9._] | '-')*.
-fn is_encoding_name(name: &str) -> bool {
+pub(super) fn is_encoding_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }

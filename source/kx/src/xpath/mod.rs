@@ -24,6 +24,7 @@ pub mod fn_json;
 pub mod fn_map;
 pub mod fn_math;
 pub mod fn_node;
+pub mod fn_parse_xml;
 pub mod fn_qname;
 pub mod fn_regex;
 pub mod fn_string;
@@ -77,6 +78,8 @@ mod tests_fn_math;
 mod tests_fn_node;
 #[cfg(test)]
 mod tests_fn_node_ids;
+#[cfg(test)]
+mod tests_fn_parse;
 #[cfg(test)]
 mod tests_fn_regex;
 #[cfg(test)]

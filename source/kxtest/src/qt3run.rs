@@ -81,7 +81,7 @@ fn file_uri(path: &Path) -> String {
 /// Whether this processor has the feature, language, version ... a dependency names.
 fn has(kind: &str, value: &str) -> bool {
     match kind {
-        "feature" => matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal"),
+        "feature" => matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection"),
         "xsd-version" => value == "1.1",
         "xml-version" => value.starts_with("1.0"),
         "language" => kx::format::language(Some(value)).is_some(),
@@ -301,7 +301,48 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
                 let given = |name: &str| Some(attribute(&child, name)).filter(|v| !trim(v).is_empty()).map(|v| trim(&v).to_owned());
                 resources.texts.insert(key, TextResource { bytes, encoding: given("encoding"), media_type: given("media-type") });
             }
-            tag @ ("schema" | "collection" | "function-library") => {
+            "collection" => {
+                // Under its uri ("" the default collection): its sources' documents (found by fn:doc under their
+                // files' URIs, which fn:uri-collection gives) or the value of its query.
+                let uri = attribute(&child, "uri");
+                let uri = trim(&uri);
+                let key = if uri.is_empty() { String::new() } else { resolve_reference(uri, &env.base_uri).unwrap_or_else(|| uri.to_owned()) };
+                let mut items = Sequence::new();
+                let mut uris = Vec::new();
+                for part in child_elements(&child) {
+                    match local_name(&part) {
+                        "source" => {
+                            let location = file_uri(&folder.join(attribute(&part, "file")));
+                            let doc = match resources.documents.get(&location) {
+                                Some(doc) => doc.clone(),
+                                None => match resources.read_document(&location, "", &location) {
+                                    Ok(doc) => doc,
+                                    Err(e) => {
+                                        env.unusable = format!("collection source not read: {e}");
+                                        return Arc::new(env);
+                                    }
+                                },
+                            };
+                            resources.documents.insert(location.clone(), doc.clone());
+                            items.push(Item::Node(NodeRef::root(&doc)));
+                            uris.push(location);
+                        }
+                        "query" => match evaluate_in(&env, &part.string_value(), options, None, None) {
+                            Ok(value) => items.extend(value),
+                            Err(e) => {
+                                env.failed = format!("environment: collection query: {}: {}", e.code, e.message);
+                                return Arc::new(env);
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                if !uris.is_empty() {
+                    resources.uri_collections.insert(key.clone(), uris);
+                }
+                resources.collections.insert(key, items);
+            }
+            tag @ ("schema" | "function-library") => {
                 env.unusable = format!("environment {tag}");
                 return Arc::new(env);
             }
@@ -1093,6 +1134,9 @@ mod tests {
   <test-case name="doc-file"><test>doc('doc1.xml')/*/b = 'y'</test><result><assert-true/></result></test-case>
   <test-case name="resource"><environment><resource file="t.txt" uri="http://x/t.txt" media-type="text/plain" encoding="iso-8859-1"/></environment><test>unparsed-text('http://x/t.txt')</test><result><assert-string-value>caf&#xE9;</assert-string-value></result></test-case>
   <test-case name="resource-json"><environment><resource file="j.json" uri="http://x/j.json"/></environment><test>json-doc('http://x/j.json')?a</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="collection"><environment><collection uri="urn:c"><source file="doc1.xml"/><source file="doc1.xml"/></collection></environment><test>count(collection('urn:c')) = 2 and doc(uri-collection('urn:c')[1]) is collection('urn:c')[1]</test><result><assert-true/></result></test-case>
+  <test-case name="feature-collection"><dependency type="feature" value="non_empty_sequence_collection"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="collection-default"><environment><collection uri=""><query>1 to 3</query></collection></environment><test>sum(collection())</test><result><assert-eq>6</assert-eq></result></test-case>
   <test-case name="source-unreadable"><environment><source file="bad.xml" uri="bad.xml"/></environment><test>doc('bad.xml')</test><result><error code="FODC0002"/></result></test-case>
   <test-case name="source-unreadable-role"><environment><source role="." file="bad.xml"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="param"><environment><param name="x" select="40 + 2" declared="true"/></environment><test>$x</test><result><assert-eq>42</assert-eq></result></test-case>
@@ -1165,6 +1209,11 @@ mod tests {
             // A resource is found under its uri, its encoding the external encoding information.
             ("resource", "pass"),
             ("resource-json", "pass"),
+            // A collection of sources (each also found by fn:doc under its file's URI) or of a query's value.
+            ("collection", "pass"),
+            ("collection-default", "pass"),
+            // A collection may hold any items, not only documents.
+            ("feature-collection", "pass"),
             ("source-unreadable", "pass"),
             ("source-unreadable-role", "n/a"),
             ("param", "pass"),

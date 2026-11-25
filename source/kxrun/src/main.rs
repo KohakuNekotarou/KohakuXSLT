@@ -55,8 +55,10 @@ fn file_uri(path: &Path) -> String {
 
 fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     let mut dc = DynamicContext::default();
-    // Files are read (fn:doc ...) relative to the current folder, in the encodings Windows knows.
-    dc.resources = Arc::new(Resources { decoder: host().decoder, ..Resources::files() });
+    // Files are read (fn:doc ...) relative to the current folder, in the encodings Windows knows; the process's
+    // environment variables are fn:environment-variable's.
+    let environment = std::env::vars_os().map(|(n, v)| (n.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+    dc.resources = Arc::new(Resources { decoder: host().decoder, environment, ..Resources::files() });
     let static_base = format!("{}/", file_uri(Path::new(".")).trim_end_matches(['/', '.']));
     if let Some(path) = xml_path {
         // Read as fn:doc reads it: doc(document-uri(.)) is the context item.
