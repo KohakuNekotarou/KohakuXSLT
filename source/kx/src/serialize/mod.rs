@@ -1,6 +1,6 @@
 //! Writing results out: XSLT and XQuery Serialization 3.1 - its parameters (`params`), sequence normalization
-//! (`normalize`) and the output methods (`markup` for xml). Independent of XPath: fn:serialize and XSLT's outputs
-//! both call `serialize`.
+//! (`normalize`) and the six output methods (`markup` for xml, xhtml and html, with `html`'s tables; `text`, `json`,
+//! `adaptive`). Independent of XPath: fn:serialize and XSLT's outputs both call `serialize`.
 
 pub mod adaptive;
 pub mod encoding;
