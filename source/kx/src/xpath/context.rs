@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::functions::FunctionLibrary;
+use super::resources::Resources;
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
 use crate::format::number::DecimalFormat;
 use crate::regex::Regex;
+use crate::tree::Document;
 use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xdm::types::XS_NAMESPACE;
@@ -170,12 +172,29 @@ pub struct DynamicContext {
     current: Option<DateTimeValue>,
     /// The regular expressions compiled so far, by (pattern, flags): a few, emptied when full.
     regexes: HashMap<(String, String), Arc<Regex>>,
+    /// What fn:doc and the other functions that read may read (files only, unless the host says otherwise).
+    pub resources: Arc<Resources>,
+    /// What fn:doc has read (or failed to), by absolute URI: the same URI is the same answer from then on.
+    loaded_documents: HashMap<String, Result<Arc<Document>, String>>,
 }
 
 /// The most compiled regular expressions a dynamic context keeps.
 const REGEXES_KEPT: usize = 64;
 
 impl DynamicContext {
+    /// The document at absolute_uri (XPath 3.1's available documents): one read before, one the host prepared, or
+    /// one read through the resources' resolver and parsed (its external DTD and entities through the same
+    /// resolver) - its base URI and document URI absolute_uri. static_base goes to the resolver (the rule about
+    /// other machines). Why not, when there is none; the answer, either way, is kept.
+    pub fn document(&mut self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, String> {
+        if let Some(answer) = self.loaded_documents.get(absolute_uri) {
+            return answer.clone();
+        }
+        let answer = self.resources.load_document(absolute_uri, static_base);
+        self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
+        answer
+    }
+
     /// The initial focus: item, at position 1 of 1.
     pub fn set_context_item(&mut self, item: Item) {
         self.initial = Some(item);

@@ -16,6 +16,7 @@ pub mod fn_array;
 pub mod fn_constructors;
 pub mod fn_core;
 pub mod fn_datetime;
+pub mod fn_doc;
 pub mod fn_format;
 pub mod fn_hof;
 pub mod fn_id;
@@ -33,6 +34,7 @@ pub mod lexer;
 pub mod node_test;
 pub mod options;
 pub mod parser;
+pub mod resources;
 pub mod sequence_types;
 pub mod spec_signatures;
 pub mod subtype;
@@ -58,6 +60,8 @@ mod tests_eval_types;
 mod tests_fn_core;
 #[cfg(test)]
 mod tests_fn_datetime;
+#[cfg(test)]
+mod tests_fn_doc;
 #[cfg(test)]
 mod tests_fn_format;
 #[cfg(test)]

@@ -27,6 +27,11 @@ impl Default for TreeBuilder {
 }
 
 impl TreeBuilder {
+    /// The URI the document was retrieved from (its document-uri property); none unless set.
+    pub fn set_document_uri(&mut self, uri: &str) {
+        self.doc.document_uri = uri.to_owned();
+    }
+
     /// The document built (call after end_document); XML-LIMIT past 4GB of text.
     pub fn take(self) -> Result<Arc<Document>, XmlError> {
         if self.too_large {
@@ -150,6 +155,14 @@ impl Receiver for TreeBuilder {
 /// Parses bytes (any encoding parse_xml_bytes knows) into a Document.
 pub fn parse_document(bytes: &[u8], options: &ParseOptions) -> Result<Arc<Document>, XmlError> {
     let mut builder = TreeBuilder::default();
+    parse_xml_bytes(bytes, options, &mut builder)?;
+    builder.take()
+}
+
+/// parse_document for a document retrieved from document_uri (its document-uri property: fn:doc's result).
+pub fn parse_document_at(bytes: &[u8], options: &ParseOptions, document_uri: &str) -> Result<Arc<Document>, XmlError> {
+    let mut builder = TreeBuilder::default();
+    builder.set_document_uri(document_uri);
     parse_xml_bytes(bytes, options, &mut builder)?;
     builder.take()
 }

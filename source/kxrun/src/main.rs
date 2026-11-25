@@ -15,6 +15,7 @@ use kx::api::Host;
 use kx::tree::NodeRef;
 use kx::xdm::item::Item;
 use kx::xpath::describe::describe_sequence_within;
+use kx::xpath::resources::Resources;
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 
 fn print(line: &str) {
@@ -47,10 +48,19 @@ fn xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     }
 }
 
+/// The file: URI of path, made absolute against the current folder.
+fn file_uri(path: &Path) -> String {
+    kx::host::file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     let mut dc = DynamicContext::default();
+    // Files are read (fn:doc ...) relative to the current folder, in the encodings Windows knows.
+    dc.resources = Arc::new(Resources { decoder: host().decoder, ..Resources::files() });
+    let static_base = format!("{}/", file_uri(Path::new(".")).trim_end_matches(['/', '.']));
     if let Some(path) = xml_path {
-        match kx::api::read_document(path, &host()) {
+        // Read as fn:doc reads it: doc(document-uri(.)) is the context item.
+        match dc.document(&file_uri(Path::new(path)), &static_base) {
             Ok(doc) => dc.set_context_item(Item::Node(NodeRef::root(&doc))),
             Err(e) => {
                 print(&e);
@@ -60,7 +70,8 @@ fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     }
     dc.limits.time_limit_ms = 60_000;
     dc.implicit_timezone = kx_win::local_timezone_minutes();
-    match compile_xpath(expression, &StaticContext::default()).and_then(|compiled| evaluate(&compiled, &mut dc)) {
+    let sc = StaticContext { base_uri: static_base, ..StaticContext::default() };
+    match compile_xpath(expression, &sc).and_then(|compiled| evaluate(&compiled, &mut dc)) {
         Ok(value) => {
             print(&describe_sequence_within(&value, 100_000));
             ExitCode::SUCCESS

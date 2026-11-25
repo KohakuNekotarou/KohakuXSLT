@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kx::core::error::XPathError;
-use kx::host::{read_file, run_with_stack, write_file};
+use kx::host::{file_uri_of, read_file, run_with_stack, write_file};
 use kx::serialize::{SerializeOptions, serialize_node};
 use kx::tree::{Document, NamespaceBinding, NodeKind, NodeRef, in_scope_bindings, parse_document};
 use kx::xdm::deep_equal::deep_equal;
@@ -19,10 +19,12 @@ use kx::format::number::DecimalFormat;
 use kx::xpath::context::{CODEPOINT_COLLATION, DecimalFormats};
 use kx::xpath::describe::describe_sequence_within;
 use kx::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
+use kx::xpath::resources::Resources;
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
+use kx::core::uri::resolve_reference;
 
 use crate::qt3::applies_to_xpath31;
-use crate::suite_xml::{attribute, child_elements, field, has_attribute, load, local_name, print};
+use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, local_name, print};
 
 /// The stack an evaluation runs on (the parser's nesting limit needs far less; this leaves room).
 const CASE_STACK: usize = 64 * 1024 * 1024;
@@ -69,8 +71,9 @@ fn is_own_error(code: &str) -> bool {
     code.starts_with("KX") || code == "EXCEPTION"
 }
 
+/// The file: URI of path (made absolute).
 fn file_uri(path: &Path) -> String {
-    format!("file:///{}", path.to_string_lossy().replace('\\', "/"))
+    file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 // --- Dependencies ---
@@ -114,11 +117,15 @@ struct Environment {
     failed: String,
     namespaces: BTreeMap<String, String>,
     base_uri: String,
+    /// Whether a <static-base-uri> gave base_uri (otherwise a query's is the file it is in).
+    static_base_given: bool,
     context_item: Option<Item>,
     variable_names: Vec<QNameValue>,
     variable_values: Vec<Sequence>,
     /// Its <decimal-format> elements; None when it has none.
     decimal_formats: Option<Arc<DecimalFormats>>,
+    /// What fn:doc and the others read: files, and its sources under their URIs.
+    resources: Arc<Resources>,
 }
 
 type EnvPtr = Arc<Environment>;
@@ -194,12 +201,16 @@ fn read_decimal_format(element: &NodeRef, formats: &mut DecimalFormats) -> Resul
 
 /// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
 /// $result.
-fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>) -> Result<Sequence, XPathError> {
+fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>) -> Result<Sequence, XPathError> {
     let mut sc = static_context_of(env);
-    sc.base_uri.clone_from(&env.base_uri);
+    sc.base_uri = match query_base {
+        Some(base) if !env.static_base_given => base.to_owned(),
+        _ => env.base_uri.clone(),
+    };
     sc.variables.clone_from(&env.variable_names);
     let mut dc = DynamicContext::default();
     dc.variables.clone_from(&env.variable_values);
+    dc.resources = env.resources.clone();
     if let Some(result) = result {
         sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: "result".into() });
         dc.variables.push(result.clone());
@@ -216,6 +227,7 @@ fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: O
 /// The environment an <environment> element describes; folder: where its files are.
 fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) -> EnvPtr {
     let mut env = Environment { base_uri: file_uri(&folder.join("catalog.xml")), ..Environment::default() };
+    let mut resources = Resources { decoder: host().decoder, ..Resources::files() };
     let mut params = Vec::new();
     let mut context_item = None;
     let mut decimal_formats: Option<DecimalFormats> = None;
@@ -227,6 +239,7 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
             "static-base-uri" => {
                 let uri = attribute(&child, "uri");
                 env.base_uri = if uri == "#UNDEFINED" { String::new() } else { uri };
+                env.static_base_given = true;
             }
             "source" => {
                 let validation = attribute(&child, "validation");
@@ -234,15 +247,24 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
                     env.unusable = "schema validation of a source".into();
                     return Arc::new(env);
                 }
-                let doc = match load(&folder.join(attribute(&child, "file")).to_string_lossy()) {
+                // Read from its file (its base URI); found by fn:doc under its uri, resolved against the
+                // environment's base, or else under the file's.
+                let location = file_uri(&folder.join(attribute(&child, "file")));
+                let uri = attribute(&child, "uri");
+                let uri = trim(&uri);
+                let document_uri = if uri.is_empty() { location.clone() } else { resolve_reference(uri, &env.base_uri).unwrap_or_else(|| uri.to_owned()) };
+                let role = attribute(&child, "role");
+                let role = trim(&role);
+                let doc = match resources.read_document(&location, "", &document_uri) {
                     Ok(doc) => doc,
+                    // Only for fn:doc: left out, so that fn:doc fails on it as the case expects.
+                    Err(_) if role.is_empty() => continue,
                     Err(e) => {
                         env.unusable = format!("source not read: {e}");
                         return Arc::new(env);
                     }
                 };
-                let role = attribute(&child, "role");
-                let role = trim(&role);
+                resources.documents.insert(document_uri, doc.clone());
                 if role == "." {
                     env.context_item = Some(Item::Node(NodeRef::root(&doc)));
                 } else if let Some(name) = role.strip_prefix('$').filter(|n| !n.is_empty()) {
@@ -270,6 +292,7 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
         }
     }
     env.decimal_formats = decimal_formats.map(Arc::new);
+    env.resources = Arc::new(resources);
     if let Err(e) = evaluate_parts(&mut env, &params, context_item.as_ref(), options) {
         env.failed = format!("environment: {}: {}", e.code, e.message);
     }
@@ -279,7 +302,7 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
 /// The params and the context item of an environment, evaluated in it.
 fn evaluate_parts(env: &mut Environment, params: &[NodeRef], context_item: Option<&NodeRef>, options: &Qt3RunOptions) -> Result<(), XPathError> {
     for param in params {
-        let mut value = evaluate_in(env, &attribute(param, "select"), options, None)?;
+        let mut value = evaluate_in(env, &attribute(param, "select"), options, None, None)?;
         let declared = attribute(param, "as");
         if !trim(&declared).is_empty() {
             value = coerce_argument(value, &parse_resolved_sequence_type(trim(&declared), &static_context_of(env))?)?;
@@ -294,7 +317,7 @@ fn evaluate_parts(env: &mut Environment, params: &[NodeRef], context_item: Optio
         env.variable_values.push(value);
     }
     if let Some(context_item) = context_item {
-        let value = evaluate_in(env, &attribute(context_item, "select"), options, None)?;
+        let value = evaluate_in(env, &attribute(context_item, "select"), options, None, None)?;
         if let [item] = value.as_slice() {
             env.context_item = Some(item.clone());
         }
@@ -322,8 +345,8 @@ impl Outcome {
     }
 }
 
-fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions) -> Outcome {
-    match evaluate_in(env, expression, options, None) {
+fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str) -> Outcome {
+    match evaluate_in(env, expression, options, None, Some(query_base)) {
         Ok(value) => Outcome { value, ..Outcome::default() },
         Err(e) => Outcome {
             error: true,
@@ -536,7 +559,7 @@ impl Judge<'_> {
 
     /// A boolean expression with $result bound; false (noted) when it cannot be evaluated.
     fn holds(&mut self, text: &str, what: &str) -> Tri {
-        match evaluate_in(self.env, text, self.options, Some(&self.outcome.value)) {
+        match evaluate_in(self.env, text, self.options, Some(&self.outcome.value), None) {
             Ok(v) => match v.as_slice() {
                 [Item::Atomic(a)] if a.ty() == Type::Boolean && a.as_bool() == Some(true) => Tri::True,
                 _ => self.note(what),
@@ -547,7 +570,7 @@ impl Judge<'_> {
 
     /// The value of an expected-value expression; None (noted) when it cannot be evaluated.
     fn expected(&mut self, text: &str, what: &str) -> Option<Sequence> {
-        match evaluate_in(self.env, &format!("({text})"), self.options, Some(&self.outcome.value)) {
+        match evaluate_in(self.env, &format!("({text})"), self.options, Some(&self.outcome.value), None) {
             Ok(v) => Some(v),
             Err(e) => {
                 self.note(&format!("{what} (not checked: {} {})", e.code, e.message));
@@ -581,7 +604,7 @@ impl Judge<'_> {
             }
             "assert-eq" => self.holds(&format!("$result eq ({text})"), &what),
             "assert-type" => self.holds(&format!("$result instance of {text}"), &what),
-            "assert" => match evaluate_in(self.env, &text, self.options, Some(r)).and_then(|v| effective_boolean_value(&v)) {
+            "assert" => match evaluate_in(self.env, &text, self.options, Some(r), None).and_then(|v| effective_boolean_value(&v)) {
                 Ok(true) => Tri::True,
                 Ok(false) => self.note(&what),
                 Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
@@ -788,6 +811,8 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
         }
         let set_file = folder.join(attribute(set_ref, "file"));
         let set_folder = set_file.parent().unwrap_or(folder).to_path_buf();
+        // A query's static base URI, unless its environment gives one: the file it is in (catalog-schema.xsd).
+        let set_base = file_uri(&set_file);
         let set_doc = match load(&set_file.to_string_lossy()) {
             Ok(doc) => doc,
             Err(e) => {
@@ -871,7 +896,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                 (None, Some(result), Some(env)) => match child_elements(result).first() {
                     None => Verdict::new("n/a", "no assertion"),
                     Some(assertion) => run_with_stack(CASE_STACK, || {
-                        let outcome = run_case(env, &expression, options);
+                        let outcome = run_case(env, &expression, options, &set_base);
                         judge_case(env, &outcome, assertion, options, &set_folder)
                     })
                     .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
@@ -1044,6 +1069,13 @@ mod tests {
   <test-case name="namespace"><environment ref="doc1"/><test>('p:x' cast as xs:QName) instance of xs:QName</test><result><assert-true/></result></test-case>
   <test-case name="default-namespace"><environment><namespace prefix="" uri="urn:d"/></environment><test>namespace-uri-from-QName(xs:QName("n"))</test><result><assert-string-value>urn:d</assert-string-value></result></test-case>
   <test-case name="variable"><environment><source role="$d" file="doc1.xml"/></environment><test>$d instance of document-node()</test><result><assert-true/></result></test-case>
+  <test-case name="source-uri"><environment><source role="$d" file="doc1.xml" uri="http://www.w3.org/fots/docs/d.xml"/></environment><test>doc('http://www.w3.org/fots/docs/d.xml') is $d</test><result><assert-true/></result></test-case>
+  <test-case name="source-document-uri"><environment><source role="$d" file="doc1.xml" uri="http://www.w3.org/fots/docs/d.xml"/></environment><test>document-uri($d) = 'http://www.w3.org/fots/docs/d.xml'</test><result><assert-true/></result></test-case>
+  <test-case name="source-relative-uri"><environment><source role="$d" file="doc1.xml" uri="sub/d.xml"/></environment><test>doc('sub/d.xml') is $d</test><result><assert-true/></result></test-case>
+  <test-case name="source-base-uri"><environment><source role="." file="doc1.xml"/></environment><test>starts-with(string(base-uri(.)), 'file:///') and ends-with(string(base-uri(.)), '/doc1.xml') and doc(document-uri(.)) is .</test><result><assert-true/></result></test-case>
+  <test-case name="doc-file"><test>doc('doc1.xml')/*/b = 'y'</test><result><assert-true/></result></test-case>
+  <test-case name="source-unreadable"><environment><source file="bad.xml" uri="bad.xml"/></environment><test>doc('bad.xml')</test><result><error code="FODC0002"/></result></test-case>
+  <test-case name="source-unreadable-role"><environment><source role="." file="bad.xml"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="param"><environment><param name="x" select="40 + 2" declared="true"/></environment><test>$x</test><result><assert-eq>42</assert-eq></result></test-case>
   <test-case name="schema"><environment><schema uri="urn:s" file="s.xsd"/></environment><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="environment-fails"><environment><param name="x" select="map { 1: 2 }"/></environment><test>$x</test><result><assert-eq>1</assert-eq></result></test-case>
@@ -1057,6 +1089,7 @@ mod tests {
         let dir = scratch("qt3run");
         write(&format!("{dir}\\catalog.xml"), CATALOG);
         write(&format!("{dir}\\doc1.xml"), DOC1);
+        write(&format!("{dir}\\bad.xml"), "<r>");
         write(&format!("{dir}\\mini.xml"), MINI);
         let tsv = format!("{dir}\\out.tsv");
         let _ = std::fs::remove_file(&tsv);
@@ -1099,6 +1132,17 @@ mod tests {
             // A zero-length prefix declares the default namespace for elements and types (catalog-schema.xsd).
             ("default-namespace", "pass"),
             ("variable", "pass"),
+            // A source with a uri is found by fn:doc under it (resolved against the environment's base); one
+            // without, under its file's URI, which is also its base URI.
+            ("source-uri", "pass"),
+            ("source-document-uri", "pass"),
+            ("source-relative-uri", "pass"),
+            ("source-base-uri", "pass"),
+            ("doc-file", "pass"),
+            // A source only for fn:doc that cannot be read is left out (fn:doc then fails on it); one with a role
+            // leaves the case without its context.
+            ("source-unreadable", "pass"),
+            ("source-unreadable-role", "n/a"),
             ("param", "pass"),
             ("schema", "n/a"),
             // What this processor cannot evaluate yet in an environment is its own failure, not a missing feature.

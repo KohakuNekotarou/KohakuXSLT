@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use super::compiler::{compile_xpath, evaluate};
 use super::context::{DecimalFormats, DynamicContext, Limits, StaticContext};
 use super::describe::describe_sequence;
+use super::resources::Resources;
 use crate::core::error::XPathError;
 use crate::tree::{NodeRef, parse_document};
 use crate::xdm::item::Item;
@@ -30,6 +31,8 @@ pub(crate) struct EvalSetup {
     pub implicit_timezone: i16,
     /// The static context's decimal formats (None: the default unnamed one).
     pub decimal_formats: Option<Arc<DecimalFormats>>,
+    /// What the evaluation may read (None: the default, files only).
+    pub resources: Option<Arc<Resources>>,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -49,6 +52,9 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     }
     dc.limits = setup.limits.clone();
     dc.implicit_timezone = setup.implicit_timezone;
+    if let Some(resources) = &setup.resources {
+        dc.resources = resources.clone();
+    }
     if setup.cancelled {
         dc.limits.cancel = Some(Arc::new(AtomicBool::new(true)));
     }

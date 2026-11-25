@@ -1,0 +1,91 @@
+//! What a dynamic context may read by URI (XPath 3.1 section 2.1.2: available documents, available text resources,
+//! available collections, environment variables), lent by the host. By default only files are read, under the
+//! rules external entities follow (host::FileEntityResolver: no other scheme, no device, another machine's share only
+//! for a document from there, at most 64 MB); none() reads nothing.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::host::FileEntityResolver;
+use crate::tree::{Document, parse_document_at};
+use crate::xdm::item::Sequence;
+use crate::xml::{DecodeHook, EntityResolver, Fetched, ParseOptions};
+
+/// A text resource the host has at hand: its octets, and what it knows of them.
+#[derive(Clone, Debug, Default)]
+pub struct TextResource {
+    pub bytes: Vec<u8>,
+    /// External encoding information (the encoding to read it in), when there is some.
+    pub encoding: Option<String>,
+    pub media_type: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Resources {
+    /// Reads a resource by its absolute URI (the static base URI goes with it, for the rule about other machines);
+    /// None: nothing is read but what the maps below hold.
+    pub resolver: Option<Arc<dyn EntityResolver>>,
+    /// Documents the host has prepared, by absolute URI.
+    pub documents: HashMap<String, Arc<Document>>,
+    /// Text resources the host has prepared, by absolute URI.
+    pub texts: HashMap<String, TextResource>,
+    /// Collections, by absolute URI; the default collection under "".
+    pub collections: HashMap<String, Sequence>,
+    /// The URIs fn:uri-collection gives, by absolute URI; the default under "".
+    pub uri_collections: HashMap<String, Vec<String>>,
+    /// Environment variables: (name, value). None by default.
+    pub environment: Vec<(String, String)>,
+    /// For the encodings other than UTF-8, UTF-16, ISO-8859-1 and US-ASCII (Shift_JIS ...).
+    pub decoder: Option<DecodeHook>,
+}
+
+impl Resources {
+    /// Files only, read as external entities are.
+    pub fn files() -> Self {
+        Self { resolver: Some(Arc::new(FileEntityResolver::default())), ..Self::none() }
+    }
+
+    /// Nothing at all.
+    pub fn none() -> Self {
+        Self {
+            resolver: None,
+            documents: HashMap::new(),
+            texts: HashMap::new(),
+            collections: HashMap::new(),
+            uri_collections: HashMap::new(),
+            environment: Vec::new(),
+            decoder: None,
+        }
+    }
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self::files()
+    }
+}
+
+impl Resources {
+    /// The document at absolute_uri: one the host prepared, or read through the resolver and parsed (its base URI
+    /// and document URI absolute_uri; its external DTD and entities read through the same resolver). Why not.
+    pub fn load_document(&self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, String> {
+        if let Some(doc) = self.documents.get(absolute_uri) {
+            return Ok(doc.clone());
+        }
+        self.read_document(absolute_uri, static_base, absolute_uri)
+    }
+
+    /// The document at location (an absolute URI) read through the resolver and parsed - its base URI location -
+    /// with document_uri as its document URI (a host preparing a document to be found under another URI). Why not.
+    pub fn read_document(&self, location: &str, static_base: &str, document_uri: &str) -> Result<Arc<Document>, String> {
+        let Some(resolver) = &self.resolver else {
+            return Err(format!("{location} is not among the documents available"));
+        };
+        let bytes = match resolver.fetch(location, static_base) {
+            Fetched::Read { bytes, .. } => bytes,
+            Fetched::Refused(why) | Fetched::Failed(why) => return Err(why),
+        };
+        let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), ..ParseOptions::default() };
+        parse_document_at(&bytes, &options, document_uri).map_err(|e| e.describe())
+    }
+}

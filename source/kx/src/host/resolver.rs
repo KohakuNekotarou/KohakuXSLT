@@ -154,6 +154,24 @@ fn lexically_normal(path: &Path) -> PathBuf {
     out
 }
 
+/// The file: URI of an absolute path (file_uri_to_path's inverse): its separators made '/', and the characters a URI
+/// takes for its own - '%', '#', '?', space and the controls - written as %HH.
+pub fn file_uri_of(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from(if text.starts_with("//") { "file:" } else if text.starts_with('/') { "file://" } else { "file:///" });
+    for c in text.chars() {
+        if matches!(c, '%' | '#' | '?' | ' ') || c.is_control() {
+            let mut buffer = [0u8; 4];
+            for b in c.encode_utf8(&mut buffer).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl EntityResolver for FileEntityResolver {
     fn fetch(&self, system_id: &str, base_uri: &str) -> Fetched {
         if system_id.contains('#') {
@@ -197,6 +215,25 @@ impl EntityResolver for FileEntityResolver {
         match std::fs::read(&resolved) {
             Ok(bytes) => Fetched::Read { bytes, resolved_uri: resolved },
             Err(e) => Fetched::Failed(format!("cannot read {resolved}: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_uri_of, file_uri_to_path};
+    use std::path::Path;
+
+    #[test]
+    fn file_uris_of_paths() {
+        for (path, uri, back) in [
+            (r"C:\a b\x%y#z?.xml", "file:///C:/a%20b/x%25y%23z%3F.xml", "C:/a b/x%y#z?.xml"),
+            ("C:/x/\u{65E5}.xml", "file:///C:/x/\u{65E5}.xml", "C:/x/\u{65E5}.xml"),
+            (r"\\server\share\x.xml", "file://server/share/x.xml", "//server/share/x.xml"),
+            ("/usr/x.xml", "file:///usr/x.xml", "/usr/x.xml"),
+        ] {
+            assert_eq!(file_uri_of(Path::new(path)), uri, "{path}");
+            assert_eq!(file_uri_to_path(uri), back, "{uri}");
         }
     }
 }

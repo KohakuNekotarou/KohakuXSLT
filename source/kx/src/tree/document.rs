@@ -168,6 +168,8 @@ static NEXT_DOCUMENT_NUMBER: AtomicU64 = AtomicU64::new(1);
 pub struct Document {
     pub(crate) number: u64,
     pub(crate) base_uri: String,
+    /// The absolute URI it was retrieved from (fn:doc, a document the host prepared); "" when absent.
+    pub(crate) document_uri: String,
     pub(crate) names: NameTable,
     pub(crate) nodes: Vec<TreeNode>,
     pub(crate) attributes: Vec<AttributeEntry>,
@@ -185,6 +187,7 @@ impl Document {
         Self {
             number: NEXT_DOCUMENT_NUMBER.fetch_add(1, Ordering::Relaxed),
             base_uri: String::new(),
+            document_uri: String::new(),
             names: NameTable::default(),
             nodes: Vec::new(),
             attributes: Vec::new(),
@@ -211,6 +214,10 @@ impl Document {
     }
     pub fn base_uri(&self) -> &str {
         &self.base_uri
+    }
+    /// The URI the document was retrieved from, when it has one (its document-uri property).
+    pub fn document_uri(&self) -> Option<&str> {
+        (!self.document_uri.is_empty()).then_some(self.document_uri.as_str())
     }
     pub fn node_count(&self) -> usize {
         self.nodes.len()

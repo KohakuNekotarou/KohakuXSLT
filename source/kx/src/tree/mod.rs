@@ -8,5 +8,5 @@ pub mod ids;
 mod tests;
 
 pub use axis::{Axis, AxisIter, iterate_axis};
-pub use builder::{TreeBuilder, parse_document};
+pub use builder::{TreeBuilder, parse_document, parse_document_at};
 pub use document::{Document, Fingerprint, NameTable, NamespaceBinding, NodeKind, NodeName, NodeRef, PrefixCode, UriCode, compare_order, in_scope_bindings};
