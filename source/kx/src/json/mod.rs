@@ -7,7 +7,7 @@ pub mod string;
 #[cfg(test)]
 mod tests;
 
-pub use string::{Escaping, RawString, is_xml_char};
+pub use string::{Escaping, InvalidEscape, RawString, is_xml_char, normalized_key, write_string};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct JsonError {

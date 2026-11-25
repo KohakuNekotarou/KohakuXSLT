@@ -97,6 +97,87 @@ impl RawString<'_> {
     }
 }
 
+/// An invalid JSON escape sequence, at this byte of the text (F&O 3.1 section 17.5.4: FOJS0007).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidEscape {
+    pub offset: usize,
+}
+
+/// The valid escape sequence at the start of s (which starts with a backslash): its length in bytes and the UTF-16
+/// unit it stands for.
+fn escape_at(s: &str) -> Option<(usize, u16)> {
+    let unit = match s.as_bytes().get(1)? {
+        b'u' => return hex4(s.get(2..)?).map(|u| (6, u as u16)),
+        b'"' => b'"',
+        b'\\' => b'\\',
+        b'/' => b'/',
+        b'b' => 0x08,
+        b'f' => 0x0C,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        _ => return None,
+    };
+    Some((2, u16::from(unit)))
+}
+
+/// Writes text as the content of a JSON string (without its quotation marks), by F&O 3.1 section 17.5.4. Unescaped
+/// text: a backslash as \\, a quotation mark and the control characters with two-character escapes as \" \b \f \n
+/// \r \t, other code points 1-31 and 127-159 as \uHHHH (upper-case). Escaped text (escaped="true"): its valid escape
+/// sequences copied, an invalid one an error; an unescaped quotation mark, control character or solidus escaped as
+/// above (the solidus as \/).
+pub fn write_string(out: &mut String, text: &str, escaped: bool) -> Result<(), InvalidEscape> {
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if escaped && rest.starts_with('\\') {
+            let (length, _) = escape_at(rest).ok_or(InvalidEscape { offset: i })?;
+            out.push_str(&rest[..length]);
+            i += length;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else { break };
+        i += c.len_utf8();
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '/' if escaped => out.push_str("\\/"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ if matches!(u32::from(c), 1..=31 | 127..=159) => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            _ => out.push(c),
+        }
+    }
+    Ok(())
+}
+
+/// A map entry's key as fn:xml-to-json compares keys (the normalized key of 17.5.4): its UTF-16 units, the escape
+/// sequences of an escaped key replaced by what they stand for (so \n and \u000A are the same key).
+pub fn normalized_key(key: &str, escaped: bool) -> Result<Vec<u16>, InvalidEscape> {
+    if !escaped {
+        return Ok(key.encode_utf16().collect());
+    }
+    let mut units = Vec::with_capacity(key.len());
+    let mut i = 0;
+    while i < key.len() {
+        let rest = &key[i..];
+        if rest.starts_with('\\') {
+            let (length, unit) = escape_at(rest).ok_or(InvalidEscape { offset: i })?;
+            units.push(unit);
+            i += length;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else { break };
+        let mut buffer = [0u16; 2];
+        units.extend_from_slice(c.encode_utf16(&mut buffer));
+        i += c.len_utf8();
+    }
+    Ok(units)
+}
+
 /// Writes code point c, written in the input as written (an escape) or as itself (None).
 fn emit<E>(out: &mut String, c: u32, written: Option<&str>, escaping: Escaping, fallback: &mut dyn FnMut(&str) -> Result<String, E>) -> Result<(), E> {
     match escaping {

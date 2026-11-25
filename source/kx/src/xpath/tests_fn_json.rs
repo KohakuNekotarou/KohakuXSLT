@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::compiler::{compile_xpath, evaluate};
 use super::context::{DynamicContext, Limits, StaticContext};
-use super::test_helpers::{EvalSetup, run, run_with};
+use super::test_helpers::{EvalSetup, run, run_on, run_with};
 use crate::xdm::item::Item;
 
 /// s with each "%u" made a JSON backslash-u escape.
@@ -206,5 +206,122 @@ fn json_to_xml_review_focus() {
     let duplicates = format!("{{{}}}", (1..=100_000).map(|n| format!("\"k\":[{n}]")).collect::<Vec<_>>().join(","));
     assert_eq!(run(&format!("count(json-to-xml('{duplicates}', map{{'duplicates':'use-first'}})/*/*)")), "integer 1");
     assert_eq!(run(&format!("count(json-to-xml('{duplicates}')/*/*)")), "integer 100000");
+    within_ten_seconds(started);
+}
+
+/// xml (with "%u" and "FN" filled in: the backslash-u escape and the xpath-functions namespace) as the context
+/// document; each expression's value (its "%u" filled in) against the expectation (likewise).
+fn on(xml: &str, cases: &[(&str, &str)]) {
+    let xml = j(xml).replace("FN", FN);
+    for (expression, expected) in cases {
+        assert_eq!(run_on(&xml, &j(expression)), j(expected), "{expression} on {xml}");
+    }
+}
+
+#[test]
+fn xml_to_json_values() {
+    on(r#"<array xmlns="FN"><number>1</number><string>is</string><boolean>1</boolean></array>"#, &[
+        ("xml-to-json(/*)", r#"string "[1,"is",true]""#),
+        ("xml-to-json(/)", r#"string "[1,"is",true]""#),
+        ("xml-to-json(/*, map{'indent':true()})", r#"string "[1,"is",true]""#),
+        ("xml-to-json(/*, map{'indent':'yes'})", "XPTY0004"),
+    ]);
+    on(r#"<map xmlns="FN"><number key="Sunday">1</number><number key="Monday">2</number></map>"#, &[("xml-to-json(/*)", r#"string "{"Sunday":1,"Monday":2}""#)]);
+    check(&[
+        ("xml-to-json(json-to-xml('null'))", r#"string "null""#),
+        ("xml-to-json(json-to-xml('true'))", r#"string "true""#),
+        ("xml-to-json(json-to-xml('false'))", r#"string "false""#),
+        ("xml-to-json(json-to-xml('93.7'))", r#"string "93.7""#),
+        (r#"xml-to-json(json-to-xml('"London"'))"#, r#"string ""London"""#),
+        (r#"xml-to-json(json-to-xml('""'))"#, r#"string """""#),
+        ("xml-to-json(json-to-xml('[]'))", r#"string "[]""#),
+        ("xml-to-json(json-to-xml('[34]'))", r#"string "[34]""#),
+        ("xml-to-json(json-to-xml('[true, false]'))", r#"string "[true,false]""#),
+        (r#"xml-to-json(json-to-xml('["A", "B", "C", "D", "E"]'))"#, r#"string "["A","B","C","D","E"]""#),
+        ("xml-to-json(json-to-xml('{}'))", r#"string "{}""#),
+        (r#"xml-to-json(json-to-xml('{"A":true}'))"#, r#"string "{"A":true}""#),
+        (r#"xml-to-json(json-to-xml('{"a":[1,{"b":null}],"c":"%u0041"}'))"#, r#"string "{"a":[1,{"b":null}],"c":"A"}""#),
+        ("xml-to-json(())", "()"),
+    ]);
+    on(r#"<number xmlns="FN"> 1e10 </number>"#, &[("xml-to-json(/*)", r#"string "1.0E10""#)]);
+    on(r#"<number xmlns="FN">-0</number>"#, &[("xml-to-json(/*)", r#"string "-0""#)]);
+    on(r#"<boolean xmlns="FN"> 0 </boolean>"#, &[("xml-to-json(/*)", r#"string "false""#)]);
+    on("<map xmlns=\"FN\">\n  <!-- c -->\n  <null key=\"a\"/>\n  <?pi x?>\n</map>", &[("xml-to-json(/*)", r#"string "{"a":null}""#)]);
+    on(r#"<array xmlns="FN" xmlns:x="urn:x" x:type="t"><null x:a="1"/></array>"#, &[("xml-to-json(/*)", r#"string "[null]""#)]);
+    on(r#"<r><map xmlns="FN"><string key="a">b</string></map></r>"#, &[("xml-to-json(//*:map)", r#"string "{"a":"b"}""#)]);
+    on(r#"<string xmlns="FN" key="k" escaped-key="true">v</string>"#, &[("xml-to-json(/*)", r#"string ""v"""#)]);
+    on(r#"<!--before--><array xmlns="FN"/><!--after-->"#, &[("xml-to-json(/)", r#"string "[]""#)]);
+    // White space between the children of a map or array (qt3 xml-to-json-D-405, 406, 508): only the text directly
+    // in the map or array is looked at, not the strings' text.
+    on(r#"<array xmlns="FN" xml:space="preserve">  <string>(</string>  <null/><null/>  <string>)</string>  </array>"#, &[("xml-to-json(/*)", r#"string "["(",null,null,")"]""#)]);
+    on(r#"<map xmlns="FN"><string key="A">1</string>  <string key="B" xml:space="preserve">  </string></map>"#, &[("xml-to-json(/*)", r#"string "{"A":"1","B":"  "}""#)]);
+}
+
+#[test]
+fn xml_to_json_escapes() {
+    on(r#"<string xmlns="FN">a"b\c/d</string>"#, &[("xml-to-json(/*)", r#"string ""a\"b\\c/d"""#)]);
+    on(r#"<string xmlns="FN">x&#10;y&#13;z&#9;w</string>"#, &[("xml-to-json(/*)", r#"string ""x\ny\rz\tw"""#)]);
+    on(r#"<string xmlns="FN">&#127;&#133;&#x1F600;</string>"#, &[("xml-to-json(/*)", "string \"\"%u007F%u0085\u{1F600}\"\"")]);
+    on(r#"<string xmlns="FN">%uD834%uDD1E</string>"#, &[("xml-to-json(/*)", r#"string ""\\uD834\\uDD1E"""#)]);
+    on(r#"<string xmlns="FN" escaped="true">%uD834%uDD1E</string>"#, &[("xml-to-json(/*)", r#"string ""%uD834%uDD1E"""#)]);
+    on(r#"<string xmlns="FN" escaped="true">-"-\n\\</string>"#, &[("xml-to-json(/*)", r#"string ""-\"-\n\\"""#)]);
+    on(r#"<string xmlns="FN" escaped="1">a/b&#10;</string>"#, &[("xml-to-json(/*)", r#"string ""a\/b\n"""#)]);
+    on(r#"<string xmlns="FN" escaped="false">\n</string>"#, &[("xml-to-json(/*)", r#"string ""\\n"""#)]);
+    on(r#"<map xmlns="FN"><null key='a"b\'/></map>"#, &[("xml-to-json(/*)", r#"string "{"a\"b\\":null}""#)]);
+    on(r#"<map xmlns="FN"><null key='a\tb' escaped-key="true"/></map>"#, &[("xml-to-json(/*)", r#"string "{"a\tb":null}""#)]);
+    for bad in [r"\x22", r"\(\)", r"\'", "%uABC", r"%u\n", "abc\\"] {
+        on(&format!(r#"<string xmlns="FN" escaped="true">{bad}</string>"#), &[("xml-to-json(/*)", "FOJS0007")]);
+        on(&format!(r#"<map xmlns="FN"><null key="{bad}" escaped-key="true"/></map>"#), &[("xml-to-json(/*)", "FOJS0007")]);
+    }
+}
+
+#[test]
+fn xml_to_json_errors() {
+    let fojs0006 = |xml: &str, expression: &str| on(xml, &[(expression, "FOJS0006")]);
+    on(r#"<r xmlns:j="FN"><j:string>a</j:string><j:string>b</j:string></r>"#, &[("xml-to-json(//*:string)", "XPTY0004")]);
+    fojs0006(r#"<map xmlns="FN" key="x"/>"#, "xml-to-json(/*/@key)");
+    fojs0006(r#"<string xmlns="FN">x</string>"#, "xml-to-json(/*/text())");
+    fojs0006(r#"<r><!--c--></r>"#, "xml-to-json(//comment())");
+    fojs0006("<r/>", "xml-to-json(/)");
+    fojs0006(r#"<array xmlns="http://www.w3.org/2005/xpath-functions/not-json"><null/></array>"#, "xml-to-json(/*)");
+    fojs0006(r#"<array xmlns="FN"><x:null xmlns:x="urn:x"/></array>"#, "xml-to-json(/*)");
+    for xml in [
+        r#"<date xmlns="FN">2016-04-23</date>"#,
+        r#"<number xmlns="FN">NaN</number>"#,
+        r#"<number xmlns="FN">INF</number>"#,
+        r#"<number xmlns="FN">-INF</number>"#,
+        r#"<number xmlns="FN">1e400</number>"#,
+        r#"<number xmlns="FN">one</number>"#,
+        r#"<boolean xmlns="FN">yes</boolean>"#,
+        r#"<number xmlns="FN" zero="yes">0</number>"#,
+        r#"<number xmlns="FN" escaped="true">1</number>"#,
+        r#"<string xmlns="FN">H<sub>2</sub>O</string>"#,
+        r#"<map xmlns="FN"><string key="k">a</string><string key="k">b</string></map>"#,
+        r#"<array xmlns="FN"><null/><null/>abcd</array>"#,
+        r#"<map xmlns="FN"><null key="a"/>abcd</map>"#,
+        r#"<string xmlns="FN" escaped="no">xx</string>"#,
+        r#"<map xmlns="FN"><string>x</string></map>"#,
+        r#"<array xmlns="FN"><string key="a">x</string></array>"#,
+        r#"<null xmlns="FN">nothing</null>"#,
+        r#"<null xmlns="FN"><null/></null>"#,
+        r#"<null xmlns="FN"> </null>"#,
+        r#"<j:map xmlns:j="FN" j:base="x"><j:string key="t">tab</j:string></j:map>"#,
+        r#"<map xmlns="FN"><null key="\n" escaped-key="true"/><null key="%u000A" escaped-key="true"/></map>"#,
+        r#"<map xmlns="FN"><null key="%uD834%uDD1E" escaped-key="true"/><null key="&#x1D11E;"/></map>"#,
+        r#"<map xmlns="FN"><string escaped-key="bonkers" key="\t">tab</string></map>"#,
+        r#"<string xmlns="FN" escaped="potty">x</string>"#,
+        r#"<map xmlns="FN"><string key="v"><array><string>42</string></array></string></map>"#,
+        r#"<map xmlns="FN"><null key="a" yek="z"/></map>"#,
+        r#"<array xmlns="FN"><array><map><number key="n">1</number><number key="n">2</number></map></array></array>"#,
+    ] {
+        fojs0006(xml, "xml-to-json(/*)");
+    }
+}
+
+#[test]
+fn xml_to_json_review_focus() {
+    let started = Instant::now();
+    assert_eq!(run(&format!("string-length(xml-to-json(json-to-xml('{}')))", nested_arrays(100_000))), "integer 200000");
+    check(&[("string-length(xml-to-json(json-to-xml('[' || string-join((1 to 200000) ! '1', ',') || ']')))", "integer 400001")]);
     within_ten_seconds(started);
 }

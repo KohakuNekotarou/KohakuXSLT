@@ -1,5 +1,5 @@
-//! The JSON functions of F&O 3.1 section 17.5: fn:parse-json (17.5.1) and fn:json-to-xml (17.5.3). (fn:json-doc
-//! reads a resource as fn:unparsed-text does, and comes with it.)
+//! The JSON functions of F&O 3.1 section 17.5: fn:parse-json (17.5.1), fn:json-to-xml (17.5.3) and fn:xml-to-json
+//! (17.5.4). (fn:json-doc reads a resource as fn:unparsed-text does, and comes with it.)
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -8,10 +8,11 @@ use super::context::FN_NAMESPACE;
 use super::function_item::call_function;
 use super::functions::{CallContext, FunctionLibrary, define};
 use super::options::{boolean_option, function_option, options_map, string_option};
-use crate::core::double::parse_double;
+use super::fn_node::node_of;
+use crate::core::double::{format_double, parse_double};
 use crate::core::error::XPathError;
-use crate::json::{Escaping, Event, JsonError, RawString, Reader};
-use crate::tree::{NodeRef, TreeBuilder};
+use crate::json::{Escaping, Event, InvalidEscape, JsonError, RawString, Reader, normalized_key, write_string};
+use crate::tree::{Document, NodeKind, NodeRef, TreeBuilder};
 use crate::xdm::array::ArrayItem;
 use crate::xml::{Name, NamespaceDecl, Receiver};
 use crate::xdm::item::{Atomic, Item, Sequence};
@@ -288,10 +289,225 @@ fn json_to_xml(call: &mut CallContext<'_>, a: &Args) -> R {
     Ok(vec![Item::Node(NodeRef::root(&tree))])
 }
 
+fn not_json(message: impl Into<String>) -> XPathError {
+    XPathError::new("FOJS0006", message)
+}
+
+fn invalid_escape(_: InvalidEscape) -> XPathError {
+    XPathError::new("FOJS0007", "an escaped string or key holds an invalid JSON escape sequence")
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// xs:boolean's lexical form, white space collapsed; None for anything else.
+fn boolean_lexical(s: &str) -> Option<bool> {
+    match s.trim_matches(is_space) {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The kinds of element of the XML representation of JSON.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonKind {
+    Map,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Null,
+}
+
+/// What holds an element: nothing (the outermost), a map, or an array.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Top,
+    Map,
+    Array,
+}
+
+fn json_kind(doc: &Arc<Document>, element: u32) -> Result<JsonKind, XPathError> {
+    let node = NodeRef::node(doc, element);
+    if node.namespace_uri() != FN_NAMESPACE {
+        return Err(not_json(format!("{} is not an element of the XML representation of JSON", node.local_name())));
+    }
+    Ok(match node.local_name() {
+        "map" => JsonKind::Map,
+        "array" => JsonKind::Array,
+        "string" => JsonKind::String,
+        "number" => JsonKind::Number,
+        "boolean" => JsonKind::Boolean,
+        "null" => JsonKind::Null,
+        other => return Err(not_json(format!("{other} is not an element of the XML representation of JSON"))),
+    })
+}
+
+/// The attributes the schema allows an element (C.2): key and escaped-key on a map's child (key required) and on
+/// the outermost element, escaped on a string; attributes of other namespaces ignored. The key and whether it is
+/// escaped, when there is one.
+fn json_attributes(doc: &Arc<Document>, element: u32, kind: JsonKind, within: Within) -> Result<(Option<String>, bool, bool), XPathError> {
+    let (mut key, mut escaped_key, mut escaped) = (None, false, false);
+    let first = doc.first_attribute_of(element);
+    for a in first..first + doc.attribute_count_of(element) {
+        let name = doc.attribute_name(a);
+        let (uri, local) = (doc.names().uri(name.fp), doc.names().local(name.fp));
+        if uri == FN_NAMESPACE {
+            return Err(not_json(format!("the attribute {local} is in the namespace of the XML representation of JSON")));
+        }
+        if !uri.is_empty() {
+            continue;
+        }
+        let value = doc.attribute_value(a);
+        match local {
+            "key" if within != Within::Array => key = Some(value.to_owned()),
+            "escaped-key" if within != Within::Array => {
+                escaped_key = boolean_lexical(value).ok_or_else(|| not_json(format!("escaped-key=\"{value}\" is not a boolean")))?;
+            }
+            "escaped" if kind == JsonKind::String => {
+                escaped = boolean_lexical(value).ok_or_else(|| not_json(format!("escaped=\"{value}\" is not a boolean")))?;
+            }
+            _ => return Err(not_json(format!("the attribute {local} is not allowed here"))),
+        }
+    }
+    if within == Within::Map && key.is_none() {
+        return Err(not_json("an entry of a map has no key"));
+    }
+    Ok((key, escaped_key, escaped))
+}
+
+/// The children of an element that matter to xml-to-json (comments and processing instructions do not): its element
+/// children, and whether it has text children - any, and any that is not only white space.
+struct JsonChildren {
+    elements: Vec<u32>,
+    text: bool,
+    non_space_text: bool,
+}
+
+fn json_children(call: &mut CallContext<'_>, doc: &Arc<Document>, element: u32) -> Result<JsonChildren, XPathError> {
+    let mut children = JsonChildren { elements: Vec::new(), text: false, non_space_text: false };
+    let mut c = doc.first_child_of(element);
+    while c != Document::NONE {
+        call.dynamic.tick()?;
+        match doc.kind_of(c) {
+            NodeKind::Element => children.elements.push(c),
+            NodeKind::Text => {
+                children.text = true;
+                children.non_space_text |= !doc.text_of(c).chars().all(is_space);
+            }
+            _ => {}
+        }
+        c = doc.next_sibling_of(c);
+    }
+    Ok(children)
+}
+
+/// What xml-to-json still has to do: an element to write (and what holds it), or text to write.
+enum JsonWork {
+    Value(u32, Within),
+    Text(&'static str),
+}
+
+/// fn:xml-to-json: an element (or a document node holding one element and no text) of the XML representation of
+/// JSON written as JSON text - no white space (indent is allowed to add none). The tree is walked with a stack of
+/// its own. FOJS0006 for what the schema of C.2 does not allow, FOJS0007 for an invalid escape.
+fn xml_to_json(call: &mut CallContext<'_>, a: &Args) -> R {
+    let Some(node) = node_of(&a[0]).cloned() else {
+        return Ok(Sequence::new());
+    };
+    if let Some(arg) = a.get(1) {
+        boolean_option(options_map(arg)?, "indent")?;
+    }
+    let doc = node.doc.clone();
+    let top = match node.kind() {
+        NodeKind::Element => node.index,
+        NodeKind::Document => {
+            let children = json_children(call, &doc, node.index)?;
+            match (children.elements.as_slice(), children.text) {
+                ([only], false) => *only,
+                _ => return Err(not_json("a document node must hold one element and no text")),
+            }
+        }
+        _ => return Err(not_json("xml-to-json takes an element or a document node")),
+    };
+    let mut out = String::new();
+    let mut work = vec![JsonWork::Value(top, Within::Top)];
+    while let Some(next) = work.pop() {
+        call.dynamic.tick()?;
+        let (element, within) = match next {
+            JsonWork::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+            JsonWork::Value(element, within) => (element, within),
+        };
+        let kind = json_kind(&doc, element)?;
+        let (key, escaped_key, escaped) = json_attributes(&doc, element, kind, within)?;
+        if within == Within::Map
+            && let Some(key) = &key
+        {
+            out.push('"');
+            write_string(&mut out, key, escaped_key).map_err(invalid_escape)?;
+            out.push_str("\":");
+        }
+        let JsonChildren { elements: children, text, non_space_text } = json_children(call, &doc, element)?;
+        let value = || NodeRef::node(&doc, element).string_value();
+        match kind {
+            JsonKind::Map | JsonKind::Array => {
+                if non_space_text {
+                    return Err(not_json("a map or array holds text"));
+                }
+                let child_within = if kind == JsonKind::Map { Within::Map } else { Within::Array };
+                if kind == JsonKind::Map {
+                    let mut keys = HashSet::with_capacity(children.len());
+                    for &child in &children {
+                        let (key, escaped_key, _) = json_attributes(&doc, child, json_kind(&doc, child)?, Within::Map)?;
+                        let normalized = normalized_key(key.as_deref().unwrap_or_default(), escaped_key).map_err(invalid_escape)?;
+                        if !keys.insert(normalized) {
+                            return Err(not_json(format!("the key \"{}\" is used twice in a map", key.unwrap_or_default())));
+                        }
+                    }
+                }
+                let (open, close) = if kind == JsonKind::Map { ("{", "}") } else { ("[", "]") };
+                out.push_str(open);
+                work.push(JsonWork::Text(close));
+                for (i, &child) in children.iter().enumerate().rev() {
+                    work.push(JsonWork::Value(child, child_within));
+                    if i > 0 {
+                        work.push(JsonWork::Text(","));
+                    }
+                }
+            }
+            _ if !children.is_empty() => return Err(not_json("a string, number, boolean or null holds an element")),
+            JsonKind::Null if text => return Err(not_json("null must be empty")),
+            JsonKind::Null => out.push_str("null"),
+            JsonKind::Boolean => match boolean_lexical(&value()) {
+                Some(true) => out.push_str("true"),
+                Some(false) => out.push_str("false"),
+                None => return Err(not_json("a boolean holds no xs:boolean")),
+            },
+            JsonKind::Number => match parse_double(value().trim_matches(is_space)) {
+                Some(v) if v.is_finite() => out.push_str(&format_double(v)),
+                _ => return Err(not_json("a number holds no finite xs:double")),
+            },
+            JsonKind::String => {
+                out.push('"');
+                write_string(&mut out, &value(), escaped).map_err(invalid_escape)?;
+                out.push('"');
+            }
+        }
+    }
+    Ok(vec![Item::Atomic(Atomic::string(out))])
+}
+
 pub fn register_json_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
     define(lib, fn_, "parse-json", &["xs:string?"], |call, a| parse_json(call, a));
     define(lib, fn_, "parse-json", &["xs:string?", "map(*)"], |call, a| parse_json(call, a));
     define(lib, fn_, "json-to-xml", &["xs:string?"], |call, a| json_to_xml(call, a));
     define(lib, fn_, "json-to-xml", &["xs:string?", "map(*)"], |call, a| json_to_xml(call, a));
+    define(lib, fn_, "xml-to-json", &["node()?"], |call, a| xml_to_json(call, a));
+    define(lib, fn_, "xml-to-json", &["node()?", "map(*)"], |call, a| xml_to_json(call, a));
 }
