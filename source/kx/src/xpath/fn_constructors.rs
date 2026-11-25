@@ -38,12 +38,13 @@ pub fn register_constructor_functions(lib: &mut FunctionLibrary) {
     // The built-in list types (section 18.3): as a cast from xs:string, so the argument becomes one first.
     for local in ["NMTOKENS", "IDREFS", "ENTITIES"] {
         let Some(item) = list_item_type(local) else { continue };
-        define(lib, XS_NAMESPACE, local, &["xs:anyAtomicType?"], move |_, a| {
+        define(lib, XS_NAMESPACE, local, &["xs:anyAtomicType?"], move |call, a| {
             let Some(value) = optional_atomic(&a[0]) else {
                 return Ok(Sequence::new());
             };
-            let text = cast(value, Type::String, None)?;
-            Ok(cast_to_list(&text, item)?.into_iter().map(Item::Atomic).collect())
+            let list = cast_to_list(&cast(value, Type::String, None)?, item)?;
+            call.dynamic.check_length(list.len())?;
+            Ok(list.into_iter().map(Item::Atomic).collect())
         });
     }
 }

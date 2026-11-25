@@ -155,6 +155,16 @@ fn id_and_idref() {
 }
 
 #[test]
+fn ids_are_held_to_the_sequence_limit() {
+    let xml = format!("<!DOCTYPE r [<!ATTLIST e i ID #IMPLIED r IDREF #IMPLIED>]><r>{}</r>", (1..=20).map(|n| format!("<e i=\"i{n}\" r=\"x\"/>")).collect::<String>());
+    let short = EvalSetup { xml, limits: Limits { max_sequence_length: 10, ..Limits::default() }, ..EvalSetup::default() };
+    let tokens = |n: usize| (1..=n).map(|i| format!("i{i}")).collect::<Vec<_>>().join(" ");
+    assert_eq!(run_with(&format!("count(id('{}'))", tokens(20)), &short), "KXLM0001");
+    assert_eq!(run_with(&format!("count(id('{}'))", tokens(10)), &short), "integer 10");
+    assert_eq!(run_with("count(idref('x'))", &short), "KXLM0001");
+}
+
+#[test]
 fn id_review_focus() {
     // 50,000 elements: linear work is a second or two in a debug build; walking the document per call would be
     // 2.5e9 steps.

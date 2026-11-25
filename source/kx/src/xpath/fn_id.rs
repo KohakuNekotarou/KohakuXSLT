@@ -51,6 +51,7 @@ fn id_value(call: &mut CallContext<'_>, args: &[Sequence], function: &str) -> Re
     }
     elements.sort_unstable();
     elements.dedup();
+    call.dynamic.check_length(elements.len())?;
     Ok(elements.into_iter().map(|e| Item::Node(NodeRef::node(&node.doc, e))).collect())
 }
 
@@ -71,6 +72,7 @@ fn idref_value(call: &mut CallContext<'_>, args: &[Sequence]) -> Result<Sequence
     }
     attributes.sort_unstable();
     attributes.dedup();
+    call.dynamic.check_length(attributes.len())?;
     Ok(attributes.into_iter().map(|a| Item::Node(NodeRef::attribute(&node.doc, a))).collect())
 }
 

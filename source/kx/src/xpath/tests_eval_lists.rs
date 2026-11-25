@@ -4,7 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use super::test_helpers::run;
+use super::context::Limits;
+use super::test_helpers::{EvalSetup, run, run_with};
 
 fn check(cases: &[(&str, &str)]) {
     for (expression, expected) in cases {
@@ -45,6 +46,15 @@ fn list_types() {
     let started = Instant::now();
     check(&[("string-join(xs:NMTOKENS(string-join((1 to 200000) ! 'n', ' ')), '') => string-length()", "integer 200000")]);
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[test]
+fn list_types_are_held_to_the_sequence_limit() {
+    let short = EvalSetup { limits: Limits { max_sequence_length: 10, ..Limits::default() }, ..EvalSetup::default() };
+    let twenty = format!("count(xs:NMTOKENS('{}'))", ["n"; 20].join(" "));
+    assert_eq!(run_with(&twenty, &short), "KXLM0001");
+    assert_eq!(run_with("count('a b c d e f g h i j k' cast as xs:NMTOKENS)", &short), "KXLM0001");
+    assert_eq!(run_with("count('a b c d e f g h i j' cast as xs:NMTOKENS)", &short), "integer 10");
 }
 
 #[test]

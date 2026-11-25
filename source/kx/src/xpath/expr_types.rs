@@ -91,7 +91,11 @@ impl Expr for Cast {
         match atoms.as_slice() {
             [] if self.target.allow_empty => Ok(Sequence::new()),
             [] => Err(XPathError::new("XPTY0004", "cast as a type without '?' needs a value, not an empty sequence")),
-            [Item::Atomic(a)] => self.cast_one(a),
+            [Item::Atomic(a)] => {
+                let value = self.cast_one(a)?;
+                dc.check_length(value.len())?; // a list type's sequence
+                Ok(value)
+            }
             _ => Err(XPathError::new("XPTY0004", format!("cast as needs one value, not {}", atoms.len()))),
         }
     }
