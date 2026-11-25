@@ -86,6 +86,8 @@ mod tests_fn_regex;
 #[cfg(test)]
 mod tests_fn_serialize;
 #[cfg(test)]
+mod tests_fn_serialize_xml;
+#[cfg(test)]
 mod tests_fn_string;
 #[cfg(test)]
 mod tests_fn_text;
