@@ -3,6 +3,7 @@
 pub mod axis;
 pub mod builder;
 pub mod document;
+pub mod ids;
 #[cfg(test)]
 mod tests;
 

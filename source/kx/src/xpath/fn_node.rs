@@ -1,8 +1,10 @@
 //! The functions on nodes of F&O 3.1: fn:node-name and fn:nilled (sections 2.1, 2.2), fn:name, fn:local-name and
-//! fn:namespace-uri (13.1-13.3), fn:root (13.5), fn:has-children (13.7), fn:innermost and fn:outermost (13.8, 13.9).
-//! Each zero-argument form takes the context item: XPDY0002 when it is absent, XPTY0004 when it is not a node.
+//! fn:namespace-uri (13.1-13.3), fn:lang (13.4), fn:root (13.5), fn:path (13.6), fn:has-children (13.7),
+//! fn:innermost and fn:outermost (13.8, 13.9), fn:generate-id (14.5.4). Each form without its node argument takes
+//! the context item: XPDY0002 when it is absent, XPTY0004 when it is not a node.
 
 use super::context::FN_NAMESPACE;
+use crate::xml::XML_NAMESPACE;
 use super::expr_path::{into_document_order, is_ancestor, root_of};
 use super::functions::{CallContext, FunctionLibrary, boolean_value, define, string_of};
 use crate::core::error::XPathError;
@@ -11,7 +13,7 @@ use crate::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use crate::xdm::types::Type;
 
 /// The context item, standing for the omitted argument of function.
-fn context_node(call: &CallContext<'_>, function: &str) -> Result<NodeRef, XPathError> {
+pub(super) fn context_node(call: &CallContext<'_>, function: &str) -> Result<NodeRef, XPathError> {
     match call.focus.context_item()? {
         Item::Node(n) => Ok(n.clone()),
         Item::Atomic(a) => Err(XPathError::new("XPTY0004", format!("{function} needs a node as the context item, not an xs:{}", a.ty().local_name()))),
@@ -19,8 +21,8 @@ fn context_node(call: &CallContext<'_>, function: &str) -> Result<NodeRef, XPath
     }
 }
 
-/// The node of an argument of type node()?.
-fn node_of(arg: &[Item]) -> Option<&NodeRef> {
+/// The node of an argument of type node()? (or node()).
+pub(super) fn node_of(arg: &[Item]) -> Option<&NodeRef> {
     match arg.first() {
         Some(Item::Node(n)) => Some(n),
         _ => None,
@@ -114,6 +116,121 @@ fn outermost(nodes: Sequence) -> Sequence {
     out
 }
 
+/// fn:generate-id (section 14.5.4): "d" and the document's number (never given to another document), "n" and the
+/// node's index in it, then "a" and the attribute's index for an attribute, "s" and the prefix's code for a namespace
+/// node - letters and digits, a letter first; "" for no node.
+fn generate_id_value(node: Option<&NodeRef>) -> Sequence {
+    let Some(n) = node else {
+        return string_of("", Type::String);
+    };
+    let mut id = format!("d{}n{}", n.doc.document_number(), n.index);
+    if n.is_attribute() {
+        id.push_str(&format!("a{}", n.slot));
+    } else if n.is_namespace() {
+        id.push_str(&format!("s{}", n.namespace_prefix()));
+    }
+    string_of(id, Type::String)
+}
+
+const ROOT_FUNCTION: &str = "Q{http://www.w3.org/2005/xpath-functions}root()";
+
+/// A tree node's position among its parent's children of its kind and name (elements by expanded name, processing
+/// instructions by target, text and comments by kind), counting each sibling passed as work.
+fn sibling_position(call: &mut CallContext<'_>, node: &NodeRef) -> Result<u64, XPathError> {
+    let doc = &node.doc;
+    let (kind, name) = (doc.kind_of(node.index), doc.name_of(node.index).fp);
+    let named = matches!(kind, NodeKind::Element | NodeKind::ProcessingInstruction);
+    let mut position = 1;
+    let mut c = doc.first_child_of(doc.parent_of(node.index));
+    while c != Document::NONE && c != node.index {
+        call.dynamic.tick()?;
+        if doc.kind_of(c) == kind && (!named || doc.name_of(c).fp == name) {
+            position += 1;
+        }
+        c = doc.next_sibling_of(c);
+    }
+    Ok(position)
+}
+
+/// One step of fn:path's answer for a node that has a parent.
+fn path_step(call: &mut CallContext<'_>, node: &NodeRef) -> Result<String, XPathError> {
+    Ok(match node.kind() {
+        NodeKind::Element => format!("Q{{{}}}{}[{}]", node.namespace_uri(), node.local_name(), sibling_position(call, node)?),
+        NodeKind::Attribute if node.namespace_uri().is_empty() => format!("@{}", node.local_name()),
+        NodeKind::Attribute => format!("@Q{{{}}}{}", node.namespace_uri(), node.local_name()),
+        NodeKind::Text => format!("text()[{}]", sibling_position(call, node)?),
+        NodeKind::Comment => format!("comment()[{}]", sibling_position(call, node)?),
+        NodeKind::ProcessingInstruction => format!("processing-instruction({})[{}]", node.local_name(), sibling_position(call, node)?),
+        NodeKind::Namespace if node.local_name().is_empty() => "namespace::*[Q{http://www.w3.org/2005/xpath-functions}local-name()=\"\"]".to_owned(),
+        NodeKind::Namespace => format!("namespace::{}", node.local_name()),
+        NodeKind::Document => String::new(), // a document node has no parent
+    })
+}
+
+/// fn:path (section 13.6): "/" for a document node; otherwise a step for each ancestor-or-self but the root, after
+/// "Q{http://www.w3.org/2005/xpath-functions}root()" when the root is not a document node.
+fn path_value(call: &mut CallContext<'_>, node: Option<&NodeRef>) -> Result<Sequence, XPathError> {
+    let Some(node) = node else {
+        return Ok(Sequence::new());
+    };
+    if node.kind() == NodeKind::Document {
+        return Ok(string_of("/", Type::String));
+    }
+    let mut steps = Vec::new();
+    let mut n = node.clone();
+    while let Some(parent) = n.parent() {
+        steps.push(path_step(call, &n)?);
+        n = parent;
+    }
+    let mut path = if n.kind() == NodeKind::Document { String::new() } else { ROOT_FUNCTION.to_owned() };
+    for step in steps.iter().rev() {
+        path.push('/');
+        path.push_str(step);
+    }
+    Ok(string_of(path, Type::String))
+}
+
+/// Unicode's caseless match, near enough with the standard library's case mappings: upper case, then lower case.
+fn caseless(s: &str) -> String {
+    s.to_uppercase().to_lowercase()
+}
+
+/// Whether testlang names the language value or one it is a sublanguage of: value itself, or value up to one of its
+/// hyphens, caselessly.
+fn language_matches(testlang: &str, value: &str) -> bool {
+    let wanted = caseless(testlang);
+    caseless(value) == wanted || value.match_indices('-').any(|(i, _)| caseless(&value[..i]) == wanted)
+}
+
+/// fn:lang (section 13.4): the language of (ancestor-or-self::*/@xml:lang)[last()], an attribute's or namespace
+/// node's taken from its element; false when there is none.
+fn lang_value(call: &mut CallContext<'_>, testlang: &str, node: &NodeRef) -> Result<Sequence, XPathError> {
+    let doc = &node.doc;
+    let Some(xml_lang) = doc.find_name(XML_NAMESPACE, "lang") else {
+        return Ok(boolean_value(false));
+    };
+    let mut e = node.index; // an attribute's and a namespace node's index is its element's
+    while e != Document::NONE {
+        call.dynamic.tick()?;
+        if doc.kind_of(e) == NodeKind::Element {
+            let first = doc.first_attribute_of(e);
+            if let Some(a) = (first..first + doc.attribute_count_of(e)).find(|&a| doc.attribute_name(a).fp == xml_lang) {
+                return Ok(boolean_value(language_matches(testlang, doc.attribute_value(a))));
+            }
+        }
+        e = doc.parent_of(e);
+    }
+    Ok(boolean_value(false))
+}
+
+/// The value of an xs:string? argument, "" for the empty sequence.
+fn optional_text(arg: &[Item]) -> &str {
+    match arg.first() {
+        Some(Item::Atomic(a)) => a.as_str().unwrap_or(""),
+        _ => "",
+    }
+}
+
 pub fn register_node_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
     define(lib, fn_, "node-name", &[], |call, _| Ok(node_name_value(Some(&context_node(call, "fn:node-name")?))));
@@ -132,4 +249,19 @@ pub fn register_node_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "has-children", &["node()?"], |_, a| Ok(has_children_value(node_of(&a[0]))));
     define(lib, fn_, "innermost", &["node()*"], |_, a| Ok(innermost(std::mem::take(&mut a[0]))));
     define(lib, fn_, "outermost", &["node()*"], |_, a| Ok(outermost(std::mem::take(&mut a[0]))));
+    define(lib, fn_, "generate-id", &[], |call, _| Ok(generate_id_value(Some(&context_node(call, "fn:generate-id")?))));
+    define(lib, fn_, "generate-id", &["node()?"], |_, a| Ok(generate_id_value(node_of(&a[0]))));
+    define(lib, fn_, "path", &[], |call, _| {
+        let node = context_node(call, "fn:path")?;
+        path_value(call, Some(&node))
+    });
+    define(lib, fn_, "path", &["node()?"], |call, a| path_value(call, node_of(&a[0])));
+    define(lib, fn_, "lang", &["xs:string?"], |call, a| {
+        let node = context_node(call, "fn:lang")?;
+        lang_value(call, optional_text(&a[0]), &node)
+    });
+    define(lib, fn_, "lang", &["xs:string?", "node()"], |call, a| match node_of(&a[1]) {
+        Some(node) => lang_value(call, optional_text(&a[0]), node),
+        None => Err(XPathError::new("XPTY0004", "fn:lang needs a node")),
+    });
 }

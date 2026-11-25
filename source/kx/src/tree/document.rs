@@ -8,9 +8,10 @@
 //! local name) and a prefix code.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use super::ids::IdIndex;
 use crate::xml::XML_NAMESPACE;
 
 pub type Fingerprint = u32;
@@ -173,6 +174,8 @@ pub struct Document {
     pub(crate) namespaces: Vec<NamespaceBinding>,
     /// The characters of every text, comment and processing-instruction node and attribute value.
     pub(crate) text: String,
+    /// The IDs and IDREFs, made on first use.
+    pub(crate) ids: OnceLock<IdIndex>,
 }
 
 impl Document {
@@ -187,7 +190,13 @@ impl Document {
             attributes: Vec::new(),
             namespaces: Vec::new(),
             text: String::new(),
+            ids: OnceLock::new(),
         }
+    }
+
+    /// The document's IDs and IDREFs (made the first time they are asked for; the document is complete by then).
+    pub fn id_index(&self) -> &IdIndex {
+        self.ids.get_or_init(|| IdIndex::build(self))
     }
 
     pub fn names(&self) -> &NameTable {
