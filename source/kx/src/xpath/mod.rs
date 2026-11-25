@@ -43,6 +43,8 @@ mod tests_eval_dates;
 #[cfg(test)]
 mod tests_eval_functions;
 #[cfg(test)]
+mod tests_eval_lists;
+#[cfg(test)]
 mod tests_eval_maps;
 #[cfg(test)]
 mod tests_eval_path;

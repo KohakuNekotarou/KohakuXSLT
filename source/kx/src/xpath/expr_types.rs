@@ -4,7 +4,7 @@ use super::context::{DynamicContext, Focus};
 use super::expr::{Expr, ExprPtr, NamespacesPtr, atomize_into, placed};
 use super::sequence_types::{SeqTypeC, describe_type, matches_sequence};
 use crate::core::error::{Place, XPathError};
-use crate::xdm::cast::{cast, castable};
+use crate::xdm::cast::{cast, cast_to_list, castable};
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
 
@@ -16,13 +16,15 @@ pub enum CastTargetKind {
     Numeric,
     /// xs:error: no value.
     Error,
+    /// A built-in list type (xs:NMTOKENS, xs:IDREFS, xs:ENTITIES): a sequence of its item type.
+    List,
 }
 
 /// The target type of cast as / castable as (XPath 3.1 section 3.14.2).
 #[derive(Clone, Copy, Debug)]
 pub struct CastTarget {
     pub kind: CastTargetKind,
-    /// Atomic.
+    /// Atomic: the type; List: the item type.
     pub ty: Type,
     /// Written with '?'.
     pub allow_empty: bool,
@@ -65,14 +67,17 @@ struct Cast {
 }
 
 impl Cast {
-    fn cast_one(&self, a: &Atomic) -> Result<Atomic, XPathError> {
+    /// The value a cast to the target makes of a: one atomic value, or a list type's sequence.
+    fn cast_one(&self, a: &Atomic) -> Result<Sequence, XPathError> {
         let resolver = |prefix: &str| self.namespaces.resolve(prefix);
-        match self.target.kind {
-            CastTargetKind::Numeric if a.ty().is_numeric() => Ok(a.clone()),
-            CastTargetKind::Numeric => cast(a, Type::Double, Some(&resolver)),
-            CastTargetKind::Error => Err(XPathError::new("FORG0001", "no value can be cast to xs:error")),
-            CastTargetKind::Atomic => cast(a, self.target.ty, Some(&resolver)),
-        }
+        let one = match self.target.kind {
+            CastTargetKind::Numeric if a.ty().is_numeric() => a.clone(),
+            CastTargetKind::Numeric => cast(a, Type::Double, Some(&resolver))?,
+            CastTargetKind::Error => return Err(XPathError::new("FORG0001", "no value can be cast to xs:error")),
+            CastTargetKind::Atomic => cast(a, self.target.ty, Some(&resolver))?,
+            CastTargetKind::List => return Ok(cast_to_list(a, self.target.ty)?.into_iter().map(Item::Atomic).collect()),
+        };
+        Ok(vec![Item::Atomic(one)])
     }
 }
 
@@ -86,7 +91,7 @@ impl Expr for Cast {
         match atoms.as_slice() {
             [] if self.target.allow_empty => Ok(Sequence::new()),
             [] => Err(XPathError::new("XPTY0004", "cast as a type without '?' needs a value, not an empty sequence")),
-            [Item::Atomic(a)] => Ok(vec![Item::Atomic(self.cast_one(a)?)]),
+            [Item::Atomic(a)] => self.cast_one(a),
             _ => Err(XPathError::new("XPTY0004", format!("cast as needs one value, not {}", atoms.len()))),
         }
     }
@@ -104,6 +109,7 @@ impl Expr for Cast {
                 CastTargetKind::Numeric => Ok(a.ty().is_numeric() || castable(a, Type::Double, Some(&resolver))?),
                 CastTargetKind::Error => Ok(false),
                 CastTargetKind::Atomic => castable(a, self.target.ty, Some(&resolver)),
+                CastTargetKind::List => Ok(cast_to_list(a, self.target.ty).is_ok()),
             },
             _ => Ok(false),
         }

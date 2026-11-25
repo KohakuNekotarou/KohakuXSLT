@@ -73,10 +73,19 @@ impl SeqTypeC {
     }
 }
 
-/// The list types xs:NMTOKENS, xs:IDREFS and xs:ENTITIES: a cast may target one (not yet: KXNI0001), a sequence type
-/// may not (XPST0051).
+/// The item type of the list type xs:local - xs:NMTOKENS, xs:IDREFS or xs:ENTITIES; None for any other name.
+pub fn list_item_type(local: &str) -> Option<Type> {
+    match local {
+        "NMTOKENS" => Some(Type::NmToken),
+        "IDREFS" => Some(Type::IdRef),
+        "ENTITIES" => Some(Type::Entity),
+        _ => None,
+    }
+}
+
+/// The list types xs:NMTOKENS, xs:IDREFS and xs:ENTITIES: a cast may target one, a sequence type may not (XPST0051).
 pub fn is_list_type(local: &str) -> bool {
-    matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES")
+    list_item_type(local).is_some()
 }
 
 /// Whether XSD 1.1 or XPath 3.1 defines a type of this name in the xs namespace.

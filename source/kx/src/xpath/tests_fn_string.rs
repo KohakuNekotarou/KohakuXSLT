@@ -33,9 +33,36 @@ fn fn_string_basics() {
     assert_eq!(run("translate('abcdabc', 'abc', 'AB')"), "string \"ABdAB\"");
     assert_eq!(run("translate('aba', 'aa', 'xy')"), "string \"xbx\""); // the first occurrence decides
     assert_eq!(run("translate((), 'a', 'b')"), "string \"\"");
-    assert_eq!(run("upper-case('a')"), "KXNI0001");
-    assert_eq!(run("lower-case('A')"), "KXNI0001");
+    assert_eq!(run("upper-case('a')"), "string \"A\"");
+    assert_eq!(run("lower-case('A')"), "string \"a\"");
     assert_eq!(run("normalize-unicode('a')"), "KXNI0001");
+}
+
+#[test]
+fn case_mappings() {
+    // F&O 3.1 sections 5.4.7 and 5.4.8; qt3tests fn/upper-case.xml and fn/lower-case.xml.
+    println!("Unicode version of the case mappings: {:?}", char::UNICODE_VERSION);
+    for (expression, expected) in [
+        ("upper-case('ABc!D')", "string \"ABC!D\""),
+        ("lower-case('ABc!D')", "string \"abc!d\""),
+        ("upper-case(())", "string \"\""),
+        ("lower-case(())", "string \"\""),
+        ("string-to-codepoints(upper-case(codepoints-to-string(223)))", "integer 83, integer 83"),
+        ("string-to-codepoints(upper-case(codepoints-to-string(459)))", "integer 458"),
+        ("string-to-codepoints(upper-case(codepoints-to-string(64279)))", "integer 1348, integer 1341"),
+        ("string-to-codepoints(lower-case(codepoints-to-string(304)))", "integer 105, integer 775"),
+        ("string-to-codepoints(lower-case(codepoints-to-string(459)))", "integer 460"),
+        ("lower-case('\u{391}\u{3A3}')", "string \"\u{3B1}\u{3C2}\""),
+        ("lower-case('\u{391}\u{3A3}\u{391}')", "string \"\u{3B1}\u{3C3}\u{3B1}\""),
+        ("upper-case(lower-case('AbcDH'))", "string \"ABCDH\""),
+        ("upper-case()", "XPST0017"),
+        ("lower-case('a', 'b')", "XPST0017"),
+    ] {
+        assert_eq!(run(expression), expected, "{expression}");
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(run("string-length(upper-case(string-join((1 to 1000000) ! '\u{DF}')))"), "integer 2000000");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
 #[test]

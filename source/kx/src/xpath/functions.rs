@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::context::{ARRAY_NAMESPACE, CODEPOINT_COLLATION, DecimalFormats, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use super::expr::NamespacesPtr;
-use super::sequence_types::{SeqTypeC, is_list_type, parse_resolved_sequence_type};
+use super::sequence_types::{SeqTypeC, list_item_type, parse_resolved_sequence_type};
 use super::spec_signatures::{SPEC_SIGNATURES, SpecSignature};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
@@ -134,7 +134,11 @@ pub fn define_with(
     implementation: impl Fn(&mut CallContext<'_>, &mut [Sequence]) -> Result<Sequence, XPathError> + Send + Sync + 'static,
 ) {
     let result = if uri == XS_NAMESPACE {
-        signature_type(&format!("xs:{local}?"))
+        match list_item_type(local) {
+            // F&O 3.1 section 18.3: xs:NMTOKENS($arg as xs:anyAtomicType?) as xs:NMTOKEN*, ...
+            Some(item) => signature_type(&format!("xs:{}*", item.local_name())),
+            None => signature_type(&format!("xs:{local}?")),
+        }
     } else {
         let prefix = prefix_of(uri).unwrap_or_else(|| panic!("{local} is not in a namespace of the specification"));
         let spec = spec_signature(prefix, local, params.len(), variadic).unwrap_or_else(|| panic!("the specification has no {prefix}:{local}#{}", params.len()));
@@ -187,11 +191,10 @@ pub fn is_spec_function(uri: &str, local: &str, arity: usize) -> bool {
     SPEC_SIGNATURES.iter().any(|s| s.prefix == prefix && s.local == local && (s.params.len() == arity || (s.variadic && arity > s.params.len())))
 }
 
-/// For a name and arity the library has no function of: whether the specifications define one, so that it is a
-/// function this version does not have yet (KXNI0001) - one of F&O 3.1, or the constructor function of an atomic
-/// type not built yet or of a list type.
+/// For a name and arity the library has no function of: whether F&O 3.1 defines one, so that it is a function this
+/// version does not have yet (KXNI0001).
 pub fn is_not_built_yet(uri: &str, local: &str, arity: usize) -> bool {
-    is_spec_function(uri, local, arity) || (uri == XS_NAMESPACE && arity == 1 && is_list_type(local))
+    is_spec_function(uri, local, arity)
 }
 
 /// The name a function of the library carries as a function item: with the prefix its specification uses (fn,

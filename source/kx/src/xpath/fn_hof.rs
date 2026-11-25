@@ -1,6 +1,6 @@
 //! The higher-order functions of F&O 3.1 section 16 - fn:function-lookup, fn:function-name, fn:function-arity,
-//! fn:for-each, fn:filter, fn:fold-left, fn:fold-right, fn:for-each-pair, fn:sort, fn:apply - and
-//! fn:random-number-generator (section 4.9.1). Each call of a function argument is a step of work
+//! fn:for-each, fn:filter, fn:fold-left, fn:fold-right, fn:for-each-pair, fn:sort, fn:apply, fn:load-xquery-module
+//! (FOQM0006: there is no XQuery processor) - and fn:random-number-generator (section 4.9.1). Each call of a function argument is a step of work
 //! (DynamicContext::tick), and what they build is held to Limits::max_sequence_length.
 
 use std::sync::{Arc, LazyLock};
@@ -367,6 +367,12 @@ pub fn register_hof_functions(library: &mut FunctionLibrary) {
     define(library, FN_NAMESPACE, "sort", &["item()*", "xs:string?"], sort);
     define(library, FN_NAMESPACE, "sort", &["item()*", "xs:string?", "function(item()) as xs:anyAtomicType*"], sort);
     define(library, FN_NAMESPACE, "apply", &["function(*)", "array(*)"], apply);
+    // Section 16.3.1: no XQuery processor is available to load a module with.
+    let no_xquery = |_: &mut CallContext<'_>, _: &mut [Sequence]| -> Result<Sequence, XPathError> {
+        Err(XPathError::new("FOQM0006", "fn:load-xquery-module: no XQuery processor is available"))
+    };
+    define(library, FN_NAMESPACE, "load-xquery-module", &["xs:string"], no_xquery);
+    define(library, FN_NAMESPACE, "load-xquery-module", &["xs:string", "map(*)"], no_xquery);
     define(library, FN_NAMESPACE, "random-number-generator", &[], random_number_generator);
     define(library, FN_NAMESPACE, "random-number-generator", &["xs:anyAtomicType?"], random_number_generator);
 }

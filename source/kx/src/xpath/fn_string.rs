@@ -1,7 +1,8 @@
 //! The string functions of F&O 3.1: code points (section 5.2), comparing strings (5.3.6, 5.3.7, 5.3.9), functions on
 //! string values (5.4) and substring matching (5.5). Strings are compared under the Unicode codepoint collation, the
-//! only one this version has (any other is FOCH0002); positions and lengths count code points. fn:upper-case,
-//! fn:lower-case and fn:normalize-unicode need Unicode's tables and come later.
+//! only one this version has (any other is FOCH0002); positions and lengths count code points. fn:upper-case and
+//! fn:lower-case take Rust's standard case mappings; fn:normalize-unicode needs Unicode's normalization and comes
+//! later.
 
 use std::collections::HashMap;
 
@@ -214,6 +215,9 @@ pub fn register_string_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "normalize-space", &[], |call, _| Ok(normalize_space(&context_string(call)?)));
     define(lib, fn_, "normalize-space", &["xs:string?"], |_, a| Ok(normalize_space(text(&a[0]))));
     define(lib, fn_, "translate", &["xs:string?", "xs:string", "xs:string"], |_, a| Ok(translate(a)));
+    // Unicode's default case conversion: full mappings, Final_Sigma, nothing tailored to a language (5.4.7, 5.4.8).
+    define(lib, fn_, "upper-case", &["xs:string?"], |_, a| Ok(string(text(&a[0]).to_uppercase())));
+    define(lib, fn_, "lower-case", &["xs:string?"], |_, a| Ok(string(text(&a[0]).to_lowercase())));
     define_matching(lib, "contains", contains);
     define_matching(lib, "starts-with", starts_with);
     define_matching(lib, "ends-with", ends_with);

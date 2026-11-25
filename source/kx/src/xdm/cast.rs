@@ -340,6 +340,21 @@ pub fn cast(value: &Atomic, target: Type, resolver: Option<PrefixResolver<'_>>) 
     Err(not_castable(value, target))
 }
 
+/// value cast to the built-in list type whose item type is item (xs:NMTOKEN, xs:IDREF or xs:ENTITY; F&O 3.1 section
+/// 19.3.6): its white space collapsed, each space-separated token a value of item. XPTY0004 unless value is an
+/// xs:string (or of a type derived from it) or an xs:untypedAtomic; FORG0001 for a token that is not a value of item,
+/// and for no token at all (the three types' minLength is 1).
+pub fn cast_to_list(value: &Atomic, item: Type) -> Result<Vec<Atomic>, XPathError> {
+    let (Type::String | Type::UntypedAtomic, Some(text)) = (value.ty().primitive(), value.as_str()) else {
+        return Err(fail("XPTY0004", format!("only a string can be cast to a list of {}, not an {}", type_name(item), type_name(value.ty()))));
+    };
+    let collapsed = collapse(text);
+    if collapsed.is_empty() {
+        return Err(fail("FORG0001", format!("a list of {} needs at least one item", type_name(item))));
+    }
+    collapsed.split(' ').map(|token| from_lexical(token, item, None)).collect()
+}
+
 /// Whether cast would succeed; still XPST0080 for a target nothing can be cast to.
 pub fn castable(value: &Atomic, target: Type, resolver: Option<PrefixResolver<'_>>) -> Result<bool, XPathError> {
     if target == Type::AnyAtomic || target == Type::Notation {
