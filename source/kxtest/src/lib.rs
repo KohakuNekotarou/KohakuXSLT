@@ -7,5 +7,6 @@ pub mod normtest;
 pub mod qt3;
 pub mod qt3run;
 pub mod suite_xml;
+pub mod x30run;
 #[cfg(test)]
 mod xpath_icu_tests;

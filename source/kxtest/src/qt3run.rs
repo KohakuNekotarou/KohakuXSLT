@@ -28,7 +28,7 @@ use crate::qt3::applies_to_xpath31;
 use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, local_name, print};
 
 /// The stack an evaluation runs on (the parser's nesting limit needs far less; this leaves room).
-const CASE_STACK: usize = 64 * 1024 * 1024;
+pub(crate) const CASE_STACK: usize = 64 * 1024 * 1024;
 
 /// The implicit timezone the cases are evaluated and compared in: UTC, the dynamic context's default, so the results
 /// do not depend on the machine's timezone.
@@ -54,26 +54,26 @@ impl Default for Qt3RunOptions {
     }
 }
 
-fn trim(s: &str) -> &str {
+pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches([' ', '\t', '\r', '\n'])
 }
 
 /// fn:normalize-space: XML white space collapsed to single spaces and trimmed.
-fn collapse_space(s: &str) -> String {
+pub(crate) fn collapse_space(s: &str) -> String {
     s.split([' ', '\t', '\r', '\n']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-fn is_true_attribute(element: &NodeRef, name: &str) -> bool {
+pub(crate) fn is_true_attribute(element: &NodeRef, name: &str) -> bool {
     matches!(trim(&attribute(element, name)), "true" | "1")
 }
 
 /// The library's own errors: not built yet (KXNI), a limit (KXLM), and failures of the run itself.
-fn is_own_error(code: &str) -> bool {
+pub(crate) fn is_own_error(code: &str) -> bool {
     code.starts_with("KX") || code == "EXCEPTION"
 }
 
 /// The file: URI of path (made absolute).
-fn file_uri(path: &Path) -> String {
+pub(crate) fn file_uri(path: &Path) -> String {
     file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
@@ -81,10 +81,10 @@ fn file_uri(path: &Path) -> String {
 
 /// The suite's case-blind collation: catalog-schema.xsd says its tests compare only ASCII letters, case-blind, in
 /// the English alphabet's order - which the HTML ASCII case-insensitive collation is.
-const CASEBLIND: &str = "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
+pub(crate) const CASEBLIND: &str = "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
 
 /// The collations the cases can name: InDesign's ICU for the UCA (when it is found), and caseblind.
-fn collations() -> Arc<Collations> {
+pub(crate) fn collations() -> Arc<Collations> {
     static COLLATIONS: OnceLock<Arc<Collations>> = OnceLock::new();
     COLLATIONS
         .get_or_init(|| {
@@ -458,7 +458,7 @@ fn escape_text(s: &str) -> String {
 /// The result serialized as XML (no declaration, no indentation): nodes as they are, a document as its children,
 /// adjacent atomic values separated by a space, arrays flattened (Serialization 3.1, sequence normalization). None
 /// for what cannot be serialized (attribute and namespace nodes on their own, maps and functions: SENR0001).
-fn serialize_result(value: &[Item]) -> Option<String> {
+pub(crate) fn serialize_result(value: &[Item]) -> Option<String> {
     let options = SerializeOptions { omit_xml_declaration: true };
     let mut out = String::new();
     let mut previous_atomic = false;
@@ -524,7 +524,7 @@ fn same_element(doc: &Document, a: u32, b: u32, ignore_prefixes: bool) -> bool {
 
 /// Whether two XML fragments are the same tree: elements (names, attributes, namespaces unless ignore_prefixes),
 /// text, comments and processing instructions. Not recursive.
-fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
+pub(crate) fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
     // Both in one document, so their names share codes: <z><z>a</z><z>b</z></z>.
     let Ok(doc) = parse_document(format!("<z><z>{a}</z><z>{b}</z></z>").as_bytes(), &ParseOptions::default()) else {
         return false;
@@ -774,13 +774,13 @@ fn is_permutation(actual: &[Item], expected: &[Item]) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Verdict {
-    verdict: String,
-    detail: String,
+pub(crate) struct Verdict {
+    pub(crate) verdict: String,
+    pub(crate) detail: String,
 }
 
 impl Verdict {
-    fn new(verdict: &str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(verdict: &str, detail: impl Into<String>) -> Self {
         Self { verdict: verdict.into(), detail: detail.into() }
     }
 }
@@ -811,15 +811,15 @@ fn judge_case(env: &Environment, outcome: &Outcome, assertion: &NodeRef, options
 // --- The run ---
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Counts {
-    pass: usize,
-    wrong_error: usize,
-    fail: usize,
-    not_applicable: usize,
+pub(crate) struct Counts {
+    pub(crate) pass: usize,
+    pub(crate) wrong_error: usize,
+    pub(crate) fail: usize,
+    pub(crate) not_applicable: usize,
 }
 
 impl Counts {
-    fn add(&mut self, verdict: &str) {
+    pub(crate) fn add(&mut self, verdict: &str) {
         match verdict {
             "pass" => self.pass += 1,
             "wrongError" => self.wrong_error += 1,
@@ -827,15 +827,15 @@ impl Counts {
             _ => self.not_applicable += 1,
         }
     }
-    fn run(&self) -> usize {
+    pub(crate) fn run(&self) -> usize {
         self.pass + self.wrong_error + self.fail
     }
-    fn all(&self) -> usize {
+    pub(crate) fn all(&self) -> usize {
         self.run() + self.not_applicable
     }
 }
 
-fn percent(part: usize, whole: usize) -> String {
+pub(crate) fn percent(part: usize, whole: usize) -> String {
     if whole == 0 {
         return "-".into();
     }
@@ -844,7 +844,7 @@ fn percent(part: usize, whole: usize) -> String {
 
 /// What a fail's detail is about, for counting the commonest reasons: an error's code and message without its place,
 /// or the kind of assertion a wrong result did not meet.
-fn reason_of(detail: &str) -> String {
+pub(crate) fn reason_of(detail: &str) -> String {
     if detail.starts_with("got ") {
         let Some(e) = detail.find("; expected ") else {
             return "wrong result".into();
@@ -1039,7 +1039,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
 }
 
 /// How many of the slowest cases the counts name.
-const SLOWEST_SHOWN: usize = 10;
+pub(crate) const SLOWEST_SHOWN: usize = 10;
 
 /// "set\tcase" -> verdict, from a qt3run TSV (its header skipped); None when it cannot be read.
 fn read_verdicts(path: &str) -> Option<BTreeMap<String, String>> {

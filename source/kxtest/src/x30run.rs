@@ -1,0 +1,748 @@
+//! Running w3c/xslt30-test: every test case that applies to XSLT 3.0 (and to what this processor claims), its
+//! stylesheet compiled and run in its environment, the result judged by its assertions the way the suite's
+//! admin/catalog-schema.xsd describes them ("kxtest x30run"); two runs compare with "kxtest x30compare" (the qt3run
+//! comparison: the same TSV).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use kx::core::error::XPathError;
+use kx::host::{read_file, run_with_stack, write_file};
+use kx::tree::{NodeRef, parse_document};
+use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_value};
+use kx::xml::ParseOptions;
+use kx::xpath::resources::Resources;
+use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
+use kx::xslt::{CompileOptions, Initial, Message, Transformer, XSLT_NAMESPACE, compile};
+
+use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, collations, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, serialize_result, trim};
+use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, local_name, print};
+
+/// How long one case may run.
+const CASE_TIME_LIMIT_MS: u32 = 5_000;
+
+#[derive(Clone, Debug, Default)]
+pub struct X30RunOptions {
+    /// Only the test set of this name ("" for all).
+    pub set: String,
+    /// Only the test case of this name ("" for all).
+    pub test_case: String,
+}
+
+// --- Dependencies ---
+
+/// Whether a spec dependency's value lets the case run under XSLT 3.0.
+fn applies_to_xslt30(spec: &str) -> bool {
+    spec.trim().is_empty() || spec.split_whitespace().any(|w| matches!(w, "XSLT30" | "XSLT30+" | "XSLT20+" | "XSLT10+"))
+}
+
+/// The characters combinations_for_numbering names, as format-integer pictures.
+fn numbering_picture(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "CIRCLED DIGIT ONE" => "\u{2460}",
+        "DIGIT ONE FULL STOP" => "\u{2488}",
+        "DINGBAT NEGATIVE CIRCLED DIGIT ONE" => "\u{2776}",
+        "DINGBAT CIRCLED SANS-SERIF DIGIT ONE" => "\u{2780}",
+        "DINGBAT NEGATIVE CIRCLED SANS-SERIF DIGIT ONE" => "\u{278A}",
+        "PARENTHESIZED DIGIT ONE" => "\u{2474}",
+        "DOUBLE CIRCLED DIGIT ONE" => "\u{24F5}",
+        "PARENTHESIZED IDEOGRAPH ONE" => "\u{3220}",
+        "CIRCLED IDEOGRAPH ONE" => "\u{3280}",
+        _ => return None,
+    })
+}
+
+/// Whether this processor has what a dependency names (feature, or another kind with its value).
+fn has(kind: &str, value: &str) -> bool {
+    match kind {
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5"),
+        "unicode-version" => value.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major <= 16),
+        "year_component_values" => true,
+        "additional_normalization_form" | "unparsed_text_encoding" | "default_output_encoding" | "default_calendar_in_date_formatting_functions" => true,
+        "supported_calendars_in_date_formatting_functions" => kx::format::datetime::supports_calendar(value),
+        "default_html_version" => value == "5",
+        "maximum_number_of_decimal_digits" => true,
+        "on-multiple-match" => value == "recover",
+        "combinations_for_numbering" => numbering_picture(value).is_some_and(kx::format::numbering::supports_numbering),
+        "languages_for_numbering" => kx::format::language(Some(value)).is_some(),
+        _ => false,
+    }
+}
+
+/// The dependencies a test set or case declares: (kind, value, satisfied).
+fn dependencies_of(owner: &NodeRef) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for d in child_elements(owner).into_iter().filter(|c| local_name(c) == "dependencies") {
+        for c in child_elements(&d) {
+            out.push((local_name(&c).to_owned(), trim(&attribute(&c, "value")).to_owned(), trim(&attribute(&c, "satisfied")) != "false"));
+        }
+    }
+    out
+}
+
+/// None when the dependencies are satisfied, else what is missing.
+fn unsatisfied(dependencies: &[(String, String, bool)]) -> Option<String> {
+    for (kind, value, wanted) in dependencies {
+        if kind == "spec" {
+            if !applies_to_xslt30(value) {
+                return Some(format!("spec {value}"));
+            }
+            continue;
+        }
+        if has(kind, value) != *wanted {
+            return Some(format!("dependency {kind}={value}{}", if *wanted { "" } else { " (absent)" }));
+        }
+    }
+    None
+}
+
+// --- Environments ---
+
+#[derive(Default)]
+struct Environment {
+    /// Why this processor cannot provide it ("" when it can): the case is n/a.
+    unusable: String,
+    /// Why building it failed: the case fails.
+    failed: String,
+    /// The source with role ".": the global context item.
+    context: Option<Item>,
+    /// Sources with role "$name" and params: stylesheet parameters.
+    params: Vec<(QNameValue, Sequence)>,
+    /// A stylesheet the environment names (used when the test names none).
+    stylesheet: Option<PathBuf>,
+    resources: Arc<Resources>,
+}
+
+/// The value of a param element's select (with its as, when it has one), evaluated in an empty context.
+fn param_value(element: &NodeRef) -> Result<Sequence, XPathError> {
+    let select = attribute(element, "select");
+    let text = if has_attribute(element, "as") { format!("({select}) treat as {}", attribute(element, "as")) } else { select };
+    let mut sc = StaticContext::default();
+    for (prefix, uri) in namespaces_of(element) {
+        if !prefix.is_empty() {
+            sc.namespaces.insert(prefix, uri);
+        }
+    }
+    let compiled = compile_xpath(if text.trim().is_empty() { "()" } else { &text }, &sc)?;
+    evaluate(&compiled, &mut DynamicContext::default())
+}
+
+/// The in-scope namespaces of a catalog element: (prefix, URI).
+fn namespaces_of(element: &NodeRef) -> Vec<(String, String)> {
+    let doc = &element.doc;
+    let names = doc.names();
+    kx::tree::in_scope_bindings(doc, element.index).iter().map(|b| (names.prefix(b.prefix).to_owned(), names.uri_text(b.uri).to_owned())).collect()
+}
+
+/// A param's name (QName in the catalog element's namespaces; none: no namespace).
+fn param_name(element: &NodeRef) -> QNameValue {
+    let name = trim(&attribute(element, "name")).to_owned();
+    let (prefix, local) = name.split_once(':').unwrap_or(("", &name));
+    let uri = if prefix.is_empty() { String::new() } else { namespaces_of(element).into_iter().find(|(p, _)| p == prefix).map(|(_, u)| u).unwrap_or_default() };
+    QNameValue { prefix: prefix.to_owned(), uri, local: local.to_owned() }
+}
+
+fn build_environment(element: &NodeRef, folder: &Path) -> Arc<Environment> {
+    let mut env = Environment { resources: Arc::new(Resources { decoder: host().decoder, ..Resources::files() }), ..Environment::default() };
+    for child in child_elements(element) {
+        match local_name(&child) {
+            "source" => {
+                let role = trim(&attribute(&child, "role")).to_owned();
+                if has_attribute(&child, "validation") && !matches!(trim(&attribute(&child, "validation")), "skip" | "strip") {
+                    env.unusable = "source validation".into();
+                    return Arc::new(env);
+                }
+                let doc = if has_attribute(&child, "file") {
+                    let path = folder.join(attribute(&child, "file"));
+                    load(&path.to_string_lossy())
+                } else if let Some(content) = child_elements(&child).into_iter().find(|c| local_name(c) == "content") {
+                    let base = file_uri(&folder.join("_content.xml"));
+                    parse_document(content.string_value().as_bytes(), &ParseOptions { base_uri: base, ..ParseOptions::default() }).map_err(|e| e.describe())
+                } else {
+                    continue;
+                };
+                let doc = match doc {
+                    Ok(d) => d,
+                    Err(e) => {
+                        env.failed = format!("environment: source not read: {e}");
+                        return Arc::new(env);
+                    }
+                };
+                let item = Item::Node(NodeRef::root(&doc));
+                if role == "." {
+                    env.context = Some(item);
+                } else if let Some(name) = role.strip_prefix('$') {
+                    env.params.push((QNameValue { prefix: String::new(), uri: String::new(), local: name.to_owned() }, vec![item]));
+                }
+            }
+            "param" => {
+                if trim(&attribute(&child, "static")) == "yes" {
+                    env.unusable = "static parameters (M3b)".into();
+                    return Arc::new(env);
+                }
+                match param_value(&child) {
+                    Ok(v) => env.params.push((param_name(&child), v)),
+                    Err(e) => {
+                        env.failed = format!("environment: param: {} {}", e.code, e.message);
+                        return Arc::new(env);
+                    }
+                }
+            }
+            "stylesheet" => env.stylesheet = Some(folder.join(attribute(&child, "file"))),
+            "schema" => {
+                env.unusable = "schema".into();
+                return Arc::new(env);
+            }
+            "collation" | "resource" | "collection" | "package" | "output" => {
+                env.unusable = format!("environment {}", local_name(&child));
+                return Arc::new(env);
+            }
+            _ => {}
+        }
+    }
+    Arc::new(env)
+}
+
+// --- Running a case ---
+
+#[derive(Default)]
+struct Outcome {
+    error: Option<XPathError>,
+    principal: Sequence,
+    serialized: Option<Result<String, XPathError>>,
+    messages: Vec<Message>,
+}
+
+impl Outcome {
+    fn error_text(&self) -> String {
+        self.error.as_ref().map(|e| format!("{}: {}", e.code, e.message)).unwrap_or_default()
+    }
+}
+
+/// What the test element asks for: the stylesheet, the parameters, the initial template or mode, the output.
+struct Test {
+    stylesheet: Option<PathBuf>,
+    params: Vec<(QNameValue, Sequence)>,
+    initial: Initial,
+    serialize: bool,
+    unusable: String,
+    failed: String,
+}
+
+fn read_test(test: &NodeRef, folder: &Path) -> Test {
+    let mut t = Test { stylesheet: None, params: Vec::new(), initial: Initial::Default, serialize: false, unusable: String::new(), failed: String::new() };
+    for child in child_elements(test) {
+        match local_name(&child) {
+            "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
+            "param" => {
+                if trim(&attribute(&child, "static")) == "yes" {
+                    t.unusable = "static parameters (M3b)".into();
+                } else {
+                    match param_value(&child) {
+                        Ok(v) => t.params.push((param_name(&child), v)),
+                        Err(e) => t.failed = format!("param: {} {}", e.code, e.message),
+                    }
+                }
+            }
+            "initial-template" => {
+                let name = if has_attribute(&child, "name") {
+                    param_name(&child)
+                } else {
+                    QNameValue { prefix: "xsl".into(), uri: XSLT_NAMESPACE.into(), local: "initial-template".into() }
+                };
+                t.initial = Initial::Template(name);
+            }
+            "initial-mode" => t.failed = "KXNI0001: an initial mode is not implemented yet".into(),
+            "initial-function" => t.failed = "KXNI0001: an initial function is not implemented yet".into(),
+            "output" => t.serialize = trim(&attribute(&child, "serialize")) == "yes",
+            "package" => t.unusable = "packages".into(),
+            _ => {}
+        }
+    }
+    t
+}
+
+fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
+    let fail = |e: XPathError| Outcome { error: Some(e), ..Outcome::default() };
+    let doc = match load(&stylesheet.to_string_lossy()) {
+        Ok(d) => d,
+        Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
+    };
+    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet) }) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let mut transformer = Transformer::new(compiled);
+    transformer.global_context_item = env.context.clone();
+    transformer.params = env.params.iter().chain(&test.params).cloned().collect();
+    transformer.initial = test.initial.clone();
+    let mut dc = DynamicContext::default();
+    dc.resources = env.resources.clone();
+    dc.collations = collations();
+    dc.limits.time_limit_ms = CASE_TIME_LIMIT_MS;
+    match transformer.run(&mut dc) {
+        Ok(results) => {
+            let serialized = Some(transformer.serialize(&results, &mut dc));
+            Outcome { error: None, principal: results.principal, serialized, messages: results.messages }
+        }
+        Err(e) => fail(e),
+    }
+}
+
+// --- Judging ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tri {
+    False,
+    True,
+    Unknown,
+}
+
+fn of(b: bool) -> Tri {
+    if b { Tri::True } else { Tri::False }
+}
+
+struct Judge<'a> {
+    folder: &'a Path,
+    outcome: &'a Outcome,
+    why: String,
+}
+
+impl Judge<'_> {
+    fn note(&mut self, expected: &str) -> Tri {
+        if self.why.len() < 400 {
+            if !self.why.is_empty() {
+                self.why += " | ";
+            }
+            self.why += &expected[..expected.floor_char_boundary(200)];
+        }
+        Tri::False
+    }
+
+    /// The assertion's expression evaluated with the result (a document node) as context item, in the assertion
+    /// element's namespaces (no default element namespace).
+    fn evaluate(&self, assertion: &NodeRef, text: &str, context: &[Item], extra: &[(&str, Sequence)]) -> Result<Sequence, XPathError> {
+        let mut sc = StaticContext::default();
+        for (prefix, uri) in namespaces_of(assertion) {
+            if !prefix.is_empty() {
+                sc.namespaces.insert(prefix, uri);
+            }
+        }
+        let mut dc = DynamicContext::default();
+        for (name, value) in extra {
+            sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: (*name).to_owned() });
+            dc.variables.push(value.clone());
+        }
+        let compiled = compile_xpath(text, &sc)?;
+        if let [item] = context {
+            dc.set_context_item(item.clone());
+        }
+        evaluate(&compiled, &mut dc)
+    }
+
+    fn check(&mut self, assertion: &NodeRef) -> Tri {
+        let tag = local_name(assertion).to_owned();
+        match tag.as_str() {
+            "any-of" | "all-of" => {
+                let any = tag == "any-of";
+                let mut unknown = false;
+                for child in child_elements(assertion) {
+                    let t = self.check(&child);
+                    if t == Tri::Unknown {
+                        unknown = true;
+                    } else if (t == Tri::True) == any {
+                        return t;
+                    }
+                }
+                if unknown { Tri::Unknown } else { of(!any) }
+            }
+            "not" => match child_elements(assertion).first() {
+                None => Tri::Unknown,
+                Some(child) => match self.check(child) {
+                    Tri::Unknown => Tri::Unknown,
+                    t => of(t == Tri::False),
+                },
+            },
+            "error" => {
+                let code = trim(&attribute(assertion, "code")).to_owned();
+                match &self.outcome.error {
+                    Some(e) if !is_own_error(&e.code) && (code == "*" || code == e.code) => Tri::True,
+                    Some(_) => self.note(&format!("the error {code}")),
+                    None => self.note(&format!("an error {code}")),
+                }
+            }
+            "assert-result-document" => {
+                if self.why.is_empty() {
+                    self.why = "assert-result-document (M3d)".into();
+                }
+                Tri::Unknown
+            }
+            "assert-warning" => self.note("a warning"),
+            "assert-message" => {
+                let messages: Vec<Sequence> = self.outcome.messages.iter().map(|m| m.content.clone()).collect();
+                let inner = child_elements(assertion);
+                let Some(inner) = inner.first() else { return Tri::Unknown };
+                for content in messages {
+                    let sub = Outcome { principal: content, ..Outcome::default() };
+                    let mut judge = Judge { folder: self.folder, outcome: &sub, why: String::new() };
+                    if judge.check(inner) == Tri::True {
+                        return Tri::True;
+                    }
+                }
+                self.note("assert-message")
+            }
+            _ if self.outcome.error.is_some() => self.note(&format!("{tag} {}", trim(&assertion.string_value()))),
+            "assert-serialization-error" => match &self.outcome.serialized {
+                Some(Err(e)) if trim(&attribute(assertion, "code")) == e.code || trim(&attribute(assertion, "code")) == "*" => Tri::True,
+                _ => self.note(&format!("the serialization error {}", trim(&attribute(assertion, "code")))),
+            },
+            _ => self.check_value(&tag, assertion),
+        }
+    }
+
+    fn check_value(&mut self, tag: &str, assertion: &NodeRef) -> Tri {
+        let r = self.outcome.principal.clone();
+        let text = assertion.string_value();
+        let what = format!("{tag} {}", trim(&text));
+        match tag {
+            "assert" => match self.evaluate(assertion, &text, &r, &[]).and_then(|v| effective_boolean_value(&v)) {
+                Ok(true) => Tri::True,
+                Ok(false) => self.note(&what),
+                Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
+            },
+            "assert-eq" | "assert-type" | "assert-deep-eq" | "assert-count" | "assert-empty" => {
+                let expression = match tag {
+                    "assert-eq" => format!("$result eq ({text})"),
+                    "assert-type" => format!("$result instance of {text}"),
+                    "assert-deep-eq" => format!("deep-equal($result, ({text}))"),
+                    "assert-count" => format!("count($result) eq {text}"),
+                    _ => "empty($result)".to_owned(),
+                };
+                match self.evaluate(assertion, &expression, &[], &[("result", r)]) {
+                    Ok(v) if effective_boolean_value(&v) == Ok(true) => Tri::True,
+                    Ok(_) => self.note(&what),
+                    Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
+                }
+            }
+            "assert-string-value" => {
+                let mut actual = match r.iter().map(string_value).collect::<Result<Vec<_>, _>>() {
+                    Ok(values) => values.join(" "),
+                    Err(e) => return self.note(&format!("{what} (no string value: {} {})", e.code, e.message)),
+                };
+                let mut expected = text.clone();
+                if is_true_attribute(assertion, "normalize-space") {
+                    actual = collapse_space(&actual);
+                    expected = collapse_space(&expected);
+                }
+                if actual == expected { Tri::True } else { self.note(&what) }
+            }
+            "assert-xml" => self.check_xml(assertion, &serialize_result(&r), &what),
+            "assert-serialization" => {
+                let serialized = match &self.outcome.serialized {
+                    Some(Ok(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                self.check_xml(assertion, &serialized.map(|s| strip_declaration(&s)), &what)
+            }
+            "serialization-matches" => {
+                let Some(Ok(serialized)) = &self.outcome.serialized else {
+                    return self.note(&format!("{what} (not serialized)"));
+                };
+                let flags = attribute(assertion, "flags");
+                let values = [("s", vec![Item::Atomic(kx::xdm::item::Atomic::string(serialized.clone()))]), ("p", vec![Item::Atomic(kx::xdm::item::Atomic::string(text.clone()))]), ("f", vec![Item::Atomic(kx::xdm::item::Atomic::string(flags))])];
+                match self.evaluate(assertion, "matches($s, $p, $f)", &[], &values) {
+                    Ok(v) if effective_boolean_value(&v) == Ok(true) => Tri::True,
+                    Ok(_) => self.note(&what),
+                    Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
+                }
+            }
+            _ => {
+                if self.why.is_empty() {
+                    self.why = format!("unknown assertion {tag}");
+                }
+                Tri::Unknown
+            }
+        }
+    }
+
+    fn check_xml(&mut self, assertion: &NodeRef, actual: &Option<String>, what: &str) -> Tri {
+        let mut expected = assertion.string_value();
+        if has_attribute(assertion, "file") {
+            match read_file(&self.folder.join(attribute(assertion, "file")).to_string_lossy()) {
+                Ok(bytes) => expected = String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => return self.note(&format!("{what} (file not read: {e})")),
+            }
+        }
+        let Some(actual) = actual else {
+            return self.note(&format!("{what} (the result cannot be serialized)"));
+        };
+        let expected = strip_declaration(&expected);
+        let trimmed = expected.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+        let expected = if trimmed.starts_with('<') && trimmed.ends_with('>') { trimmed.to_owned() } else { expected };
+        let actual = strip_declaration(actual);
+        if actual == expected || same_xml(&actual, &expected, is_true_attribute(assertion, "ignore-prefixes")) {
+            return Tri::True;
+        }
+        self.note(what)
+    }
+}
+
+/// An XML text without its XML declaration (and the white space after it).
+fn strip_declaration(s: &str) -> String {
+    let t = s.trim_start_matches('\u{FEFF}');
+    if t.starts_with("<?xml ")
+        && let Some(end) = t.find("?>")
+    {
+        return t[end + 2..].trim_start_matches(['\r', '\n']).to_owned();
+    }
+    t.to_owned()
+}
+
+fn expects_error(node: &NodeRef) -> bool {
+    local_name(node) == "error" || child_elements(node).iter().any(expects_error)
+}
+
+fn judge_case(outcome: &Outcome, assertion: &NodeRef, folder: &Path) -> Verdict {
+    let mut judge = Judge { folder, outcome, why: String::new() };
+    let t = judge.check(assertion);
+    if t == Tri::True {
+        return Verdict::new("pass", outcome.error.as_ref().map(|e| e.code.clone()).unwrap_or_default());
+    }
+    if t == Tri::Unknown {
+        return Verdict::new("n/a", judge.why);
+    }
+    if let Some(e) = &outcome.error {
+        if !is_own_error(&e.code) && expects_error(assertion) {
+            return Verdict::new("wrongError", format!("{}; expected {}", outcome.error_text(), judge.why));
+        }
+        return Verdict::new("fail", outcome.error_text());
+    }
+    let got = serialize_result(&outcome.principal).unwrap_or_else(|| "(not serializable)".into());
+    Verdict::new("fail", format!("got {}; expected {}", &got[..got.floor_char_boundary(120)], judge.why))
+}
+
+// --- The run ---
+
+/// Runs the cases of the suite at root (its catalog.xml) and writes one line per case to out_tsv: verdict, test set,
+/// test case, detail, stylesheet (as qt3run does). Prints the counts, the commonest reasons for fail and the
+/// slowest cases. Exit code 0.
+pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
+    let started = Instant::now();
+    let folder = Path::new(root);
+    let catalog = match load(&folder.join("catalog.xml").to_string_lossy()) {
+        Ok(doc) => doc,
+        Err(e) => {
+            print(&format!("catalog not read\t{e}"));
+            return 0;
+        }
+    };
+    let mut tsv = String::from("verdict\tset\tcase\tdetail\tstylesheet\n");
+    let mut total = Counts::default();
+    let mut by_folder: BTreeMap<String, Counts> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut slowest: Vec<(u128, String)> = Vec::new();
+    let mut sets_run = 0;
+    for set_ref in child_elements(&NodeRef::document_element(&catalog)).into_iter().filter(|c| local_name(c) == "test-set") {
+        let set_name = attribute(&set_ref, "name");
+        if !options.set.is_empty() && set_name != options.set {
+            continue;
+        }
+        let file = attribute(&set_ref, "file");
+        let group = file.split('/').nth(1).unwrap_or_default().to_owned();
+        let set_file = folder.join(&file);
+        let set_folder = set_file.parent().unwrap_or(folder).to_path_buf();
+        let set_doc = match load(&set_file.to_string_lossy()) {
+            Ok(doc) => doc,
+            Err(e) => {
+                print(&format!("test set not read\t{e}"));
+                continue;
+            }
+        };
+        let set_element = NodeRef::document_element(&set_doc);
+        let set_dependencies = dependencies_of(&set_element);
+        let mut environments: BTreeMap<String, NodeRef> = BTreeMap::new();
+        let mut built: BTreeMap<String, Arc<Environment>> = BTreeMap::new();
+        let mut cases = Vec::new();
+        for child in child_elements(&set_element) {
+            match local_name(&child) {
+                "environment" => {
+                    environments.insert(attribute(&child, "name"), child);
+                }
+                "test-case" => cases.push(child),
+                _ => {}
+            }
+        }
+        for case in &cases {
+            let case_name = attribute(case, "name");
+            if !options.test_case.is_empty() && case_name != options.test_case {
+                continue;
+            }
+            let mut dependencies = set_dependencies.clone();
+            dependencies.extend(dependencies_of(case));
+            let (mut test, mut result, mut environment) = (None, None, None);
+            for child in child_elements(case) {
+                match local_name(&child) {
+                    "test" => test = Some(child),
+                    "result" => result = Some(child),
+                    "environment" => environment = Some(child),
+                    _ => {}
+                }
+            }
+            let mut verdict = unsatisfied(&dependencies).map(|missing| Verdict::new("n/a", missing));
+            if verdict.as_ref().is_some_and(|v| v.detail.starts_with("spec ")) {
+                continue; // not a case of XSLT 3.0
+            }
+            let env = match &environment {
+                None => Arc::new(Environment::default()),
+                Some(e) => {
+                    let reference = attribute(e, "ref");
+                    if reference.is_empty() {
+                        build_environment(e, &set_folder)
+                    } else if let Some(element) = environments.get(&reference) {
+                        built.entry(reference).or_insert_with(|| build_environment(element, &set_folder)).clone()
+                    } else {
+                        verdict.get_or_insert_with(|| Verdict::new("n/a", format!("environment {reference} not found")));
+                        Arc::new(Environment::default())
+                    }
+                }
+            };
+            if verdict.is_none() {
+                if !env.unusable.is_empty() {
+                    verdict = Some(Verdict::new("n/a", env.unusable.clone()));
+                } else if !env.failed.is_empty() {
+                    verdict = Some(Verdict::new("fail", env.failed.clone()));
+                }
+            }
+            let t = test.as_ref().map(|t| read_test(t, &set_folder));
+            let stylesheet = t.as_ref().and_then(|t| t.stylesheet.clone()).or_else(|| env.stylesheet.clone());
+            if verdict.is_none() {
+                verdict = match (&t, &stylesheet) {
+                    (Some(t), _) if !t.unusable.is_empty() => Some(Verdict::new("n/a", t.unusable.clone())),
+                    (Some(t), _) if !t.failed.is_empty() => Some(Verdict::new("fail", t.failed.clone())),
+                    (_, None) => Some(Verdict::new("n/a", "no stylesheet")),
+                    _ => None,
+                };
+            }
+            let stylesheet_name = stylesheet.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let case_started = Instant::now();
+            let verdict = match (verdict, &result, &t, &stylesheet) {
+                (Some(v), _, _, _) => v,
+                (None, None, _, _) => Verdict::new("n/a", "no result"),
+                (None, Some(result), Some(t), Some(stylesheet)) => match child_elements(result).first() {
+                    None => Verdict::new("n/a", "no assertion"),
+                    Some(assertion) => run_with_stack(CASE_STACK, || {
+                        let outcome = run_case(&env, t, stylesheet);
+                        judge_case(&outcome, assertion, &set_folder)
+                    })
+                    .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
+                },
+                _ => Verdict::new("n/a", "no test"),
+            };
+            slowest.push((case_started.elapsed().as_millis(), format!("{set_name}\t{case_name}\t{}", verdict.verdict)));
+            if slowest.len() > 2 * SLOWEST_SHOWN {
+                slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+                slowest.truncate(SLOWEST_SHOWN);
+            }
+            total.add(&verdict.verdict);
+            by_folder.entry(group.clone()).or_default().add(&verdict.verdict);
+            if verdict.verdict == "fail" {
+                *reasons.entry(reason_of(&verdict.detail)).or_default() += 1;
+            }
+            tsv += &format!("{}\t{set_name}\t{case_name}\t{}\t{}\n", verdict.verdict, field(&verdict.detail), field(&stylesheet_name));
+        }
+        sets_run += 1;
+    }
+    if let Err(e) = write_file(out_tsv, tsv.as_bytes()) {
+        print(&format!("cannot write\t{e}"));
+    }
+    print(&format!("test sets\t{sets_run}"));
+    print(&format!("test cases (XSLT 3.0)\t{}", total.all()));
+    print(&format!("pass\t{}\t{} of all, {} of those run", total.pass, percent(total.pass, total.all()), percent(total.pass, total.run())));
+    print(&format!("wrongError\t{}", total.wrong_error));
+    print(&format!("fail\t{}", total.fail));
+    print(&format!("n/a\t{}", total.not_applicable));
+    for (g, c) in &by_folder {
+        print(&format!("  {g}\t{} / {} run ({}), n/a {}", c.pass, c.run(), percent(c.pass, c.run()), c.not_applicable));
+    }
+    let mut top: Vec<(usize, &String)> = reasons.iter().map(|(r, n)| (*n, r)).collect();
+    top.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    print("commonest reasons for fail:");
+    for (n, r) in top.iter().take(30) {
+        print(&format!("  {n}\t{r}"));
+    }
+    slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+    print("slowest cases:");
+    for (ms, case) in slowest.iter().take(SLOWEST_SHOWN) {
+        print(&format!("  {ms} ms\t{case}"));
+    }
+    print(&format!("time\t{:.1} s", started.elapsed().as_secs_f64()));
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suite_xml::testing::{scratch, write};
+
+    const XSL: &str = "http://www.w3.org/1999/XSL/Transform";
+
+    fn initial(body: &str) -> String {
+        format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>")
+    }
+
+    /// case name -> (verdict, detail), from an x30run TSV.
+    fn verdicts(tsv: &str) -> BTreeMap<String, (String, String)> {
+        let text = String::from_utf8_lossy(&read_file(tsv).unwrap_or_default()).into_owned();
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let f: Vec<&str> = line.splitn(5, '\t').collect();
+                (f.len() == 5).then(|| (f[2].to_owned(), (f[0].to_owned(), f[3].to_owned())))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn judges_a_small_suite() {
+        let root = scratch("x30run-judge");
+        write(&format!("{root}/catalog.xml"), "<catalog xmlns='http://www.w3.org/2012/10/xslt-test-catalog'><test-set name='t' file='tests/t/_t-test-set.xml'/></catalog>");
+        write(&format!("{root}/tests/t/one.xsl"), &initial("<out>1</out>"));
+        write(&format!("{root}/tests/t/bad.xsl"), &format!("<xsl:stylesheet xmlns:xsl='{XSL}'/>"));
+        write(&format!("{root}/tests/t/count.xsl"), &initial("<out><xsl:value-of select='count(//a)'/></out>"));
+        let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
+            format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
+        };
+        let cases = [
+            case("xml", "one.xsl", "", "<assert-xml><![CDATA[<out>1</out>]]></assert-xml>"),
+            case("xml-space", "one.xsl", "", "<assert-xml><![CDATA[ <out>1</out>\n ]]></assert-xml>"),
+            case("assert", "one.xsl", "", "<assert>/out = '1'</assert>"),
+            case("string", "one.xsl", "", "<assert-string-value>1</assert-string-value>"),
+            case("wrong", "one.xsl", "", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
+            case("error", "bad.xsl", "", "<error code='XTSE0010'/>"),
+            case("wrong-error", "bad.xsl", "", "<error code='XTSE0130'/>"),
+            case("any", "one.xsl", "", "<any-of><error code='XTDE0001'/><assert-xml><![CDATA[<out>1</out>]]></assert-xml></any-of>"),
+            case("not", "one.xsl", "", "<not><assert>/out = '2'</assert></not>"),
+            case("streaming", "one.xsl", "<dependencies><feature value='streaming'/></dependencies>", "<assert>true()</assert>"),
+            case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
+            case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
+            "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
+        ];
+        write(
+            &format!("{root}/tests/t/_t-test-set.xml"),
+            &format!("<test-set name='t' xmlns='http://www.w3.org/2012/10/xslt-test-catalog'><environment name='two-a'><source role='.'><content><![CDATA[<r><a/><a/></r>]]></content></source></environment>{}</test-set>", cases.concat()),
+        );
+        let out = format!("{root}/out.tsv");
+        run_x30(&root, &out, &X30RunOptions::default());
+        let v = verdicts(&out);
+        let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
+        for name in ["xml", "xml-space", "assert", "string", "error", "any", "not", "matches", "source"] {
+            assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
+        }
+        assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
+        assert!(verdict("wrong-error").starts_with("wrongError"), "{}", verdict("wrong-error"));
+        assert!(verdict("streaming").starts_with("n/a"), "{}", verdict("streaming"));
+        assert_eq!(verdict("old"), "(none)"); // not a case of XSLT 3.0
+    }
+}
