@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::instructions::{Avt, AvtPart, Body, Expr, Instr, OutName, Stylesheet, Template, VarRef};
+use super::instructions::{Avt, AvtPart, Body, Content, Expr, Instr, OutName, Stylesheet, Template, Value, VarRef};
 use super::output::read_output;
 use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
 use crate::core::error::XPathError;
@@ -16,6 +16,7 @@ use crate::serialize::SerializationParams;
 use crate::tree::{Document, NodeKind, in_scope_bindings};
 use crate::xdm::item::QNameValue;
 use crate::xml::{NamespaceDecl, XML_NAMESPACE};
+use crate::xpath::sequence_types::parse_resolved_sequence_type;
 use crate::xpath::{StaticContext, compile_xpath};
 
 #[derive(Clone, Debug, Default)]
@@ -32,10 +33,9 @@ const DECLARATIONS_TO_COME: &[&str] = &[
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "analyze-string", "apply-imports", "apply-templates", "array", "assert", "attribute", "break", "call-template", "choose", "comment", "copy", "copy-of",
-    "document", "element", "evaluate", "fork", "for-each", "for-each-group", "if", "iterate", "map", "map-entry", "merge", "message", "namespace",
-    "next-iteration", "next-match", "number", "on-empty", "on-non-empty", "perform-sort", "processing-instruction", "result-document", "source-document",
-    "try", "variable", "where-populated",
+    "analyze-string", "apply-imports", "apply-templates", "array", "assert", "break", "call-template", "evaluate", "fork", "for-each-group", "iterate", "map",
+    "map-entry", "merge", "next-iteration", "next-match", "number", "on-empty", "on-non-empty", "param", "perform-sort", "result-document", "sort",
+    "source-document", "try", "where-populated",
 ];
 
 struct Local {
@@ -230,17 +230,39 @@ impl Compiler<'_> {
         false
     }
 
-    /// The sequence constructor that is parent's content.
+    /// Whether expand-text="yes" (or true, 1) is in effect at e.
+    fn expands_text(&self, e: u32) -> bool {
+        self.inherited(e, "expand-text").is_some_and(|v| matches!(v.trim(), "yes" | "true" | "1"))
+    }
+
+    /// Text of the stylesheet as an instruction: a text value template where expand-text is in effect at e.
+    fn text_instruction(&mut self, e: u32, text: &str) -> Result<Instr, XPathError> {
+        if self.expands_text(e) {
+            let avt = self.avt(e, text)?;
+            return Ok(Instr::TextTemplate(avt));
+        }
+        Ok(Instr::Text(text.to_owned()))
+    }
+
+    /// The sequence constructor that is parent's content. A variable it binds is in scope for the instructions after
+    /// it, to the end of parent.
     fn body(&mut self, parent: u32) -> Result<Body, XPathError> {
+        let mark = self.scope.len();
+        let result = self.body_in_scope(parent);
+        self.scope.truncate(mark);
+        result
+    }
+
+    fn body_in_scope(&mut self, parent: u32) -> Result<Body, XPathError> {
         let mut out = Vec::new();
         for child in children(self.doc, parent) {
             match self.doc.kind_of(child) {
                 NodeKind::Text => {
-                    let text = self.doc.text_of(child);
+                    let text = self.doc.text_of(child).to_owned();
                     if text.chars().all(xmlchars::is_whitespace) && !self.preserves_space(parent) {
                         continue;
                     }
-                    out.push(Instr::Text(text.to_owned()));
+                    out.push(self.text_instruction(parent, &text)?);
                 }
                 NodeKind::Element => {
                     if self.name(child).0 == XSLT_NAMESPACE {
@@ -257,19 +279,87 @@ impl Compiler<'_> {
         Ok(out)
     }
 
+    /// An attribute's value as owned text (so the compiler may go on borrowing itself).
+    fn owned(&self, e: u32, local: &str) -> Option<String> {
+        self.attribute(e, local).map(str::to_owned)
+    }
+
+    /// The expression of a required attribute (XTSE0010 when it is missing).
+    fn required_xpath(&mut self, e: u32, local: &str) -> Result<Expr, XPathError> {
+        let Some(text) = self.owned(e, local) else {
+            return Err(static_error("XTSE0010", format!("xsl:{} needs a {local} attribute", self.name(e).1)));
+        };
+        self.xpath(e, &text)
+    }
+
+    fn optional_xpath(&mut self, e: u32, local: &str) -> Result<Option<Expr>, XPathError> {
+        self.owned(e, local).map(|s| self.xpath(e, &s)).transpose()
+    }
+
+    fn optional_avt(&mut self, e: u32, local: &str) -> Result<Option<Avt>, XPathError> {
+        self.owned(e, local).map(|s| self.avt(e, &s)).transpose()
+    }
+
+    fn required_avt(&mut self, e: u32, local: &str) -> Result<Avt, XPathError> {
+        let Some(text) = self.owned(e, local) else {
+            return Err(static_error("XTSE0010", format!("xsl:{} needs a {local} attribute", self.name(e).1)));
+        };
+        self.avt(e, &text)
+    }
+
+    /// Simple content (section 5.7.2): the select attribute or the content, not both (code: the instruction's error).
+    fn content(&mut self, e: u32, both: &str) -> Result<Content, XPathError> {
+        let select = self.optional_xpath(e, "select")?;
+        let separator = self.optional_avt(e, "separator")?;
+        let body = self.body(e)?;
+        if select.is_some() && !body.is_empty() {
+            return Err(static_error(both, format!("xsl:{} has both a select attribute and content", self.name(e).1)));
+        }
+        Ok(Content { select, body, separator })
+    }
+
+    /// yes/no attribute (with its default): yes, true, 1 or no, false, 0 (XTSE0020 for anything else).
+    fn yes_no(&self, e: u32, local: &str, default: bool) -> Result<bool, XPathError> {
+        match self.attribute(e, local).map(str::trim) {
+            None => Ok(default),
+            Some("yes" | "true" | "1") => Ok(true),
+            Some("no" | "false" | "0") => Ok(false),
+            Some(other) => Err(static_error("XTSE0020", format!("{local}=\"{other}\" is not yes or no"))),
+        }
+    }
+
+    /// An xsl:variable (section 9.3): its value compiled outside its own scope, then the name bound to a new slot.
+    fn variable(&mut self, e: u32) -> Result<Instr, XPathError> {
+        let Some(name) = self.owned(e, "name") else {
+            return Err(static_error("XTSE0010", "xsl:variable needs a name attribute"));
+        };
+        let name = self.qname(e, &name)?;
+        let value = self.value(e)?;
+        let slot = self.frame_size;
+        self.frame_size += 1;
+        self.scope.push(Local { name, slot });
+        Ok(Instr::Variable { slot, value })
+    }
+
+    /// A variable's or parameter's value: select or content (XTSE0620 for both), and as.
+    fn value(&mut self, e: u32) -> Result<Value, XPathError> {
+        let select = self.optional_xpath(e, "select")?;
+        let as_type = match self.owned(e, "as") {
+            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            None => None,
+        };
+        let body = self.body(e)?;
+        if select.is_some() && !body.is_empty() {
+            return Err(static_error("XTSE0620", "a variable has both a select attribute and content"));
+        }
+        Ok(Value { select, body, as_type, base_uri: self.base_uri.clone() })
+    }
+
     /// An XSLT instruction (None for one that produces nothing, xsl:fallback).
     fn instruction(&mut self, e: u32) -> Result<Option<Instr>, XPathError> {
         let local = self.name(e).1.to_owned();
         Ok(Some(match local.as_str() {
-            "value-of" => {
-                let select = self.attribute(e, "select").map(str::to_owned).map(|s| self.xpath(e, &s)).transpose()?;
-                let separator = self.attribute(e, "separator").map(str::to_owned).map(|s| self.avt(e, &s)).transpose()?;
-                let body = self.body(e)?;
-                if select.is_some() && !body.is_empty() {
-                    return Err(static_error("XTSE0870", "xsl:value-of has both a select attribute and content"));
-                }
-                Instr::ValueOf { select, body, separator }
-            }
+            "value-of" => Instr::ValueOf(self.content(e, "XTSE0870")?),
             "text" => {
                 let mut text = String::new();
                 for child in children(self.doc, e) {
@@ -282,7 +372,75 @@ impl Compiler<'_> {
                 if text.is_empty() {
                     return Ok(None);
                 }
-                Instr::Text(text)
+                self.text_instruction(e, &text)?
+            }
+            "if" => {
+                let test = self.required_xpath(e, "test")?;
+                Instr::If { test, body: self.body(e)? }
+            }
+            "choose" => {
+                let mut whens = Vec::new();
+                let mut otherwise = None;
+                for child in children(self.doc, e) {
+                    match self.doc.kind_of(child) {
+                        NodeKind::Element if self.name(child) == (XSLT_NAMESPACE, "when") && otherwise.is_none() => {
+                            let test = self.required_xpath(child, "test")?;
+                            whens.push((test, self.body(child)?));
+                        }
+                        NodeKind::Element if self.name(child) == (XSLT_NAMESPACE, "otherwise") && otherwise.is_none() => otherwise = Some(self.body(child)?),
+                        NodeKind::Element => return Err(static_error("XTSE0010", "xsl:choose holds xsl:when elements, then at most one xsl:otherwise")),
+                        NodeKind::Text if !self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => {
+                            return Err(static_error("XTSE0010", "xsl:choose holds no text"));
+                        }
+                        _ => {}
+                    }
+                }
+                if whens.is_empty() {
+                    return Err(static_error("XTSE0010", "xsl:choose needs at least one xsl:when"));
+                }
+                Instr::Choose { whens, otherwise }
+            }
+            "for-each" => {
+                let select = self.required_xpath(e, "select")?;
+                Instr::ForEach { select, body: self.body(e)? }
+            }
+            "variable" => self.variable(e)?,
+            "copy-of" => {
+                let select = self.required_xpath(e, "select")?;
+                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)? }
+            }
+            "copy" => {
+                let select = self.optional_xpath(e, "select")?;
+                let copy_namespaces = self.yes_no(e, "copy-namespaces", true)?;
+                Instr::Copy { select, copy_namespaces, body: self.body(e)? }
+            }
+            "element" => {
+                let name = self.required_avt(e, "name")?;
+                let namespace = self.optional_avt(e, "namespace")?;
+                let bindings = self.bindings(e);
+                Instr::ComputedElement { name, namespace, bindings, body: self.body(e)? }
+            }
+            "attribute" => {
+                let name = self.required_avt(e, "name")?;
+                let namespace = self.optional_avt(e, "namespace")?;
+                let bindings = self.bindings(e);
+                Instr::ComputedAttribute { name, namespace, bindings, value: self.content(e, "XTSE0840")? }
+            }
+            "comment" => Instr::Comment(self.content(e, "XTSE0940")?),
+            "processing-instruction" => {
+                let name = self.required_avt(e, "name")?;
+                Instr::ProcessingInstruction { name, value: self.content(e, "XTSE0880")? }
+            }
+            "namespace" => {
+                let name = self.required_avt(e, "name")?;
+                Instr::Namespace { name, value: self.content(e, "XTSE0910")? }
+            }
+            "document" => Instr::Document(self.body(e)?),
+            "message" => {
+                let terminate = self.optional_avt(e, "terminate")?;
+                let error_code = self.optional_avt(e, "error-code")?;
+                let bindings = self.bindings(e);
+                Instr::Message { value: self.content(e, "XTSE0010")?, terminate, error_code, bindings }
             }
             "sequence" => {
                 let select = self.attribute(e, "select").unwrap_or("()").to_owned();

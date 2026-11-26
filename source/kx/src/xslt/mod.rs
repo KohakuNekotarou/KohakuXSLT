@@ -11,6 +11,8 @@ mod output;
 mod test_helpers;
 #[cfg(test)]
 mod tests_compile;
+#[cfg(test)]
+mod tests_instructions;
 
 pub use compile::{CompileOptions, compile};
 pub use eval::{Initial, Message, Results, Transformer};

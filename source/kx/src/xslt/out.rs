@@ -22,7 +22,13 @@ pub(crate) trait Out {
     fn text(&mut self, text: &str) -> R;
     fn comment(&mut self, text: &str) -> R;
     fn processing_instruction(&mut self, target: &str, data: &str) -> R;
+    /// A namespace node for the element being built.
+    fn namespace(&mut self, prefix: &str, uri: &str) -> R;
+    /// An item: an atomic value, or a node as it is (xsl:sequence).
     fn item(&mut self, item: &Item) -> R;
+    /// A copy of a node (xsl:copy-of): a new node, its namespaces copied unless copy_namespaces is false (then only
+    /// the ones its names use).
+    fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R;
 }
 
 struct Pending {
@@ -130,8 +136,8 @@ impl TreeOut {
     }
 
     /// Copies node (a subtree, a document's children) into the tree.
-    fn copy(&mut self, node: &NodeRef) -> R {
-        let mut adapter = Copier { out: self, error: None };
+    fn copy_into(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
+        let mut adapter = Copier { out: self, error: None, copy_namespaces };
         emit_subtree(&node.doc, node.index, &mut adapter);
         match adapter.error {
             Some(e) => Err(e),
@@ -144,6 +150,7 @@ impl TreeOut {
 struct Copier<'a> {
     out: &'a mut TreeOut,
     error: Option<XPathError>,
+    copy_namespaces: bool,
 }
 
 impl Copier<'_> {
@@ -164,7 +171,7 @@ impl Receiver for Copier<'_> {
     fn start_document(&mut self, _base_uri: &str) {}
     fn end_document(&mut self) {}
     fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]) {
-        let r = self.out.start_element(&out_name(name), declared_here);
+        let r = self.out.start_element(&out_name(name), if self.copy_namespaces { declared_here } else { &[] });
         self.keep(r);
     }
     fn attribute(&mut self, name: Name<'_>, value: &str, _flags: u8) {
@@ -239,6 +246,27 @@ impl Out for TreeOut {
         Ok(())
     }
 
+    fn namespace(&mut self, prefix: &str, uri: &str) -> R {
+        let Some(p) = self.pending.as_mut() else {
+            return Err(XPathError::new("XTDE0410", format!("the namespace node {prefix} comes after the element's children (or outside any element)")));
+        };
+        if p.namespaces.iter().any(|d| d.prefix == prefix && d.uri != uri) || (p.name.prefix == prefix && !p.name.uri.is_empty() && p.name.uri != uri) {
+            return Err(XPathError::new("XTDE0430", format!("two namespace nodes bind the prefix {prefix}")));
+        }
+        if !p.namespaces.iter().any(|d| d.prefix == prefix) {
+            p.namespaces.push(NamespaceDecl { prefix: prefix.to_owned(), uri: uri.to_owned() });
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
+        self.last_atomic = false;
+        match node.kind() {
+            NodeKind::Attribute | NodeKind::Namespace => self.item(&Item::Node(node.clone())),
+            _ => self.copy_into(node, copy_namespaces),
+        }
+    }
+
     fn item(&mut self, item: &Item) -> R {
         match item {
             Item::Atomic(a) => {
@@ -254,8 +282,8 @@ impl Out for TreeOut {
                 self.last_atomic = false;
                 match n.kind() {
                     NodeKind::Attribute => self.attribute(&OutName { prefix: n.prefix().to_owned(), uri: n.namespace_uri().to_owned(), local: n.local_name().to_owned() }, &n.string_value()),
-                    NodeKind::Namespace => Err(XPathError::new("KXNI0001", "namespace nodes in a sequence constructor come with M3a Task 3")),
-                    _ => self.copy(n),
+                    NodeKind::Namespace => self.namespace(n.local_name(), &n.string_value()),
+                    _ => self.copy_into(n, true),
                 }
             }
             _ => Err(XPathError::new("XTDE0450", "a function item cannot be part of a tree")),
@@ -336,6 +364,13 @@ impl Out for SequenceOut {
         }
     }
 
+    fn namespace(&mut self, prefix: &str, uri: &str) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.namespace(prefix, uri),
+            None => Err(XPathError::new("KXNI0001", "a namespace node without an element is not implemented yet")),
+        }
+    }
+
     fn item(&mut self, item: &Item) -> R {
         match self.tree.as_mut() {
             Some(t) => t.item(item),
@@ -343,6 +378,23 @@ impl Out for SequenceOut {
                 self.items.push(item.clone());
                 Ok(())
             }
+        }
+    }
+
+    fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
+        if let Some(t) = self.tree.as_mut() {
+            return t.copy(node, copy_namespaces);
+        }
+        match node.kind() {
+            NodeKind::Attribute | NodeKind::Namespace => Err(XPathError::new("KXNI0001", "a copy of an attribute or namespace node without an element is not implemented yet")),
+            NodeKind::Document => {
+                let mut tree = TreeOut::document(node.doc.base_uri());
+                tree.copy_into(node, copy_namespaces)?;
+                let doc = tree.finish()?;
+                self.items.push(Item::Node(NodeRef::root(&doc)));
+                Ok(())
+            }
+            _ => self.lone(|t| t.copy_into(node, copy_namespaces)),
         }
     }
 }
