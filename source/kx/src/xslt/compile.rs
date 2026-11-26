@@ -4,9 +4,11 @@
 //! compiled in its element's static context: the in-scope namespaces, the [xsl:]xpath-default-namespace and
 //! [xsl:]default-collation in effect, and the variables in scope.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
+use super::attribute_table::ATTRIBUTES;
 use super::declarations::RuleModes;
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, Value, VarRef};
 use super::output::read_output;
@@ -27,6 +29,11 @@ pub struct CompileOptions {
     /// The stylesheet's base URI ("": the document's).
     pub base_uri: String,
 }
+
+/// How deeply sequence constructors may stand inside one another in a stylesheet (literal result elements and
+/// instructions with content). Deeper is KXLM0004 when the stylesheet is read, not a crash: reading and running
+/// recurse once a level. The deepest stylesheet in xslt30-test nests far less.
+pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
@@ -65,6 +72,10 @@ pub(super) struct Compiler<'a> {
     pub(super) library: Arc<FunctionLibrary>,
     /// The global variable whose declaration is being compiled: not in scope there (section 9.7).
     pub(super) declaring: Option<usize>,
+    /// The sequence constructors being compiled, one inside another (MAX_NESTING).
+    pub(super) depth: usize,
+    /// The elements [xsl:]use-when leaves out (section 3.13.1), with their content.
+    pub(super) excluded: HashSet<u32>,
 }
 
 pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
@@ -79,8 +90,15 @@ pub(super) fn not_yet(what: &str) -> XPathError {
     XPathError::new("KXNI0001", format!("{what} is not implemented yet"))
 }
 
-/// The children of e, in order.
-pub(super) fn children(doc: &Document, e: u32) -> Vec<u32> {
+/// Whether text (trimmed) is an xs:decimal: digits with an optional sign and point.
+pub(super) fn is_decimal(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    !(whole.is_empty() && fraction.is_empty()) && whole.chars().all(|c| c.is_ascii_digit()) && fraction.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The children of e, in order, every one (Compiler::children leaves out the excluded elements).
+pub(super) fn child_nodes(doc: &Document, e: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut c = doc.first_child_of(e);
     while c != Document::NONE {
@@ -105,10 +123,16 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         globals: Vec::new(),
         library: super::functions::library(),
         declaring: None,
+        depth: 0,
+        excluded: HashSet::new(),
     };
-    let Some(root) = children(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
+    let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };
+    c.check_attributes(root)?;
+    if c.excluded.contains(&root) && c.name(root).0 != XSLT_NAMESPACE {
+        return Err(static_error("XTSE0010", "the literal result element used as the stylesheet is excluded by its xsl:use-when"));
+    }
     let (uri, local) = c.name(root);
     if uri == XSLT_NAMESPACE {
         if local != "stylesheet" && local != "transform" {
@@ -225,7 +249,7 @@ impl Compiler<'_> {
         let mut output_method_given = false;
         let mut index = 0;
         // The declarations are known before any body is read: an unknown one is reported first (XTSE0010).
-        for child in children(self.doc, root) {
+        for child in self.children(root) {
             if self.doc.kind_of(child) == NodeKind::Element
                 && let (XSLT_NAMESPACE, local) = self.name(child)
                 && !matches!(local, "template" | "output" | "variable" | "param" | "function")
@@ -234,7 +258,7 @@ impl Compiler<'_> {
                 return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration")));
             }
         }
-        for child in children(self.doc, root) {
+        for child in self.children(root) {
             if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "template") {
                 if let Some(name) = self.attribute(child, "name") {
                     let name = self.qname(child, name)?;
@@ -250,7 +274,7 @@ impl Compiler<'_> {
         let default_mode = self.default_mode(root)?;
         let mut globals = Vec::new();
         let mut functions = Vec::new();
-        for child in children(self.doc, root) {
+        for child in self.children(root) {
             match self.doc.kind_of(child) {
                 NodeKind::Text if !self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => {
                     return Err(static_error("XTSE0120", "text is not allowed among the declarations"));
@@ -303,6 +327,123 @@ impl Compiler<'_> {
         })
     }
 
+    /// The attributes of the stylesheet's elements (sections 3.5, 11.1.2), before anything is compiled: an XSLT
+    /// element's attributes in no namespace or the XSLT namespace are its own or the standard ones (XTSE0090), a
+    /// literal result element's in the XSLT namespace the ones section 11.1.2 defines (XTSE0805) - not where a
+    /// version above 3.0 is in effect (forwards-compatible, section 3.10); expand-text is a boolean (XTSE0020), version
+    /// a decimal (XTSE0110). [xsl:]use-when, attribute sets, types and validation on a literal result element come
+    /// later (KXNI0001). The children of a top-level element in another namespace are data, not checked.
+    pub(super) fn check_attributes(&mut self, root: u32) -> Result<(), XPathError> {
+        const STANDARD: &[&str] =
+            &["default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "use-when", "version", "xpath-default-namespace"];
+        const LITERAL: &[&str] = &[
+            "default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "inherit-namespaces",
+            "type", "use-attribute-sets", "use-when", "validation", "version", "xpath-default-namespace",
+        ];
+        // Each element with whether a version above 3.0 is in effect at its parent (so no element looks at its
+        // ancestors: a deep stylesheet costs its size, not its size times its depth).
+        let doc = self.doc;
+        let mut pending = vec![(root, false)];
+        while let Some((e, outer)) = pending.pop() {
+            // Names borrowed from the document, not from the compiler (which marks exclusions as it goes).
+            let n = doc.name_of(e);
+            let (uri, local) = (doc.names().uri(n.fp), doc.names().local(n.fp));
+            let xslt = uri == XSLT_NAMESPACE;
+            let own_version = if xslt { self.attribute(e, "version") } else { self.xsl_attribute(e, "version") };
+            let forwards = own_version.map_or(outer, |v| v.trim().parse::<f64>().is_ok_and(|v| v > 3.0));
+            let own = ATTRIBUTES.iter().find(|(name, _)| *name == local).map(|(_, a)| *a);
+            let use_when = if xslt { self.attribute(e, "use-when") } else { self.xsl_attribute(e, "use-when") }.map(str::to_owned);
+            if let Some(text) = use_when
+                && !self.use_when(e, &text)?
+            {
+                // Excluded with its content; the outermost element keeps its attributes (section 3.13.1).
+                self.excluded.insert(e);
+                if e != root {
+                    continue;
+                }
+            }
+            let first = self.doc.first_attribute_of(e);
+            for a in first..first + self.doc.attribute_count_of(e) {
+                let n = self.doc.attribute_name(a);
+                let names = self.doc.names();
+                let (a_uri, a_local) = (names.uri(n.fp), names.local(n.fp));
+                let value = self.doc.attribute_value(a).trim();
+                let standard = if xslt { a_uri.is_empty() } else { a_uri == XSLT_NAMESPACE };
+                if xslt && a_uri.is_empty() && a_local.starts_with('_') {
+                    return Err(not_yet("a shadow attribute (section 3.13.2)"));
+                }
+                if standard && a_local == "expand-text" && !matches!(value, "yes" | "no" | "true" | "false" | "1" | "0") {
+                    return Err(static_error("XTSE0020", format!("[xsl:]expand-text=\"{value}\" is not yes or no")));
+                }
+                if standard && a_local == "version" && !is_decimal(value) {
+                    return Err(static_error("XTSE0110", format!("[xsl:]version=\"{value}\" is not a number")));
+                }
+                if xslt && own.is_some() && (a_uri.is_empty() || a_uri == XSLT_NAMESPACE) {
+                    let known = a_uri.is_empty() && (STANDARD.contains(&a_local) || own.is_some_and(|o| o.contains(&a_local)));
+                    if !known && !forwards {
+                        return Err(static_error("XTSE0090", format!("xsl:{local} has no attribute {a_local}")));
+                    }
+                }
+                if !xslt && a_uri == XSLT_NAMESPACE {
+                    if !LITERAL.contains(&a_local) && !forwards {
+                        return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
+                    }
+                    if matches!(a_local, "use-attribute-sets" | "type" | "validation") || (a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0")) {
+                        return Err(not_yet(&format!("xsl:{a_local} on a literal result element")));
+                    }
+                }
+            }
+            let data = !xslt && e != root && self.doc.parent_of(e) == root;
+            if !data && !self.excluded.contains(&e) {
+                pending.extend(child_nodes(self.doc, e).into_iter().filter(|&c| self.doc.kind_of(c) == NodeKind::Element).map(|c| (c, forwards)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether [xsl:]use-when's expression at e is true (section 3.13.1): evaluated statically - no focus, the core
+    /// functions and system-property() - its errors reported. function-available(), element-available(),
+    /// type-available() and static variables come later (KXNI0001).
+    fn use_when(&self, e: u32, text: &str) -> Result<bool, XPathError> {
+        const STATIC_FUNCTIONS: &[&str] = &["function-available", "element-available", "type-available"];
+        let later = |err: XPathError| {
+            let missing = (err.code == "XPST0017" && STATIC_FUNCTIONS.iter().any(|f| err.message.contains(&format!(" {f}#")))) || err.code == "XPST0008";
+            if missing { not_yet("a use-when that calls function-available() and the like, or reads a static variable,") } else { err }
+        };
+        let compiled = compile_xpath(text, &self.static_context(e)?).map_err(later)?;
+        let value = crate::xpath::evaluate(&compiled, &mut crate::xpath::DynamicContext::default()).map_err(later)?;
+        crate::xdm::item::effective_boolean_value(&value)
+    }
+
+    /// e's children but the elements [xsl:]use-when excludes (none when e itself is excluded).
+    pub(super) fn children(&self, e: u32) -> Vec<u32> {
+        if self.excluded.contains(&e) {
+            return Vec::new();
+        }
+        child_nodes(self.doc, e).into_iter().filter(|c| !self.excluded.contains(c)).collect()
+    }
+
+    /// e's base URI (section 5.4's static base URI): the stylesheet's, with the xml:base attributes of e and its
+    /// ancestors resolved against it, outermost first.
+    pub(super) fn element_base_uri(&self, e: u32) -> String {
+        let mut values = Vec::new();
+        let mut x = e;
+        while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
+            if let Some(v) = self.attribute_in(x, XML_NAMESPACE, "base") {
+                values.push(v.trim());
+                if crate::core::uri::is_absolute(v.trim()) {
+                    break;
+                }
+            }
+            x = self.doc.parent_of(x);
+        }
+        let mut base = self.base_uri.clone();
+        for v in values.into_iter().rev() {
+            base = if crate::core::uri::is_absolute(v) || base.is_empty() { v.to_owned() } else { crate::core::uri::resolve_reference(v, &base).unwrap_or_else(|| v.to_owned()) };
+        }
+        base
+    }
+
     /// Whether xml:space="preserve" is in effect at e.
     pub(super) fn preserves_space(&self, e: u32) -> bool {
         let mut x = e;
@@ -341,12 +482,22 @@ impl Compiler<'_> {
     }
 
     pub(super) fn body_in_scope(&mut self, parent: u32) -> Result<Body, XPathError> {
-        let nodes = children(self.doc, parent);
+        let nodes = self.children(parent);
         self.body_of(parent, &nodes)
     }
 
-    /// The sequence constructor of nodes, children of parent.
+    /// The sequence constructor of nodes, children of parent (KXLM0004 past MAX_NESTING of them inside one another).
     pub(super) fn body_of(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
+        if self.depth >= MAX_NESTING {
+            return Err(XPathError::new("KXLM0004", format!("the stylesheet's sequence constructors nest deeper than the limit of {MAX_NESTING}")));
+        }
+        self.depth += 1;
+        let result = self.body_nodes(parent, nodes);
+        self.depth -= 1;
+        result
+    }
+
+    fn body_nodes(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
         let mut out = Vec::new();
         for &child in nodes {
             match self.doc.kind_of(child) {
@@ -401,6 +552,7 @@ impl Compiler<'_> {
     }
 
     /// Simple content (section 5.7.2): the select attribute or the content, not both (code: the instruction's error).
+    /// xsl:comment, xsl:processing-instruction and xsl:namespace join content's strings with a space too.
     pub(super) fn content(&mut self, e: u32, both: &str) -> Result<Content, XPathError> {
         let select = self.optional_xpath(e, "select")?;
         let separator = self.optional_avt(e, "separator")?;
@@ -408,7 +560,8 @@ impl Compiler<'_> {
         if select.is_some() && !body.is_empty() {
             return Err(static_error(both, format!("xsl:{} has both a select attribute and content", self.name(e).1)));
         }
-        Ok(Content { select, body, separator })
+        let spaced = matches!(self.name(e).1, "comment" | "processing-instruction" | "namespace");
+        Ok(Content { select, body, separator, spaced })
     }
 
     /// yes/no attribute (with its default): yes, true, 1 or no, false, 0 (XTSE0020 for anything else).
@@ -445,7 +598,7 @@ impl Compiler<'_> {
         if select.is_some() && !body.is_empty() {
             return Err(static_error("XTSE0620", "a variable has both a select attribute and content"));
         }
-        Ok(Value { select, body, as_type, base_uri: self.base_uri.clone() })
+        Ok(Value { select, body, as_type, base_uri: self.element_base_uri(e) })
     }
 
     /// An XSLT instruction (None for one that produces nothing, xsl:fallback).
@@ -455,7 +608,7 @@ impl Compiler<'_> {
             "value-of" => Instr::ValueOf(self.content(e, "XTSE0870")?),
             "text" => {
                 let mut text = String::new();
-                for child in children(self.doc, e) {
+                for child in self.children(e) {
                     match self.doc.kind_of(child) {
                         NodeKind::Text => text.push_str(self.doc.text_of(child)),
                         NodeKind::Element => return Err(static_error("XTSE0010", "xsl:text holds text only")),
@@ -474,7 +627,7 @@ impl Compiler<'_> {
             "choose" => {
                 let mut whens = Vec::new();
                 let mut otherwise = None;
-                for child in children(self.doc, e) {
+                for child in self.children(e) {
                     match self.doc.kind_of(child) {
                         NodeKind::Element if self.name(child) == (XSLT_NAMESPACE, "when") && otherwise.is_none() => {
                             let test = self.required_xpath(child, "test")?;
@@ -495,7 +648,7 @@ impl Compiler<'_> {
             }
             "for-each" => {
                 let select = self.required_xpath(e, "select")?;
-                let first = children(self.doc, e).into_iter().find(|&c| self.doc.kind_of(c) == NodeKind::Element);
+                let first = self.children(e).into_iter().find(|&c| self.doc.kind_of(c) == NodeKind::Element);
                 if first.is_some_and(|c| self.name(c) == (XSLT_NAMESPACE, "sort")) {
                     return Err(not_yet("xsl:sort"));
                 }
@@ -544,6 +697,7 @@ impl Compiler<'_> {
                 Instr::Sequence(self.xpath(e, &select)?)
             }
             "apply-templates" => {
+                let implicit = self.attribute(e, "select").is_none();
                 let select = match self.owned(e, "select") {
                     Some(s) => self.xpath(e, &s)?,
                     None => self.xpath(e, "child::node()")?,
@@ -558,7 +712,7 @@ impl Compiler<'_> {
                         ModeRef::Mode(self.mode_index(name))
                     }
                 };
-                Instr::ApplyTemplates { select, mode, params: self.with_params(e)? }
+                Instr::ApplyTemplates { select, implicit, mode, params: self.with_params(e)? }
             }
             "call-template" => {
                 let Some(name) = self.owned(e, "name") else {
@@ -647,7 +801,7 @@ impl Compiler<'_> {
             }
         }
         sc.default_element_namespace = self.inherited(e, "xpath-default-namespace").unwrap_or("").trim().to_owned();
-        sc.base_uri.clone_from(&self.base_uri);
+        sc.base_uri = self.element_base_uri(e);
         sc.functions = Some(self.library.clone());
         if let Some(list) = self.inherited(e, "default-collation") {
             let known = list.split(xmlchars::is_whitespace).find(|u| *u == CODEPOINT || *u == HTML_ASCII_CASE_INSENSITIVE || u.starts_with(UCA));

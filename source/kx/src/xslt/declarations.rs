@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::compile::{Compiler, Local, children, not_yet, same_name, static_error};
+use super::compile::{Compiler, Local, is_decimal, not_yet, same_name, static_error};
 use super::instructions::{ContextUse, Function, Global, Mode, Param, Rule, Template, VarRef, WithParam};
 use super::patterns::compile_pattern;
 use crate::core::error::XPathError;
@@ -40,11 +40,8 @@ pub(super) enum RuleModes {
 /// A priority attribute: an xs:decimal (XTSE0530).
 fn priority(text: &str) -> Result<f64, XPathError> {
     let t = text.trim_matches(xmlchars::is_whitespace);
-    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let decimal = !(whole.is_empty() && fraction.is_empty()) && whole.chars().all(|c| c.is_ascii_digit()) && fraction.chars().all(|c| c.is_ascii_digit());
     match t.parse::<f64>() {
-        Ok(p) if decimal => Ok(p),
+        Ok(p) if is_decimal(t) => Ok(p),
         _ => Err(static_error("XTSE0530", format!("priority=\"{text}\" is not a decimal"))),
     }
 }
@@ -151,7 +148,7 @@ impl Compiler<'_> {
     pub(super) fn with_params(&mut self, e: u32) -> Result<Vec<WithParam>, XPathError> {
         let sorts = self.name(e).1 == "apply-templates";
         let mut params: Vec<WithParam> = Vec::new();
-        for child in children(self.doc, e) {
+        for child in self.children(e) {
             match self.doc.kind_of(child) {
                 NodeKind::Element => match self.name(child) {
                     (XSLT_NAMESPACE, "with-param") => {
@@ -185,7 +182,7 @@ impl Compiler<'_> {
     pub(super) fn declare_globals_and_functions(&mut self, root: u32) -> Result<(), XPathError> {
         let mut library = (*self.library).clone();
         let mut signatures: Vec<(QNameValue, usize)> = Vec::new();
-        for child in children(self.doc, root) {
+        for child in self.children(root) {
             if self.doc.kind_of(child) != NodeKind::Element || self.name(child).0 != XSLT_NAMESPACE {
                 continue;
             }
@@ -208,7 +205,7 @@ impl Compiler<'_> {
                     if RESERVED_NAMESPACES.contains(&name.uri.as_str()) {
                         return Err(static_error("XTSE0080", format!("the function name {} is in a reserved namespace", name.local)));
                     }
-                    let params: Vec<u32> = children(self.doc, child).into_iter().filter(|&n| self.doc.kind_of(n) == NodeKind::Element && self.name(n) == (XSLT_NAMESPACE, "param")).collect();
+                    let params: Vec<u32> = self.children(child).into_iter().filter(|&n| self.doc.kind_of(n) == NodeKind::Element && self.name(n) == (XSLT_NAMESPACE, "param")).collect();
                     if signatures.iter().any(|(n, arity)| same_name(n, &name) && *arity == params.len()) {
                         return Err(static_error("XTSE0770", format!("two functions are named {} with {} parameters", name.local, params.len())));
                     }
@@ -272,7 +269,7 @@ impl Compiler<'_> {
         let name = self.required_name(e)?;
         self.scope.clear();
         self.frame_size = 0;
-        let nodes = children(self.doc, e);
+        let nodes = self.children(e);
         let mut params: Vec<Option<SeqTypeC>> = Vec::new();
         let mut names: Vec<QNameValue> = Vec::new();
         let mut rest = 0;
@@ -283,7 +280,7 @@ impl Compiler<'_> {
                     if names.iter().any(|p| same_name(p, &pname)) {
                         return Err(static_error("XTSE0580", format!("two parameters are named {}", pname.local)));
                     }
-                    let has_content = children(self.doc, n).into_iter().any(|c| self.doc.kind_of(c) != NodeKind::Text || !self.doc.text_of(c).chars().all(xmlchars::is_whitespace));
+                    let has_content = self.children(n).into_iter().any(|c| self.doc.kind_of(c) != NodeKind::Text || !self.doc.text_of(c).chars().all(xmlchars::is_whitespace));
                     if self.attribute(n, "select").is_some() || has_content {
                         return Err(static_error("XTSE0760", "a parameter of a stylesheet function has no default value"));
                     }
@@ -351,7 +348,7 @@ impl Compiler<'_> {
         };
         self.scope.clear();
         self.frame_size = 0;
-        let nodes = children(self.doc, e);
+        let nodes = self.children(e);
         let mut params: Vec<Param> = Vec::new();
         let mut rest = 0;
         let (mut context_use, mut context_as, mut context_seen) = (ContextUse::Optional, None, false);

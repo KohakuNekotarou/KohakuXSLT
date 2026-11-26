@@ -196,7 +196,7 @@ impl Transformer {
     fn content(&self, content: &Content, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
         let separator = match &content.separator {
             Some(s) => self.avt(s, ctx)?,
-            None if content.select.is_some() => " ".to_owned(),
+            None if content.select.is_some() || content.spaced => " ".to_owned(),
             None => String::new(),
         };
         Ok(self.value_of_strings(&content.select, &content.body, ctx)?.join(&separator))
@@ -251,6 +251,8 @@ impl Transformer {
                 None => return Err(XPathError::new(unbound, format!("the prefix {prefix} of {text} is not in scope"))),
             },
         };
+        // A name in no namespace has no prefix (a prefix cannot be bound to no namespace).
+        let prefix = if uri.is_empty() { "" } else { prefix };
         Ok(OutName { prefix: prefix.to_owned(), uri, local: local.to_owned() })
     }
 
@@ -443,7 +445,10 @@ impl Transformer {
                     ctx.rule = rule;
                     result?;
                 }
-                Instr::ApplyTemplates { select, mode, params } => {
+                Instr::ApplyTemplates { select, implicit, mode, params } => {
+                    if *implicit && !matches!(ctx.item, Some(Item::Node(_))) {
+                        return Err(XPathError::new("XTTE0510", "xsl:apply-templates without select needs a node as the context item"));
+                    }
                     let items = self.eval(select, ctx)?;
                     let mode = match mode {
                         ModeRef::Current => ctx.mode,

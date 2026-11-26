@@ -114,3 +114,69 @@ fn initial_mode_and_function() {
         "integer 3"
     );
 }
+
+#[test]
+fn attributes_are_checked() {
+    let s = |body: &str| named(&format!("{MAIN}{body}</xsl:template>"));
+    // XTSE0090 for an attribute an XSLT element does not have (section 3.5); other namespaces and the standard ones
+    // are allowed; a version above 3.0 is forwards-compatible (section 3.10), where unknown attributes are ignored.
+    assert_eq!(s("<xsl:value-of select='1' bogus='x'/>"), "XTSE0090");
+    assert_eq!(s("<xsl:value-of select='1' f:x='y' expand-text='no'/>"), "1");
+    assert_eq!(run_xsl(&format!("<xsl:stylesheet version='4.0' xmlns:xsl='{XSL}'>{MAIN}<xsl:value-of select='1' bogus='x'/></xsl:template></xsl:stylesheet>"), None), "1");
+    assert_eq!(s("<out xsl:bogus='1'/>"), "XTSE0805");
+    assert_eq!(s("<out xsl:expand-text='yes'>{1}</out>"), "<out>1</out>");
+    assert_eq!(s("<xsl:value-of select='1' expand-text='maybe'/>"), "XTSE0020");
+    // Shadow attributes come with M3b.
+    assert_eq!(s("<xsl:value-of _select='1'/>"), "KXNI0001");
+}
+
+#[test]
+fn use_when_excludes_elements() {
+    // Section 3.13.1: an element whose [xsl:]use-when is false is not there, with its content - and its errors.
+    let s = |body: &str| named(&format!("{MAIN}{body}</xsl:template>"));
+    assert_eq!(s("<xsl:value-of select='1' use-when='true()'/><xsl:value-of select='2' use-when='false()'/>"), "1");
+    assert_eq!(s("<out><in xsl:use-when='false()'/><xsl:bogus use-when='1 = 2'/><xsl:value-of select='1(' use-when='false()'/></out>"), "<out/>");
+    assert_eq!(named("<xsl:template name='xsl:initial-template' use-when='false()'>no</xsl:template><xsl:template name='xsl:initial-template'>yes</xsl:template>"), "yes");
+    // The expression is evaluated statically: no focus (XPDY0002); its errors are reported.
+    assert_eq!(s("<xsl:value-of select='1' use-when='.'/>"), "XPDY0002");
+    assert_eq!(s("<xsl:value-of select='1' use-when='1 div 0'/>"), "FOAR0001");
+}
+
+#[test]
+fn fixes_of_the_full_run() {
+    let s = |body: &str| named(&format!("{MAIN}{body}</xsl:template>"));
+    // The static base URI follows xml:base (section 5.4).
+    assert_eq!(s("<xsl:value-of select='static-base-uri()' xml:base='http://example.com/x/'/>"), "http://example.com/x/");
+    assert_eq!(s("<out xml:base='http://example.com/x/'><xsl:value-of select=\"resolve-uri('y')\" xml:base='z/'/></out>"), "<out xml:base=\"http://example.com/x/\">http://example.com/x/z/y</out>");
+    // Comment, processing-instruction and namespace content: a space between the strings (section 5.7.2).
+    assert_eq!(s("<xsl:comment>a<e>b</e>c</xsl:comment>"), "<!--a b c-->");
+    assert_eq!(s("<xsl:comment><xsl:value-of select=\"'x'\"/><xsl:value-of select=\"'y'\"/></xsl:comment>"), "<!--xy-->");
+    assert_eq!(s("<xsl:processing-instruction name='p'>a<e>b</e></xsl:processing-instruction>"), "<?p a b?>");
+    // An element in no namespace has no prefix.
+    assert_eq!(s("<doc xmlns:p='urn:p'><xsl:element name='p:e' namespace=''/></doc>"), "<doc xmlns:p=\"urn:p\"><e/></doc>");
+    // apply-templates without select needs a node as the context item (XTTE0510).
+    assert_eq!(s("<xsl:for-each select='1'><xsl:apply-templates/></xsl:for-each>"), "XTTE0510");
+}
+
+#[test]
+fn deeply_nested_stylesheets_are_a_limit() {
+    // Review Focus 2: elements nested past the limit stop with KXLM0004 when the stylesheet is read, not with the
+    // stack; within it they run.
+    let nested = |n: usize| stylesheet(&format!("{MAIN}{}{}</xsl:template>", "<a>".repeat(n), "</a>".repeat(n)));
+    let (deep, within) = (nested(100_000), nested(500));
+    let results = crate::host::run_with_stack(16 * 1024 * 1024, move || (run_xsl(&deep, None), run_xsl(&within, None).len())).unwrap();
+    assert_eq!(results, ("KXLM0004".to_owned(), 499 * "<a></a>".len() + "<a/>".len()));
+}
+
+#[test]
+fn system_properties() {
+    // Section 20.4.4: the properties in the XSLT namespace; others are "".
+    let s = |expr: &str| named(&format!("{MAIN}<xsl:value-of select=\"{expr}\"/></xsl:template>"));
+    assert_eq!(s("system-property('xsl:version'), system-property('Q{http://www.w3.org/1999/XSL/Transform}xpath-version')"), "3.0 3.1");
+    assert_eq!(s("system-property('xsl:is-schema-aware'), system-property('xsl:supports-higher-order-functions')"), "no yes");
+    assert_eq!(s("string-length(system-property('xsl:nothing')), string-length(system-property('nothing'))"), "0 0");
+    assert_eq!(s("system-property('zz:version')"), "XTDE1390");
+    assert_eq!(s("count(available-system-properties()) ge 13, available-system-properties() = QName('http://www.w3.org/1999/XSL/Transform', 'version')"), "true true");
+    // And so in use-when.
+    assert_eq!(named(&format!("{MAIN}<xsl:value-of select='1' use-when=\"system-property('xsl:version') = '3.0'\"/></xsl:template>")), "1");
+}

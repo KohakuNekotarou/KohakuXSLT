@@ -140,7 +140,8 @@ pub(crate) enum Instr {
     Namespace { name: Avt, value: Content },
     Document(Body),
     Message { value: Content, terminate: Option<Avt>, error_code: Option<Avt>, bindings: Vec<(String, String)> },
-    ApplyTemplates { select: Expr, mode: ModeRef, params: Vec<WithParam> },
+    /// implicit: no select attribute (child::node()).
+    ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam> },
     CallTemplate { template: usize, params: Vec<WithParam> },
     NextMatch { params: Vec<WithParam> },
 }
@@ -151,6 +152,8 @@ pub(crate) struct Content {
     pub select: Option<Expr>,
     pub body: Body,
     pub separator: Option<Avt>,
+    /// The default separator is a space for content too (xsl:comment, xsl:processing-instruction, xsl:namespace).
+    pub spaced: bool,
 }
 
 /// A variable's value (section 9.3): select's, or the content's (a temporary tree without as), converted to as.

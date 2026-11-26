@@ -524,6 +524,7 @@ fn same_element(doc: &Document, a: u32, b: u32, ignore_prefixes: bool) -> bool {
 
 /// Whether two XML fragments are the same tree: elements (names, attributes, namespaces unless ignore_prefixes),
 /// text, comments and processing instructions. Not recursive.
+/// Whitespace text outside the elements (at the top of either fragment) is not compared: canonical XML drops it.
 pub(crate) fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
     // Both in one document, so their names share codes: <z><z>a</z><z>b</z></z>.
     let Ok(doc) = parse_document(format!("<z><z>{a}</z><z>{b}</z></z>").as_bytes(), &ParseOptions::default()) else {
@@ -551,7 +552,13 @@ pub(crate) fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
                 if !same_element(&doc, x, y, ignore_prefixes) {
                     return false;
                 }
-                let (cx, cy) = (children(x), children(y));
+                let (mut cx, mut cy) = (children(x), children(y));
+                if x == first {
+                    // Outside the result's elements, whitespace text is dropped, as canonicalization drops it.
+                    let blank = |c: &u32| doc.kind_of(*c) == NodeKind::Text && doc.text_of(*c).chars().all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r'));
+                    cx.retain(|c| !blank(c));
+                    cy.retain(|c| !blank(c));
+                }
                 if cx.len() != cy.len() {
                     return false;
                 }
@@ -1096,6 +1103,15 @@ pub fn compare_qt3(before_tsv: &str, after_tsv: &str) -> u8 {
 mod tests {
     use super::*;
     use crate::suite_xml::testing::{scratch, write};
+
+    #[test]
+    fn same_xml_drops_whitespace_outside_the_elements() {
+        // Canonicalization drops the whitespace outside the document element; inside it, whitespace counts.
+        assert!(same_xml("\n<a/>\n", "<a/>", false));
+        assert!(same_xml(" <a/> <b/>", "<a/><b/>", false));
+        assert!(!same_xml("<a> </a>", "<a/>", false));
+        assert!(!same_xml("x<a/>", "<a/>", false));
+    }
 
     /// case name -> verdict, from a qt3run TSV.
     fn verdicts(tsv: &str) -> BTreeMap<String, String> {

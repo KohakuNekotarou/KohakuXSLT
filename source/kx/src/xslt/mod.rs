@@ -2,6 +2,7 @@
 //! evaluated against an Out (out), their XPath expressions in XSLT's static and dynamic contexts. Independent of the
 //! host: what a transformation may read comes from its DynamicContext.
 
+mod attribute_table;
 mod compile;
 mod declarations;
 pub(crate) mod eval;

@@ -82,7 +82,41 @@ fn state(dc: &crate::xpath::DynamicContext) -> Option<&XsltState> {
     dc.extension.as_deref().and_then(|e| e.downcast_ref::<XsltState>())
 }
 
-/// The library: the core functions, and current().
+/// The system properties (section 20.4.4), all in the XSLT namespace: name and value.
+const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
+    ("version", "3.0"),
+    ("vendor", "Kohaku"),
+    ("vendor-url", ""),
+    ("product-name", "Kohaku XSLT"),
+    ("product-version", env!("CARGO_PKG_VERSION")),
+    ("is-schema-aware", "no"),
+    ("supports-serialization", "yes"),
+    ("supports-backwards-compatibility", "no"),
+    ("supports-namespace-axis", "yes"),
+    ("supports-streaming", "no"),
+    ("supports-dynamic-evaluation", "no"),
+    ("supports-higher-order-functions", "yes"),
+    ("xpath-version", "3.1"),
+    ("xsd-version", "1.1"),
+];
+
+/// An EQName's (namespace URI, local name), a prefix resolved in the call's static context (XTDE1390 for what is
+/// not one, or an unbound prefix).
+fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>) -> Result<(String, String), XPathError> {
+    let text = text.trim();
+    let bad = || XPathError::new("XTDE1390", format!("\"{text}\" is not an EQName in scope"));
+    if let Some((uri, local)) = text.strip_prefix("Q{").and_then(|t| t.split_once('}')) {
+        return if crate::core::xmlchars::is_ncname(local) { Ok((uri.to_owned(), local.to_owned())) } else { Err(bad()) };
+    }
+    let (prefix, local) = text.split_once(':').unwrap_or(("", text));
+    if !crate::core::xmlchars::is_ncname(local) || (!prefix.is_empty() && !crate::core::xmlchars::is_ncname(prefix)) {
+        return Err(bad());
+    }
+    let uri = if prefix.is_empty() { String::new() } else { call.site.namespaces.resolve(prefix).ok_or_else(bad)? };
+    Ok((uri, local.to_owned()))
+}
+
+/// The library: the core functions, current(), system-property() and available-system-properties().
 pub(crate) fn library() -> Arc<FunctionLibrary> {
     static LIBRARY: OnceLock<Arc<FunctionLibrary>> = OnceLock::new();
     LIBRARY
@@ -97,6 +131,30 @@ pub(crate) fn library() -> Arc<FunctionLibrary> {
                 implementation: Box::new(|call, _| {
                     let item = state(call.dynamic).and_then(XsltState::current);
                     item.map(|i| vec![i]).ok_or_else(|| XPathError::new("XTDE1360", "current() is called where there is no current item"))
+                }),
+            });
+            lib.add(FunctionDef {
+                uri: FN_NAMESPACE.to_owned(),
+                local: "system-property".to_owned(),
+                params: vec![signature_type("xs:string")],
+                result: signature_type("xs:string"),
+                variadic: false,
+                implementation: Box::new(|call, args| {
+                    let name = args[0].first().map(crate::xdm::item::string_value).transpose()?.unwrap_or_default();
+                    let (uri, local) = eqname(&name, call)?;
+                    let value = if uri == super::XSLT_NAMESPACE { SYSTEM_PROPERTIES.iter().find(|(n, _)| *n == local).map_or("", |(_, v)| *v) } else { "" };
+                    Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(value))])
+                }),
+            });
+            lib.add(FunctionDef {
+                uri: FN_NAMESPACE.to_owned(),
+                local: "available-system-properties".to_owned(),
+                params: Vec::new(),
+                result: signature_type("xs:QName*"),
+                variadic: false,
+                implementation: Box::new(|_, _| {
+                    let name = |local: &str| crate::xdm::item::QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: local.into() };
+                    Ok(SYSTEM_PROPERTIES.iter().map(|(n, _)| Item::Atomic(crate::xdm::item::Atomic::qname(name(n)))).collect())
                 }),
             });
             Arc::new(lib)
