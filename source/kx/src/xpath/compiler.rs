@@ -637,8 +637,14 @@ impl<'a> Compiler<'a> {
 /// in sc (XPST0008, XPST0081, XPST0017, ...), and KXNI0001 for what this version does not do yet.
 pub fn compile_xpath(text: &str, sc: &StaticContext) -> Result<Arc<CompiledXPath>, XPathError> {
     let ast = parse_xpath(text)?;
+    compile_ast(&ast, sc)
+}
+
+/// Compiles a syntax tree (an expression parsed, or a part of one) against sc: XSLT's patterns compile their steps
+/// and predicates so.
+pub(crate) fn compile_ast(ast: &Ast, sc: &StaticContext) -> Result<Arc<CompiledXPath>, XPathError> {
     let mut compiler = Compiler::new(sc);
-    let root = compiler.compile(&ast)?;
+    let root = compiler.compile(ast)?;
     let used_externals = compiler.used_externals.into_iter().collect();
     Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals }))
 }

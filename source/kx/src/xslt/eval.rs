@@ -4,17 +4,30 @@
 
 use std::sync::Arc;
 
-use super::instructions::{Avt, AvtPart, Body, Content, Expr, Instr, OutName, Stylesheet, Template, Value, VarRef};
+use super::functions::XsltState;
+use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, ModeRef, OutName, Rule, Stylesheet, Template, Value, VarRef, WithParam};
 use super::out::{Out, SequenceOut, TreeOut};
 use crate::core::error::XPathError;
 use crate::serialize::{Method, serialize};
 use crate::tree::{NodeKind, NodeRef};
 use crate::core::xmlchars;
 use crate::xdm::item::{Item, QNameValue, Sequence, atomize, effective_boolean_value, string_value};
-use crate::xpath::sequence_types::coerce_argument;
+use crate::xpath::sequence_types::{coerce_argument, matches_sequence};
 use crate::xpath::{DynamicContext, Focus, evaluate_with_focus};
 
 const ERR_NAMESPACE: &str = "http://www.w3.org/2005/xqt-errors";
+
+/// Parameters by name, as a call passes them.
+type Params = Vec<(QNameValue, Sequence)>;
+
+fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
+    a.uri == b.uri && a.local == b.local
+}
+
+/// A type error of the function conversion rules (XPTY0004) as XSLT's code for where it happened.
+fn retyped(e: XPathError, code: &str) -> XPathError {
+    if e.code == "XPTY0004" { XPathError::new(code, e.message) } else { e }
+}
 
 /// How a transformation is entered (section 2.3.3).
 #[derive(Clone, Debug, Default)]
@@ -58,6 +71,13 @@ struct Ctx<'a> {
     position: usize,
     size: usize,
     messages: Vec<Message>,
+    /// The current mode (section 6.6).
+    mode: usize,
+    /// The current template rule (section 6.8): its mode, and its place in that mode's rules.
+    rule: Option<(usize, usize)>,
+    /// The tunnel parameters in effect (section 10.1.3).
+    tunnel: Arc<Params>,
+    state: Arc<XsltState>,
 }
 
 impl Transformer {
@@ -68,7 +88,11 @@ impl Transformer {
     /// Runs the transformation in dc.
     pub fn run(&self, dc: &mut DynamicContext) -> Result<Results, XPathError> {
         dc.begin_outer()?;
-        let result = self.start(dc);
+        let state = Arc::new(XsltState::default());
+        let extension: Arc<dyn std::any::Any + Send + Sync> = state.clone();
+        let saved = dc.extension.replace(extension);
+        let result = self.start(dc, state);
+        dc.extension = saved;
         dc.end_outer();
         result
     }
@@ -96,30 +120,221 @@ impl Transformer {
         serialize(&results.principal, &params, &mut || dc.tick())
     }
 
-    fn initial_template(&self) -> Result<&Template, XPathError> {
+    /// The template the transformation begins with (section 2.3.3): the one named, or xsl:initial-template; None:
+    /// templates are applied to the global context item in the default mode. A simplified stylesheet without a global
+    /// context item runs its template.
+    fn initial_template(&self) -> Result<Option<usize>, XPathError> {
         let s = &self.stylesheet;
         match &self.initial {
-            Initial::Template(name) => s.named(name).ok_or_else(|| XPathError::new("XTDE0040", format!("the stylesheet has no template named {}", name.local))),
+            Initial::Template(name) => s.named(name).map(Some).ok_or_else(|| XPathError::new("XTDE0040", format!("the stylesheet has no template named {}", name.local))),
             Initial::Default => {
                 let initial = QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: "initial-template".into() };
                 if let Some(t) = s.named(&initial) {
-                    return Ok(t);
+                    return Ok(Some(t));
                 }
                 match s.simplified {
-                    Some(i) => Ok(&s.templates[i]),
-                    None => Err(XPathError::new("KXNI0001", "template rules (applying templates to the global context item) are not implemented yet")),
+                    Some(i) if self.global_context_item.is_none() => Ok(Some(i)),
+                    _ => Ok(None),
                 }
             }
         }
     }
 
-    fn start(&self, dc: &mut DynamicContext) -> Result<Results, XPathError> {
-        let template = self.initial_template()?;
-        let mut ctx = Ctx { dc, frame: vec![Sequence::new(); template.frame_size], item: self.global_context_item.clone(), position: 1, size: 1, messages: Vec::new() };
-        let mut out = TreeOut::document(&self.stylesheet.base_uri);
-        self.body(&template.body, &mut ctx, &mut out)?;
+    fn start(&self, dc: &mut DynamicContext, state: Arc<XsltState>) -> Result<Results, XPathError> {
+        let s = &self.stylesheet;
+        let initial = self.initial_template()?;
+        let mut ctx = Ctx {
+            dc,
+            frame: Vec::new(),
+            item: self.global_context_item.clone(),
+            position: 1,
+            size: 1,
+            messages: Vec::new(),
+            mode: s.default_mode,
+            rule: None,
+            tunnel: Arc::new(Vec::new()),
+            state,
+        };
+        let mut out = TreeOut::document(&s.base_uri);
+        match initial {
+            Some(t) => self.invoke(&s.templates[t], &[], Arc::new(Vec::new()), &mut ctx, &mut out)?,
+            None => {
+                let Some(item) = ctx.item.clone() else {
+                    return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no global context item to apply them to"));
+                };
+                self.apply(vec![item], s.default_mode, &[], &Arc::new(Vec::new()), &mut ctx, &mut out)?;
+            }
+        }
         let doc = out.finish()?;
         Ok(Results { principal: vec![Item::Node(NodeRef::root(&doc))], messages: ctx.messages })
+    }
+
+    /// Calls template (sections 6.4, 10.1): a frame of its own, its parameters from normal (by name) and the tunnel
+    /// parameters, then its body (its result converted to as, XTTE0505). KXLM0004 past the limit of nested calls.
+    fn invoke(&self, template: &Template, normal: &[(QNameValue, Sequence)], tunnel: Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        match (&ctx.item, template.context_use, &template.context_as) {
+            (None, ContextUse::Required, _) => return Err(XPathError::new("XTTE3090", "the template requires a context item, and there is none")),
+            (Some(item), ContextUse::Required | ContextUse::Optional, Some(t)) if !matches_sequence(std::slice::from_ref(item), t) => {
+                return Err(XPathError::new("XTTE0590", "the context item is not of the type the template's xsl:context-item requires"));
+            }
+            _ => {}
+        }
+        if template.context_use == ContextUse::Absent {
+            // The parameters and the body see no focus, and no current template rule (section 6.8).
+            let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
+            let result = self.invoke_focused(template, normal, tunnel, ctx, out);
+            (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+            return result;
+        }
+        self.invoke_focused(template, normal, tunnel, ctx, out)
+    }
+
+    fn invoke_focused(&self, template: &Template, normal: &[(QNameValue, Sequence)], tunnel: Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        ctx.dc.enter_call()?;
+        let frame = std::mem::replace(&mut ctx.frame, vec![Sequence::new(); template.frame_size]);
+        let tunnel = std::mem::replace(&mut ctx.tunnel, tunnel);
+        let result = ctx.dc.tick().and_then(|()| self.invoke_in_frame(template, normal, ctx, out));
+        ctx.frame = frame;
+        ctx.tunnel = tunnel;
+        ctx.dc.leave_call();
+        result
+    }
+
+    fn invoke_in_frame(&self, template: &Template, normal: &[(QNameValue, Sequence)], ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        for p in &template.params {
+            let given = if p.tunnel { ctx.tunnel.iter().find(|(n, _)| same_name(n, &p.name)) } else { normal.iter().find(|(n, _)| same_name(n, &p.name)) };
+            let missing = || XPathError::new("XTDE0700", format!("the template parameter {} is required and was not supplied", p.name.local));
+            let v = match (given, &p.value.as_type) {
+                (Some((_, v)), Some(t)) => coerce_argument(v.clone(), t).map_err(|e| retyped(e, "XTTE0590"))?,
+                (Some((_, v)), None) => v.clone(),
+                (None, _) if p.required => return Err(missing()),
+                // No default and an as that does not allow the empty sequence: the parameter is implicitly required.
+                (None, Some(t)) if p.value.select.is_none() && p.value.body.is_empty() => coerce_argument(Vec::new(), t).map_err(|_| missing())?,
+                (None, _) => self.value(&p.value, ctx, "XTTE0600")?,
+            };
+            ctx.frame[p.slot] = v;
+        }
+        match &template.as_type {
+            None => self.body(&template.body, ctx, out),
+            Some(t) => {
+                let mut items = SequenceOut::default();
+                self.body(&template.body, ctx, &mut items)?;
+                for item in &coerce_argument(items.items, t).map_err(|e| retyped(e, "XTTE0505"))? {
+                    out.item(item)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The parameters of a call, evaluated in the caller's context: the ones passed by name, and the tunnel
+    /// parameters - those in effect with the call's own put in.
+    fn passed(&self, params: &[WithParam], ctx: &mut Ctx<'_>) -> Result<(Params, Arc<Params>), XPathError> {
+        let mut normal = Vec::new();
+        let mut tunnel: Option<Params> = None;
+        for p in params {
+            let v = self.value(&p.value, ctx, "XTTE0570")?;
+            if p.tunnel {
+                let t = tunnel.get_or_insert_with(|| (*ctx.tunnel).clone());
+                t.retain(|(n, _)| !same_name(n, &p.name));
+                t.push((p.name.clone(), v));
+            } else {
+                normal.push((p.name.clone(), v));
+            }
+        }
+        let tunnel = tunnel.map_or_else(|| ctx.tunnel.clone(), Arc::new);
+        Ok((normal, tunnel))
+    }
+
+    /// xsl:apply-templates (section 6.3): each item, the context item in turn, processed in mode.
+    fn apply(&self, items: Sequence, mode: usize, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let size = items.len();
+        let saved = (ctx.item.take(), ctx.position, ctx.size);
+        let mut result = Ok(());
+        for (i, item) in items.into_iter().enumerate() {
+            ctx.item = Some(item);
+            ctx.position = i + 1;
+            ctx.size = size;
+            result = self.apply_one(mode, 0, normal, tunnel, ctx, out);
+            if result.is_err() {
+                break;
+            }
+        }
+        (ctx.item, ctx.position, ctx.size) = saved;
+        result
+    }
+
+    /// The context item processed in mode by the first of its rules from from on that matches it (it becomes the
+    /// current template rule), else by the built-in rule.
+    fn apply_one(&self, mode: usize, from: usize, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let s = &self.stylesheet;
+        let Some(item) = ctx.item.clone() else {
+            return Err(XPathError::new("XTDE0560", "there is no context item to match"));
+        };
+        let mut chosen = None;
+        for (place, &r) in s.modes[mode].rules.iter().enumerate().skip(from) {
+            if self.rule_matches(&s.rules[r], &item, ctx)? {
+                chosen = Some((place, r));
+                break;
+            }
+        }
+        let saved = (ctx.mode, ctx.rule);
+        ctx.mode = mode;
+        let result = match chosen {
+            Some((place, r)) => {
+                ctx.rule = Some((mode, place));
+                self.invoke(&s.templates[s.rules[r].template], normal, tunnel.clone(), ctx, out)
+            }
+            None => {
+                ctx.rule = None;
+                self.built_in(&item, mode, normal, tunnel, ctx, out)
+            }
+        };
+        (ctx.mode, ctx.rule) = saved;
+        result
+    }
+
+    /// Whether item matches one of the rule's patterns. An error evaluating a pattern is a non-match (section 5.5.4),
+    /// but a limit's (KXLM) ends the transformation.
+    fn rule_matches(&self, rule: &Rule, item: &Item, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
+        for pattern in &rule.patterns {
+            let matched = pattern.matches(item, &mut |e: &Expr, it: &Item| self.with_focus(it.clone(), ctx, |s, ctx| s.eval(e, ctx)));
+            match matched {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) if e.code.starts_with("KXLM") => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// The built-in template rule of a mode with no xsl:mode (text-only-copy, section 6.7.1): document and element
+    /// nodes apply templates to their children, arrays to their members (parameters passed on); text and attribute
+    /// nodes and atomic values become text; anything else gives nothing.
+    fn built_in(&self, item: &Item, mode: usize, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let inner = match item {
+            Item::Node(n) => match n.kind() {
+                NodeKind::Document | NodeKind::Element => {
+                    let mut children = Vec::new();
+                    let mut c = n.doc.first_child_of(n.index);
+                    while c != crate::tree::Document::NONE {
+                        children.push(Item::Node(NodeRef::node(&n.doc, c)));
+                        c = n.doc.next_sibling_of(c);
+                    }
+                    children
+                }
+                NodeKind::Text | NodeKind::Attribute => return out.text(&n.string_value()),
+                _ => return Ok(()),
+            },
+            Item::Atomic(a) => return out.text(&a.canonical()),
+            Item::Array(a) => a.members().iter().flat_map(|m| m.iter().cloned()).collect(),
+            Item::Map(_) | Item::Function(_) => return Ok(()),
+        };
+        ctx.dc.enter_call()?;
+        let result = self.apply(inner, mode, normal, tunnel, ctx, out);
+        ctx.dc.leave_call();
+        result
     }
 
     /// The value of expr in ctx: its external variables given the values of the XSLT variables they are.
@@ -135,7 +350,9 @@ impl Transformer {
             Some(item) => Focus::of(item, ctx.position, ctx.size),
             None => Focus::ABSENT,
         };
+        ctx.state.push_current(ctx.item.clone());
         let result = evaluate_with_focus(&expr.xpath, ctx.dc, focus);
+        ctx.state.pop_current();
         ctx.dc.variables = saved;
         result
     }
@@ -177,7 +394,7 @@ impl Transformer {
 
     /// A variable's value (section 9.3): select's, or the content's - a temporary tree (document node) without as,
     /// the sequence with it; "" with neither (the empty sequence with as); converted to as (XTTE0570).
-    fn value(&self, value: &Value, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+    fn value(&self, value: &Value, ctx: &mut Ctx<'_>, code: &str) -> Result<Sequence, XPathError> {
         let v = match (&value.select, &value.as_type) {
             (Some(select), _) => self.eval(select, ctx)?,
             (None, None) if value.body.is_empty() => vec![Item::Atomic(crate::xdm::item::Atomic::string(""))],
@@ -193,7 +410,7 @@ impl Transformer {
             }
         };
         match &value.as_type {
-            Some(t) => coerce_argument(v, t).map_err(|e| if e.code == "XPTY0004" { XPathError::new("XTTE0570", e.message) } else { e }),
+            Some(t) => coerce_argument(v, t).map_err(|e| retyped(e, code)),
             None => Ok(v),
         }
     }
@@ -379,22 +596,23 @@ impl Transformer {
                 Instr::ForEach { select, body } => {
                     let items = self.eval(select, ctx)?;
                     let size = items.len();
-                    let saved = (ctx.item.take(), ctx.position, ctx.size);
+                    // The focus changes: there is no current template rule inside (section 6.8).
+                    let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
                     let mut result = Ok(());
                     for (i, item) in items.into_iter().enumerate() {
                         ctx.item = Some(item);
                         ctx.position = i + 1;
                         ctx.size = size;
-                        result = self.body(body, ctx, out);
+                        result = ctx.dc.tick().and_then(|()| self.body(body, ctx, out));
                         if result.is_err() {
                             break;
                         }
                     }
-                    (ctx.item, ctx.position, ctx.size) = saved;
+                    (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
                     result?;
                 }
                 Instr::Variable { slot, value } => {
-                    let v = self.value(value, ctx)?;
+                    let v = self.value(value, ctx, "XTTE0570")?;
                     ctx.frame[*slot] = v;
                 }
                 Instr::CopyOf { select, copy_namespaces } => {
@@ -405,7 +623,36 @@ impl Transformer {
                         }
                     }
                 }
-                Instr::Copy { select, copy_namespaces, body } => self.copy(select, *copy_namespaces, body, ctx, out)?,
+                Instr::Copy { select, copy_namespaces, body } => {
+                    // With select, the focus changes: there is no current template rule inside (section 6.8).
+                    let rule = ctx.rule;
+                    if select.is_some() {
+                        ctx.rule = None;
+                    }
+                    let result = self.copy(select, *copy_namespaces, body, ctx, out);
+                    ctx.rule = rule;
+                    result?;
+                }
+                Instr::ApplyTemplates { select, mode, params } => {
+                    let items = self.eval(select, ctx)?;
+                    let mode = match mode {
+                        ModeRef::Current => ctx.mode,
+                        ModeRef::Mode(m) => *m,
+                    };
+                    let (normal, tunnel) = self.passed(params, ctx)?;
+                    self.apply(items, mode, &normal, &tunnel, ctx, out)?;
+                }
+                Instr::CallTemplate { template, params } => {
+                    let (normal, tunnel) = self.passed(params, ctx)?;
+                    self.invoke(&self.stylesheet.templates[*template], &normal, tunnel, ctx, out)?;
+                }
+                Instr::NextMatch { params } => {
+                    let Some((mode, place)) = ctx.rule else {
+                        return Err(XPathError::new("XTDE0560", "xsl:next-match is evaluated where there is no current template rule"));
+                    };
+                    let (normal, tunnel) = self.passed(params, ctx)?;
+                    self.apply_one(mode, place + 1, &normal, &tunnel, ctx, out)?;
+                }
                 Instr::ComputedElement { name, namespace, bindings, body } => {
                     let lexical = self.avt(name, ctx)?;
                     let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;

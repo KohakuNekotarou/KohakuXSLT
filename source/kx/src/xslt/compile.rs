@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::instructions::{Avt, AvtPart, Body, Content, Expr, Instr, OutName, Stylesheet, Template, Value, VarRef};
+use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Param, Rule, Stylesheet, Template, Value, VarRef, WithParam};
 use super::output::read_output;
+use super::patterns::{Pattern, compile_pattern};
 use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
@@ -33,14 +34,20 @@ const DECLARATIONS_TO_COME: &[&str] = &[
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "analyze-string", "apply-imports", "apply-templates", "array", "assert", "break", "call-template", "evaluate", "fork", "for-each-group", "iterate", "map",
-    "map-entry", "merge", "next-iteration", "next-match", "number", "on-empty", "on-non-empty", "param", "perform-sort", "result-document", "sort",
-    "source-document", "try", "where-populated",
+    "analyze-string", "apply-imports", "array", "assert", "break", "evaluate", "fork", "for-each-group", "iterate", "map", "map-entry", "merge",
+    "next-iteration", "number", "on-empty", "on-non-empty", "perform-sort", "result-document", "source-document", "try", "where-populated",
 ];
 
 struct Local {
     name: QNameValue,
     slot: usize,
+}
+
+/// The modes a template rule is for.
+#[derive(Clone)]
+enum RuleModes {
+    All,
+    Some(Vec<usize>),
 }
 
 struct Compiler<'a> {
@@ -50,6 +57,29 @@ struct Compiler<'a> {
     scope: Vec<Local>,
     /// The slots the body being compiled needs so far.
     frame_size: usize,
+    /// The named templates (each with its index in the stylesheet's templates), known before any body is compiled.
+    template_names: Vec<(QNameValue, usize)>,
+    /// The modes named so far, the unnamed one (None) first.
+    mode_names: Vec<Option<QNameValue>>,
+    rules: Vec<(Rule, RuleModes)>,
+    /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
+    calls: Vec<(usize, Vec<QNameValue>)>,
+}
+
+fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
+    a.uri == b.uri && a.local == b.local
+}
+
+/// A priority attribute: an xs:decimal (XTSE0530).
+fn priority(text: &str) -> Result<f64, XPathError> {
+    let t = text.trim_matches(xmlchars::is_whitespace);
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let decimal = !(whole.is_empty() && fraction.is_empty()) && whole.chars().all(|c| c.is_ascii_digit()) && fraction.chars().all(|c| c.is_ascii_digit());
+    match t.parse::<f64>() {
+        Ok(p) if decimal => Ok(p),
+        _ => Err(static_error("XTSE0530", format!("priority=\"{text}\" is not a decimal"))),
+    }
 }
 
 fn static_error(code: &str, message: impl Into<String>) -> XPathError {
@@ -74,7 +104,7 @@ fn children(doc: &Document, e: u32) -> Vec<u32> {
 /// Compiles the stylesheet doc holds.
 pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Stylesheet>, XPathError> {
     let base_uri = if options.base_uri.is_empty() { doc.base_uri().to_owned() } else { options.base_uri.clone() };
-    let mut c = Compiler { doc, base_uri, scope: Vec::new(), frame_size: 0 };
+    let mut c = Compiler { doc, base_uri, scope: Vec::new(), frame_size: 0, template_names: Vec::new(), mode_names: vec![None], rules: Vec::new(), calls: Vec::new() };
     let Some(root) = children(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };
@@ -89,8 +119,18 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         return Err(static_error("XTSE0150", "a literal result element used as the stylesheet needs an xsl:version attribute"));
     }
     let body = vec![c.literal_element(root)?];
-    let template = Template { name: None, body, frame_size: c.frame_size };
-    Ok(Arc::new(Stylesheet { templates: vec![template], simplified: Some(0), output: xslt_output_defaults(), output_method_given: false, base_uri: c.base_uri }))
+    let template = Template { name: None, params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size };
+    let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0 }];
+    Ok(Arc::new(Stylesheet {
+        templates: vec![template],
+        simplified: Some(0),
+        output: xslt_output_defaults(),
+        output_method_given: false,
+        base_uri: c.base_uri,
+        rules,
+        modes: vec![Mode { rules: vec![0] }],
+        default_mode: 0,
+    }))
 }
 
 /// XSLT's defaults for the serialization parameters (section 26 and the serialization specification's table for
@@ -176,9 +216,34 @@ impl Compiler<'_> {
         if self.attribute(root, "version").is_none() {
             return Err(static_error("XTSE0010", "xsl:stylesheet needs a version attribute"));
         }
-        let mut templates = Vec::new();
+        let mut templates: Vec<Template> = Vec::new();
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
+        let mut index = 0;
+        // The declarations are known before any body is read: an unknown one is reported first (XTSE0010).
+        for child in children(self.doc, root) {
+            if self.doc.kind_of(child) == NodeKind::Element
+                && let (XSLT_NAMESPACE, local) = self.name(child)
+                && local != "template"
+                && local != "output"
+                && !DECLARATIONS_TO_COME.contains(&local)
+            {
+                return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration")));
+            }
+        }
+        for child in children(self.doc, root) {
+            if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "template") {
+                if let Some(name) = self.attribute(child, "name") {
+                    let name = self.qname(child, name)?;
+                    if self.template_names.iter().any(|(n, _)| same_name(n, &name)) {
+                        return Err(static_error("XTSE0660", format!("two templates are named {}", name.local)));
+                    }
+                    self.template_names.push((name, index));
+                }
+                index += 1;
+            }
+        }
+        let default_mode = self.default_mode(root)?;
         for child in children(self.doc, root) {
             match self.doc.kind_of(child) {
                 NodeKind::Text if !self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => {
@@ -188,7 +253,10 @@ impl Compiler<'_> {
                     let (uri, local) = self.name(child);
                     if uri == XSLT_NAMESPACE {
                         match local {
-                            "template" => templates.push(self.template(child)?),
+                            "template" => {
+                                let index = templates.len();
+                                templates.push(self.template(child, index)?);
+                            }
                             "output" => read_output(self.doc, child, &mut output, &mut output_method_given)?,
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
@@ -201,19 +269,227 @@ impl Compiler<'_> {
                 _ => {}
             }
         }
-        Ok(Stylesheet { templates, simplified: None, output, output_method_given, base_uri: self.base_uri.clone() })
+        for (t, passed) in &self.calls {
+            let params = &templates[*t].params;
+            if let Some(n) = passed.iter().find(|n| !params.iter().any(|p| !p.tunnel && same_name(&p.name, n))) {
+                return Err(static_error("XTSE0680", format!("xsl:call-template passes {}, which the template does not declare", n.local)));
+            }
+            if let Some(p) = params.iter().find(|p| p.required && !p.tunnel && !passed.iter().any(|n| same_name(&p.name, n))) {
+                return Err(static_error("XTSE0690", format!("xsl:call-template does not pass the required parameter {}", p.name.local)));
+            }
+        }
+        let modes = self.modes();
+        let rules = std::mem::take(&mut self.rules).into_iter().map(|(r, _)| r).collect();
+        Ok(Stylesheet { templates, simplified: None, output, output_method_given, base_uri: self.base_uri.clone(), rules, modes, default_mode })
     }
 
-    fn template(&mut self, e: u32) -> Result<Template, XPathError> {
+    /// Each mode with its rules (the ones for all modes among them), the one to choose first first: the highest
+    /// priority, of equals the last declared (section 6.4).
+    fn modes(&self) -> Vec<Mode> {
+        let mut modes: Vec<Mode> = self.mode_names.iter().map(|_| Mode { rules: Vec::new() }).collect();
+        for (i, (_, which)) in self.rules.iter().enumerate() {
+            match which {
+                RuleModes::All => modes.iter_mut().for_each(|m| m.rules.push(i)),
+                RuleModes::Some(list) => list.iter().for_each(|&m| modes[m].rules.push(i)),
+            }
+        }
+        for m in &mut modes {
+            m.rules.sort_by(|&a, &b| self.rules[b].0.priority.total_cmp(&self.rules[a].0.priority).then(b.cmp(&a)));
+        }
+        modes
+    }
+
+    /// The mode named name, registered when first named.
+    fn mode_index(&mut self, name: QNameValue) -> usize {
+        if let Some(i) = self.mode_names.iter().position(|m| m.as_ref().is_some_and(|n| same_name(n, &name))) {
+            return i;
+        }
+        self.mode_names.push(Some(name));
+        self.mode_names.len() - 1
+    }
+
+    /// The default mode at e (section 3.7.2): [xsl:]default-mode on the nearest element that has it, else unnamed.
+    fn default_mode(&mut self, e: u32) -> Result<usize, XPathError> {
+        let mut x = e;
+        while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
+            let found = if self.name(x).0 == XSLT_NAMESPACE { self.attribute(x, "default-mode") } else { self.xsl_attribute(x, "default-mode") };
+            if let Some(v) = found.map(|v| v.trim().to_owned()) {
+                if v == "#unnamed" {
+                    return Ok(0);
+                }
+                let name = self.qname(x, &v)?;
+                return Ok(self.mode_index(name));
+            }
+            x = self.doc.parent_of(x);
+        }
+        Ok(0)
+    }
+
+    /// The modes xsl:template's mode attribute names (section 6.6.1): #all, or a list of #default, #unnamed and names
+    /// (XTSE0550 for an empty list, a name twice, #all with others); the default mode when it is absent.
+    fn template_modes(&mut self, e: u32) -> Result<RuleModes, XPathError> {
+        let Some(list) = self.owned(e, "mode") else {
+            return Ok(RuleModes::Some(vec![self.default_mode(e)?]));
+        };
+        let tokens: Vec<&str> = list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).collect();
+        if tokens.contains(&"#all") {
+            return if tokens.len() == 1 { Ok(RuleModes::All) } else { Err(static_error("XTSE0550", "mode=\"#all\" goes alone")) };
+        }
+        let mut modes = Vec::new();
+        for token in &tokens {
+            let m = match *token {
+                "#default" => self.default_mode(e)?,
+                "#unnamed" => 0,
+                t if t.starts_with('#') => return Err(static_error("XTSE0550", format!("{t} cannot be a template's mode"))),
+                t => {
+                    let name = self.qname(e, t)?;
+                    self.mode_index(name)
+                }
+            };
+            if modes.contains(&m) {
+                return Err(static_error("XTSE0550", format!("mode=\"{list}\" names a mode twice")));
+            }
+            modes.push(m);
+        }
+        if modes.is_empty() {
+            return Err(static_error("XTSE0550", "mode=\"\" names no mode"));
+        }
+        Ok(RuleModes::Some(modes))
+    }
+
+    /// An xsl:param of a template (section 9.2): in scope for the parameters after it and the body (XTSE0580 for a
+    /// name twice, XTSE0010 for required="yes" with a default value).
+    fn param(&mut self, e: u32, before: &[Param]) -> Result<Param, XPathError> {
+        let Some(name) = self.owned(e, "name") else {
+            return Err(static_error("XTSE0010", "xsl:param needs a name attribute"));
+        };
+        let name = self.qname(e, &name)?;
+        if before.iter().any(|p| same_name(&p.name, &name)) {
+            return Err(static_error("XTSE0580", format!("two parameters are named {}", name.local)));
+        }
+        let required = self.yes_no(e, "required", false)?;
+        let tunnel = self.yes_no(e, "tunnel", false)?;
+        let value = self.value(e)?;
+        if required && (value.select.is_some() || !value.body.is_empty()) {
+            return Err(static_error("XTSE0010", "a required parameter has no default value"));
+        }
+        let slot = self.frame_size;
+        self.frame_size += 1;
+        self.scope.push(Local { name: name.clone(), slot });
+        Ok(Param { name, slot, value, required, tunnel })
+    }
+
+    /// The xsl:with-param children of e (section 10.1.1; XTSE0670 for a name twice); xsl:sort is to come, xsl:fallback
+    /// is ignored.
+    fn with_params(&mut self, e: u32) -> Result<Vec<WithParam>, XPathError> {
+        let sorts = self.name(e).1 == "apply-templates";
+        let mut params: Vec<WithParam> = Vec::new();
+        for child in children(self.doc, e) {
+            match self.doc.kind_of(child) {
+                NodeKind::Element => match self.name(child) {
+                    (XSLT_NAMESPACE, "with-param") => {
+                        let Some(name) = self.owned(child, "name") else {
+                            return Err(static_error("XTSE0010", "xsl:with-param needs a name attribute"));
+                        };
+                        let name = self.qname(child, &name)?;
+                        let tunnel = self.yes_no(child, "tunnel", false)?;
+                        if params.iter().any(|p| same_name(&p.name, &name)) {
+                            return Err(static_error("XTSE0670", format!("two xsl:with-param elements are named {}", name.local)));
+                        }
+                        let value = self.value(child)?;
+                        params.push(WithParam { name, tunnel, value });
+                    }
+                    (XSLT_NAMESPACE, "sort") if sorts => return Err(not_yet("xsl:sort")),
+                    (XSLT_NAMESPACE, "fallback") => {}
+                    (_, local) => return Err(static_error("XTSE0010", format!("{local} cannot be a child of xsl:{}", self.name(e).1))),
+                },
+                NodeKind::Text if !self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => {
+                    return Err(static_error("XTSE0010", format!("xsl:{} holds no text", self.name(e).1)));
+                }
+                _ => {}
+            }
+        }
+        Ok(params)
+    }
+
+    /// An xsl:template (section 6.4, 10.1): its parameters, its body, and with a match pattern its rules.
+    fn template(&mut self, e: u32, index: usize) -> Result<Template, XPathError> {
         let name = self.attribute(e, "name").map(|n| self.qname(e, n)).transpose()?;
-        let has_match = self.attribute(e, "match").is_some();
-        if name.is_none() && !has_match {
+        let match_text = self.owned(e, "match");
+        if name.is_none() && match_text.is_none() {
             return Err(static_error("XTSE0500", "xsl:template needs a match or a name attribute"));
         }
+        if match_text.is_none() && (self.attribute(e, "mode").is_some() || self.attribute(e, "priority").is_some()) {
+            return Err(static_error("XTSE0500", "xsl:template has a mode or a priority only with a match attribute"));
+        }
+        if let Some(text) = match_text {
+            let alternatives = compile_pattern(&text, &self.static_context(e)?, &[])?;
+            let modes = self.template_modes(e)?;
+            match self.owned(e, "priority") {
+                Some(p) => {
+                    let priority = priority(&p)?;
+                    let patterns = alternatives.into_iter().map(|(p, _)| p).collect();
+                    self.rules.push((Rule { patterns, priority, template: index }, modes));
+                }
+                None => {
+                    for (pattern, priority) in alternatives {
+                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index }, modes.clone()));
+                    }
+                }
+            }
+        }
+        let as_type = match self.owned(e, "as") {
+            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            None => None,
+        };
         self.scope.clear();
         self.frame_size = 0;
-        let body = self.body(e)?;
-        Ok(Template { name, body, frame_size: self.frame_size })
+        let nodes = children(self.doc, e);
+        let mut params: Vec<Param> = Vec::new();
+        let mut rest = 0;
+        let (mut context_use, mut context_as, mut context_seen) = (ContextUse::Optional, None, false);
+        for (i, &n) in nodes.iter().enumerate() {
+            match self.doc.kind_of(n) {
+                NodeKind::Element if self.name(n) == (XSLT_NAMESPACE, "param") => {
+                    let p = self.param(n, &params)?;
+                    params.push(p);
+                    rest = i + 1;
+                }
+                NodeKind::Element if self.name(n) == (XSLT_NAMESPACE, "context-item") => {
+                    if context_seen || !params.is_empty() {
+                        return Err(static_error("XTSE0010", "xsl:context-item is the first child of xsl:template, once"));
+                    }
+                    (context_use, context_as) = self.context_item(n, name.is_some())?;
+                    context_seen = true;
+                    rest = i + 1;
+                }
+                NodeKind::Element => break,
+                NodeKind::Text if !self.doc.text_of(n).chars().all(xmlchars::is_whitespace) => break,
+                _ => {}
+            }
+        }
+        let body = self.body_of(e, &nodes[rest..])?;
+        Ok(Template { name, params, body, as_type, context_use, context_as, frame_size: self.frame_size })
+    }
+
+    /// xsl:context-item (section 10.1.4): use (required, optional, absent; a template rule's only required, XTSE0020)
+    /// and the item type as (not with absent, XTSE3088).
+    fn context_item(&mut self, e: u32, named: bool) -> Result<(ContextUse, Option<crate::xpath::sequence_types::SeqTypeC>), XPathError> {
+        let context_use = match self.attribute(e, "use").map(str::trim) {
+            None | Some("optional") => ContextUse::Optional,
+            Some("required") => ContextUse::Required,
+            Some("absent") => ContextUse::Absent,
+            Some(other) => return Err(static_error("XTSE0020", format!("use=\"{other}\" is not required, optional or absent"))),
+        };
+        if !named && self.attribute(e, "use").is_some() && context_use != ContextUse::Required {
+            return Err(static_error("XTSE0020", "the xsl:context-item of a template rule can only be required"));
+        }
+        let as_type = match self.owned(e, "as") {
+            Some(_) if context_use == ContextUse::Absent => return Err(static_error("XTSE3088", "xsl:context-item use=\"absent\" has no as")),
+            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            None => None,
+        };
+        Ok((context_use, as_type))
     }
 
     /// Whether xml:space="preserve" is in effect at e.
@@ -254,8 +530,14 @@ impl Compiler<'_> {
     }
 
     fn body_in_scope(&mut self, parent: u32) -> Result<Body, XPathError> {
+        let nodes = children(self.doc, parent);
+        self.body_of(parent, &nodes)
+    }
+
+    /// The sequence constructor of nodes, children of parent.
+    fn body_of(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
         let mut out = Vec::new();
-        for child in children(self.doc, parent) {
+        for &child in nodes {
             match self.doc.kind_of(child) {
                 NodeKind::Text => {
                     let text = self.doc.text_of(child).to_owned();
@@ -402,6 +684,10 @@ impl Compiler<'_> {
             }
             "for-each" => {
                 let select = self.required_xpath(e, "select")?;
+                let first = children(self.doc, e).into_iter().find(|&c| self.doc.kind_of(c) == NodeKind::Element);
+                if first.is_some_and(|c| self.name(c) == (XSLT_NAMESPACE, "sort")) {
+                    return Err(not_yet("xsl:sort"));
+                }
                 Instr::ForEach { select, body: self.body(e)? }
             }
             "variable" => self.variable(e)?,
@@ -446,6 +732,36 @@ impl Compiler<'_> {
                 let select = self.attribute(e, "select").unwrap_or("()").to_owned();
                 Instr::Sequence(self.xpath(e, &select)?)
             }
+            "apply-templates" => {
+                let select = match self.owned(e, "select") {
+                    Some(s) => self.xpath(e, &s)?,
+                    None => self.xpath(e, "child::node()")?,
+                };
+                let mode_text = self.owned(e, "mode");
+                let mode = match mode_text.as_deref().map(str::trim) {
+                    None | Some("#default") => ModeRef::Mode(self.default_mode(e)?),
+                    Some("#current") => ModeRef::Current,
+                    Some("#unnamed") => ModeRef::Mode(0),
+                    Some(q) => {
+                        let name = self.qname(e, q)?;
+                        ModeRef::Mode(self.mode_index(name))
+                    }
+                };
+                Instr::ApplyTemplates { select, mode, params: self.with_params(e)? }
+            }
+            "call-template" => {
+                let Some(name) = self.owned(e, "name") else {
+                    return Err(static_error("XTSE0010", "xsl:call-template needs a name attribute"));
+                };
+                let name = self.qname(e, &name)?;
+                let Some(template) = self.template_names.iter().find(|(n, _)| same_name(n, &name)).map(|(_, i)| *i) else {
+                    return Err(static_error("XTSE0650", format!("there is no template named {}", name.local)));
+                };
+                let params = self.with_params(e)?;
+                self.calls.push((template, params.iter().filter(|p| !p.tunnel).map(|p| p.name.clone()).collect()));
+                Instr::CallTemplate { template, params }
+            }
+            "next-match" => Instr::NextMatch { params: self.with_params(e)? },
             "fallback" => return Ok(None),
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction"))),
@@ -521,6 +837,7 @@ impl Compiler<'_> {
         }
         sc.default_element_namespace = self.inherited(e, "xpath-default-namespace").unwrap_or("").trim().to_owned();
         sc.base_uri.clone_from(&self.base_uri);
+        sc.functions = Some(super::functions::library());
         if let Some(list) = self.inherited(e, "default-collation") {
             let known = list.split(xmlchars::is_whitespace).find(|u| *u == CODEPOINT || *u == HTML_ASCII_CASE_INSENSITIVE || u.starts_with(UCA));
             match known {

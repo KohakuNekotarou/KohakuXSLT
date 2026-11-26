@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use super::patterns::Pattern;
 use crate::serialize::SerializationParams;
 use crate::xdm::item::QNameValue;
 use crate::xml::NamespaceDecl;
@@ -19,20 +20,75 @@ pub struct Stylesheet {
     /// Whether xsl:output gave the method (else it follows the result's first element, section 26.1).
     pub(crate) output_method_given: bool,
     pub(crate) base_uri: String,
+    /// The template rules, in declaration order (a union pattern without a priority is one rule per alternative).
+    pub(crate) rules: Vec<Rule>,
+    /// The modes, the unnamed one first: each with its rules, the one to choose first first.
+    pub(crate) modes: Vec<Mode>,
+    /// The stylesheet's default mode ([xsl:]default-mode on its outermost element).
+    pub(crate) default_mode: usize,
 }
 
 impl Stylesheet {
-    /// The named template of that expanded name.
-    pub(crate) fn named(&self, name: &QNameValue) -> Option<&Template> {
-        self.templates.iter().find(|t| t.name.as_ref().is_some_and(|n| n.uri == name.uri && n.local == name.local))
+    /// The index of the named template of that expanded name.
+    pub(crate) fn named(&self, name: &QNameValue) -> Option<usize> {
+        self.templates.iter().position(|t| t.name.as_ref().is_some_and(|n| n.uri == name.uri && n.local == name.local))
     }
 }
 
 pub(crate) struct Template {
     pub name: Option<QNameValue>,
+    pub params: Vec<Param>,
     pub body: Body,
-    /// The local variables' slots the body needs.
+    /// The declared type of the result (as).
+    pub as_type: Option<SeqTypeC>,
+    /// xsl:context-item (section 10.1.4): whether a context item is wanted, and its type.
+    pub context_use: ContextUse,
+    pub context_as: Option<SeqTypeC>,
+    /// The local variables' slots the body needs (the parameters' first).
     pub frame_size: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextUse {
+    Required,
+    Optional,
+    /// The parameters and the body are evaluated with an absent focus.
+    Absent,
+}
+
+/// A template rule (section 6.4): a template's match pattern - one alternative of it, or all with a priority given.
+pub(crate) struct Rule {
+    pub patterns: Vec<Pattern>,
+    pub priority: f64,
+    pub template: usize,
+}
+
+pub(crate) struct Mode {
+    /// Indexes of Stylesheet::rules: highest priority first, of equal priorities the last declared first.
+    pub rules: Vec<usize>,
+}
+
+/// An xsl:param of a template (section 9.2): its slot, its default value and type.
+pub(crate) struct Param {
+    pub name: QNameValue,
+    pub slot: usize,
+    pub value: Value,
+    pub required: bool,
+    pub tunnel: bool,
+}
+
+/// An xsl:with-param (section 10.1.1).
+pub(crate) struct WithParam {
+    pub name: QNameValue,
+    pub tunnel: bool,
+    pub value: Value,
+}
+
+/// The mode xsl:apply-templates applies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ModeRef {
+    Current,
+    Mode(usize),
 }
 
 /// A sequence constructor.
@@ -62,6 +118,9 @@ pub(crate) enum Instr {
     Namespace { name: Avt, value: Content },
     Document(Body),
     Message { value: Content, terminate: Option<Avt>, error_code: Option<Avt>, bindings: Vec<(String, String)> },
+    ApplyTemplates { select: Expr, mode: ModeRef, params: Vec<WithParam> },
+    CallTemplate { template: usize, params: Vec<WithParam> },
+    NextMatch { params: Vec<WithParam> },
 }
 
 /// What simple content is made of (section 5.7.2): select's value, or the sequence constructor's, joined by the

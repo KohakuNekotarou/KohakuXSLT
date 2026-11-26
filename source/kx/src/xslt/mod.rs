@@ -4,15 +4,19 @@
 
 mod compile;
 mod eval;
+mod functions;
 mod instructions;
 mod out;
 mod output;
+mod patterns;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
 mod tests_compile;
 #[cfg(test)]
 mod tests_instructions;
+#[cfg(test)]
+mod tests_templates;
 
 pub use compile::{CompileOptions, compile};
 pub use eval::{Initial, Message, Results, Transformer};
