@@ -324,7 +324,7 @@ impl Out for SequenceOut {
     fn attribute(&mut self, name: &OutName, value: &str) -> R {
         match self.tree.as_mut() {
             Some(t) => t.attribute(name, value),
-            None => Err(XPathError::new("KXNI0001", "an attribute node without an element comes with M3a Task 3")),
+            None => Err(XPathError::new("KXNI0001", "an attribute node without an element is not implemented yet")),
         }
     }
 
