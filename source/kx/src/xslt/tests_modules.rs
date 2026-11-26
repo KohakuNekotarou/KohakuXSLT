@@ -1,0 +1,85 @@
+//! The tests of stylesheet modules (XSLT 3.0 sections 3.11, 6.8): xsl:include, xsl:import, import precedence and
+//! xsl:apply-imports - M3b Task 1. The modules are prepared documents (test_helpers::module_options).
+
+use super::test_helpers::{XSL, run_modules};
+
+fn sheet(body: &str) -> String {
+    format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:f='urn:f' exclude-result-prefixes='f'>{body}</xsl:stylesheet>")
+}
+
+const MAIN: &str = "<xsl:template name='xsl:initial-template'>";
+
+#[test]
+fn include_is_the_same_level() {
+    let a = sheet("<xsl:variable name='g' select='1'/><xsl:template name='t'>t</xsl:template>");
+    assert_eq!(run_modules(&sheet(&format!("<xsl:include href='a.xsl'/>{MAIN}<xsl:value-of select='$g'/><xsl:call-template name='t'/></xsl:template>")), &[("a.xsl", &a)], None, false), "1t");
+    // An included module's declarations have the importing module's precedence: two templates of one name clash.
+    assert_eq!(run_modules(&sheet(&format!("<xsl:include href='a.xsl'/>{MAIN}</xsl:template><xsl:template name='t'>u</xsl:template>")), &[("a.xsl", &a)], None, false), "XTSE0660");
+    // Modules are found relative to the including module (b.xsl under sub/).
+    let sub_a = sheet("<xsl:include href='b.xsl'/>");
+    let sub_b = sheet("<xsl:template name='t'>deep</xsl:template>");
+    assert_eq!(run_modules(&sheet(&format!("<xsl:include href='sub/a.xsl'/>{MAIN}<xsl:call-template name='t'/></xsl:template>")), &[("sub/a.xsl", &sub_a), ("sub/b.xsl", &sub_b)], None, false), "deep");
+}
+
+#[test]
+fn import_precedence() {
+    // The importing module's declarations win over the imported ones, whatever the priority.
+    let a = sheet("<xsl:variable name='g' select=\"'a'\"/><xsl:template name='t'>a</xsl:template><xsl:template match='doc' priority='5'>a</xsl:template><xsl:function name='f:f'>a</xsl:function>");
+    let main = sheet(&format!("<xsl:import href='a.xsl'/><xsl:variable name='g' select=\"'m'\"/><xsl:template name='t'>m</xsl:template><xsl:template match='doc'>m</xsl:template><xsl:function name='f:f'>m</xsl:function>{MAIN}<xsl:value-of select='$g, f:f()'/><xsl:call-template name='t'/><xsl:apply-templates select='/'/></xsl:template>"));
+    assert_eq!(run_modules(&main, &[("a.xsl", &a)], Some("<doc/>"), false), "m mmm");
+    // D, B, E, C, A: of B (imports D) and C (imports E), imported in that order by A, C is stronger than B.
+    let b = sheet("<xsl:import href='d.xsl'/><xsl:template name='t'>b</xsl:template>");
+    let c = sheet("<xsl:import href='e.xsl'/><xsl:template name='t'>c</xsl:template>");
+    let d = sheet("<xsl:template name='t'>d</xsl:template>");
+    let e = sheet("<xsl:template name='t'>e</xsl:template>");
+    let a2 = sheet(&format!("<xsl:import href='b.xsl'/><xsl:import href='c.xsl'/>{MAIN}<xsl:call-template name='t'/></xsl:template>"));
+    assert_eq!(run_modules(&a2, &[("b.xsl", &b), ("c.xsl", &c), ("d.xsl", &d), ("e.xsl", &e)], None, false), "c");
+}
+
+#[test]
+fn apply_imports_and_next_match() {
+    let a = sheet("<xsl:template match='doc'>a</xsl:template>");
+    let main = |body: &str| sheet(&format!("<xsl:import href='a.xsl'/><xsl:template match='doc'>[{body}]</xsl:template>"));
+    assert_eq!(run_modules(&main("<xsl:apply-imports/>"), &[("a.xsl", &a)], Some("<doc>x</doc>"), false), "[a]");
+    assert_eq!(run_modules(&main("<xsl:next-match/>"), &[("a.xsl", &a)], Some("<doc>x</doc>"), false), "[a]");
+    // Review Focus 2: apply-imports looks only into the level the current rule is in: b's rule (stronger than a's)
+    // finds nothing it imports, so the built-in rule copies the text.
+    let b = sheet("<xsl:template match='doc'><b><xsl:apply-imports/></b></xsl:template>");
+    let two = sheet("<xsl:import href='a.xsl'/><xsl:import href='b.xsl'/>");
+    assert_eq!(run_modules(&two, &[("a.xsl", &a), ("b.xsl", &b)], Some("<doc>x</doc>"), false), "<b>x</b>");
+    // A rule of an included module is in the including level: its apply-imports reaches what that level imports.
+    let inc = sheet("<xsl:template match='doc'>(<xsl:apply-imports/>)</xsl:template>");
+    let level = sheet("<xsl:import href='a.xsl'/><xsl:include href='inc.xsl'/>");
+    assert_eq!(run_modules(&level, &[("a.xsl", &a), ("inc.xsl", &inc)], Some("<doc>x</doc>"), false), "(a)");
+    assert_eq!(run_modules(&sheet("<xsl:template match='/'><xsl:for-each select='*'><xsl:apply-imports/></xsl:for-each></xsl:template>"), &[], Some("<doc/>"), false), "XTDE0560");
+}
+
+#[test]
+fn simplified_modules() {
+    // A simplified stylesheet module included or imported is a template rule match="/" (section 3.8).
+    let lre = format!("<out xsl:version='3.0' xmlns:xsl='{XSL}'><xsl:value-of select='.'/></out>");
+    assert_eq!(run_modules(&sheet("<xsl:include href='s.xsl'/>"), &[("s.xsl", &lre)], Some("<doc>x</doc>"), false), "<out>x</out>");
+    assert_eq!(run_modules(&sheet("<xsl:import href='s.xsl'/><xsl:template match='/'>[<xsl:apply-imports/>]</xsl:template>"), &[("s.xsl", &lre)], Some("<doc>x</doc>"), false), "[<out>x</out>]");
+}
+
+#[test]
+fn output_definitions_merge() {
+    let a = sheet("<xsl:output indent='yes' omit-xml-declaration='no'/>");
+    let main = sheet(&format!("<xsl:import href='a.xsl'/><xsl:output omit-xml-declaration='yes'/>{MAIN}<out><b/></out></xsl:template>"));
+    assert_eq!(run_modules(&main, &[("a.xsl", &a)], None, true), "<out>\n  <b/>\n</out>");
+}
+
+#[test]
+fn module_errors() {
+    // Review Focus 1: an include or import not at the top level; a module that includes or imports itself; one that
+    // cannot be read or is not a stylesheet.
+    let m = |body: &str, modules: &[(&str, &str)]| run_modules(&sheet(body), modules, None, false);
+    assert_eq!(m(&format!("{MAIN}<xsl:include href='a.xsl'/></xsl:template>"), &[]), "XTSE0170");
+    assert_eq!(m(&format!("{MAIN}<xsl:import href='a.xsl'/></xsl:template>"), &[]), "XTSE0190");
+    let self_include = sheet("<xsl:include href='a.xsl'/>");
+    assert_eq!(m(&format!("<xsl:include href='a.xsl'/>{MAIN}</xsl:template>"), &[("a.xsl", &self_include)]), "XTSE0180");
+    let back = sheet("<xsl:import href='main.xsl'/>");
+    assert_eq!(m(&format!("<xsl:import href='a.xsl'/>{MAIN}</xsl:template>"), &[("a.xsl", &back)]), "XTSE0210");
+    assert_eq!(m(&format!("<xsl:include href='none.xsl'/>{MAIN}</xsl:template>"), &[]), "XTSE0165");
+    assert_eq!(m(&format!("<xsl:include href='data.xml'/>{MAIN}</xsl:template>"), &[("data.xml", "<doc/>")]), "XTSE0165");
+}

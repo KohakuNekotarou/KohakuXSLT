@@ -46,7 +46,7 @@ fn priority(text: &str) -> Result<f64, XPathError> {
     }
 }
 
-impl Compiler<'_> {
+impl Compiler {
     /// Each mode with its rules (the ones for all modes among them), the one to choose first first: the highest
     /// priority, of equals the last declared (section 6.4).
     pub(super) fn modes(&self) -> Vec<Mode> {
@@ -58,7 +58,11 @@ impl Compiler<'_> {
             }
         }
         for m in &mut modes {
-            m.rules.sort_by(|&a, &b| self.rules[b].0.priority.total_cmp(&self.rules[a].0.priority).then(b.cmp(&a)));
+            // The one to choose first first: the highest import precedence, then priority, then the last declared.
+            m.rules.sort_by(|&a, &b| {
+                let (ra, rb) = (&self.rules[a].0, &self.rules[b].0);
+                rb.precedence.cmp(&ra.precedence).then(rb.priority.total_cmp(&ra.priority)).then(b.cmp(&a))
+            });
         }
         modes
     }
@@ -176,13 +180,18 @@ impl Compiler<'_> {
         Ok(params)
     }
 
-    /// The names of the global variables and parameters (XTSE0630 for one twice), and the stylesheet functions put in
-    /// the library with their signatures, before any expression is compiled: an expression may use one declared after
-    /// it.
-    pub(super) fn declare_globals_and_functions(&mut self, root: u32) -> Result<(), XPathError> {
+    /// The names of the global variables and parameters, and the stylesheet functions put in the library with their
+    /// signatures, before any expression is compiled: an expression may use one declared after it. Of one name (and
+    /// arity), the declaration of the highest import precedence is the one in scope; two at that precedence are
+    /// XTSE0630 (XTSE0770 for functions).
+    pub(super) fn declare_globals_and_functions(&mut self, decls: &[super::modules::Decl]) -> Result<(), XPathError> {
         let mut library = (*self.library).clone();
-        let mut signatures: Vec<(QNameValue, usize)> = Vec::new();
-        for child in self.children(root) {
+        let mut global_names: Vec<(QNameValue, usize, u32)> = Vec::new();
+        // Each function: its name, arity, precedence, parameter and result types.
+        let mut functions: Vec<(QNameValue, u32, Vec<SeqTypeC>, SeqTypeC)> = Vec::new();
+        for d in decls {
+            self.enter(d.module);
+            let child = d.element;
             if self.doc.kind_of(child) != NodeKind::Element || self.name(child).0 != XSLT_NAMESPACE {
                 continue;
             }
@@ -192,9 +201,7 @@ impl Compiler<'_> {
                         return Err(not_yet("a static variable or parameter (static=\"yes\")"));
                     }
                     let name = self.required_name(child)?;
-                    if self.globals.iter().any(|g| same_name(g, &name)) {
-                        return Err(static_error("XTSE0630", format!("two global variables or parameters are named {}", name.local)));
-                    }
+                    global_names.push((name.clone(), self.globals.len(), d.precedence));
                     self.globals.push(name);
                 }
                 "function" => {
@@ -206,9 +213,6 @@ impl Compiler<'_> {
                         return Err(static_error("XTSE0080", format!("the function name {} is in a reserved namespace", name.local)));
                     }
                     let params: Vec<u32> = self.children(child).into_iter().filter(|&n| self.doc.kind_of(n) == NodeKind::Element && self.name(n) == (XSLT_NAMESPACE, "param")).collect();
-                    if signatures.iter().any(|(n, arity)| same_name(n, &name) && *arity == params.len()) {
-                        return Err(static_error("XTSE0770", format!("two functions are named {} with {} parameters", name.local, params.len())));
-                    }
                     let any = || parse_resolved_sequence_type("item()*", &StaticContext::default());
                     let mut types = Vec::new();
                     for &p in &params {
@@ -221,19 +225,29 @@ impl Compiler<'_> {
                         Some(text) => parse_resolved_sequence_type(&text, &self.static_context(child)?)?,
                         None => any()?,
                     };
-                    let index = signatures.len();
-                    signatures.push((name.clone(), params.len()));
-                    library.add(FunctionDef {
-                        uri: name.uri,
-                        local: name.local,
-                        params: types,
-                        result,
-                        variadic: false,
-                        implementation: Box::new(move |call, args| super::globals::call_function(index, call, args)),
-                    });
+                    functions.push((name, d.precedence, types, result));
                 }
                 _ => {}
             }
+        }
+        let wins = super::compile::winners(&global_names, "XTSE0630", "two global variables or parameters are named")?;
+        self.global_wins = (0..self.globals.len()).map(|g| wins.iter().any(|(_, i)| *i == g)).collect();
+        // A function's identity is its name and arity: the arity goes into the name for the choice of the winners.
+        let keyed: Vec<(QNameValue, usize, u32)> = functions
+            .iter()
+            .enumerate()
+            .map(|(i, (name, precedence, types, _))| (QNameValue { local: format!("{}#{}", name.local, types.len()), ..name.clone() }, i, *precedence))
+            .collect();
+        for (_, index) in super::compile::winners(&keyed, "XTSE0770", "two functions have the name and arity")? {
+            let (name, _, types, result) = functions[index].clone();
+            library.add(FunctionDef {
+                uri: name.uri,
+                local: name.local,
+                params: types,
+                result,
+                variadic: false,
+                implementation: Box::new(move |call, args| super::globals::call_function(index, call, args)),
+            });
         }
         self.library = Arc::new(library);
         Ok(())
@@ -248,14 +262,16 @@ impl Compiler<'_> {
     }
 
     /// A global xsl:variable or xsl:param (section 9.5): its value, in a frame of its own.
-    pub(super) fn global(&mut self, e: u32, param: bool) -> Result<Global, XPathError> {
+    /// (index: its place among the stylesheet's globals.)
+    pub(super) fn global(&mut self, e: u32, param: bool, index: usize) -> Result<Global, XPathError> {
         let name = self.required_name(e)?;
+        debug_assert!(same_name(&self.globals[index], &name));
         self.scope.clear();
         self.frame_size = 0;
         let required = if param { Some(self.yes_no(e, "required", false)?) } else { None };
-        self.declaring = self.globals.iter().position(|g| same_name(g, &name));
+        self.declaring_name = Some(name.clone());
         let value = self.value(e);
-        self.declaring = None;
+        self.declaring_name = None;
         let value = value?;
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
@@ -307,9 +323,11 @@ impl Compiler<'_> {
         Ok(Function { name, params, as_type, body, frame_size: self.frame_size })
     }
 
-    /// The variables an expression at e sees beyond its local ones: the global ones, added to sc.
+    /// The variables an expression at e sees beyond its local ones: the global ones in scope (of each name the one
+    /// of the highest import precedence, none of the name being declared), added to sc.
     pub(super) fn global_variables(&self, sc: &mut StaticContext) -> Vec<VarRef> {
-        let visible: Vec<usize> = (0..self.globals.len()).filter(|&g| Some(g) != self.declaring).collect();
+        let visible: Vec<usize> =
+            (0..self.globals.len()).filter(|&g| self.global_wins.get(g).copied().unwrap_or(true) && self.declaring_name.as_ref().is_none_or(|n| !same_name(n, &self.globals[g]))).collect();
         sc.variables.extend(visible.iter().map(|&g| self.globals[g].clone()));
         visible.into_iter().map(VarRef::Global).collect()
     }
@@ -333,11 +351,11 @@ impl Compiler<'_> {
                 Some(p) => {
                     let priority = priority(&p)?;
                     let patterns = alternatives.into_iter().map(|(p, _)| p).collect();
-                    self.rules.push((Rule { patterns, priority, template: index }, modes));
+                    self.rules.push((Rule { patterns, priority, template: index, precedence: self.precedence, low: self.level_low }, modes));
                 }
                 None => {
                     for (pattern, priority) in alternatives {
-                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index }, modes.clone()));
+                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index, precedence: self.precedence, low: self.level_low }, modes.clone()));
                     }
                 }
             }

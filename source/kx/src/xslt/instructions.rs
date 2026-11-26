@@ -83,6 +83,10 @@ pub(crate) struct Rule {
     pub patterns: Vec<Pattern>,
     pub priority: f64,
     pub template: usize,
+    /// The import precedence of its stylesheet level, and the lowest of the levels that level imports
+    /// (xsl:apply-imports looks at the rules of precedence low..precedence).
+    pub precedence: u32,
+    pub low: u32,
 }
 
 pub(crate) struct Mode {
@@ -144,6 +148,7 @@ pub(crate) enum Instr {
     ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam> },
     CallTemplate { template: usize, params: Vec<WithParam> },
     NextMatch { params: Vec<WithParam> },
+    ApplyImports { params: Vec<WithParam> },
 }
 
 /// What simple content is made of (section 5.7.2): select's value, or the sequence constructor's, joined by the

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::functions::XsltState;
 use super::instructions::{Avt, AvtPart, Body, Content, Expr, Instr, ModeRef, OutName, Stylesheet, Value, VarRef};
 use super::out::{Out, SequenceOut, TreeOut};
+use super::templates::Candidates;
 use crate::core::error::XPathError;
 use crate::serialize::{Method, serialize};
 use crate::tree::{NodeKind, NodeRef};
@@ -466,7 +467,17 @@ impl Transformer {
                         return Err(XPathError::new("XTDE0560", "xsl:next-match is evaluated where there is no current template rule"));
                     };
                     let (normal, tunnel) = self.passed(params, ctx)?;
-                    self.apply_one(mode, place + 1, &normal, &tunnel, ctx, out)?;
+                    self.apply_one(mode, Candidates::From(place + 1), &normal, &tunnel, ctx, out)?;
+                }
+                Instr::ApplyImports { params } => {
+                    let Some((mode, place)) = ctx.rule else {
+                        return Err(XPathError::new("XTDE0560", "xsl:apply-imports is evaluated where there is no current template rule"));
+                    };
+                    // The rules of the levels the current rule's level imports (section 6.8).
+                    let s = &self.stylesheet;
+                    let rule = &s.rules[s.modes[mode].rules[place]];
+                    let (normal, tunnel) = self.passed(params, ctx)?;
+                    self.apply_one(mode, Candidates::Imported(rule.low..rule.precedence), &normal, &tunnel, ctx, out)?;
                 }
                 Instr::ComputedElement { name, namespace, bindings, body } => {
                     let lexical = self.avt(name, ctx)?;

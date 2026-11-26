@@ -9,6 +9,7 @@ pub(crate) mod eval;
 mod functions;
 mod globals;
 mod instructions;
+mod modules;
 mod out;
 mod output;
 mod patterns;
@@ -21,6 +22,8 @@ mod tests_compile;
 mod tests_globals;
 #[cfg(test)]
 mod tests_instructions;
+#[cfg(test)]
+mod tests_modules;
 #[cfg(test)]
 mod tests_templates;
 

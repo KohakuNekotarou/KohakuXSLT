@@ -11,6 +11,13 @@ use crate::tree::{NodeKind, NodeRef};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xpath::sequence_types::{coerce_argument, matches_sequence};
 
+/// The rules of a mode apply_one looks at: those from a place in the mode's order on (xsl:apply-templates from 0,
+/// xsl:next-match after the current one), or those of an import precedence in a range (xsl:apply-imports).
+pub(super) enum Candidates {
+    From(usize),
+    Imported(std::ops::Range<u32>),
+}
+
 impl Transformer {
     /// Calls template (sections 6.4, 10.1): a frame of its own, its parameters from normal (by name) and the tunnel
     /// parameters, then its body (its result converted to as, XTTE0505). KXLM0004 past the limit of nested calls.
@@ -98,7 +105,7 @@ impl Transformer {
             ctx.item = Some(item);
             ctx.position = i + 1;
             ctx.size = size;
-            result = self.apply_one(mode, 0, normal, tunnel, ctx, out);
+            result = self.apply_one(mode, Candidates::From(0), normal, tunnel, ctx, out);
             if result.is_err() {
                 break;
             }
@@ -107,15 +114,22 @@ impl Transformer {
         result
     }
 
-    /// The context item processed in mode by the first of its rules from from on that matches it (it becomes the
-    /// current template rule), else by the built-in rule.
-    pub(super) fn apply_one(&self, mode: usize, from: usize, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+    /// The context item processed in mode by the first of the candidates that matches it (it becomes the current
+    /// template rule), else by the built-in rule.
+    pub(super) fn apply_one(&self, mode: usize, candidates: Candidates, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let s = &self.stylesheet;
         let Some(item) = ctx.item.clone() else {
             return Err(XPathError::new("XTDE0560", "there is no context item to match"));
         };
+        let (from, imported) = match candidates {
+            Candidates::From(place) => (place, None),
+            Candidates::Imported(range) => (0, Some(range)),
+        };
         let mut chosen = None;
         for (place, &r) in s.modes[mode].rules.iter().enumerate().skip(from) {
+            if imported.as_ref().is_some_and(|range| !range.contains(&s.rules[r].precedence)) {
+                continue;
+            }
             if self.rule_matches(&s.rules[r], &item, ctx)? {
                 chosen = Some((place, r));
                 break;

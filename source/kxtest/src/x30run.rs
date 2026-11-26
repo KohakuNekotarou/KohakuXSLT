@@ -349,7 +349,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         Ok(d) => d,
         Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet) }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone() }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };

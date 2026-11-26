@@ -32,24 +32,45 @@ pub(crate) fn run_xsl(xsl: &str, source: Option<&str>) -> String {
 
 /// run_xsl with the transformer set up by configure first (its parameters, its initial mode or function).
 pub(crate) fn run_xsl_configured(xsl: &str, source: Option<&str>, configure: impl FnOnce(&mut Transformer)) -> String {
-    run_full(xsl, source, configure, |_| {}, false)
+    run_full(xsl, source, &CompileOptions::default(), configure, |_| {}, false)
 }
 
 /// The principal result serialized as the stylesheet's output definition says (or the error's code).
 pub(crate) fn serialize_xsl(xsl: &str, source: Option<&str>) -> String {
-    run_full(xsl, source, |_| {}, |_| {}, true)
+    run_full(xsl, source, &CompileOptions::default(), |_| {}, |_| {}, true)
+}
+
+/// The base URI the main stylesheet of run_modules has; the modules are named relative to it.
+pub(crate) const MAIN_URI: &str = "http://example.com/m/main.xsl";
+
+/// CompileOptions for a main stylesheet at MAIN_URI whose modules (relative URI, text) are prepared documents -
+/// nothing else is read.
+pub(crate) fn module_options(modules: &[(&str, &str)]) -> CompileOptions {
+    let mut resources = crate::xpath::resources::Resources::none();
+    for (name, text) in modules {
+        let uri = crate::core::uri::resolve_reference(name, MAIN_URI).unwrap_or_default();
+        let options = ParseOptions { base_uri: uri.clone(), ..ParseOptions::default() };
+        let doc = parse_document(text.as_bytes(), &options).expect("the module parses");
+        resources.documents.insert(uri, doc);
+    }
+    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources) }
+}
+
+/// run_xsl with the main stylesheet at MAIN_URI and its modules prepared; serialized: by its output definition.
+pub(crate) fn run_modules(xsl: &str, modules: &[(&str, &str)], source: Option<&str>, serialized: bool) -> String {
+    run_full(xsl, source, &module_options(modules), |_| {}, |_| {}, serialized)
 }
 
 fn run_xsl_with(xsl: &str, source: Option<&str>, seen: impl FnOnce(&super::Results)) -> String {
-    run_full(xsl, source, |_| {}, seen, false)
+    run_full(xsl, source, &CompileOptions::default(), |_| {}, seen, false)
 }
 
-fn run_full(xsl: &str, source: Option<&str>, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool) -> String {
+fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool) -> String {
     let doc = match parse_document(xsl.as_bytes(), &ParseOptions::default()) {
         Ok(d) => d,
         Err(e) => return format!("XML: {}", e.describe()),
     };
-    let stylesheet = match compile(&doc, &CompileOptions::default()) {
+    let stylesheet = match compile(&doc, options) {
         Ok(s) => s,
         Err(e) => return e.code,
     };

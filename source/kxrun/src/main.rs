@@ -130,7 +130,8 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params) -> ExitCo
     let host = host();
     let result = (|| -> Result<String, String> {
         let doc = kx::api::read_document(stylesheet, &host)?;
-        let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)) };
+        let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
+        let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources };
         let compiled = kx::xslt::compile(&doc, &options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;

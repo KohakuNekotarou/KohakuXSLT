@@ -24,10 +24,12 @@ use crate::xpath::functions::FunctionLibrary;
 use crate::xpath::sequence_types::parse_resolved_sequence_type;
 use crate::xpath::{StaticContext, compile_xpath};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CompileOptions {
     /// The stylesheet's base URI ("": the document's).
     pub base_uri: String,
+    /// Where xsl:include and xsl:import read their modules (by default files, as fn:doc reads them).
+    pub resources: Arc<crate::xpath::resources::Resources>,
 }
 
 /// How deeply sequence constructors may stand inside one another in a stylesheet (literal result elements and
@@ -37,13 +39,13 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "global-context-item", "import", "import-schema", "include", "key", "mode",
-    "namespace-alias", "preserve-space", "strip-space", "use-package",
+    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "global-context-item", "import-schema", "key", "mode", "namespace-alias",
+    "preserve-space", "strip-space", "use-package",
 ];
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "analyze-string", "apply-imports", "array", "assert", "break", "evaluate", "fork", "for-each-group", "iterate", "map", "map-entry", "merge",
+    "analyze-string", "array", "assert", "break", "evaluate", "fork", "for-each-group", "iterate", "map", "map-entry", "merge",
     "next-iteration", "number", "on-empty", "on-non-empty", "perform-sort", "result-document", "source-document", "try", "where-populated",
 ];
 
@@ -52,8 +54,9 @@ pub(super) struct Local {
     pub(super) slot: usize,
 }
 
-pub(super) struct Compiler<'a> {
-    pub(super) doc: &'a Arc<Document>,
+pub(super) struct Compiler {
+    /// The module being read: its document and base URI (Compiler::enter).
+    pub(super) doc: Arc<Document>,
     pub(super) base_uri: String,
     /// The local variables in scope, innermost last.
     pub(super) scope: Vec<Local>,
@@ -70,12 +73,21 @@ pub(super) struct Compiler<'a> {
     pub(super) globals: Vec<QNameValue>,
     /// The functions an expression may call: XSLT's and the stylesheet's own.
     pub(super) library: Arc<FunctionLibrary>,
-    /// The global variable whose declaration is being compiled: not in scope there (section 9.7).
-    pub(super) declaring: Option<usize>,
     /// The sequence constructors being compiled, one inside another (MAX_NESTING).
     pub(super) depth: usize,
-    /// The elements [xsl:]use-when leaves out (section 3.13.1), with their content.
-    pub(super) excluded: HashSet<u32>,
+    /// By module: the elements [xsl:]use-when leaves out (section 3.13.1), with their content.
+    pub(super) excluded: Vec<HashSet<u32>>,
+    /// The stylesheet's modules (super::modules), and the one being read.
+    pub(super) modules: Vec<super::modules::Module>,
+    pub(super) module: usize,
+    /// The declaration being compiled: its import precedence, and the lowest precedence of the levels it imports.
+    pub(super) precedence: u32,
+    pub(super) level_low: u32,
+    /// The names of the global variables a declaration of which is being compiled (not in scope there).
+    pub(super) declaring_name: Option<QNameValue>,
+    /// By global variable (the index of Compiler::globals): whether it is the binding of its name in scope (the one of
+    /// the highest import precedence).
+    pub(super) global_wins: Vec<bool>,
 }
 
 pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
@@ -88,6 +100,21 @@ pub(super) fn static_error(code: &str, message: impl Into<String>) -> XPathError
 
 pub(super) fn not_yet(what: &str) -> XPathError {
     XPathError::new("KXNI0001", format!("{what} is not implemented yet"))
+}
+
+/// Of named things (name, index, import precedence), the one of each name with the highest precedence, by name
+/// and index; two of one name at that precedence are the error code (message: what is named twice).
+pub(super) fn winners(named: &[(QNameValue, usize, u32)], code: &str, message: &str) -> Result<Vec<(QNameValue, usize)>, XPathError> {
+    let mut out: Vec<(QNameValue, usize, u32)> = Vec::new();
+    for (name, index, precedence) in named {
+        match out.iter_mut().find(|(n, _, _)| same_name(n, name)) {
+            Some(best) if best.2 == *precedence => return Err(static_error(code, format!("{message} {}", name.local))),
+            Some(best) if best.2 < *precedence => *best = (name.clone(), *index, *precedence),
+            Some(_) => {}
+            None => out.push((name.clone(), *index, *precedence)),
+        }
+    }
+    Ok(out.into_iter().map(|(n, i, _)| (n, i)).collect())
 }
 
 /// Whether text (trimmed) is an xs:decimal: digits with an optional sign and point.
@@ -112,8 +139,8 @@ pub(super) fn child_nodes(doc: &Document, e: u32) -> Vec<u32> {
 pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Stylesheet>, XPathError> {
     let base_uri = if options.base_uri.is_empty() { doc.base_uri().to_owned() } else { options.base_uri.clone() };
     let mut c = Compiler {
-        doc,
-        base_uri,
+        doc: doc.clone(),
+        base_uri: base_uri.clone(),
         scope: Vec::new(),
         frame_size: 0,
         template_names: Vec::new(),
@@ -122,15 +149,20 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         calls: Vec::new(),
         globals: Vec::new(),
         library: super::functions::library(),
-        declaring: None,
         depth: 0,
-        excluded: HashSet::new(),
+        excluded: vec![HashSet::new()],
+        modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
+        module: 0,
+        precedence: 0,
+        level_low: 0,
+        declaring_name: None,
+        global_wins: Vec::new(),
     };
     let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };
     c.check_attributes(root)?;
-    if c.excluded.contains(&root) && c.name(root).0 != XSLT_NAMESPACE {
+    if c.excluded[0].contains(&root) && c.name(root).0 != XSLT_NAMESPACE {
         return Err(static_error("XTSE0010", "the literal result element used as the stylesheet is excluded by its xsl:use-when"));
     }
     let (uri, local) = c.name(root);
@@ -138,14 +170,15 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         if local != "stylesheet" && local != "transform" {
             return Err(static_error("XTSE0010", format!("xsl:{local} cannot be the outermost element of a stylesheet")));
         }
-        return c.stylesheet(root).map(Arc::new);
+        let decls = c.collect(root, &options.resources)?;
+        return c.stylesheet(root, &decls).map(Arc::new);
     }
     if c.xsl_attribute(root, "version").is_none() {
         return Err(static_error("XTSE0150", "a literal result element used as the stylesheet needs an xsl:version attribute"));
     }
     let body = vec![c.literal_element(root)?];
     let template = Template { name: None, params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size };
-    let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0 }];
+    let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0, precedence: 0, low: 0 }];
     Ok(Arc::new(Stylesheet {
         templates: vec![template],
         simplified: Some(0),
@@ -167,7 +200,7 @@ fn xslt_output_defaults() -> SerializationParams {
     SerializationParams { omit_xml_declaration: false, ..SerializationParams::default() }
 }
 
-impl Compiler<'_> {
+impl Compiler {
     /// e's (namespace URI, local name).
     pub(super) fn name(&self, e: u32) -> (&str, &str) {
         let names = self.doc.names();
@@ -213,7 +246,7 @@ impl Compiler<'_> {
     /// The (prefix, URI) bindings in scope at e, the default namespace among them as prefix "".
     pub(super) fn bindings(&self, e: u32) -> Vec<(String, String)> {
         let names = self.doc.names();
-        in_scope_bindings(self.doc, e).iter().map(|b| (names.prefix(b.prefix).to_owned(), names.uri_text(b.uri).to_owned())).filter(|(p, _)| p != "xml").collect()
+        in_scope_bindings(&self.doc, e).iter().map(|b| (names.prefix(b.prefix).to_owned(), names.uri_text(b.uri).to_owned())).filter(|(p, _)| p != "xml").collect()
     }
 
     /// A QName (or URIQualifiedName) written at e: a prefix from e's namespaces, none in no namespace (XTSE0280 for
@@ -240,41 +273,53 @@ impl Compiler<'_> {
         }
     }
 
-    pub(super) fn stylesheet(&mut self, root: u32) -> Result<Stylesheet, XPathError> {
-        if self.attribute(root, "version").is_none() {
-            return Err(static_error("XTSE0010", "xsl:stylesheet needs a version attribute"));
-        }
+    /// A stylesheet whose main module's root is root, from the declarations of its modules (super::modules): the
+    /// unknown ones reported before anything is compiled, the named templates (the one of the highest import
+    /// precedence of each name), the globals and functions declared, then each compiled in its module.
+    pub(super) fn stylesheet(&mut self, root: u32, decls: &[super::modules::Decl]) -> Result<Stylesheet, XPathError> {
         let mut templates: Vec<Template> = Vec::new();
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
-        let mut index = 0;
-        // The declarations are known before any body is read: an unknown one is reported first (XTSE0010).
-        for child in self.children(root) {
-            if self.doc.kind_of(child) == NodeKind::Element
-                && let (XSLT_NAMESPACE, local) = self.name(child)
+        for d in decls {
+            self.enter(d.module);
+            if self.doc.kind_of(d.element) == NodeKind::Element
+                && let (XSLT_NAMESPACE, local) = self.name(d.element)
                 && !matches!(local, "template" | "output" | "variable" | "param" | "function")
                 && !DECLARATIONS_TO_COME.contains(&local)
             {
                 return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration")));
             }
         }
-        for child in self.children(root) {
-            if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "template") {
-                if let Some(name) = self.attribute(child, "name") {
-                    let name = self.qname(child, name)?;
-                    if self.template_names.iter().any(|(n, _)| same_name(n, &name)) {
-                        return Err(static_error("XTSE0660", format!("two templates are named {}", name.local)));
-                    }
-                    self.template_names.push((name, index));
+        let mut named: Vec<(QNameValue, usize, u32)> = Vec::new();
+        let mut index = 0;
+        for d in decls {
+            self.enter(d.module);
+            if d.simplified {
+                index += 1;
+                continue;
+            }
+            if self.doc.kind_of(d.element) == NodeKind::Element && self.name(d.element) == (XSLT_NAMESPACE, "template") {
+                if let Some(name) = self.attribute(d.element, "name") {
+                    named.push((self.qname(d.element, name)?, index, d.precedence));
                 }
                 index += 1;
             }
         }
-        self.declare_globals_and_functions(root)?;
+        self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
+        self.declare_globals_and_functions(decls)?;
+        self.enter(0);
         let default_mode = self.default_mode(root)?;
         let mut globals = Vec::new();
         let mut functions = Vec::new();
-        for child in self.children(root) {
+        for d in decls {
+            self.enter(d.module);
+            (self.precedence, self.level_low) = (d.precedence, d.low);
+            let child = d.element;
+            if d.simplified {
+                let index = templates.len();
+                templates.push(self.simplified_template(child, index)?);
+                continue;
+            }
             match self.doc.kind_of(child) {
                 NodeKind::Text if !self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => {
                     return Err(static_error("XTSE0120", "text is not allowed among the declarations"));
@@ -287,8 +332,11 @@ impl Compiler<'_> {
                                 let index = templates.len();
                                 templates.push(self.template(child, index)?);
                             }
-                            "output" => read_output(self.doc, child, &mut output, &mut output_method_given)?,
-                            "variable" | "param" => globals.push(self.global(child, local == "param")?),
+                            "output" => read_output(&self.doc, child, &mut output, &mut output_method_given)?,
+                            "variable" | "param" => {
+                                let index = globals.len();
+                                globals.push(self.global(child, local == "param", index)?);
+                            }
                             "function" => functions.push(self.function(child)?),
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
@@ -301,6 +349,7 @@ impl Compiler<'_> {
                 _ => {}
             }
         }
+        self.enter(0);
         for (t, passed) in &self.calls {
             let params = &templates[*t].params;
             if let Some(n) = passed.iter().find(|n| !params.iter().any(|p| !p.tunnel && same_name(&p.name, n))) {
@@ -342,7 +391,7 @@ impl Compiler<'_> {
         ];
         // Each element with whether a version above 3.0 is in effect at its parent (so no element looks at its
         // ancestors: a deep stylesheet costs its size, not its size times its depth).
-        let doc = self.doc;
+        let doc = self.doc.clone();
         let mut pending = vec![(root, false)];
         while let Some((e, outer)) = pending.pop() {
             // Names borrowed from the document, not from the compiler (which marks exclusions as it goes).
@@ -357,7 +406,7 @@ impl Compiler<'_> {
                 && !self.use_when(e, &text)?
             {
                 // Excluded with its content; the outermost element keeps its attributes (section 3.13.1).
-                self.excluded.insert(e);
+                self.excluded[self.module].insert(e);
                 if e != root {
                     continue;
                 }
@@ -394,8 +443,9 @@ impl Compiler<'_> {
                 }
             }
             let data = !xslt && e != root && self.doc.parent_of(e) == root;
-            if !data && !self.excluded.contains(&e) {
-                pending.extend(child_nodes(self.doc, e).into_iter().filter(|&c| self.doc.kind_of(c) == NodeKind::Element).map(|c| (c, forwards)));
+            if !data && !self.excluded[self.module].contains(&e) {
+                // In reverse, so that the elements come off the stack in document order (static evaluation needs it).
+                pending.extend(child_nodes(&doc, e).into_iter().rev().filter(|&c| doc.kind_of(c) == NodeKind::Element).map(|c| (c, forwards)));
             }
         }
         Ok(())
@@ -417,10 +467,23 @@ impl Compiler<'_> {
 
     /// e's children but the elements [xsl:]use-when excludes (none when e itself is excluded).
     pub(super) fn children(&self, e: u32) -> Vec<u32> {
-        if self.excluded.contains(&e) {
+        let excluded = &self.excluded[self.module];
+        if excluded.contains(&e) {
             return Vec::new();
         }
-        child_nodes(self.doc, e).into_iter().filter(|c| !self.excluded.contains(c)).collect()
+        child_nodes(&self.doc, e).into_iter().filter(|c| !excluded.contains(c)).collect()
+    }
+
+    /// A simplified stylesheet module included or imported (section 3.8): its literal result element as the body of a
+    /// template rule match="/" in the unnamed mode (index: the template's place).
+    fn simplified_template(&mut self, root: u32, index: usize) -> Result<Template, XPathError> {
+        self.scope.clear();
+        self.frame_size = 0;
+        let body = vec![self.literal_element(root)?];
+        let template = Template { name: None, params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size };
+        let rule = Rule { patterns: vec![Pattern::Root], priority: -0.5, template: index, precedence: self.precedence, low: self.level_low };
+        self.rules.push((rule, RuleModes::Some(vec![0])));
+        Ok(template)
     }
 
     /// e's base URI (section 5.4's static base URI): the stylesheet's, with the xml:base attributes of e and its
@@ -727,6 +790,9 @@ impl Compiler<'_> {
                 Instr::CallTemplate { template, params }
             }
             "next-match" => Instr::NextMatch { params: self.with_params(e)? },
+            "apply-imports" => Instr::ApplyImports { params: self.with_params(e)? },
+            "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
+            "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fallback" => return Ok(None),
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction"))),
