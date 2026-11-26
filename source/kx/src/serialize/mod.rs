@@ -3,6 +3,7 @@
 //! `adaptive`). Independent of XPath: fn:serialize and XSLT's outputs both call `serialize`.
 
 pub mod adaptive;
+mod chars;
 pub mod encoding;
 pub mod html;
 pub mod json;

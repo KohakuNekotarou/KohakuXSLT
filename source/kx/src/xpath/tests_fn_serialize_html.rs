@@ -66,6 +66,8 @@ fn html_elements_and_attributes() {
         (&s("html", "<p>&#xE9;</p>", "'encoding': 'US-ASCII'"), &string("<p>&#233;</p>")),
         (&s("html", "<a href=\"a b&#xE9;.html\">x</a>", ""), &string("<a href=\"a b%C3%A9.html\">x</a>")),
         (&s("html", "<a href=\"a b&#xE9;.html\">x</a>", "'escape-uri-attributes': false()"), &string("<a href=\"a b\u{E9}.html\">x</a>")),
+        // URI escaping normalizes to NFC first (Serialization 3.1 section 4, rule a) - M2g Task 2.
+        (&s("html", "<a href=\"e&#x301;.html\">x</a>", ""), &string("<a href=\"%C3%A9.html\">x</a>")),
         (&s("html", "<p><x:a xmlns:x=\"urn:x\">1 &lt; 2</x:a><x:b xmlns:x=\"urn:x\"/></p>", ""), &string("<p><x:a xmlns:x=\"urn:x\">1 &lt; 2</x:a><x:b xmlns:x=\"urn:x\"/></p>")),
         (&s("html", "<p><svg:rect xmlns:svg=\"http://www.w3.org/2000/svg\"/></p>", ""), &string("<p><rect xmlns=\"http://www.w3.org/2000/svg\"/></p>")),
         (&s("html", "<p>$</p>", "'use-character-maps': map{'$': '<b>'}"), &string("<p><b></p>")),

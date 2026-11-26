@@ -22,6 +22,31 @@ fn string(text: &str) -> String {
 }
 
 #[test]
+fn xml_normalization_form() {
+    // Serialization 3.1 sections 4 (character maps, then normalization, then escaping) and 5.1.9 - M2g Task 2.
+    let form = |f: &str| format!("map{{'normalization-form': '{f}'}}");
+    check(&[
+        (&s("<a>e&#x301;</a>", &form("NFC")), &string("<a>\u{E9}</a>")),
+        (&s("<a>&#xE9;</a>", &form("NFD")), &string("<a>e\u{301}</a>")),
+        (&s("<a x=\"e&#x301;\"/>", &form("NFC")), &string("<a x=\"\u{E9}\"/>")),
+        (&s("<a>&#xFB01;</a>", &form("NFKC")), &string("<a>fi</a>")),
+        (&s("<a>&#xFB01;</a>", &form("NFKD")), &string("<a>fi</a>")),
+        (&s("<a>e&#x301;</a>", &form("none")), &string("<a>e\u{301}</a>")),
+        (&s("<a>e&#x301;</a>", &form("nfc")), "SESU0011"),
+        (&s("<a>e&#x301;</a>", &form("NFX")), "SESU0011"),
+        // A character the character map replaced is not normalized; the others are.
+        (&s("<a>&#xE9;x&#xC5;</a>", "map{'normalization-form': 'NFD', 'use-character-maps': map{'\u{E9}': 'E'}}"), &string("<a>ExA\u{30A}</a>")),
+        (&s("<a>e&#x301;</a>", "map{'normalization-form': 'NFC', 'cdata-section-elements': QName('', 'a')}"), &string("<a><![CDATA[\u{E9}]]></a>")),
+        // fully-normalized: NFC, and no text or attribute value may start with a composing character.
+        (&s("<a>e&#x301;</a>", &form("fully-normalized")), &string("<a>\u{E9}</a>")),
+        (&s("<a>x&#x301;</a>", &form("fully-normalized")), &string("<a>x\u{301}</a>")),
+        (&s("<a>&#x301;x</a>", &form("fully-normalized")), "SERE0012"),
+        (&s("<a x=\"&#x301;\"/>", &form("fully-normalized")), "SERE0012"),
+        (&s("<a><b/>&#x301;x</a>", &form("fully-normalized")), "SERE0012"),
+    ]);
+}
+
+#[test]
 fn xml_escapes() {
     check(&[
         ("serialize(codepoints-to-string((97, 13, 98, 133, 8232, 127, 9, 10)))", &string("a&#xD;b&#x85;&#x2028;&#x7F;\t\n")),

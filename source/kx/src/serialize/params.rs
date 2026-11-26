@@ -4,6 +4,7 @@
 
 use super::encoding::Encoding;
 use crate::core::error::XPathError;
+use crate::unicode::Form;
 use crate::core::xmlchars::{is_name_char, is_ncname};
 use crate::tree::{Document, NodeKind, NodeRef, in_scope_bindings};
 
@@ -342,6 +343,24 @@ impl SerializationParams {
     }
 
     /// The requested HTML version (section 7.4.1): html-version, or else version.
+    /// The normalization form the characters of text and attribute nodes are put in (section 5.1.9): None for none
+    /// (and a value check refuses); fully-normalized is NFC, with fully_normalized's check of the starts.
+    pub fn normalization(&self) -> Option<Form> {
+        match self.normalization_form.as_str() {
+            "NFC" | "fully-normalized" => Some(Form::Nfc),
+            "NFD" => Some(Form::Nfd),
+            "NFKC" => Some(Form::Nfkc),
+            "NFKD" => Some(Form::Nfkd),
+            _ => None,
+        }
+    }
+
+    /// Whether no text or attribute value the xml, xhtml and html methods write may start with a composing
+    /// character (SERE0012).
+    pub fn fully_normalized(&self) -> bool {
+        self.normalization_form == "fully-normalized"
+    }
+
     pub fn requested_html_version(&self) -> f64 {
         self.html_version.unwrap_or_else(|| self.version.trim().parse().unwrap_or(5.0))
     }
@@ -371,8 +390,8 @@ impl SerializationParams {
             }
         }
         Encoding::from_name(&self.encoding)?;
-        if self.normalization_form != "none" {
-            return Err(XPathError::new("SESU0011", format!("the normalization form {} is not supported (only none is)", self.normalization_form)));
+        if !matches!(self.normalization_form.as_str(), "none" | "NFC" | "NFD" | "NFKC" | "NFKD" | "fully-normalized") {
+            return Err(XPathError::new("SESU0011", format!("the normalization form {} is not supported (none, NFC, NFD, NFKC, NFKD and fully-normalized are)", self.normalization_form)));
         }
         Ok(())
     }

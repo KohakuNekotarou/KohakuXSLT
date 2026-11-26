@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::chars::{Piece, expand};
 use super::encoding::Encoding;
 use super::markup::MAX_INDENT_LEVELS;
 use super::params::SerializationParams;
@@ -46,20 +47,37 @@ impl Writer<'_> {
         }
     }
 
-    /// text as a JSON string (the definition of section 9): mapped characters as their replacements, the others
-    /// escaped - the quotation mark, the reverse solidus, the solidus, \b \f \n \r \t, the other control characters
-    /// and characters the encoding cannot represent as \uHHHH (a surrogate pair beyond the BMP).
+    /// text as a JSON string (the definition of section 9): mapped characters as their replacements, the others in
+    /// the normalization form asked for (section 9.1.9; fully-normalized is NFC) and escaped - the quotation mark,
+    /// the reverse solidus, the solidus, \b \f \n \r \t, the other control characters and characters the encoding
+    /// cannot represent as \uHHHH (a surrogate pair beyond the BMP).
     fn string(&mut self, text: &str) -> Result<(), XPathError> {
         self.out.push('"');
-        for c in text.chars() {
-            if let Some(replacement) = self.maps.get(&c) {
-                if let Some(bad) = replacement.chars().find(|&r| !self.encoding.represents(r)) {
-                    return Err(XPathError::new("SERE0008", format!("the character map writes U+{:04X}, which the encoding cannot represent", bad as u32)));
+        let maps = std::mem::take(&mut self.maps);
+        let written = self.pieces(text, &maps);
+        self.maps = maps;
+        written?;
+        self.out.push('"');
+        Ok(())
+    }
+
+    fn pieces(&mut self, text: &str, maps: &HashMap<char, String>) -> Result<(), XPathError> {
+        for piece in expand(text, maps, true, self.params.normalization()) {
+            match piece {
+                Piece::Mapped(replacement) => {
+                    if let Some(bad) = replacement.chars().find(|&r| !self.encoding.represents(r)) {
+                        return Err(XPathError::new("SERE0008", format!("the character map writes U+{:04X}, which the encoding cannot represent", bad as u32)));
+                    }
+                    self.out.push_str(replacement);
                 }
-                let replacement = replacement.clone();
-                self.out.push_str(&replacement);
-                continue;
+                Piece::Text(run) => self.escape(&run),
             }
+        }
+        Ok(())
+    }
+
+    fn escape(&mut self, text: &str) {
+        for c in text.chars() {
             match c {
                 '"' => self.out.push_str("\\\""),
                 '\\' => self.out.push_str("\\\\"),
@@ -78,8 +96,6 @@ impl Writer<'_> {
                 c => self.out.push(c),
             }
         }
-        self.out.push('"');
-        Ok(())
     }
 
     /// A value: written when it is not a map or an array, else its opening written and its frame pushed.

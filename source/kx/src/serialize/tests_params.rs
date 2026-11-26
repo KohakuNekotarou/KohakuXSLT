@@ -126,7 +126,9 @@ fn params_checks() {
     assert_eq!(checked(|p| p.encoding = "klingon".into()), Err("SESU0007".into()));
     assert_eq!(checked(|p| p.encoding = "ISO-8859-1".into()), Ok(()));
     assert_eq!(checked(|p| p.version = "1.2".into()), Err("SESU0013".into()));
-    assert_eq!(checked(|p| p.normalization_form = "NFC".into()), Err("SESU0011".into()));
+    assert_eq!(checked(|p| p.normalization_form = "NFC".into()), Ok(()));
+    assert_eq!(checked(|p| p.normalization_form = "fully-normalized".into()), Ok(()));
+    assert_eq!(checked(|p| p.normalization_form = "NFX".into()), Err("SESU0011".into()));
     assert_eq!(
         checked(|p| {
             p.method = Method::Html;

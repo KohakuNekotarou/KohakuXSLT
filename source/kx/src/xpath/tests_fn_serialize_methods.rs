@@ -33,6 +33,18 @@ fn text_method() {
 }
 
 #[test]
+fn text_and_json_normalization_form() {
+    // Serialization 3.1 sections 8.1.9 and 9.1.9 (qt3 method-json's "suc&#807;on") - M2g Task 2.
+    check(&[
+        ("serialize(parse-xml('<a>e&#x301;</a>'), map{'method': 'text', 'normalization-form': 'NFC'})", &string("\u{E9}")),
+        ("serialize('e\u{301}', map{'method': 'text', 'normalization-form': 'none'})", &string("e\u{301}")),
+        ("serialize('suc\u{327}on', map{'method': 'json', 'normalization-form': 'NFC'})", &string("\"su\u{E7}on\"")),
+        ("serialize(map{'e\u{301}': 'A\u{30A}'}, map{'method': 'json', 'normalization-form': 'NFC'})", &string("{\"\u{E9}\":\"\u{C5}\"}")),
+        ("serialize('suc\u{327}on', map{'method': 'json', 'normalization-form': 'NFQ'})", "SESU0011"),
+    ]);
+}
+
+#[test]
 fn json_method() {
     let json = "map{'method': 'json'}";
     let on = |value: &str| format!("serialize({value}, {json})");

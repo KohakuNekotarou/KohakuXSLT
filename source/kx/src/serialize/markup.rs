@@ -10,11 +10,13 @@
 
 use std::collections::HashMap;
 
+use super::chars::{Piece, expand};
 use super::encoding::Encoding;
 use super::html::{self, MATHML_NAMESPACE, SVG_NAMESPACE, XHTML_NAMESPACE};
 use super::params::{ExpandedName, Method, SerializationParams};
 use crate::core::error::XPathError;
 use crate::core::uri::escape_html_uri;
+use crate::unicode::{Form, is_composing, normalize};
 use crate::xml::{Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
 /// The deepest indentation written; deeper levels are indented as much.
@@ -79,6 +81,11 @@ pub struct MarkupWriter<'a> {
     cdata: Vec<ExpandedName>,
     suppress: Vec<ExpandedName>,
     maps: HashMap<char, String>,
+    /// The normalization form of the characters of text and attribute nodes (normalization-form).
+    normalization: Option<Form>,
+    /// normalization-form fully-normalized: SERE0012 for a text or attribute value that starts with a composing
+    /// character.
+    fully_normalized: bool,
     doctype_public: Option<String>,
     doctype_system: Option<String>,
     /// The first element has been met (the document type declaration is decided).
@@ -136,6 +143,8 @@ impl<'a> MarkupWriter<'a> {
             cdata: params.cdata_section_elements.clone(),
             suppress: params.suppress_indentation.clone(),
             maps: params.use_character_maps.iter().cloned().collect(),
+            normalization: params.normalization(),
+            fully_normalized: params.fully_normalized(),
             doctype_public: params.doctype_public.clone(),
             doctype_system: params.doctype_system.clone(),
             doctype_done: false,
@@ -230,19 +239,50 @@ impl<'a> MarkupWriter<'a> {
         }
     }
 
-    /// The characters of a text node or an attribute value, mapped by the character maps (unless mapped is false),
-    /// else escaped as the method requires.
+    /// SERE0012 when normalization-form is fully-normalized and pieces (a text or an attribute value) start with a
+    /// composing character - one the character map wrote is not looked at (section 5.1.9's note).
+    fn check_start(&mut self, pieces: &[Piece<'_>]) {
+        if self.fully_normalized
+            && let Some(Piece::Text(text)) = pieces.first()
+            && let Some(c) = text.chars().next().filter(|&c| is_composing(c))
+        {
+            self.fail(XPathError::new("SERE0012", format!("the text starts with the composing character U+{:04X}, which fully-normalized output does not allow", c as u32)));
+        }
+    }
+
+    /// What the character map writes for a character: SERE0008 for what the encoding cannot represent.
+    fn write_mapped(&mut self, replacement: &str) {
+        if let Some(bad) = replacement.chars().find(|&r| !self.encoding.represents(r)) {
+            self.fail(XPathError::new("SERE0008", format!("the character map writes U+{:04X}, which the encoding cannot represent", bad as u32)));
+        }
+        self.out.push_str(replacement);
+    }
+
+    /// The characters of a text node or an attribute value - with mapped, the character maps applied and the other
+    /// characters normalized (section 4, rules c and d) - escaped as the method requires. Without mapped (a
+    /// namespace URI, an escaped URI, the added meta element), the characters only escaped.
     fn write_escaped(&mut self, text: &str, attribute: bool, mapped: bool) {
+        if !mapped || (self.maps.is_empty() && self.normalization.is_none()) {
+            self.escape(text, attribute);
+            return;
+        }
+        let maps = std::mem::take(&mut self.maps);
+        let pieces = expand(text, &maps, true, self.normalization);
+        self.check_start(&pieces);
+        for piece in &pieces {
+            match piece {
+                Piece::Mapped(replacement) => self.write_mapped(replacement),
+                Piece::Text(run) => self.escape(run, attribute),
+            }
+        }
+        self.maps = maps;
+    }
+
+    /// text escaped as the method requires (section 4, rule e).
+    fn escape(&mut self, text: &str, attribute: bool) {
         let html = self.method == Method::Html;
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
-            if mapped && let Some(replacement) = self.maps.get(&c).cloned() {
-                if let Some(bad) = replacement.chars().find(|&r| !self.encoding.represents(r)) {
-                    self.fail(XPathError::new("SERE0008", format!("the character map writes U+{:04X}, which the encoding cannot represent", bad as u32)));
-                }
-                self.out.push_str(&replacement);
-                continue;
-            }
             if html && self.html_version < 5.0 && is_control(c) {
                 self.fail(XPathError::new("SERE0014", format!("U+{:04X} is not allowed in HTML before HTML5", c as u32)));
             }
@@ -264,14 +304,21 @@ impl<'a> MarkupWriter<'a> {
     /// The text of html's script and style: not escaped (character maps applied); SERE0008 for what the encoding
     /// cannot represent.
     fn write_raw(&mut self, text: &str) {
-        for c in text.chars() {
-            let replacement = self.maps.get(&c).cloned();
-            let written = replacement.unwrap_or_else(|| c.to_string());
-            if let Some(bad) = written.chars().find(|&r| !self.encoding.represents(r)) {
-                self.fail(XPathError::new("SERE0008", format!("U+{:04X} in a script or style element cannot be represented in the encoding", bad as u32)));
+        let maps = std::mem::take(&mut self.maps);
+        let pieces = expand(text, &maps, true, self.normalization);
+        self.check_start(&pieces);
+        for piece in &pieces {
+            match piece {
+                Piece::Mapped(replacement) => self.write_mapped(replacement),
+                Piece::Text(run) => {
+                    if let Some(bad) = run.chars().find(|&r| !self.encoding.represents(r)) {
+                        self.fail(XPathError::new("SERE0008", format!("U+{:04X} in a script or style element cannot be represented in the encoding", bad as u32)));
+                    }
+                    self.out.push_str(run);
+                }
             }
-            self.out.push_str(&written);
         }
+        self.maps = maps;
     }
 
     /// text as CDATA sections: "]]>" split between two sections, and what a CDATA section cannot hold - characters
@@ -424,7 +471,8 @@ impl<'a> MarkupWriter<'a> {
             }
             self.out.push_str("=\"");
             if self.html_like() && html_element && auri.is_empty() && self.escape_uri && html::is_uri_attribute(&tag.local, local) {
-                let escaped = escape_html_uri(value);
+                // URI escaping: NFC, then fn:escape-html-uri, then the method's escaping (section 4, rule a).
+                let escaped = escape_html_uri(&normalize(value, Form::Nfc));
                 self.write_escaped(&escaped, true, false);
             } else {
                 self.write_escaped(value, true, true);
@@ -577,7 +625,19 @@ impl Receiver for MarkupWriter<'_> {
             self.close_tag();
             let spaces = std::mem::take(&mut self.spaces);
             self.out.push_str(&spaces);
-            if cdata { self.write_cdata(text) } else { self.write_raw(text) }
+            if cdata {
+                // A CDATA section's characters are normalized (no character map applies in one).
+                let no_maps = HashMap::new();
+                let pieces = expand(text, &no_maps, false, self.normalization);
+                self.check_start(&pieces);
+                for piece in pieces {
+                    if let Piece::Text(run) = piece {
+                        self.write_cdata(&run);
+                    }
+                }
+            } else {
+                self.write_raw(text);
+            }
             self.last = Last::Text;
             return;
         }
