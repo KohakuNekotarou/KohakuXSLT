@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::context::ARRAY_NAMESPACE;
 use super::fn_hof::{sort_key, sorted_positions, take_function};
 use super::function_item::call_function;
-use super::functions::{CallContext, FunctionLibrary, atomic_of, check_collation, define, integer_value};
+use super::functions::{CallContext, FunctionLibrary, atomic_of, define, integer_value};
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
 use crate::xdm::array::ArrayItem;
@@ -233,11 +233,9 @@ fn for_each_pair(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Se
 }
 
 /// array:sort($array, $collation?, $key?): the members in the order of their keys (the atomized member without
-/// $key) - fn:sort's order, stable. FOCH0002 for a collation other than the codepoint collation.
+/// $key) - fn:sort's order, stable; strings under the collation named, or the default one.
 fn sort(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
-    if let Some(collation) = args.get(1) {
-        check_collation(call, collation)?;
-    }
+    let collation = call.collation(args.get(1).map(Vec::as_slice))?;
     let key = match args.get_mut(2) {
         Some(k) => Some(take_function(k)?),
         None => None,
@@ -248,7 +246,7 @@ fn sort(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, X
         keys.push(sort_key(member, key.as_ref(), call.dynamic)?);
         call.dynamic.tick()?;
     }
-    let order = sorted_positions(&keys, call.dynamic)?;
+    let order = sorted_positions(&keys, call.dynamic, &collation)?;
     Ok(shared_value(order.into_iter().map(|i| array.members()[i].clone()).collect()))
 }
 

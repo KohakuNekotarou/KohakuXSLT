@@ -32,6 +32,17 @@ fn compare_over_icu() {
 }
 
 #[test]
+fn collation_keys_over_icu() {
+    // F&O 3.1 section 5.3.8's examples.
+    let c = "let $C := 'http://www.w3.org/2013/collation/UCA?strength=primary' return";
+    assert_eq!(eval(&format!("{c} map:merge((map{{collation-key('A', $C): 1}}, map{{collation-key('a', $C): 2}}), map{{'duplicates': 'use-last'}})(collation-key('A', $C))")), "2");
+    assert_eq!(eval(&format!("{c} let $M := map{{collation-key('A', $C): 1, collation-key('B', $C): 2}} return $M(collation-key('a', $C))")), "1");
+    assert_eq!(eval("let $C := 'http://www.w3.org/2013/collation/UCA?lang=en;caseFirst=lower' return collation-key('abc', $C) lt collation-key('ABC', $C)"), "true");
+    assert_eq!(eval("let $C := 'http://www.w3.org/2013/collation/UCA?lang=en;caseFirst=upper' return collation-key('abc', $C) gt collation-key('ABC', $C)"), "true");
+    assert_eq!(eval("sort(('b', 'A', 'a', 'B'), 'http://www.w3.org/2013/collation/UCA?lang=en')"), "a A b B");
+}
+
+#[test]
 fn substring_matching_examples_over_icu() {
     let cases = [
         ("contains", "abcdefghi", "-d-e-f-", "true"),

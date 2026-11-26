@@ -1,5 +1,5 @@
 //! Comparing values for equality the way fn:deep-equal, fn:distinct-values and fn:index-of do (F&O 3.1 section
-//! 14.2), with the Unicode codepoint collation.
+//! 14.2), strings under a collation.
 
 use super::item::{Atomic, AtomicValue, Item};
 use super::operators::{CompareOp, value_compare};
@@ -21,8 +21,9 @@ fn same_name(a: &NodeRef, b: &NodeRef) -> bool {
     a.local_name() == b.local_name() && a.namespace_uri() == b.namespace_uri()
 }
 
-/// The same number of attributes, and each of a's with an attribute of b of the same name and value.
-fn same_attributes(a: &NodeRef, b: &NodeRef) -> bool {
+/// The same number of attributes, and each of a's with an attribute of b of the same name and a value equal under
+/// the collation (an untyped attribute's typed value is xs:untypedAtomic: eq compares it as a string).
+fn same_attributes(a: &NodeRef, b: &NodeRef, collation: &Collation) -> bool {
     let (da, db) = (&a.doc, &b.doc);
     let count = da.attribute_count_of(a.index);
     if count != db.attribute_count_of(b.index) {
@@ -33,7 +34,7 @@ fn same_attributes(a: &NodeRef, b: &NodeRef) -> bool {
         let attribute = NodeRef::attribute(da, i);
         (first_b..first_b + count).any(|j| {
             let other = NodeRef::attribute(db, j);
-            same_name(&attribute, &other) && da.attribute_value(i) == db.attribute_value(j)
+            same_name(&attribute, &other) && collation.equal(da.attribute_value(i), db.attribute_value(j))
         })
     })
 }
@@ -52,8 +53,9 @@ fn element_and_text_children(parent: &NodeRef) -> Vec<u32> {
     out
 }
 
-/// Never recursive: the pairs still to compare are a list of our own.
-fn deep_equal_nodes(first: &NodeRef, second: &NodeRef) -> bool {
+/// Never recursive: the pairs still to compare are a list of our own. Text, comments, processing instructions and
+/// attribute values compare under the collation; names and namespace nodes by code point.
+fn deep_equal_nodes(first: &NodeRef, second: &NodeRef, collation: &Collation) -> bool {
     let mut work = vec![(first.clone(), second.clone())];
     while let Some((a, b)) = work.pop() {
         let kind = a.kind();
@@ -62,7 +64,7 @@ fn deep_equal_nodes(first: &NodeRef, second: &NodeRef) -> bool {
         }
         match kind {
             NodeKind::Element | NodeKind::Document => {
-                if kind == NodeKind::Element && (!same_name(&a, &b) || !same_attributes(&a, &b)) {
+                if kind == NodeKind::Element && (!same_name(&a, &b) || !same_attributes(&a, &b, collation)) {
                     return false;
                 }
                 // An untyped element has mixed content: its element and text children, in order.
@@ -74,13 +76,18 @@ fn deep_equal_nodes(first: &NodeRef, second: &NodeRef) -> bool {
                     work.push((NodeRef::node(&a.doc, *x), NodeRef::node(&b.doc, *y)));
                 }
             }
-            NodeKind::Attribute | NodeKind::ProcessingInstruction | NodeKind::Namespace => {
+            NodeKind::Attribute | NodeKind::ProcessingInstruction => {
+                if !same_name(&a, &b) || !collation.equal(&a.string_value(), &b.string_value()) {
+                    return false;
+                }
+            }
+            NodeKind::Namespace => {
                 if !same_name(&a, &b) || a.string_value() != b.string_value() {
                     return false;
                 }
             }
             NodeKind::Text | NodeKind::Comment => {
-                if a.doc.text_of(a.index) != b.doc.text_of(b.index) {
+                if !collation.equal(a.doc.text_of(a.index), b.doc.text_of(b.index)) {
                     return false;
                 }
             }
@@ -97,13 +104,14 @@ fn check_no_function(sequence: &[Item]) -> Result<(), XPathError> {
     Ok(())
 }
 
-/// a eq b (untyped atomic values as strings, a date/time value without a timezone in implicit_timezone); with
-/// nan_equal, NaN is equal to NaN. Values eq cannot compare are not equal - false, never an error.
-pub fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool, implicit_timezone: i16) -> bool {
+/// a eq b (untyped atomic values as strings, strings under collation, a date/time value without a timezone in
+/// implicit_timezone); with nan_equal, NaN is equal to NaN. Values eq cannot compare are not equal - false, never
+/// an error.
+pub fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool, implicit_timezone: i16, collation: &Collation) -> bool {
     if is_nan(a) || is_nan(b) {
         return nan_equal && is_nan(a) && is_nan(b);
     }
-    value_compare(CompareOp::Eq, a, b, implicit_timezone, &Collation::codepoint()).unwrap_or(false)
+    value_compare(CompareOp::Eq, a, b, implicit_timezone, collation).unwrap_or(false)
 }
 
 /// fn:deep-equal (F&O 3.1 section 14.2.1): the same length, and each pair of items deep-equal - atomic values by
@@ -112,8 +120,9 @@ pub fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool, implicit_timezone: 
 /// and, for each entry, an entry of the other with the same key and a deep-equal value; arrays by size and their
 /// members in order. FOTY0015 for a function that is not a map or an array. The pairs of sequences still to compare
 /// are a list of our own, so values nested any number of levels deep are compared without recursion. A date/time
-/// value without a timezone compares in implicit_timezone.
-pub fn deep_equal(a: &[Item], b: &[Item], implicit_timezone: i16) -> Result<bool, XPathError> {
+/// value without a timezone compares in implicit_timezone; strings compare under collation at every level (map keys
+/// by op:same-key, never collated).
+pub fn deep_equal(a: &[Item], b: &[Item], implicit_timezone: i16, collation: &Collation) -> Result<bool, XPathError> {
     let mut work: Vec<(&[Item], &[Item])> = vec![(a, b)];
     while let Some((x, y)) = work.pop() {
         check_no_function(x)?;
@@ -123,8 +132,8 @@ pub fn deep_equal(a: &[Item], b: &[Item], implicit_timezone: i16) -> Result<bool
         }
         for (i, j) in x.iter().zip(y) {
             let equal = match (i, j) {
-                (Item::Atomic(p), Item::Atomic(q)) => atomic_equal(p, q, true, implicit_timezone),
-                (Item::Node(m), Item::Node(n)) => deep_equal_nodes(m, n),
+                (Item::Atomic(p), Item::Atomic(q)) => atomic_equal(p, q, true, implicit_timezone, collation),
+                (Item::Node(m), Item::Node(n)) => deep_equal_nodes(m, n, collation),
                 (Item::Map(m), Item::Map(n)) => {
                     if m.size() != n.size() {
                         return Ok(false);

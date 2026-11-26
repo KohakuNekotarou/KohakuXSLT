@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use kx::collation::{Collations, html_ascii_case_insensitive};
+use kx::collation::{Collation, Collations, html_ascii_case_insensitive};
 use kx::core::error::XPathError;
 use kx::host::{file_uri_of, read_file, run_with_stack, write_file};
 use kx::serialize::{SerializeOptions, serialize_node};
@@ -702,7 +702,7 @@ impl Judge<'_> {
             },
             "assert-deep-eq" => match self.expected(&text, &what) {
                 None => Tri::False,
-                Some(expected) => match deep_equal(r, &expected, JUDGE_TIMEZONE) {
+                Some(expected) => match deep_equal(r, &expected, JUDGE_TIMEZONE, &Collation::codepoint()) {
                     Ok(true) => Tri::True,
                     Ok(false) => self.note(&what),
                     Err(e) => self.note(&format!("{what} (not compared: {} {})", e.code, e.message)),
@@ -765,7 +765,7 @@ fn is_permutation(actual: &[Item], expected: &[Item]) -> bool {
     }
     let mut used = vec![false; expected.len()];
     actual.iter().all(|a| {
-        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j]), JUDGE_TIMEZONE) == Ok(true));
+        let found = (0..expected.len()).find(|&j| !used[j] && deep_equal(std::slice::from_ref(a), std::slice::from_ref(&expected[j]), JUDGE_TIMEZONE, &Collation::codepoint()) == Ok(true));
         if let Some(j) = found {
             used[j] = true;
         }

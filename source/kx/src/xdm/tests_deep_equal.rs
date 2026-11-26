@@ -9,12 +9,12 @@ use crate::xml::ParseOptions;
 
 /// fn:deep-equal of sequences without function items (which never raise an error), the implicit timezone UTC.
 fn deep_equal(a: &[Item], b: &[Item]) -> bool {
-    super::deep_equal::deep_equal(a, b, 0).unwrap()
+    super::deep_equal::deep_equal(a, b, 0, &crate::collation::Collation::codepoint()).unwrap()
 }
 
 /// atomic_equal, the implicit timezone UTC.
 fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool) -> bool {
-    super::deep_equal::atomic_equal(a, b, nan_equal, 0)
+    super::deep_equal::atomic_equal(a, b, nan_equal, 0, &crate::collation::Collation::codepoint())
 }
 
 fn int(v: i64) -> Item {

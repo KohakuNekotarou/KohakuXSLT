@@ -240,15 +240,6 @@ pub fn atomic_of(arg: &[Item]) -> Result<&Atomic, XPathError> {
     optional_atomic(arg).ok_or_else(|| XPathError::new("XPTY0004", "an argument has no value"))
 }
 
-/// FOCH0002 unless collation names a collation in code point order: for the functions that take no other yet.
-pub fn check_collation(call: &mut CallContext<'_>, collation: &[Item]) -> Result<(), XPathError> {
-    let named = call.collation(Some(collation))?;
-    if named.is_codepoint() {
-        return Ok(());
-    }
-    Err(XPathError::new("FOCH0002", format!("the collation {} is not supported by this function yet", named.uri())))
-}
-
 impl CallContext<'_> {
     /// The collation a function uses (F&O 3.1 section 5.3.5): the one its collation argument names (an xs:string;
     /// a relative URI resolved against the static base URI, FOCH0002 when there is none to resolve it with), else

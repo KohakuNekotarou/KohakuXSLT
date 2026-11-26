@@ -9,7 +9,7 @@ use super::context::{DynamicContext, FN_NAMESPACE, Focus};
 use super::expr_functions::builtin_item;
 use super::function_item::{call_function, partial_application, signature_of};
 use super::functions::{
-    CallContext, CallSite, FunctionDef, FunctionLibrary, atomic_of, check_collation, core_functions, define, function_item_name, is_not_built_yet, optional_atomic,
+    CallContext, CallSite, FunctionDef, FunctionLibrary, atomic_of, core_functions, define, function_item_name, is_not_built_yet, optional_atomic,
     signature_type,
 };
 use crate::collation::Collation;
@@ -155,19 +155,23 @@ fn is_string(a: &Atomic) -> bool {
     matches!(a.ty().primitive(), Type::String | Type::AnyUri | Type::UntypedAtomic)
 }
 
-/// deep-less-than (F&O 3.1 fn:sort) with the Unicode codepoint collation: the keys in lexicographic order - the
-/// empty key first, then by the first values that are not deep-equal: NaN before any other value, strings by code
-/// point, others by lt (a date/time value without a timezone in implicit_timezone). XPTY0004 for two values lt does
-/// not compare - also when the first is NaN, so the error does not depend on which of the two came first.
-fn deep_less_than(a: &[Atomic], b: &[Atomic], implicit_timezone: i16) -> Result<bool, XPathError> {
+/// deep-less-than (F&O 3.1 fn:sort) under collation: the keys in lexicographic order - the empty key first, then by
+/// the first values that are not deep-equal: NaN before any other value, strings by the collation, others by lt (a
+/// date/time value without a timezone in implicit_timezone). XPTY0004 for two values lt does not compare - also when
+/// the first is NaN, so the error does not depend on which of the two came first.
+fn deep_less_than(a: &[Atomic], b: &[Atomic], implicit_timezone: i16, collation: &Collation) -> Result<bool, XPathError> {
     for (i, x) in a.iter().enumerate() {
         let Some(y) = b.get(i) else {
             return Ok(is_nan(x)); // $A[1] lt () is the empty sequence: false
         };
-        if atomic_equal(x, y, true, implicit_timezone) {
+        if atomic_equal(x, y, true, implicit_timezone, collation) {
             continue;
         }
-        let less = if is_string(x) && is_string(y) { x.as_str() < y.as_str() } else { value_compare(CompareOp::Lt, x, y, implicit_timezone, &Collation::codepoint())? };
+        let less = if is_string(x) && is_string(y) {
+            collation.compare(x.as_str().unwrap_or_default(), y.as_str().unwrap_or_default()) == std::cmp::Ordering::Less
+        } else {
+            value_compare(CompareOp::Lt, x, y, implicit_timezone, collation)?
+        };
         return Ok(is_nan(x) || less);
     }
     Ok(b.len() > a.len())
@@ -195,8 +199,8 @@ pub(crate) fn sort_key(value: &[Item], key: Option<&Item>, dc: &mut DynamicConte
 
 /// The positions 0..keys.len() in the order of their keys by deep-less-than, stable: a merge sort of our own,
 /// whose comparisons may fail (the first error is the result) and need not be a total order (NaN against an empty
-/// key is less both ways; such items come out in some order, the sort does not stop).
-pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext) -> Result<Vec<usize>, XPathError> {
+/// key is less both ways; such items come out in some order, the sort does not stop). Strings under collation.
+pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext, collation: &Collation) -> Result<Vec<usize>, XPathError> {
     let n = keys.len();
     let mut order: Vec<usize> = (0..n).collect();
     let mut merged = vec![0usize; n];
@@ -210,7 +214,7 @@ pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext) ->
             while i < middle && j < end {
                 dc.tick()?;
                 // The right one goes first only if it is less: equal keys keep their order.
-                if deep_less_than(&keys[order[j]], &keys[order[i]], dc.implicit_timezone)? {
+                if deep_less_than(&keys[order[j]], &keys[order[i]], dc.implicit_timezone, collation)? {
                     merged[k] = order[j];
                     j += 1;
                 } else {
@@ -230,12 +234,10 @@ pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext) ->
     Ok(order)
 }
 
-/// fn:sort($input, $collation?, $key?): the items in the order of their keys (fn:data#1 without $key), stable.
-/// FOCH0002 for a collation other than the codepoint collation.
+/// fn:sort($input, $collation?, $key?): the items in the order of their keys (fn:data#1 without $key), stable;
+/// strings under the collation named, or the default one.
 fn sort(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
-    if let Some(collation) = args.get(1) {
-        check_collation(call, collation)?;
-    }
+    let collation = call.collation(args.get(1).map(Vec::as_slice))?;
     let key = match args.get_mut(2) {
         Some(k) => Some(take_function(k)?),
         None => None,
@@ -246,7 +248,7 @@ fn sort(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, X
         keys.push(sort_key(std::slice::from_ref(item), key.as_ref(), call.dynamic)?);
         call.dynamic.tick()?;
     }
-    let order = sorted_positions(&keys, call.dynamic)?;
+    let order = sorted_positions(&keys, call.dynamic, &collation)?;
     let mut items: Vec<Option<Item>> = input.into_iter().map(Some).collect();
     Ok(order.into_iter().filter_map(|i| items[i].take()).collect())
 }

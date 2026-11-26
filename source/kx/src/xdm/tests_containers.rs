@@ -20,7 +20,7 @@ use crate::xpath::describe::{describe_sequence, describe_sequence_within};
 
 /// fn:deep-equal, the implicit timezone UTC.
 fn deep_equal(a: &[Item], b: &[Item]) -> Result<bool, XPathError> {
-    super::deep_equal::deep_equal(a, b, 0)
+    super::deep_equal::deep_equal(a, b, 0, &crate::collation::Collation::codepoint())
 }
 
 /// A function value for these tests: an arity, perhaps a name, and sequences it holds.

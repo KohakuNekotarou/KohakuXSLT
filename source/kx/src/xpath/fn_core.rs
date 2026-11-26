@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::context::{ERR_NAMESPACE, FN_NAMESPACE};
 use super::describe::describe_sequence;
 use super::expr::atomize_into;
-use super::functions::{CallContext, FunctionLibrary, atomic_of, boolean_value, check_collation, define, integer_value, optional_atomic, string_of};
+use super::functions::{CallContext, FunctionLibrary, atomic_of, boolean_value, define, integer_value, optional_atomic, string_of};
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::collation::Collation;
 use crate::core::decimal::Decimal;
@@ -100,9 +100,11 @@ enum DistinctKey {
     DateTime(Type, i128, String),
     Duration(i64, String),
     Other(Type, String),
+    /// A string, URI or untyped value under a collation other than the codepoint collation: its collation key.
+    Collated(Vec<u8>),
 }
 
-fn distinct_key(a: &Atomic, implicit_timezone: i16) -> Result<DistinctKey, XPathError> {
+fn distinct_key(a: &Atomic, implicit_timezone: i16, collation: &Collation) -> Result<DistinctKey, XPathError> {
     if let Some(v) = a.as_date_time() {
         let instant = v.instant(implicit_timezone);
         return Ok(DistinctKey::DateTime(a.ty().primitive(), instant.seconds, instant.fraction.to_string()));
@@ -113,7 +115,8 @@ fn distinct_key(a: &Atomic, implicit_timezone: i16) -> Result<DistinctKey, XPath
     let t = a.ty();
     let p = t.primitive();
     if matches!(p, Type::String | Type::UntypedAtomic | Type::AnyUri) {
-        return Ok(DistinctKey::Text(a.as_str().unwrap_or_default().to_owned()));
+        let text = a.as_str().unwrap_or_default();
+        return Ok(if collation.is_codepoint() { DistinctKey::Text(text.to_owned()) } else { DistinctKey::Collated(collation.key(text)) });
     }
     if p == Type::Boolean {
         return Ok(DistinctKey::Boolean(a.as_bool() == Some(true)));
@@ -132,9 +135,7 @@ fn distinct_key(a: &Atomic, implicit_timezone: i16) -> Result<DistinctKey, XPath
 }
 
 fn distinct_values(call: &mut CallContext<'_>, a: &mut Args) -> R {
-    if a.len() > 1 {
-        check_collation(call, &a[1])?;
-    }
+    let collation = call.collation(a.get(1).map(Vec::as_slice))?;
     let tz = call.dynamic.implicit_timezone;
     let mut out = Sequence::new();
     let mut buckets: HashMap<DistinctKey, Vec<usize>> = HashMap::new();
@@ -142,8 +143,8 @@ fn distinct_values(call: &mut CallContext<'_>, a: &mut Args) -> R {
         let Item::Atomic(v) = &item else {
             continue;
         };
-        let bucket = buckets.entry(distinct_key(v, tz)?).or_default();
-        let seen = bucket.iter().any(|&i| matches!(&out[i], Item::Atomic(o) if atomic_equal(o, v, true, tz)));
+        let bucket = buckets.entry(distinct_key(v, tz, &collation)?).or_default();
+        let seen = bucket.iter().any(|&i| matches!(&out[i], Item::Atomic(o) if atomic_equal(o, v, true, tz, &collation)));
         if !seen {
             bucket.push(out.len());
             out.push(item);
@@ -153,15 +154,13 @@ fn distinct_values(call: &mut CallContext<'_>, a: &mut Args) -> R {
 }
 
 fn index_of(call: &mut CallContext<'_>, a: &mut Args) -> R {
-    if a.len() > 2 {
-        check_collation(call, &a[2])?;
-    }
+    let collation = call.collation(a.get(2).map(Vec::as_slice))?;
     let search = atomic_of(&a[1])?;
     let tz = call.dynamic.implicit_timezone;
     Ok(a[0]
         .iter()
         .enumerate()
-        .filter(|(_, item)| matches!(item, Item::Atomic(x) if atomic_equal(x, search, false, tz)))
+        .filter(|(_, item)| matches!(item, Item::Atomic(x) if atomic_equal(x, search, false, tz, &collation)))
         .map(|(i, _)| Item::Atomic(Atomic::integer(Integer::from(i as i64 + 1))))
         .collect())
 }
@@ -229,9 +228,7 @@ fn unify(c: &mut Sequence, function: &str) -> Result<(), XPathError> {
 }
 
 fn min_max(call: &mut CallContext<'_>, a: &mut Args, max: bool) -> R {
-    if a.len() > 1 {
-        check_collation(call, &a[1])?;
-    }
+    let collation = call.collation(a.get(1).map(Vec::as_slice))?;
     let mut c = converted(&a[0])?;
     if c.is_empty() {
         return Ok(c);
@@ -249,7 +246,7 @@ fn min_max(call: &mut CallContext<'_>, a: &mut Args, max: bool) -> R {
         }
         if i > 0
             && let Item::Atomic(b) = &c[best]
-            && value_compare(if max { CompareOp::Gt } else { CompareOp::Lt }, v, b, call.dynamic.implicit_timezone, &Collation::codepoint())?
+            && value_compare(if max { CompareOp::Gt } else { CompareOp::Lt }, v, b, call.dynamic.implicit_timezone, &collation)?
         {
             best = i;
         }
@@ -487,10 +484,13 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], distinct_values);
     define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], index_of);
     define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], index_of);
-    define(lib, fn_, "deep-equal", &["item()*", "item()*"], |call, a| Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone)?)));
+    define(lib, fn_, "deep-equal", &["item()*", "item()*"], |call, a| {
+        let collation = call.collation(None)?;
+        Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone, &collation)?))
+    });
     define(lib, fn_, "deep-equal", &["item()*", "item()*", "xs:string"], |call, a| {
-        check_collation(call, &a[2])?;
-        Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone)?))
+        let collation = call.collation(Some(&a[2]))?;
+        Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone, &collation)?))
     });
     define(lib, fn_, "zero-or-one", &["item()*"], |_, a| {
         if a[0].len() > 1 {

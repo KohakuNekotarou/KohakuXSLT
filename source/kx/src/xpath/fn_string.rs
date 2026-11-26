@@ -72,6 +72,13 @@ fn compare(call: &mut CallContext<'_>, a: &Args) -> R {
     Ok(integer_value(collation.compare(x.as_str().unwrap_or(""), y.as_str().unwrap_or("")) as i64))
 }
 
+/// fn:collation-key (section 5.3.8): an xs:base64Binary whose equality and order are the strings' under the
+/// collation (every collation here makes keys: FOCH0004 is never raised).
+fn collation_key(call: &mut CallContext<'_>, a: &Args) -> R {
+    let collation = call.collation(a.get(1).map(Vec::as_slice))?;
+    Ok(vec![Item::Atomic(Atomic::binary(collation.key(text(&a[0])), Type::Base64Binary))])
+}
+
 fn codepoint_equal(a: &Args) -> Sequence {
     match (optional_atomic(&a[0]), optional_atomic(&a[1])) {
         (Some(x), Some(y)) => boolean_value(x.as_str() == y.as_str()),
@@ -221,6 +228,8 @@ pub fn register_string_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "compare", &["xs:string?", "xs:string?"], |call, a| compare(call, a));
     define(lib, fn_, "compare", &["xs:string?", "xs:string?", "xs:string"], |call, a| compare(call, a));
     define(lib, fn_, "codepoint-equal", &["xs:string?", "xs:string?"], |_, a| Ok(codepoint_equal(a)));
+    define(lib, fn_, "collation-key", &["xs:string"], |call, a| collation_key(call, a));
+    define(lib, fn_, "collation-key", &["xs:string", "xs:string"], |call, a| collation_key(call, a));
     define(lib, fn_, "contains-token", &["xs:string*", "xs:string"], |call, a| contains_token(call, a));
     define(lib, fn_, "contains-token", &["xs:string*", "xs:string", "xs:string"], |call, a| contains_token(call, a));
     define_with(lib, fn_, "concat", &["xs:anyAtomicType?", "xs:anyAtomicType?"], true, |_, a| Ok(concat(a)));
