@@ -26,6 +26,10 @@ pub struct Stylesheet {
     pub(crate) modes: Vec<Mode>,
     /// The stylesheet's default mode ([xsl:]default-mode on its outermost element).
     pub(crate) default_mode: usize,
+    /// The modes' names, in the order of modes (None: the unnamed mode).
+    pub(crate) mode_names: Vec<Option<QNameValue>>,
+    pub(crate) globals: Vec<Global>,
+    pub(crate) functions: Vec<Function>,
 }
 
 impl Stylesheet {
@@ -54,6 +58,24 @@ pub(crate) enum ContextUse {
     Optional,
     /// The parameters and the body are evaluated with an absent focus.
     Absent,
+}
+
+/// A global variable or a stylesheet parameter (section 9.5), evaluated when it is first used.
+pub(crate) struct Global {
+    pub name: QNameValue,
+    pub value: Value,
+    /// A stylesheet parameter: whether it is required.
+    pub param: Option<bool>,
+    pub frame_size: usize,
+}
+
+/// A stylesheet function (section 10.3): its parameters are the first slots of its frame.
+pub(crate) struct Function {
+    pub name: QNameValue,
+    pub params: Vec<Option<SeqTypeC>>,
+    pub as_type: Option<SeqTypeC>,
+    pub body: Body,
+    pub frame_size: usize,
 }
 
 /// A template rule (section 6.4): a template's match pattern - one alternative of it, or all with a priority given.
@@ -158,6 +180,8 @@ pub(crate) struct Expr {
 pub(crate) enum VarRef {
     /// A slot of the frame of the template or function being evaluated.
     Local(usize),
+    /// A global variable or stylesheet parameter.
+    Global(usize),
 }
 
 /// An attribute value template: fixed parts and expressions (section 5.6).

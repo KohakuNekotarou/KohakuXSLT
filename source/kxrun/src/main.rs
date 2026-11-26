@@ -4,7 +4,10 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt <xsl> [<xml>]      runs a stylesheet (the document its global context item) and prints the result
+//!   kxrun xslt <xsl> [<xml>] [-p name=value]...
+//!                                 runs a stylesheet (the document its global context item; each value an
+//!                                 xs:untypedAtomic stylesheet parameter, name a QName as Q{uri}local or local)
+//!                                 and prints the result
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -14,7 +17,8 @@ use std::sync::Arc;
 
 use kx::api::Host;
 use kx::tree::NodeRef;
-use kx::xdm::item::Item;
+use kx::xdm::item::{Atomic, Item, QNameValue, Sequence};
+use kx::xdm::types::Type;
 use kx::xpath::describe::describe_sequence_within;
 use kx::xpath::resources::Resources;
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
@@ -28,7 +32,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt <stylesheet> [<xml file>]");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt <stylesheet> [<xml file>] [-p name=value]...");
     ExitCode::from(2)
 }
 
@@ -87,9 +91,31 @@ fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     }
 }
 
-fn xslt(stylesheet: &str, xml_path: Option<&str>) -> ExitCode {
+/// Stylesheet parameters by name.
+type Params = Vec<(QNameValue, Sequence)>;
+
+/// After the stylesheet: an optional XML file, then -p name=value pairs (None: not that shape).
+fn xslt_arguments<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, Params)> {
+    let (xml, mut pairs) = match rest.first() {
+        Some(first) if *first != "-p" => (Some(*first), &rest[1..]),
+        _ => (None, rest),
+    };
+    let mut params = Vec::new();
+    while let ["-p", pair, more @ ..] = pairs {
+        let (name, value) = pair.split_once('=')?;
+        let (uri, local) = match name.strip_prefix("Q{").and_then(|n| n.split_once('}')) {
+            Some((uri, local)) => (uri.to_owned(), local.to_owned()),
+            None => (String::new(), name.to_owned()),
+        };
+        params.push((QNameValue { prefix: String::new(), uri, local }, vec![Item::Atomic(Atomic::from_string(value, Type::UntypedAtomic))]));
+        pairs = more;
+    }
+    pairs.is_empty().then_some((xml, params))
+}
+
+fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params) -> ExitCode {
     let (stylesheet, xml_path) = (stylesheet.to_owned(), xml_path.map(str::to_owned));
-    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref())) {
+    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params)) {
         Ok(code) => code,
         Err(e) => {
             print(&e);
@@ -100,13 +126,14 @@ fn xslt(stylesheet: &str, xml_path: Option<&str>) -> ExitCode {
 
 /// Compiles the stylesheet, runs it with the document at xml_path as the global context item, and prints the
 /// principal result serialized.
-fn transform(stylesheet: &str, xml_path: Option<&str>) -> ExitCode {
+fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params) -> ExitCode {
     let host = host();
     let result = (|| -> Result<String, String> {
         let doc = kx::api::read_document(stylesheet, &host)?;
         let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)) };
         let compiled = kx::xslt::compile(&doc, &options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
+        transformer.params = params;
         if let Some(path) = xml_path {
             let source = kx::api::read_document(path, &host)?;
             transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
@@ -168,8 +195,10 @@ fn main() -> ExitCode {
         ["wf", target] => well_formed(target),
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
-        ["xslt", stylesheet] => xslt(stylesheet, None),
-        ["xslt", stylesheet, xml] => xslt(stylesheet, Some(xml)),
+        ["xslt", stylesheet, rest @ ..] => match xslt_arguments(rest) {
+            Some((xml, params)) => xslt(stylesheet, xml, params),
+            None => usage(),
+        },
         _ => usage(),
     }
 }

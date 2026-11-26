@@ -1,0 +1,141 @@
+//! Global variables and parameters, stylesheet functions, and the initial call of a transformation at run time
+//! (XSLT 3.0 sections 9.5, 10.3, 2.3.3).
+
+use std::sync::Arc;
+
+use super::eval::{Ctx, Initial, Transformer, retyped, same_name};
+use super::functions::XsltState;
+use super::out::{Out, SequenceOut};
+use crate::core::error::XPathError;
+use crate::xdm::item::{QNameValue, Sequence};
+use crate::xpath::sequence_types::coerce_argument;
+
+/// A stylesheet function called from XPath (the library's implementation of each): run in the transformation the
+/// dynamic context belongs to.
+pub(crate) fn call_function(index: usize, call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let Some(state) = call.dynamic.extension.clone().and_then(|e| e.downcast::<XsltState>().ok()) else {
+        return Err(XPathError::new("XTDE0041", "a stylesheet function is called outside a transformation of its stylesheet"));
+    };
+    let transformer = &state.transformer;
+    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone() };
+    transformer.call_function_in(index, args.iter_mut().map(std::mem::take).collect(), &mut ctx)
+}
+
+impl Transformer {
+    /// How the transformation is entered (section 2.3.3): a named template (xsl:initial-template by default), templates
+    /// applied in a mode to the initial match selection, or a stylesheet function. Without xsl:initial-template, a
+    /// simplified stylesheet without a global context item runs its template.
+    pub(super) fn initial_call(&self, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let s = &self.stylesheet;
+        let none = Arc::new(Vec::new());
+        match &self.initial {
+            Initial::Template(name) => {
+                let t = s.named(name).ok_or_else(|| XPathError::new("XTDE0040", format!("the stylesheet has no template named {}", name.local)))?;
+                self.invoke(&s.templates[t], &[], none, ctx, out)
+            }
+            Initial::Default => {
+                let initial = QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: "initial-template".into() };
+                if let Some(t) = s.named(&initial) {
+                    return self.invoke(&s.templates[t], &[], none, ctx, out);
+                }
+                if let (Some(t), None) = (s.simplified, &self.global_context_item) {
+                    return self.invoke(&s.templates[t], &[], none, ctx, out);
+                }
+                let Some(item) = self.global_context_item.clone() else {
+                    return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no global context item to apply them to"));
+                };
+                self.apply(vec![item], s.default_mode, &[], &none, ctx, out)
+            }
+            Initial::Mode { name, select } => {
+                let mode = match name {
+                    None => s.default_mode,
+                    Some(n) => s
+                        .mode_names
+                        .iter()
+                        .position(|m| m.as_ref().is_some_and(|m| same_name(m, n)))
+                        .ok_or_else(|| XPathError::new("XTDE0045", format!("the stylesheet has no mode named {}", n.local)))?,
+                };
+                let items = match (select, &self.global_context_item) {
+                    (Some(items), _) => items.clone(),
+                    (None, Some(item)) => vec![item.clone()],
+                    (None, None) => return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no initial match selection")),
+                };
+                self.apply(items, mode, &[], &none, ctx, out)
+            }
+            Initial::Function { name, args } => {
+                let f = s
+                    .functions
+                    .iter()
+                    .position(|f| same_name(&f.name, name) && f.params.len() == args.len())
+                    .ok_or_else(|| XPathError::new("XTDE0041", format!("the stylesheet has no function {}#{}", name.local, args.len())))?;
+                let mut converted = Vec::with_capacity(args.len());
+                for (value, ty) in args.iter().zip(&s.functions[f].params) {
+                    converted.push(match ty {
+                        Some(t) => coerce_argument(value.clone(), t).map_err(|e| retyped(e, "XTTE0590"))?,
+                        None => value.clone(),
+                    });
+                }
+                for item in &self.call_function_in(f, converted, ctx)? {
+                    out.item(item)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Stylesheet function index called with args (converted already): a frame of its own with them in its first
+    /// slots, no focus, no current template rule, no tunnel parameters; its result converted to as (XTTE0780).
+    pub(super) fn call_function_in(&self, index: usize, args: Vec<Sequence>, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        let f = &self.stylesheet.functions[index];
+        ctx.dc.enter_call()?;
+        let mut frame = vec![Sequence::new(); f.frame_size];
+        for (slot, value) in args.into_iter().enumerate() {
+            frame[slot] = value;
+        }
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.frame, frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
+        ctx.mode = self.stylesheet.default_mode;
+        let mut items = SequenceOut::default();
+        let result = self.body(&f.body, ctx, &mut items).and_then(|()| match &f.as_type {
+            Some(t) => coerce_argument(std::mem::take(&mut items.items), t).map_err(|e| retyped(e, "XTTE0780")),
+            None => Ok(std::mem::take(&mut items.items)),
+        });
+        (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.frame, ctx.tunnel) = saved;
+        ctx.dc.leave_call();
+        result
+    }
+
+    /// Global g's value (section 9.5): evaluated when first used, in the global context (the global context item as
+    /// the focus, no current template rule, the default mode), and kept.
+    pub(super) fn global(&self, g: usize, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        if let Some(v) = ctx.state.begin_global(g)? {
+            return Ok(v);
+        }
+        let decl = &self.stylesheet.globals[g];
+        let frame = vec![Sequence::new(); decl.frame_size];
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.frame, frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
+        (ctx.position, ctx.size, ctx.mode) = (0, 0, self.stylesheet.default_mode);
+        if let Some(item) = &self.global_context_item {
+            (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
+        }
+        let result = self.global_value(decl, ctx);
+        (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.frame, ctx.tunnel) = saved;
+        ctx.state.end_global(g, result.as_ref().ok().cloned());
+        result
+    }
+
+    /// A global variable's value, or a stylesheet parameter's: the one supplied (converted to as, XTTE0590), else
+    /// its default (XTDE0050 for a required one, or one whose as does not allow the empty sequence it would get).
+    pub(super) fn global_value(&self, decl: &super::instructions::Global, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        let Some(required) = decl.param else {
+            return self.value(&decl.value, ctx, "XTTE0570");
+        };
+        let missing = || XPathError::new("XTDE0050", format!("the stylesheet parameter {} is required and was not supplied", decl.name.local));
+        match (self.params.iter().find(|(n, _)| same_name(n, &decl.name)), &decl.value.as_type) {
+            (Some((_, v)), Some(t)) => coerce_argument(v.clone(), t).map_err(|e| retyped(e, "XTTE0590")),
+            (Some((_, v)), None) => Ok(v.clone()),
+            (None, _) if required => Err(missing()),
+            (None, Some(t)) if decl.value.select.is_none() && decl.value.body.is_empty() => coerce_argument(Vec::new(), t).map_err(|_| missing()),
+            (None, _) => self.value(&decl.value, ctx, "XTTE0600"),
+        }
+    }
+}

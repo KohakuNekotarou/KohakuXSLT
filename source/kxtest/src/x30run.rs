@@ -1,11 +1,12 @@
 //! Running w3c/xslt30-test: every test case that applies to XSLT 3.0 (and to what this processor claims), its
 //! stylesheet compiled and run in its environment, the result judged by its assertions the way the suite's
 //! admin/catalog-schema.xsd describes them ("kxtest x30run"); two runs compare with "kxtest x30compare" (the qt3run
-//! comparison: the same TSV).
+//! comparison: the same TSV). The cases of a test set run as many at a time as the machine has processors.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kx::core::error::XPathError;
@@ -116,7 +117,8 @@ struct Environment {
 }
 
 /// The value of a param element's select (with its as, when it has one), evaluated in an empty context.
-fn param_value(element: &NodeRef) -> Result<Sequence, XPathError> {
+/// A catalog element's select (treat as its as), evaluated with context as its context item.
+fn param_value(element: &NodeRef, context: Option<&Item>) -> Result<Sequence, XPathError> {
     let select = attribute(element, "select");
     let text = if has_attribute(element, "as") { format!("({select}) treat as {}", attribute(element, "as")) } else { select };
     let mut sc = StaticContext::default();
@@ -126,7 +128,11 @@ fn param_value(element: &NodeRef) -> Result<Sequence, XPathError> {
         }
     }
     let compiled = compile_xpath(if text.trim().is_empty() { "()" } else { &text }, &sc)?;
-    evaluate(&compiled, &mut DynamicContext::default())
+    let mut dc = DynamicContext::default();
+    if let Some(item) = context {
+        dc.set_context_item(item.clone());
+    }
+    evaluate(&compiled, &mut dc)
 }
 
 /// The in-scope namespaces of a catalog element: (prefix, URI).
@@ -144,7 +150,54 @@ fn param_name(element: &NodeRef) -> QNameValue {
     QNameValue { prefix: prefix.to_owned(), uri, local: local.to_owned() }
 }
 
-fn build_environment(element: &NodeRef, folder: &Path) -> Arc<Environment> {
+/// A case of a test set, judged now (Ok) or by the job of that index (Err).
+struct Row {
+    case_name: String,
+    stylesheet_name: String,
+    verdict: Result<Verdict, usize>,
+}
+
+/// A case to run: its environment, its test, its stylesheet and its first assertion.
+struct Job {
+    env: Arc<Environment>,
+    test: Test,
+    stylesheet: PathBuf,
+    assertion: NodeRef,
+}
+
+/// The jobs run and judged, as many at a time as the machine has processors (each on a stack of CASE_STACK), with
+/// the time each took; in the jobs' order.
+fn run_jobs(jobs: &[Job], folder: &Path) -> Vec<(Verdict, u128)> {
+    let results: Vec<Mutex<Option<(Verdict, u128)>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(i) else { break };
+                    let started = Instant::now();
+                    let verdict = run_with_stack(CASE_STACK, || {
+                        let outcome = run_case(&job.env, &job.test, &job.stylesheet);
+                        judge_case(&outcome, &job.assertion, folder)
+                    })
+                    .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}")));
+                    if let Ok(mut r) = results[i].lock() {
+                        *r = Some((verdict, started.elapsed().as_millis()));
+                    }
+                }
+            });
+        }
+    });
+    results.into_iter().map(|r| r.into_inner().ok().flatten().unwrap_or_else(|| (Verdict::new("fail", "not run"), 0))).collect()
+}
+
+/// The source document read last (its path and tree): consecutive cases often share one, and some are large
+/// (unicode-90's reach 54 MB), so the next case that names it takes the tree read already.
+type LastDocument = Option<(PathBuf, Arc<kx::tree::Document>)>;
+
+fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) -> Arc<Environment> {
     let mut env = Environment { resources: Arc::new(Resources { decoder: host().decoder, ..Resources::files() }), ..Environment::default() };
     for child in child_elements(element) {
         match local_name(&child) {
@@ -156,7 +209,10 @@ fn build_environment(element: &NodeRef, folder: &Path) -> Arc<Environment> {
                 }
                 let doc = if has_attribute(&child, "file") {
                     let path = folder.join(attribute(&child, "file"));
-                    load(&path.to_string_lossy())
+                    match last {
+                        Some((p, d)) if *p == path => Ok(d.clone()),
+                        _ => load(&path.to_string_lossy()).inspect(|d| *last = Some((path.clone(), d.clone()))),
+                    }
                 } else if let Some(content) = child_elements(&child).into_iter().find(|c| local_name(c) == "content") {
                     let base = file_uri(&folder.join("_content.xml"));
                     parse_document(content.string_value().as_bytes(), &ParseOptions { base_uri: base, ..ParseOptions::default() }).map_err(|e| e.describe())
@@ -182,7 +238,7 @@ fn build_environment(element: &NodeRef, folder: &Path) -> Arc<Environment> {
                     env.unusable = "static parameters (M3b)".into();
                     return Arc::new(env);
                 }
-                match param_value(&child) {
+                match param_value(&child, None) {
                     Ok(v) => env.params.push((param_name(&child), v)),
                     Err(e) => {
                         env.failed = format!("environment: param: {} {}", e.code, e.message);
@@ -226,13 +282,17 @@ struct Test {
     stylesheet: Option<PathBuf>,
     params: Vec<(QNameValue, Sequence)>,
     initial: Initial,
+    /// An initial mode's select: evaluated with the source as its context item when the case runs.
+    mode_select: Option<NodeRef>,
+    /// output tree="no": the raw result, not a tree.
+    tree: bool,
     serialize: bool,
     unusable: String,
     failed: String,
 }
 
 fn read_test(test: &NodeRef, folder: &Path) -> Test {
-    let mut t = Test { stylesheet: None, params: Vec::new(), initial: Initial::Default, serialize: false, unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), initial: Initial::Default, mode_select: None, tree: true, serialize: false, unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -240,7 +300,7 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
                 if trim(&attribute(&child, "static")) == "yes" {
                     t.unusable = "static parameters (M3b)".into();
                 } else {
-                    match param_value(&child) {
+                    match param_value(&child, None) {
                         Ok(v) => t.params.push((param_name(&child), v)),
                         Err(e) => t.failed = format!("param: {} {}", e.code, e.message),
                     }
@@ -254,9 +314,28 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
                 };
                 t.initial = Initial::Template(name);
             }
-            "initial-mode" => t.failed = "KXNI0001: an initial mode is not implemented yet".into(),
-            "initial-function" => t.failed = "KXNI0001: an initial function is not implemented yet".into(),
-            "output" => t.serialize = trim(&attribute(&child, "serialize")) == "yes",
+            "initial-mode" => {
+                let name = match trim(&attribute(&child, "name")) {
+                    "" | "#default" | "#unnamed" => None,
+                    _ => Some(param_name(&child)),
+                };
+                t.initial = Initial::Mode { name, select: None };
+                t.mode_select = has_attribute(&child, "select").then(|| child.clone());
+            }
+            "initial-function" => {
+                let mut args = Vec::new();
+                for p in child_elements(&child).into_iter().filter(|p| local_name(p) == "param") {
+                    match param_value(&p, None) {
+                        Ok(v) => args.push(v),
+                        Err(e) => t.failed = format!("initial-function param: {} {}", e.code, e.message),
+                    }
+                }
+                t.initial = Initial::Function { name: param_name(&child), args };
+            }
+            "output" => {
+                t.serialize = trim(&attribute(&child, "serialize")) == "yes";
+                t.tree = trim(&attribute(&child, "tree")) != "no";
+            }
             "package" => t.unusable = "packages".into(),
             _ => {}
         }
@@ -278,6 +357,13 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     transformer.global_context_item = env.context.clone();
     transformer.params = env.params.iter().chain(&test.params).cloned().collect();
     transformer.initial = test.initial.clone();
+    transformer.build_tree = test.tree;
+    if let (Initial::Mode { name, .. }, Some(select)) = (&test.initial, &test.mode_select) {
+        match param_value(select, env.context.as_ref()) {
+            Ok(items) => transformer.initial = Initial::Mode { name: name.clone(), select: Some(items) },
+            Err(e) => return fail(e),
+        }
+    }
     let mut dc = DynamicContext::default();
     dc.resources = env.resources.clone();
     dc.collations = collations();
@@ -564,6 +650,9 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
         let set_dependencies = dependencies_of(&set_element);
         let mut environments: BTreeMap<String, NodeRef> = BTreeMap::new();
         let mut built: BTreeMap<String, Arc<Environment>> = BTreeMap::new();
+        let mut last: LastDocument = None;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut jobs: Vec<Job> = Vec::new();
         let mut cases = Vec::new();
         for child in child_elements(&set_element) {
             match local_name(&child) {
@@ -599,9 +688,9 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
                 Some(e) => {
                     let reference = attribute(e, "ref");
                     if reference.is_empty() {
-                        build_environment(e, &set_folder)
+                        build_environment(e, &set_folder, &mut last)
                     } else if let Some(element) = environments.get(&reference) {
-                        built.entry(reference).or_insert_with(|| build_environment(element, &set_folder)).clone()
+                        built.entry(reference).or_insert_with(|| build_environment(element, &set_folder, &mut last)).clone()
                     } else {
                         verdict.get_or_insert_with(|| Verdict::new("n/a", format!("environment {reference} not found")));
                         Arc::new(Environment::default())
@@ -626,21 +715,27 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
                 };
             }
             let stylesheet_name = stylesheet.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let case_started = Instant::now();
-            let verdict = match (verdict, &result, &t, &stylesheet) {
-                (Some(v), _, _, _) => v,
-                (None, None, _, _) => Verdict::new("n/a", "no result"),
+            let verdict = match (verdict, &result, t, stylesheet) {
+                (Some(v), _, _, _) => Ok(v),
+                (None, None, _, _) => Ok(Verdict::new("n/a", "no result")),
                 (None, Some(result), Some(t), Some(stylesheet)) => match child_elements(result).first() {
-                    None => Verdict::new("n/a", "no assertion"),
-                    Some(assertion) => run_with_stack(CASE_STACK, || {
-                        let outcome = run_case(&env, t, stylesheet);
-                        judge_case(&outcome, assertion, &set_folder)
-                    })
-                    .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
+                    None => Ok(Verdict::new("n/a", "no assertion")),
+                    Some(assertion) => {
+                        jobs.push(Job { env: env.clone(), test: t, stylesheet, assertion: assertion.clone() });
+                        Err(jobs.len() - 1)
+                    }
                 },
-                _ => Verdict::new("n/a", "no test"),
+                _ => Ok(Verdict::new("n/a", "no test")),
             };
-            slowest.push((case_started.elapsed().as_millis(), format!("{set_name}\t{case_name}\t{}", verdict.verdict)));
+            rows.push(Row { case_name, stylesheet_name, verdict });
+        }
+        let mut done: Vec<Option<(Verdict, u128)>> = run_jobs(&jobs, &set_folder).into_iter().map(Some).collect();
+        for Row { case_name, stylesheet_name, verdict } in rows {
+            let (verdict, ms) = match verdict {
+                Ok(v) => (v, 0),
+                Err(i) => done[i].take().unwrap_or_else(|| (Verdict::new("fail", "not run"), 0)),
+            };
+            slowest.push((ms, format!("{set_name}\t{case_name}\t{}", verdict.verdict)));
             if slowest.len() > 2 * SLOWEST_SHOWN {
                 slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
                 slowest.truncate(SLOWEST_SHOWN);

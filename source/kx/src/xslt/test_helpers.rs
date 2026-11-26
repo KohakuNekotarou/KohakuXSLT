@@ -30,7 +30,21 @@ pub(crate) fn run_xsl(xsl: &str, source: Option<&str>) -> String {
     run_xsl_with(xsl, source, |_| {})
 }
 
+/// run_xsl with the transformer set up by configure first (its parameters, its initial mode or function).
+pub(crate) fn run_xsl_configured(xsl: &str, source: Option<&str>, configure: impl FnOnce(&mut Transformer)) -> String {
+    run_full(xsl, source, configure, |_| {}, false)
+}
+
+/// The principal result serialized as the stylesheet's output definition says (or the error's code).
+pub(crate) fn serialize_xsl(xsl: &str, source: Option<&str>) -> String {
+    run_full(xsl, source, |_| {}, |_| {}, true)
+}
+
 fn run_xsl_with(xsl: &str, source: Option<&str>, seen: impl FnOnce(&super::Results)) -> String {
+    run_full(xsl, source, |_| {}, seen, false)
+}
+
+fn run_full(xsl: &str, source: Option<&str>, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool) -> String {
     let doc = match parse_document(xsl.as_bytes(), &ParseOptions::default()) {
         Ok(d) => d,
         Err(e) => return format!("XML: {}", e.describe()),
@@ -44,8 +58,10 @@ fn run_xsl_with(xsl: &str, source: Option<&str>, seen: impl FnOnce(&super::Resul
         let doc = parse_document(source.as_bytes(), &ParseOptions::default()).expect("the source parses");
         transformer.global_context_item = Some(Item::Node(NodeRef::root(&doc)));
     }
+    configure(&mut transformer);
     let mut dc = DynamicContext::default();
     match transformer.run(&mut dc) {
+        Ok(results) if serialized => transformer.serialize(&results, &mut dc).unwrap_or_else(|e| e.code),
         Ok(results) => {
             seen(&results);
             describe(&results)

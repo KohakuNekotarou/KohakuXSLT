@@ -3,16 +3,21 @@
 //! host: what a transformation may read comes from its DynamicContext.
 
 mod compile;
-mod eval;
+mod declarations;
+pub(crate) mod eval;
 mod functions;
+mod globals;
 mod instructions;
 mod out;
 mod output;
 mod patterns;
+mod templates;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
 mod tests_compile;
+#[cfg(test)]
+mod tests_globals;
 #[cfg(test)]
 mod tests_instructions;
 #[cfg(test)]
