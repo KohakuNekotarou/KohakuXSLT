@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod collation;
 pub mod core;
 pub mod format;
 pub mod host;

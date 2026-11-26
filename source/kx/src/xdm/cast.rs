@@ -68,7 +68,7 @@ fn replace(s: &str) -> String {
 }
 
 /// xs:language: [a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*
-fn is_language(s: &str) -> bool {
+pub(crate) fn is_language(s: &str) -> bool {
     let mut first = true;
     for part in s.split('-') {
         let ok = (1..=8).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_alphabetic() || (!first && c.is_ascii_digit()));

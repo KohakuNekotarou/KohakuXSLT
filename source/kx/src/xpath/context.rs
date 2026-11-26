@@ -24,7 +24,7 @@ pub const MAP_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions/map";
 pub const ARRAY_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions/array";
 pub const ERR_NAMESPACE: &str = "http://www.w3.org/2005/xqt-errors";
 pub const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
-pub const CODEPOINT_COLLATION: &str = "http://www.w3.org/2005/xpath-functions/collation/codepoint";
+pub const CODEPOINT_COLLATION: &str = crate::collation::CODEPOINT;
 
 #[derive(Clone, Debug)]
 pub struct StaticContext {
