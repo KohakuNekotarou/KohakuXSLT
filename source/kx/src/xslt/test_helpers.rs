@@ -1,0 +1,38 @@
+//! Running a stylesheet in a test: the principal result serialized (no XML declaration), or the error's code.
+
+use crate::serialize::{SerializeOptions, serialize_node};
+use crate::tree::{NodeRef, parse_document};
+use crate::xdm::item::Item;
+use crate::xml::ParseOptions;
+use crate::xpath::DynamicContext;
+use crate::xpath::describe::describe_sequence;
+
+use super::{CompileOptions, Transformer, compile};
+
+pub(crate) const XSL: &str = "http://www.w3.org/1999/XSL/Transform";
+
+/// The result of xsl on source (the global context item and the initial match selection, when given): a document
+/// node serialized, other items as describe_sequence writes them (strings bare); or the code of the error.
+pub(crate) fn run_xsl(xsl: &str, source: Option<&str>) -> String {
+    let doc = match parse_document(xsl.as_bytes(), &ParseOptions::default()) {
+        Ok(d) => d,
+        Err(e) => return format!("XML: {}", e.describe()),
+    };
+    let stylesheet = match compile(&doc, &CompileOptions::default()) {
+        Ok(s) => s,
+        Err(e) => return e.code,
+    };
+    let mut transformer = Transformer::new(stylesheet);
+    if let Some(source) = source {
+        let doc = parse_document(source.as_bytes(), &ParseOptions::default()).expect("the source parses");
+        transformer.global_context_item = Some(Item::Node(NodeRef::root(&doc)));
+    }
+    let mut dc = DynamicContext::default();
+    match transformer.run(&mut dc) {
+        Ok(results) => match results.principal.as_slice() {
+            [Item::Node(n)] if n.kind() == crate::tree::NodeKind::Document => serialize_node(n, &SerializeOptions { omit_xml_declaration: true }),
+            items => describe_sequence(items),
+        },
+        Err(e) => e.code,
+    }
+}

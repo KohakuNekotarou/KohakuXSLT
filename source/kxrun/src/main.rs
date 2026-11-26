@@ -4,6 +4,7 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
+//!   kxrun xslt <xsl> [<xml>]      runs a stylesheet (the document its global context item) and prints the result
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -27,7 +28,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression>");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt <stylesheet> [<xml file>]");
     ExitCode::from(2)
 }
 
@@ -86,6 +87,50 @@ fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     }
 }
 
+fn xslt(stylesheet: &str, xml_path: Option<&str>) -> ExitCode {
+    let (stylesheet, xml_path) = (stylesheet.to_owned(), xml_path.map(str::to_owned));
+    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref())) {
+        Ok(code) => code,
+        Err(e) => {
+            print(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Compiles the stylesheet, runs it with the document at xml_path as the global context item, and prints the
+/// principal result serialized.
+fn transform(stylesheet: &str, xml_path: Option<&str>) -> ExitCode {
+    let host = host();
+    let result = (|| -> Result<String, String> {
+        let doc = kx::api::read_document(stylesheet, &host)?;
+        let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)) };
+        let compiled = kx::xslt::compile(&doc, &options).map_err(|e| e.describe())?;
+        let mut transformer = kx::xslt::Transformer::new(compiled);
+        if let Some(path) = xml_path {
+            let source = kx::api::read_document(path, &host)?;
+            transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
+        }
+        let mut dc = DynamicContext::default();
+        dc.resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
+        dc.limits.time_limit_ms = 60_000;
+        dc.implicit_timezone = kx_win::local_timezone_minutes();
+        dc.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
+        let results = transformer.run(&mut dc).map_err(|e| e.describe())?;
+        transformer.serialize(&results, &mut dc).map_err(|e| e.describe())
+    })();
+    match result {
+        Ok(text) => {
+            print(&text);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            print(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn well_formed(target: &str) -> ExitCode {
     let root = Path::new(target);
     let files: Vec<String> = if root.is_dir() {
@@ -123,6 +168,8 @@ fn main() -> ExitCode {
         ["wf", target] => well_formed(target),
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
+        ["xslt", stylesheet] => xslt(stylesheet, None),
+        ["xslt", stylesheet, xml] => xslt(stylesheet, Some(xml)),
         _ => usage(),
     }
 }

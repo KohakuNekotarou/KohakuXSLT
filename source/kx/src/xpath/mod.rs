@@ -106,7 +106,7 @@ mod tests_parser_expr;
 #[cfg(test)]
 mod tests_parser_path;
 
-pub use compiler::{CompiledXPath, compile_xpath, evaluate};
+pub use compiler::{CompiledXPath, compile_xpath, evaluate, evaluate_with_focus};
 pub use context::{DynamicContext, Focus, Limits, StaticContext};
 pub use functions::{FunctionLibrary, core_functions};
 pub use describe::describe_sequence;

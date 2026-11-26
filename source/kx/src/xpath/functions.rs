@@ -72,6 +72,7 @@ impl fmt::Debug for FunctionDef {
 }
 
 #[derive(Default)]
+#[derive(Clone)]
 pub struct FunctionLibrary {
     /// uri -> local name -> the definitions of that name.
     by_name: HashMap<String, HashMap<String, Vec<Arc<FunctionDef>>>>,

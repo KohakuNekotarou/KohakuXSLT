@@ -15,6 +15,7 @@ pub mod unicode;
 pub mod xdm;
 pub mod xml;
 pub mod xpath;
+pub mod xslt;
 
 /// The library's name and version: "Kohaku XSLT <major>.<minor>.<patch>".
 pub fn version() -> &'static str {

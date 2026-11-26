@@ -1,0 +1,348 @@
+//! Where instructions write: Out takes the events and items a sequence constructor produces. TreeOut builds a tree
+//! from them by XSLT 3.0's rules for constructing complex content (section 5.7.1: adjacent atomic values joined by a
+//! space into text, a document node's children in its place, attributes before any child, empty text dropped) and
+//! fixes up namespaces (each name's prefix declared, a clash given another prefix). SequenceOut keeps the items: a
+//! node built at its top level is a node without a parent.
+
+use std::sync::Arc;
+
+use super::instructions::OutName;
+use crate::core::error::XPathError;
+use crate::serialize::emit_subtree;
+use crate::tree::{Document, NodeKind, NodeRef, TreeBuilder};
+use crate::xdm::item::Item;
+use crate::xml::{Name, NamespaceDecl, Receiver, XML_NAMESPACE};
+
+type R = Result<(), XPathError>;
+
+pub(crate) trait Out {
+    fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R;
+    fn attribute(&mut self, name: &OutName, value: &str) -> R;
+    fn end_element(&mut self) -> R;
+    fn text(&mut self, text: &str) -> R;
+    fn comment(&mut self, text: &str) -> R;
+    fn processing_instruction(&mut self, target: &str, data: &str) -> R;
+    fn item(&mut self, item: &Item) -> R;
+}
+
+struct Pending {
+    name: OutName,
+    namespaces: Vec<NamespaceDecl>,
+    attributes: Vec<(OutName, String)>,
+}
+
+pub(crate) struct TreeOut {
+    builder: TreeBuilder,
+    pending: Option<Pending>,
+    /// The namespace bindings each open element made, outermost first.
+    scopes: Vec<Vec<(String, String)>>,
+    last_atomic: bool,
+    error: Option<XPathError>,
+}
+
+fn name_of(n: &OutName) -> Name<'_> {
+    Name { prefix: &n.prefix, uri: &n.uri, local: &n.local }
+}
+
+impl TreeOut {
+    /// A tree under a document node.
+    pub(crate) fn document(base_uri: &str) -> Self {
+        let mut builder = TreeBuilder::default();
+        builder.start_document(base_uri);
+        Self { builder, pending: None, scopes: Vec::new(), last_atomic: false, error: None }
+    }
+
+    /// A tree whose root is the first node written (an element, a text node ...), without a parent.
+    pub(crate) fn parentless() -> Self {
+        Self { builder: TreeBuilder::default(), pending: None, scopes: Vec::new(), last_atomic: false, error: None }
+    }
+
+    /// The tree built.
+    pub(crate) fn finish(mut self) -> Result<Arc<Document>, XPathError> {
+        self.flush()?;
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        self.builder.end_document();
+        self.builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))
+    }
+
+    /// The URI prefix is bound to in the output so far, with the bindings about to be made.
+    fn bound<'a>(&'a self, prefix: &str, making: &'a [(String, String)]) -> Option<&'a str> {
+        if prefix == "xml" {
+            return Some(XML_NAMESPACE);
+        }
+        making.iter().rev().chain(self.scopes.iter().rev().flat_map(|s| s.iter().rev())).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str())
+    }
+
+    /// A prefix for uri that is not bound to another URI.
+    fn free_prefix(&self, uri: &str, making: &[(String, String)]) -> String {
+        if let Some((p, _)) = making.iter().chain(self.scopes.iter().flatten()).find(|(p, u)| u == uri && !p.is_empty() && self.bound(p, making) == Some(uri)) {
+            return p.clone();
+        }
+        (0..).map(|n| format!("ns{n}")).find(|p| self.bound(p, making).is_none()).unwrap_or_default()
+    }
+
+    /// Writes the start tag held: its namespace declarations made complete (section 5.7.3, namespace fixup).
+    fn flush(&mut self) -> R {
+        let Some(p) = self.pending.take() else { return Ok(()) };
+        let mut making: Vec<(String, String)> = Vec::new();
+        for d in &p.namespaces {
+            if d.prefix == "xml" || self.bound(&d.prefix, &making) == Some(d.uri.as_str()) || (d.prefix.is_empty() && d.uri.is_empty() && self.bound("", &making).is_none()) {
+                continue;
+            }
+            making.push((d.prefix.clone(), d.uri.clone()));
+        }
+        let mut name = p.name.clone();
+        let element_bound = self.bound(&name.prefix, &making).unwrap_or("").to_owned();
+        if element_bound != name.uri {
+            let declared_here = making.iter().any(|(q, _)| *q == name.prefix);
+            if declared_here {
+                name.prefix = self.free_prefix(&name.uri, &making);
+            }
+            if self.bound(&name.prefix, &making) != Some(name.uri.as_str()) {
+                making.push((name.prefix.clone(), name.uri.clone()));
+            }
+        }
+        let mut attributes = Vec::with_capacity(p.attributes.len());
+        for (an, v) in p.attributes {
+            let mut an = an;
+            if an.uri.is_empty() {
+                an.prefix.clear();
+            } else if an.prefix.is_empty() || self.bound(&an.prefix, &making).is_some_and(|u| u != an.uri) {
+                an.prefix = self.free_prefix(&an.uri, &making);
+                if self.bound(&an.prefix, &making).is_none() {
+                    making.push((an.prefix.clone(), an.uri.clone()));
+                }
+            } else if self.bound(&an.prefix, &making).is_none() {
+                making.push((an.prefix.clone(), an.uri.clone()));
+            }
+            attributes.push((an, v));
+        }
+        let declared: Vec<NamespaceDecl> = making.iter().map(|(p, u)| NamespaceDecl { prefix: p.clone(), uri: u.clone() }).collect();
+        self.builder.start_element(name_of(&name), &declared);
+        for (an, v) in &attributes {
+            self.builder.attribute(name_of(an), v, 0);
+        }
+        self.builder.end_start_tag();
+        self.scopes.push(making);
+        Ok(())
+    }
+
+    /// Copies node (a subtree, a document's children) into the tree.
+    fn copy(&mut self, node: &NodeRef) -> R {
+        let mut adapter = Copier { out: self, error: None };
+        emit_subtree(&node.doc, node.index, &mut adapter);
+        match adapter.error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// emit_subtree's events into a TreeOut.
+struct Copier<'a> {
+    out: &'a mut TreeOut,
+    error: Option<XPathError>,
+}
+
+impl Copier<'_> {
+    fn keep(&mut self, r: R) {
+        if let Err(e) = r
+            && self.error.is_none()
+        {
+            self.error = Some(e);
+        }
+    }
+}
+
+fn out_name(n: Name<'_>) -> OutName {
+    OutName { prefix: n.prefix.to_owned(), uri: n.uri.to_owned(), local: n.local.to_owned() }
+}
+
+impl Receiver for Copier<'_> {
+    fn start_document(&mut self, _base_uri: &str) {}
+    fn end_document(&mut self) {}
+    fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]) {
+        let r = self.out.start_element(&out_name(name), declared_here);
+        self.keep(r);
+    }
+    fn attribute(&mut self, name: Name<'_>, value: &str, _flags: u8) {
+        let r = self.out.attribute(&out_name(name), value);
+        self.keep(r);
+    }
+    fn end_start_tag(&mut self) {}
+    fn end_element(&mut self) {
+        let r = self.out.end_element();
+        self.keep(r);
+    }
+    fn characters(&mut self, text: &str) {
+        let r = self.out.text(text);
+        self.keep(r);
+    }
+    fn comment(&mut self, text: &str) {
+        let r = self.out.comment(text);
+        self.keep(r);
+    }
+    fn processing_instruction(&mut self, target: &str, data: &str) {
+        let r = self.out.processing_instruction(target, data);
+        self.keep(r);
+    }
+}
+
+impl Out for TreeOut {
+    fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
+        self.flush()?;
+        self.last_atomic = false;
+        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new() });
+        Ok(())
+    }
+
+    fn attribute(&mut self, name: &OutName, value: &str) -> R {
+        let Some(p) = self.pending.as_mut() else {
+            return Err(XPathError::new("XTDE0410", format!("the attribute {} comes after the element's children (or outside any element)", name.local)));
+        };
+        p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
+        p.attributes.push((name.clone(), value.to_owned()));
+        Ok(())
+    }
+
+    fn end_element(&mut self) -> R {
+        self.flush()?;
+        self.builder.end_element();
+        self.scopes.pop();
+        self.last_atomic = false;
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> R {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.flush()?;
+        self.builder.characters(text);
+        self.last_atomic = false;
+        Ok(())
+    }
+
+    fn comment(&mut self, text: &str) -> R {
+        self.flush()?;
+        self.builder.comment(text);
+        self.last_atomic = false;
+        Ok(())
+    }
+
+    fn processing_instruction(&mut self, target: &str, data: &str) -> R {
+        self.flush()?;
+        self.builder.processing_instruction(target, data);
+        self.last_atomic = false;
+        Ok(())
+    }
+
+    fn item(&mut self, item: &Item) -> R {
+        match item {
+            Item::Atomic(a) => {
+                self.flush()?;
+                if self.last_atomic {
+                    self.builder.characters(" ");
+                }
+                self.builder.characters(&a.canonical());
+                self.last_atomic = true;
+                Ok(())
+            }
+            Item::Node(n) => {
+                self.last_atomic = false;
+                match n.kind() {
+                    NodeKind::Attribute => self.attribute(&OutName { prefix: n.prefix().to_owned(), uri: n.namespace_uri().to_owned(), local: n.local_name().to_owned() }, &n.string_value()),
+                    NodeKind::Namespace => Err(XPathError::new("KXNI0001", "namespace nodes in a sequence constructor come with M3a Task 3")),
+                    _ => self.copy(n),
+                }
+            }
+            _ => Err(XPathError::new("XTDE0450", "a function item cannot be part of a tree")),
+        }
+    }
+}
+
+/// The items a sequence constructor produces, a node built at the top level without a parent.
+#[derive(Default)]
+pub(crate) struct SequenceOut {
+    pub(crate) items: Vec<Item>,
+    tree: Option<TreeOut>,
+    depth: usize,
+}
+
+impl SequenceOut {
+    /// A node of its own: one text, comment or processing instruction.
+    fn lone(&mut self, write: impl FnOnce(&mut TreeOut) -> R) -> R {
+        let mut tree = TreeOut::parentless();
+        write(&mut tree)?;
+        let doc = tree.finish()?;
+        if doc.node_count() > 0 {
+            self.items.push(Item::Node(NodeRef::node(&doc, 0)));
+        }
+        Ok(())
+    }
+}
+
+impl Out for SequenceOut {
+    fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
+        if self.depth == 0 {
+            self.tree = Some(TreeOut::parentless());
+        }
+        self.depth += 1;
+        self.tree.as_mut().map_or(Ok(()), |t| t.start_element(name, namespaces))
+    }
+
+    fn attribute(&mut self, name: &OutName, value: &str) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.attribute(name, value),
+            None => Err(XPathError::new("KXNI0001", "an attribute node without an element comes with M3a Task 3")),
+        }
+    }
+
+    fn end_element(&mut self) -> R {
+        if let Some(t) = self.tree.as_mut() {
+            t.end_element()?;
+        }
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0
+            && let Some(t) = self.tree.take()
+        {
+            let doc = t.finish()?;
+            self.items.push(Item::Node(NodeRef::node(&doc, 0)));
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.text(text),
+            None if text.is_empty() => Ok(()),
+            None => self.lone(|t| t.text(text)),
+        }
+    }
+
+    fn comment(&mut self, text: &str) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.comment(text),
+            None => self.lone(|t| t.comment(text)),
+        }
+    }
+
+    fn processing_instruction(&mut self, target: &str, data: &str) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.processing_instruction(target, data),
+            None => self.lone(|t| t.processing_instruction(target, data)),
+        }
+    }
+
+    fn item(&mut self, item: &Item) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.item(item),
+            None => {
+                self.items.push(item.clone());
+                Ok(())
+            }
+        }
+    }
+}

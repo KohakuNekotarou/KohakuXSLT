@@ -34,6 +34,16 @@ pub struct CompiledXPath {
     root: ExprPtr,
     slot_count: u32,
     external_count: usize,
+    /// The external variables (indexes into StaticContext::variables) the expression refers to, in order.
+    used_externals: Vec<usize>,
+}
+
+impl CompiledXPath {
+    /// The external variables the expression refers to: a host need give values to these only (XSLT's local and
+    /// global variables, of which an expression sees many and uses few).
+    pub fn used_externals(&self) -> &[usize] {
+        &self.used_externals
+    }
 }
 
 fn place_of(ast: &Ast) -> Place {
@@ -104,6 +114,8 @@ struct Compiler<'a> {
     /// The expression's frame, then the frame of each inline function being compiled inside it, innermost last.
     frames: Vec<Frame>,
     next_id: u32,
+    /// The external variables referred to so far.
+    used_externals: std::collections::BTreeSet<usize>,
 }
 
 type C = Result<ExprPtr, XPathError>;
@@ -117,7 +129,7 @@ impl<'a> Compiler<'a> {
         let mut bindings = sc.namespaces.clone();
         bindings.insert("xml".to_owned(), XML_NAMESPACE.to_owned());
         let namespaces = Arc::new(StaticNamespaces { bindings, default_element_namespace: sc.default_element_namespace.clone() });
-        Self { sc, namespaces, frames: vec![Frame::default()], next_id: 0 }
+        Self { sc, namespaces, frames: vec![Frame::default()], next_id: 0, used_externals: std::collections::BTreeSet::new() }
     }
 
     fn frame(&mut self) -> &mut Frame {
@@ -305,6 +317,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Some(i) = self.sc.variables.iter().position(|v| v.local == local && v.uri == uri) {
+            self.used_externals.insert(i);
             if innermost == 0 {
                 return Ok(make_external_variable(i, place_of(ast)));
             }
@@ -626,7 +639,8 @@ pub fn compile_xpath(text: &str, sc: &StaticContext) -> Result<Arc<CompiledXPath
     let ast = parse_xpath(text)?;
     let mut compiler = Compiler::new(sc);
     let root = compiler.compile(&ast)?;
-    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len() }))
+    let used_externals = compiler.used_externals.into_iter().collect();
+    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals }))
 }
 
 /// The value of expr in dc. An error that names no place gets the place of the innermost expression being evaluated.
@@ -637,9 +651,21 @@ pub fn evaluate(expr: &CompiledXPath, dc: &mut DynamicContext) -> Result<Sequenc
             format!("the expression has {} external variables, {} values were given", expr.external_count, dc.variables.len()),
         ));
     }
-    let saved_slots = dc.begin_evaluation(expr.slot_count)?;
     let initial = dc.initial_item().cloned();
     let focus = initial.as_ref().map_or(Focus::ABSENT, |item| Focus::of(item, 1, 1));
+    evaluate_with_focus(expr, dc, focus)
+}
+
+/// The value of expr in dc with focus as its context item, position and size (XSLT's instructions evaluate their
+/// expressions so); the external variables' values are dc.variables'.
+pub fn evaluate_with_focus(expr: &CompiledXPath, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+    if dc.variables.len() < expr.external_count {
+        return Err(XPathError::new(
+            "XPDY0002",
+            format!("the expression has {} external variables, {} values were given", expr.external_count, dc.variables.len()),
+        ));
+    }
+    let saved_slots = dc.begin_evaluation(expr.slot_count)?;
     let result = expr.root.evaluate(dc, focus);
     dc.end_evaluation(saved_slots);
     result

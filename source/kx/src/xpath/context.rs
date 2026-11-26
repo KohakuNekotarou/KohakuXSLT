@@ -1,6 +1,7 @@
 //! The static context an XPath expression is compiled in and the dynamic context it is evaluated in (XPath 3.1
 //! section 2.1), and the focus an expression is evaluated with.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -187,6 +188,9 @@ pub struct DynamicContext {
     pub collations: Arc<Collations>,
     /// The collations named so far, by absolute URI: a few, emptied when full.
     named_collations: HashMap<String, Arc<Collation>>,
+    /// What a host language keeps for its own functions to reach (XSLT's transformation: current(), the global
+    /// variables, the stylesheet functions' bodies).
+    pub extension: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// The most compiled regular expressions a dynamic context keeps.
@@ -373,6 +377,19 @@ impl DynamicContext {
         }
         self.evaluations += 1;
         Ok(std::mem::replace(&mut self.slots, vec![Sequence::new(); slot_count as usize]))
+    }
+
+    /// Begins a host's run of many evaluations (an XSLT transformation): the evaluations inside it share one
+    /// current dateTime, one implicit seed, one deadline and one count of work, as one execution scope.
+    pub fn begin_outer(&mut self) -> Result<(), XPathError> {
+        let saved = self.begin_evaluation(0)?;
+        self.slots = saved;
+        Ok(())
+    }
+
+    /// Ends what begin_outer began.
+    pub fn end_outer(&mut self) {
+        self.evaluations = self.evaluations.saturating_sub(1);
     }
 
     pub(crate) fn end_evaluation(&mut self, saved_slots: Vec<Sequence>) {

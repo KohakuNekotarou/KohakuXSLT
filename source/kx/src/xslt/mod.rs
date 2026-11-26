@@ -1,0 +1,20 @@
+//! XSLT 3.0: a stylesheet compiled (compile) into an immutable Stylesheet, and run (Transformer) - the instructions
+//! evaluated against an Out (out), their XPath expressions in XSLT's static and dynamic contexts. Independent of the
+//! host: what a transformation may read comes from its DynamicContext.
+
+mod compile;
+mod eval;
+mod instructions;
+mod out;
+mod output;
+#[cfg(test)]
+mod test_helpers;
+#[cfg(test)]
+mod tests_compile;
+
+pub use compile::{CompileOptions, compile};
+pub use eval::{Initial, Message, Results, Transformer};
+pub use instructions::Stylesheet;
+
+/// The XSLT namespace.
+pub const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";

@@ -247,6 +247,13 @@ impl SerializationParams {
             return Err(invalid(format!("{name} must be empty")));
         }
         let value = attribute(doc, e, "value").ok_or_else(|| invalid(format!("{name} has no value attribute")))?;
+        self.set_lexical(doc, e, name, value)
+    }
+
+    /// Sets the parameter name (one of the 20 that take a lexical value: not use-character-maps) from value as
+    /// written on the element e of doc (its QNames resolved by e's namespaces): XSLT's xsl:output attributes and the
+    /// parameter document's value attributes. SEPM0017 for a value the parameter does not take.
+    pub(crate) fn set_lexical(&mut self, doc: &Document, e: u32, name: &str, value: &str) -> Result<(), XPathError> {
         let names = |value: &str| -> Result<Vec<ExpandedName>, XPathError> {
             value.split_whitespace().map(|t| expanded_name(doc, e, t).ok_or_else(|| invalid(format!("{name}: \"{t}\" is not a QName in scope")))).collect()
         };
