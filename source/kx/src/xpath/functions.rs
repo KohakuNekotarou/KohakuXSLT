@@ -11,7 +11,8 @@ use super::sequence_types::{SeqTypeC, list_item_type, parse_resolved_sequence_ty
 use super::spec_signatures::{SPEC_SIGNATURES, SpecSignature};
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
-use crate::core::uri::resolve_reference;
+use crate::collation::Collation;
+use crate::core::uri::{is_absolute, resolve_reference};
 use crate::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 
@@ -27,6 +28,8 @@ pub struct CallSite {
     pub library: Option<Arc<FunctionLibrary>>,
     /// The static context's decimal formats (fn:format-number); None: only the unnamed one, with the defaults.
     pub decimal_formats: Option<Arc<DecimalFormats>>,
+    /// The static context's default collation (an absolute URI).
+    pub default_collation: Arc<str>,
 }
 
 /// The dynamic context, the focus and the call site a function is called with.
@@ -237,14 +240,31 @@ pub fn atomic_of(arg: &[Item]) -> Result<&Atomic, XPathError> {
     optional_atomic(arg).ok_or_else(|| XPathError::new("XPTY0004", "an argument has no value"))
 }
 
-/// FOCH0002 unless collation (an xs:string argument) names the Unicode codepoint collation - a relative URI once
-/// resolved against the static base URI (F&O 3.1 section 5.3.5; FOCH0002 when there is none to resolve it with).
-pub fn check_collation(call: &CallContext<'_>, collation: &[Item]) -> Result<(), XPathError> {
-    let Some(uri) = optional_atomic(collation).and_then(Atomic::as_str) else {
-        return Ok(());
-    };
-    if uri == CODEPOINT_COLLATION || resolve_reference(uri, &call.site.base_uri).is_some_and(|resolved| resolved == CODEPOINT_COLLATION) {
+/// FOCH0002 unless collation names a collation in code point order: for the functions that take no other yet.
+pub fn check_collation(call: &mut CallContext<'_>, collation: &[Item]) -> Result<(), XPathError> {
+    let named = call.collation(Some(collation))?;
+    if named.is_codepoint() {
         return Ok(());
     }
-    Err(XPathError::new("FOCH0002", format!("the collation {uri} is not supported")))
+    Err(XPathError::new("FOCH0002", format!("the collation {} is not supported by this function yet", named.uri())))
+}
+
+impl CallContext<'_> {
+    /// The collation a function uses (F&O 3.1 section 5.3.5): the one its collation argument names (an xs:string;
+    /// a relative URI resolved against the static base URI, FOCH0002 when there is none to resolve it with), else
+    /// the static context's default; FOCH0002 when it is not supported.
+    pub fn collation(&mut self, argument: Option<&[Item]>) -> Result<Arc<Collation>, XPathError> {
+        let Some(uri) = argument.and_then(optional_atomic).and_then(Atomic::as_str) else {
+            let default = self.site.default_collation.clone();
+            return self.dynamic.collation(&default);
+        };
+        if uri == CODEPOINT_COLLATION {
+            return self.dynamic.collation(uri);
+        }
+        match resolve_reference(uri, &self.site.base_uri) {
+            Some(absolute) => self.dynamic.collation(&absolute),
+            None if is_absolute(uri) => self.dynamic.collation(uri),
+            None => Err(XPathError::new("FOCH0002", format!("the collation {uri} is not supported (a relative URI and no base URI to resolve it with)"))),
+        }
+    }
 }

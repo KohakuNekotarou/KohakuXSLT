@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::functions::FunctionLibrary;
+use crate::collation::{Collation, Collations};
 use super::resources::{Resources, TextResource};
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
@@ -40,6 +41,9 @@ pub struct StaticContext {
     pub functions: Option<Arc<FunctionLibrary>>,
     /// The statically known decimal formats; None: only the unnamed one, with XPath 3.1's default properties.
     pub decimal_formats: Option<Arc<DecimalFormats>>,
+    /// The default collation (an absolute URI): what comparisons of strings and the functions called without a
+    /// collation use. Whether it is supported is found when it is used (F&O 3.1 section 5.3.5).
+    pub default_collation: String,
 }
 
 /// The statically known decimal formats (XPath 3.1 section 2.1.1): the unnamed one, and the named ones by
@@ -72,6 +76,7 @@ impl Default for StaticContext {
             variables: Vec::new(),
             functions: None,
             decimal_formats: None,
+            default_collation: CODEPOINT_COLLATION.to_owned(),
         }
     }
 }
@@ -178,10 +183,16 @@ pub struct DynamicContext {
     loaded_documents: HashMap<String, Result<Arc<Document>, String>>,
     /// What fn:unparsed-text and fn:json-doc have read (or failed to), by absolute URI, the same way.
     loaded_texts: HashMap<String, Result<Arc<TextResource>, String>>,
+    /// The collations the evaluation can name (the host lends the UCA's implementation).
+    pub collations: Arc<Collations>,
+    /// The collations named so far, by absolute URI: a few, emptied when full.
+    named_collations: HashMap<String, Arc<Collation>>,
 }
 
 /// The most compiled regular expressions a dynamic context keeps.
 const REGEXES_KEPT: usize = 64;
+/// The most collations a dynamic context keeps.
+const COLLATIONS_KEPT: usize = 64;
 
 impl DynamicContext {
     /// The document at absolute_uri (XPath 3.1's available documents): one read before, one the host prepared, or
@@ -300,6 +311,22 @@ impl DynamicContext {
         }
         self.regexes.insert(key, regex.clone());
         Ok(regex)
+    }
+
+    /// The collation absolute_uri names (FOCH0002 when there is none), from the ones kept when it is there.
+    pub fn collation(&mut self, absolute_uri: &str) -> Result<Arc<Collation>, XPathError> {
+        if absolute_uri == CODEPOINT_COLLATION {
+            return Ok(Collation::codepoint());
+        }
+        if let Some(collation) = self.named_collations.get(absolute_uri) {
+            return Ok(collation.clone());
+        }
+        let collation = self.collations.resolve(absolute_uri)?;
+        if self.named_collations.len() >= COLLATIONS_KEPT {
+            self.named_collations.clear();
+        }
+        self.named_collations.insert(absolute_uri.to_owned(), collation.clone());
+        Ok(collation)
     }
 
     /// KXLM0001 when a sequence of length items would be too long.

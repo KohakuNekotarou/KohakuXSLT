@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::context::{DynamicContext, Focus};
+use crate::collation::Collation;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
 use crate::xdm::item::{Atomic, Item, Sequence, atomize, effective_boolean_value};
@@ -113,7 +114,7 @@ fn predicate_truth(value: &[Item], position: usize) -> Result<bool, XPathError> 
         && a.ty().is_numeric()
     {
         // Two numbers: the implicit timezone plays no part.
-        return value_compare(CompareOp::Eq, a, &Atomic::integer(Integer::from(position as i64)), 0);
+        return value_compare(CompareOp::Eq, a, &Atomic::integer(Integer::from(position as i64)), 0, &Collation::codepoint());
     }
     effective_boolean_value(value)
 }

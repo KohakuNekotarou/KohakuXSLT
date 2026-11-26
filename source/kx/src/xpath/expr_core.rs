@@ -2,15 +2,16 @@
 //! every, ranges, arithmetic, string concatenation, comparisons and the simple map. (Filters are postfix
 //! expressions: expr_maps.)
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use super::context::{DynamicContext, Focus};
 use super::expr::{Expr, ExprPtr, NamespacesPtr, append_to, atomize_into, atomize_optional, placed};
 use super::sequence_types::{SeqTypeC, coerce_argument};
+use crate::collation::Collation;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
 use crate::xdm::item::{Atomic, Item, Sequence, effective_boolean_value};
-use crate::xdm::operators::{ArithOp, CompareOp, arithmetic, general_compare_pair, negate, unary_plus, value_compare};
+use crate::xdm::operators::{ArithOp, CompareOp, arithmetic, compare_as_strings, general_compare_pair, negate, unary_plus, value_compare};
 use crate::xdm::types::Type;
 
 // --- Primaries ---
@@ -283,6 +284,17 @@ struct ValueComparison {
     op: CompareOp,
     left: ExprPtr,
     right: ExprPtr,
+    /// The default collation (None: the codepoint collation).
+    collation: Option<Arc<str>>,
+}
+
+/// The collation a comparison of strings uses: looked up only when strings are compared, so that an unsupported
+/// default collation is an error only where it is used (F&O 3.1 section 5.3.5).
+fn comparison_collation(uri: &Option<Arc<str>>, dc: &mut DynamicContext) -> Result<Arc<Collation>, XPathError> {
+    match uri {
+        None => Ok(Collation::codepoint()),
+        Some(uri) => dc.collation(uri),
+    }
 }
 
 const VALUE_COMPARISON_OPERAND: &str = "an operand of a value comparison";
@@ -295,7 +307,8 @@ impl Expr for ValueComparison {
         let Some(b) = atomize_optional(self.right.evaluate(dc, focus)?, VALUE_COMPARISON_OPERAND)? else {
             return Ok(Sequence::new());
         };
-        Ok(vec![Item::Atomic(Atomic::boolean(value_compare(self.op, &a, &b, dc.implicit_timezone)?))])
+        let collation = if compare_as_strings(&a, &b) { comparison_collation(&self.collation, dc)? } else { Collation::codepoint() };
+        Ok(vec![Item::Atomic(Atomic::boolean(value_compare(self.op, &a, &b, dc.implicit_timezone, &collation)?))])
     }
 }
 
@@ -305,6 +318,8 @@ struct GeneralComparison {
     left: ExprPtr,
     right: ExprPtr,
     namespaces: NamespacesPtr,
+    /// The default collation (None: the codepoint collation).
+    collation: Option<Arc<str>>,
 }
 
 impl Expr for GeneralComparison {
@@ -320,12 +335,23 @@ impl Expr for GeneralComparison {
         let mut b = Sequence::new();
         atomize_into(&self.right.evaluate(dc, focus)?, &mut b)?;
         let resolver = |prefix: &str| self.namespaces.resolve(prefix);
+        let codepoint = Collation::codepoint();
+        // Looked up when the first pair of strings is compared.
+        let mut collation: Option<Arc<Collation>> = None;
         for x in &a {
             for y in &b {
-                if let (Item::Atomic(x), Item::Atomic(y)) = (x, y)
-                    && general_compare_pair(self.op, x, y, Some(&resolver), dc.implicit_timezone)?
-                {
-                    return Ok(true);
+                if let (Item::Atomic(x), Item::Atomic(y)) = (x, y) {
+                    let used = if compare_as_strings(x, y) && self.collation.is_some() {
+                        if collation.is_none() {
+                            collation = Some(comparison_collation(&self.collation, dc)?);
+                        }
+                        collation.as_ref().unwrap_or(&codepoint)
+                    } else {
+                        &codepoint
+                    };
+                    if general_compare_pair(self.op, x, y, Some(&resolver), dc.implicit_timezone, used)? {
+                        return Ok(true);
+                    }
                 }
                 dc.tick()?;
             }
@@ -416,12 +442,14 @@ pub fn make_concat(operands: Vec<ExprPtr>, at: Place) -> ExprPtr {
     placed(at, Concat(operands))
 }
 
-pub fn make_value_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, at: Place) -> ExprPtr {
-    placed(at, ValueComparison { op, left, right })
+/// collation: the default collation, None for the codepoint collation.
+pub fn make_value_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, collation: Option<Arc<str>>, at: Place) -> ExprPtr {
+    placed(at, ValueComparison { op, left, right, collation })
 }
 
-pub fn make_general_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, namespaces: NamespacesPtr, at: Place) -> ExprPtr {
-    placed(at, GeneralComparison { op, left, right, namespaces })
+/// collation: the default collation, None for the codepoint collation.
+pub fn make_general_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, namespaces: NamespacesPtr, collation: Option<Arc<str>>, at: Place) -> ExprPtr {
+    placed(at, GeneralComparison { op, left, right, namespaces, collation })
 }
 
 pub fn make_simple_map(steps: Vec<ExprPtr>, at: Place) -> ExprPtr {

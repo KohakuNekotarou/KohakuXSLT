@@ -1,5 +1,5 @@
 //! kxrun: the command-line front of Kohaku XSLT. Arguments and output are UTF-8 (any path works).
-//!   kxrun version                 the library's name and version
+//!   kxrun version                 the library's name and version, and the ICU the UCA collations use
 //!   kxrun copy <in> <out>         reads an XML file and writes it back out as UTF-8 XML
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
@@ -72,6 +72,7 @@ fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
     }
     dc.limits.time_limit_ms = 60_000;
     dc.implicit_timezone = kx_win::local_timezone_minutes();
+    dc.collations = std::sync::Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
     let sc = StaticContext { base_uri: static_base, ..StaticContext::default() };
     match compile_xpath(expression, &sc).and_then(|compiled| evaluate(&compiled, &mut dc)) {
         Ok(value) => {
@@ -109,6 +110,7 @@ fn main() -> ExitCode {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["version"] => {
             print(kx::version());
+            print(&format!("ICU: {}", kx_win::icu::description()));
             ExitCode::SUCCESS
         }
         ["copy", input, output] => match kx::api::copy_xml_file(input, output, &host()) {

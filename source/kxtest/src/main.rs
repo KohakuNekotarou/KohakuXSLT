@@ -27,6 +27,7 @@ fn main() -> ExitCode {
                     _ => {}
                 }
             }
+            println!("ICU: {}", kx_win::icu::description());
             ExitCode::from(run_qt3(root, out, &options))
         }
         [_, "qt3compare", before, after] => ExitCode::from(compare_qt3(before, after)),

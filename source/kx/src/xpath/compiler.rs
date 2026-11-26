@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
-use super::context::{DynamicContext, Focus, StaticContext};
+use super::context::{CODEPOINT_COLLATION, DynamicContext, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
 use super::expr_call::{ArrowStep, make_arrow_chain, make_function_call};
 use super::expr_core::*;
@@ -344,10 +344,12 @@ impl<'a> Compiler<'a> {
         let left = self.compile(&ast.children[0])?;
         let right = self.compile(&ast.children[1])?;
         let op = compare_op_of(&ast.text);
+        // None: the codepoint collation, which needs no looking up.
+        let collation = (self.sc.default_collation != CODEPOINT_COLLATION).then(|| Arc::from(self.sc.default_collation.as_str()));
         if ast.kind == AstKind::ValueCompare {
-            return Ok(make_value_compare(op, left, right, place_of(ast)));
+            return Ok(make_value_compare(op, left, right, collation, place_of(ast)));
         }
-        Ok(make_general_compare(op, left, right, self.namespaces.clone(), place_of(ast)))
+        Ok(make_general_compare(op, left, right, self.namespaces.clone(), collation, place_of(ast)))
     }
 
     #[inline(never)]
@@ -468,6 +470,7 @@ impl<'a> Compiler<'a> {
             at: place_of(named),
             library: self.sc.functions.clone(),
             decimal_formats: self.sc.decimal_formats.clone(),
+            default_collation: Arc::from(self.sc.default_collation.as_str()),
         };
         Ok((def.clone(), name, site))
     }

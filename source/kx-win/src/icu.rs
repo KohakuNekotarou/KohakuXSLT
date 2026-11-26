@@ -76,12 +76,14 @@ type GetUcaVersion = unsafe extern "C" fn(*const c_void, *mut u8);
 type SearchOpen = unsafe extern "C" fn(*const u16, i32, *const u16, i32, *const c_void, *mut c_void, *mut ErrorCode) -> *mut c_void;
 type SearchStep = unsafe extern "C" fn(*mut c_void, *mut ErrorCode) -> i32;
 type SearchMatchedLength = unsafe extern "C" fn(*const c_void) -> i32;
+type GetSampleString = unsafe extern "C" fn(i32, *mut u16, i32, *mut ErrorCode) -> i32;
 
 struct Functions {
     u_get_version: GetVersion,
     u_get_unicode_version: GetVersion,
     uloc_for_language_tag: ForLanguageTag,
     u_get_property_value_enum: GetPropertyValueEnum,
+    uscript_get_sample_string: GetSampleString,
     ucol_open: Open,
     ucol_close: Close,
     ucol_set_attribute: SetAttribute,
@@ -391,6 +393,44 @@ impl IcuProvider {
         CString::new(bytes).ok()
     }
 
+    /// A character of the group a reorder code names: the special groups' from the root collation, a script's from
+    /// ICU (uscript_getSampleString).
+    fn sample_of(&self, code: i32) -> Option<String> {
+        let special = match code {
+            REORDER_CODE_SPACE => Some(" "),
+            REORDER_CODE_PUNCTUATION => Some("."),
+            REORDER_CODE_SYMBOL => Some("+"),
+            REORDER_CODE_CURRENCY => Some("$"),
+            REORDER_CODE_DIGIT => Some("1"),
+            _ => None,
+        };
+        if let Some(s) = special {
+            return Some(s.to_owned());
+        }
+        let mut buffer = [0u16; 8];
+        let mut status = 0;
+        // SAFETY: buffer holds 8 writable UTF-16 units, the capacity given.
+        let length = unsafe { (self.icu.f.uscript_get_sample_string)(code, buffer.as_mut_ptr(), buffer.len() as i32, &mut status) };
+        let length = usize::try_from(length).ok().filter(|&l| status <= 0 && l > 0 && l <= buffer.len())?;
+        String::from_utf16(&buffer[..length]).ok()
+    }
+
+    /// Whether ICU orders the groups as codes asks - each group's character before the next one's - in a collator
+    /// of locale with these reorder codes and no other setting (ICU takes some orders without an error and keeps
+    /// its own: digit before currency, Latn after digit, measured with ICU 77).
+    fn reorder_holds(&self, locale: &CStr, codes: &[i32]) -> bool {
+        let Ok(mut check) = RawCollator::open(&self.icu, locale) else {
+            return false;
+        };
+        if check.set_reorder_codes(codes).is_err() {
+            return false;
+        }
+        codes.windows(2).all(|pair| match (self.sample_of(pair[0]), self.sample_of(pair[1])) {
+            (Some(a), Some(b)) => check.compare(&a, &b) == Ordering::Less,
+            _ => true,
+        })
+    }
+
     /// ICU's reorder codes, when it knows every script code.
     fn reorder_codes(&self, codes: &[ReorderCode]) -> Option<Vec<i32>> {
         codes
@@ -467,15 +507,12 @@ impl UcaProvider for IcuProvider {
             refuse(r.fallback, "maxVariable in this ICU".to_owned())?;
         }
         if !r.reorder.is_empty() {
-            // ICU puts the special groups before every script whatever the order asked for, without an error.
-            let script_at = r.reorder.iter().position(|c| matches!(c, ReorderCode::Script(_)));
-            if script_at.is_some_and(|at| r.reorder[at..].iter().any(|c| !matches!(c, ReorderCode::Script(_)))) {
-                refuse(r.fallback, "space, punct, symbol, currency or digit after a script (ICU keeps those groups before the scripts)".to_owned())?;
-            }
             match self.reorder_codes(&r.reorder) {
                 Some(codes) => {
                     if raw.set_reorder_codes(&codes).is_err() {
                         refuse(r.fallback, "the reorder codes in this ICU".to_owned())?;
+                    } else if !r.fallback && !self.reorder_holds(&locale, &codes) {
+                        refuse(false, "that reorder, which this ICU does not keep (it leaves digit before currency, and Latn after digit)".to_owned())?;
                     }
                 }
                 None => refuse(r.fallback, "a reorder code this ICU does not know".to_owned())?,
@@ -501,6 +538,7 @@ fn load(folder: &Path) -> Option<Arc<IcuProvider>> {
         u_get_unicode_version: resolve!(uc, n, "u_getUnicodeVersion", GetVersion),
         uloc_for_language_tag: resolve!(uc, n, "uloc_forLanguageTag", ForLanguageTag),
         u_get_property_value_enum: resolve!(uc, n, "u_getPropertyValueEnum", GetPropertyValueEnum),
+        uscript_get_sample_string: resolve!(uc, n, "uscript_getSampleString", GetSampleString),
         ucol_open: resolve!(i18n, n, "ucol_open", Open),
         ucol_close: resolve!(i18n, n, "ucol_close", Close),
         ucol_set_attribute: resolve!(i18n, n, "ucol_setAttribute", SetAttribute),
@@ -656,14 +694,20 @@ mod tests {
         assert_eq!(open(req(|_| {})).compare("\u{3B1}", "a"), Greater);
         assert_eq!(open(req(|r| r.reorder = vec![ReorderCode::Script("Grek".into()), ReorderCode::Script("Latn".into())])).compare("\u{3B1}", "a"), Less);
         assert_eq!(open(req(|r| r.reorder = vec![ReorderCode::Digit, ReorderCode::Script("Latn".into())])).compare("1", "a"), Less);
-        // ICU keeps space, punctuation, symbols, currency and digits before the scripts (it says nothing and goes on):
-        // a reorder that puts one of them after a script is refused without fallback.
-        let latin_first = |fallback| req(move |r| {
+        // ICU takes some orders without an error and keeps its own (digit before currency, Latn after digit): those
+        // are refused without fallback, the others kept.
+        let reorder = |fallback, codes: Vec<ReorderCode>| req(move |r| {
             r.fallback = fallback;
-            r.reorder = vec![ReorderCode::Script("Latn".into()), ReorderCode::Digit];
+            r.reorder = codes;
         });
-        assert!(provider().open(&latin_first(false)).is_err());
-        assert!(provider().open(&latin_first(true)).is_ok());
+        let latn = || ReorderCode::Script("Latn".into());
+        assert!(provider().open(&reorder(false, vec![latn(), ReorderCode::Digit])).is_err());
+        assert!(provider().open(&reorder(true, vec![latn(), ReorderCode::Digit])).is_ok());
+        assert!(provider().open(&reorder(false, vec![ReorderCode::Digit, ReorderCode::Currency])).is_err());
+        let latin_before_space = provider().open(&reorder(false, vec![latn(), ReorderCode::Space])).expect("an order ICU keeps");
+        assert_eq!(latin_before_space.compare("a", " "), Less);
+        let digit_before_punct = provider().open(&reorder(false, vec![ReorderCode::Digit, ReorderCode::Punct])).expect("an order ICU keeps");
+        assert_eq!(digit_before_punct.compare("1", "."), Less);
         let words = ["c\u{F4}t\u{E9}", "cot\u{E9}", "c\u{F4}te", "cote"];
         assert_eq!(sorted(&*open(req(|_| {})), &words), ["cote", "cot\u{E9}", "c\u{F4}te", "c\u{F4}t\u{E9}"]);
         assert_eq!(sorted(&*open(req(|r| r.backwards = true)), &words), ["cote", "c\u{F4}te", "cot\u{E9}", "c\u{F4}t\u{E9}"]);

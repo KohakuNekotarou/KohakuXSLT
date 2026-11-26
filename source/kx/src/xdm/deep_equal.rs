@@ -3,6 +3,7 @@
 
 use super::item::{Atomic, AtomicValue, Item};
 use super::operators::{CompareOp, value_compare};
+use crate::collation::Collation;
 use crate::core::error::XPathError;
 use crate::tree::{Document, NodeKind, NodeRef};
 
@@ -102,7 +103,7 @@ pub fn atomic_equal(a: &Atomic, b: &Atomic, nan_equal: bool, implicit_timezone: 
     if is_nan(a) || is_nan(b) {
         return nan_equal && is_nan(a) && is_nan(b);
     }
-    value_compare(CompareOp::Eq, a, b, implicit_timezone).unwrap_or(false)
+    value_compare(CompareOp::Eq, a, b, implicit_timezone, &Collation::codepoint()).unwrap_or(false)
 }
 
 /// fn:deep-equal (F&O 3.1 section 14.2.1): the same length, and each pair of items deep-equal - atomic values by

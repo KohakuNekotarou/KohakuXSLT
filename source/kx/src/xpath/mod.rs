@@ -60,6 +60,8 @@ mod tests_eval_path;
 #[cfg(test)]
 mod tests_eval_types;
 #[cfg(test)]
+mod tests_fn_collation;
+#[cfg(test)]
 mod tests_fn_core;
 #[cfg(test)]
 mod tests_fn_datetime;

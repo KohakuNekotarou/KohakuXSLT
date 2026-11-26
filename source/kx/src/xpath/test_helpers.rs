@@ -8,6 +8,7 @@ use super::compiler::{compile_xpath, evaluate};
 use super::context::{DecimalFormats, DynamicContext, Limits, StaticContext};
 use super::describe::describe_sequence;
 use super::resources::Resources;
+use crate::collation::Collations;
 use crate::core::error::XPathError;
 use crate::tree::{NodeRef, parse_document};
 use crate::xdm::item::Item;
@@ -33,6 +34,10 @@ pub(crate) struct EvalSetup {
     pub decimal_formats: Option<Arc<DecimalFormats>>,
     /// What the evaluation may read (None: the default, files only).
     pub resources: Option<Arc<Resources>>,
+    /// The static context's default collation ("": the codepoint collation).
+    pub default_collation: String,
+    /// The collations the evaluation can name (None: the default ones, no UCA implementation).
+    pub collations: Option<Arc<Collations>>,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -44,6 +49,9 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     sc.default_element_namespace.clone_from(&setup.default_element_namespace);
     sc.base_uri.clone_from(&setup.base_uri);
     sc.decimal_formats.clone_from(&setup.decimal_formats);
+    if !setup.default_collation.is_empty() {
+        sc.default_collation.clone_from(&setup.default_collation);
+    }
     let compiled = compile_xpath(expression, &sc)?;
     let mut dc = DynamicContext::default();
     if !setup.xml.is_empty() {
@@ -54,6 +62,9 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     dc.implicit_timezone = setup.implicit_timezone;
     if let Some(resources) = &setup.resources {
         dc.resources = resources.clone();
+    }
+    if let Some(collations) = &setup.collations {
+        dc.collations = collations.clone();
     }
     if setup.cancelled {
         dc.limits.cancel = Some(Arc::new(AtomicBool::new(true)));

@@ -1,6 +1,6 @@
 //! The string functions of F&O 3.1: code points (section 5.2), comparing strings (5.3.6, 5.3.7, 5.3.9), functions on
-//! string values (5.4) and substring matching (5.5). Strings are compared under the Unicode codepoint collation, the
-//! only one this version has (any other is FOCH0002); positions and lengths count code points. fn:upper-case and
+//! string values (5.4) and substring matching (5.5). Strings are compared under the collation the call names or the
+//! static context's default (crate::collation); positions and lengths count code points. fn:upper-case and
 //! fn:lower-case take Rust's standard case mappings; fn:normalize-unicode, the processor's own normalization
 //! (crate::unicode).
 
@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use super::context::FN_NAMESPACE;
 use super::fn_core::round_half_up;
-use super::functions::{CallContext, FunctionLibrary, boolean_value, check_collation, define, define_with, integer_value, optional_atomic, string_of};
+use super::functions::{CallContext, FunctionLibrary, boolean_value, define, define_with, integer_value, optional_atomic, string_of};
+use crate::collation::Collation;
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
 use crate::core::xmlchars;
@@ -63,15 +64,12 @@ fn string_to_codepoints(call: &CallContext<'_>, a: &Args) -> R {
 
 // --- Comparing ---
 
-fn compare(call: &CallContext<'_>, a: &Args) -> R {
-    if a.len() > 2 {
-        check_collation(call, &a[2])?;
-    }
+fn compare(call: &mut CallContext<'_>, a: &Args) -> R {
+    let collation = call.collation(a.get(2).map(Vec::as_slice))?;
     let (Some(x), Some(y)) = (optional_atomic(&a[0]), optional_atomic(&a[1])) else {
         return Ok(Sequence::new());
     };
-    // UTF-8's byte order is the code points' order.
-    Ok(integer_value(x.as_str().unwrap_or("").cmp(y.as_str().unwrap_or("")) as i64))
+    Ok(integer_value(collation.compare(x.as_str().unwrap_or(""), y.as_str().unwrap_or("")) as i64))
 }
 
 fn codepoint_equal(a: &Args) -> Sequence {
@@ -81,16 +79,15 @@ fn codepoint_equal(a: &Args) -> Sequence {
     }
 }
 
-/// Whether some string of $input, tokenized at white space, holds the token (white space trimmed from its ends).
-fn contains_token(call: &CallContext<'_>, a: &Args) -> R {
-    if a.len() > 2 {
-        check_collation(call, &a[2])?;
-    }
+/// Whether some string of $input, tokenized at white space, holds a token equal to $token (white space trimmed
+/// from its ends) under the collation.
+fn contains_token(call: &mut CallContext<'_>, a: &Args) -> R {
+    let collation = call.collation(a.get(2).map(Vec::as_slice))?;
     let token = text(&a[1]).trim_matches(xmlchars::is_whitespace);
     if token.is_empty() {
         return Ok(boolean_value(false));
     }
-    let found = a[0].iter().any(|item| matches!(item, Item::Atomic(s) if s.as_str().unwrap_or("").split(xmlchars::is_whitespace).any(|t| t == token)));
+    let found = a[0].iter().any(|item| matches!(item, Item::Atomic(s) if s.as_str().unwrap_or("").split(xmlchars::is_whitespace).any(|t| !t.is_empty() && collation.equal(t, token))));
     Ok(boolean_value(found))
 }
 
@@ -166,26 +163,26 @@ fn translate(a: &Args) -> Sequence {
 
 // --- Substring matching ---
 
-fn contains(x: &str, y: &str) -> Sequence {
-    boolean_value(x.contains(y))
+fn contains(c: &Collation, x: &str, y: &str) -> Sequence {
+    boolean_value(c.contains(x, y))
 }
 
-fn starts_with(x: &str, y: &str) -> Sequence {
-    boolean_value(x.starts_with(y))
+fn starts_with(c: &Collation, x: &str, y: &str) -> Sequence {
+    boolean_value(c.starts_with(x, y))
 }
 
-fn ends_with(x: &str, y: &str) -> Sequence {
-    boolean_value(x.ends_with(y))
+fn ends_with(c: &Collation, x: &str, y: &str) -> Sequence {
+    boolean_value(c.ends_with(x, y))
 }
 
-/// What precedes the first occurrence of y in x ("" when there is none, or y is "").
-fn substring_before(x: &str, y: &str) -> Sequence {
-    string(x.find(y).map_or("", |i| &x[..i]))
+/// What precedes the first match of y in x ("" when there is none, or y is "").
+fn substring_before(c: &Collation, x: &str, y: &str) -> Sequence {
+    string(c.substring_before(x, y))
 }
 
-/// What follows the first occurrence of y in x ("" when there is none; x when y is "").
-fn substring_after(x: &str, y: &str) -> Sequence {
-    string(x.find(y).map_or("", |i| &x[i + y.len()..]))
+/// What follows the first match of y in x ("" when there is none; x when y is "").
+fn substring_after(c: &Collation, x: &str, y: &str) -> Sequence {
+    string(c.substring_after(x, y))
 }
 
 /// fn:normalize-unicode (section 5.4.6): s in the form fn:upper-case(fn:normalize-space(form)) names - NFC, NFD,
@@ -204,12 +201,16 @@ fn normalize_unicode(s: &str, form: &str) -> R {
     Ok(string(normalize(s, form)))
 }
 
-/// name($arg1 as xs:string?, $arg2 as xs:string?) and name(..., $collation as xs:string).
-fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&str, &str) -> Sequence) {
-    define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?"], move |_, a| Ok(f(text(&a[0]), text(&a[1]))));
+/// name($arg1 as xs:string?, $arg2 as xs:string?) and name(..., $collation as xs:string): under the default
+/// collation, or the one named.
+fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&Collation, &str, &str) -> Sequence) {
+    define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?"], move |call, a| {
+        let collation = call.collation(None)?;
+        Ok(f(&collation, text(&a[0]), text(&a[1])))
+    });
     define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?", "xs:string"], move |call, a| {
-        check_collation(call, &a[2])?;
-        Ok(f(text(&a[0]), text(&a[1])))
+        let collation = call.collation(Some(&a[2]))?;
+        Ok(f(&collation, text(&a[0]), text(&a[1])))
     });
 }
 

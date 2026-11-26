@@ -12,6 +12,7 @@ use super::functions::{
     CallContext, CallSite, FunctionDef, FunctionLibrary, atomic_of, check_collation, core_functions, define, function_item_name, is_not_built_yet, optional_atomic,
     signature_type,
 };
+use crate::collation::Collation;
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
 use crate::xdm::deep_equal::{atomic_equal, is_nan};
@@ -166,7 +167,7 @@ fn deep_less_than(a: &[Atomic], b: &[Atomic], implicit_timezone: i16) -> Result<
         if atomic_equal(x, y, true, implicit_timezone) {
             continue;
         }
-        let less = if is_string(x) && is_string(y) { x.as_str() < y.as_str() } else { value_compare(CompareOp::Lt, x, y, implicit_timezone)? };
+        let less = if is_string(x) && is_string(y) { x.as_str() < y.as_str() } else { value_compare(CompareOp::Lt, x, y, implicit_timezone, &Collation::codepoint())? };
         return Ok(is_nan(x) || less);
     }
     Ok(b.len() > a.len())

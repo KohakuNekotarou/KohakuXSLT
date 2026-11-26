@@ -9,6 +9,7 @@ use super::datetime::{DateTimeError, DateTimeValue};
 use super::duration::DurationValue;
 use super::item::{Atomic, AtomicValue};
 use super::types::Type;
+use crate::collation::Collation;
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
@@ -443,11 +444,18 @@ fn compare_date_times(op: CompareOp, a: &Atomic, x: &DateTimeValue, y: &DateTime
     Ok(holds(op, x.instant(implicit_timezone).cmp(&y.instant(implicit_timezone))))
 }
 
+/// Whether a and b compare as strings (xs:string, xs:anyURI or xs:untypedAtomic each): what needs a collation.
+pub fn compare_as_strings(a: &Atomic, b: &Atomic) -> bool {
+    let stringy = |x: &Atomic| matches!(x.ty().primitive(), Type::String | Type::AnyUri | Type::UntypedAtomic);
+    stringy(a) && stringy(b)
+}
+
 /// a op b as eq, ne, lt, le, gt, ge do: xs:untypedAtomic as xs:string; numbers promoted to a common type (NaN is
-/// unequal to everything, itself included); strings and anyURIs by code point; booleans false < true; QNames eq and
-/// ne only; durations and date/time values as F&O 3.1 sections 8.2 and 9.4 compare them, a date/time value without a
-/// timezone in implicit_timezone (minutes). XPTY0004 for operands that do not compare.
-pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic, implicit_timezone: i16) -> Result<bool, XPathError> {
+/// unequal to everything, itself included); strings and anyURIs by collation (fn:compare's semantics); booleans
+/// false < true; QNames eq and ne only; durations and date/time values as F&O 3.1 sections 8.2 and 9.4 compare
+/// them, a date/time value without a timezone in implicit_timezone (minutes). XPTY0004 for operands that do not
+/// compare.
+pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic, implicit_timezone: i16, collation: &Collation) -> Result<bool, XPathError> {
     let a = untyped_as_string(left);
     let b = untyped_as_string(right);
     let (pa, pb) = (a.ty().primitive(), b.ty().primitive());
@@ -462,8 +470,7 @@ pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic, implicit_time
             Numeric::Double => compare_real(as_double_value(&a), as_double_value(&b)),
         }
     } else if is_string_like(pa) && is_string_like(pb) {
-        // UTF-8 byte order is code point order.
-        (a.as_str().unwrap_or_default().cmp(b.as_str().unwrap_or_default()), false)
+        (collation.compare(a.as_str().unwrap_or_default(), b.as_str().unwrap_or_default()), false)
     } else if pa == Type::Boolean && pb == Type::Boolean {
         (a.as_bool().cmp(&b.as_bool()), false)
     } else if let (Some(x), Some(y)) = (a.as_binary(), b.as_binary())
@@ -497,15 +504,15 @@ pub fn value_compare(op: CompareOp, left: &Atomic, right: &Atomic, implicit_time
 
 /// One pair of a general comparison (=, !=, <, <=, >, >=): both xs:untypedAtomic as strings; one of them cast to
 /// xs:double when the other is numeric, else to the other's primitive type; then value_compare. resolver resolves the
-/// prefix of an untyped value compared with a QName.
-pub fn general_compare_pair(op: CompareOp, a: &Atomic, b: &Atomic, resolver: Option<PrefixResolver<'_>>, implicit_timezone: i16) -> Result<bool, XPathError> {
+/// prefix of an untyped value compared with a QName; strings compare by collation.
+pub fn general_compare_pair(op: CompareOp, a: &Atomic, b: &Atomic, resolver: Option<PrefixResolver<'_>>, implicit_timezone: i16, collation: &Collation) -> Result<bool, XPathError> {
     let untyped_a = a.ty() == Type::UntypedAtomic;
     let untyped_b = b.ty() == Type::UntypedAtomic;
     if untyped_a == untyped_b {
-        return value_compare(op, a, b, implicit_timezone); // both untyped compare as strings there
+        return value_compare(op, a, b, implicit_timezone, collation); // both untyped compare as strings there
     }
     let (untyped, other) = if untyped_a { (a, b) } else { (b, a) };
     let target = if other.ty().is_numeric() { Type::Double } else { other.ty().primitive() };
     let cast_value = cast(untyped, target, resolver)?;
-    if untyped_a { value_compare(op, &cast_value, b, implicit_timezone) } else { value_compare(op, a, &cast_value, implicit_timezone) }
+    if untyped_a { value_compare(op, &cast_value, b, implicit_timezone, collation) } else { value_compare(op, a, &cast_value, implicit_timezone, collation) }
 }

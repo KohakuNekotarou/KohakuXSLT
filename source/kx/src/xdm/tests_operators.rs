@@ -3,6 +3,7 @@
 use super::item::{Atomic, Item, QNameValue, string_value};
 use super::operators::{ArithOp, CompareOp, arithmetic, general_compare_pair, negate, unary_plus, value_compare};
 use super::types::Type;
+use crate::collation::Collation;
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
@@ -21,14 +22,14 @@ fn a(op: ArithOp, x: &Atomic, y: &Atomic) -> String {
 
 /// "true", "false" or the error's code.
 fn v(op: CompareOp, x: &Atomic, y: &Atomic) -> String {
-    match value_compare(op, x, y, 0) {
+    match value_compare(op, x, y, 0, &Collation::codepoint()) {
         Ok(r) => r.to_string(),
         Err(e) => e.code,
     }
 }
 
 fn g(op: CompareOp, x: &Atomic, y: &Atomic) -> String {
-    match general_compare_pair(op, x, y, None, 0) {
+    match general_compare_pair(op, x, y, None, 0, &Collation::codepoint()) {
         Ok(r) => r.to_string(),
         Err(e) => e.code,
     }

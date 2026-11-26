@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::context::{CODEPOINT_COLLATION, ERR_NAMESPACE, FN_NAMESPACE};
+use super::context::{ERR_NAMESPACE, FN_NAMESPACE};
 use super::describe::describe_sequence;
 use super::expr::atomize_into;
 use super::functions::{CallContext, FunctionLibrary, atomic_of, boolean_value, check_collation, define, integer_value, optional_atomic, string_of};
 use super::sequence_types::{SeqTypeC, coerce_argument};
+use crate::collation::Collation;
 use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
@@ -130,7 +131,7 @@ fn distinct_key(a: &Atomic, implicit_timezone: i16) -> Result<DistinctKey, XPath
     Ok(DistinctKey::Other(t, a.canonical()))
 }
 
-fn distinct_values(call: &CallContext<'_>, a: &mut Args) -> R {
+fn distinct_values(call: &mut CallContext<'_>, a: &mut Args) -> R {
     if a.len() > 1 {
         check_collation(call, &a[1])?;
     }
@@ -151,7 +152,7 @@ fn distinct_values(call: &CallContext<'_>, a: &mut Args) -> R {
     Ok(out)
 }
 
-fn index_of(call: &CallContext<'_>, a: &mut Args) -> R {
+fn index_of(call: &mut CallContext<'_>, a: &mut Args) -> R {
     if a.len() > 2 {
         check_collation(call, &a[2])?;
     }
@@ -227,7 +228,7 @@ fn unify(c: &mut Sequence, function: &str) -> Result<(), XPathError> {
     Ok(())
 }
 
-fn min_max(call: &CallContext<'_>, a: &mut Args, max: bool) -> R {
+fn min_max(call: &mut CallContext<'_>, a: &mut Args, max: bool) -> R {
     if a.len() > 1 {
         check_collation(call, &a[1])?;
     }
@@ -248,7 +249,7 @@ fn min_max(call: &CallContext<'_>, a: &mut Args, max: bool) -> R {
         }
         if i > 0
             && let Item::Atomic(b) = &c[best]
-            && value_compare(if max { CompareOp::Gt } else { CompareOp::Lt }, v, b, call.dynamic.implicit_timezone)?
+            && value_compare(if max { CompareOp::Gt } else { CompareOp::Lt }, v, b, call.dynamic.implicit_timezone, &Collation::codepoint())?
         {
             best = i;
         }
@@ -482,10 +483,10 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "subsequence", &["item()*", "xs:double"], |_, a| subsequence(a));
     define(lib, fn_, "subsequence", &["item()*", "xs:double", "xs:double"], |_, a| subsequence(a));
     define(lib, fn_, "unordered", &["item()*"], |_, a| Ok(std::mem::take(&mut a[0])));
-    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*"], |call, a| distinct_values(call, a));
-    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], |call, a| distinct_values(call, a));
-    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], |call, a| index_of(call, a));
-    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], |call, a| index_of(call, a));
+    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*"], distinct_values);
+    define(lib, fn_, "distinct-values", &["xs:anyAtomicType*", "xs:string"], distinct_values);
+    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType"], index_of);
+    define(lib, fn_, "index-of", &["xs:anyAtomicType*", "xs:anyAtomicType", "xs:string"], index_of);
     define(lib, fn_, "deep-equal", &["item()*", "item()*"], |call, a| Ok(boolean_value(deep_equal(&a[0], &a[1], call.dynamic.implicit_timezone)?)));
     define(lib, fn_, "deep-equal", &["item()*", "item()*", "xs:string"], |call, a| {
         check_collation(call, &a[2])?;
@@ -547,6 +548,6 @@ pub fn register_core_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "static-base-uri", &[], |call, _| {
         Ok(if call.site.base_uri.is_empty() { Sequence::new() } else { string_of(call.site.base_uri.clone(), Type::AnyUri) })
     });
-    define(lib, fn_, "default-collation", &[], |_, _| Ok(string_of(CODEPOINT_COLLATION, Type::String)));
+    define(lib, fn_, "default-collation", &[], |call, _| Ok(string_of(call.site.default_collation.to_string(), Type::String)));
     define(lib, fn_, "default-language", &[], |_, _| Ok(string_of("en", Type::Language)));
 }

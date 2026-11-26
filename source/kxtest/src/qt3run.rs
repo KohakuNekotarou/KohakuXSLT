@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use kx::collation::{Collations, html_ascii_case_insensitive};
 use kx::core::error::XPathError;
 use kx::host::{file_uri_of, read_file, run_with_stack, write_file};
 use kx::serialize::{SerializeOptions, serialize_node};
@@ -78,10 +79,29 @@ fn file_uri(path: &Path) -> String {
 
 // --- Dependencies ---
 
+/// The suite's case-blind collation: catalog-schema.xsd says its tests compare only ASCII letters, case-blind, in
+/// the English alphabet's order - which the HTML ASCII case-insensitive collation is.
+const CASEBLIND: &str = "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
+
+/// The collations the cases can name: InDesign's ICU for the UCA (when it is found), and caseblind.
+fn collations() -> Arc<Collations> {
+    static COLLATIONS: OnceLock<Arc<Collations>> = OnceLock::new();
+    COLLATIONS
+        .get_or_init(|| {
+            let mut c = Collations { uca: kx_win::icu::uca_provider(), ..Collations::default() };
+            c.named.insert(CASEBLIND.to_owned(), html_ascii_case_insensitive());
+            Arc::new(c)
+        })
+        .clone()
+}
+
 /// Whether this processor has the feature, language, version ... a dependency names.
 fn has(kind: &str, value: &str) -> bool {
     match kind {
-        "feature" => matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection"),
+        "feature" => {
+            matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation")
+                || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
+        }
         "xsd-version" => value == "1.1",
         "xml-version" => value.starts_with("1.0"),
         "language" => kx::format::language(Some(value)).is_some(),
@@ -125,6 +145,8 @@ struct Environment {
     variable_values: Vec<Sequence>,
     /// Its <decimal-format> elements; None when it has none.
     decimal_formats: Option<Arc<DecimalFormats>>,
+    /// The collation a <collation default="true"> names.
+    default_collation: Option<String>,
     /// What fn:doc and the others read: files, and its sources under their URIs.
     resources: Arc<Resources>,
 }
@@ -143,6 +165,9 @@ fn static_context_of(env: &Environment) -> StaticContext {
         }
     }
     sc.decimal_formats.clone_from(&env.decimal_formats);
+    if let Some(collation) = &env.default_collation {
+        sc.default_collation.clone_from(collation);
+    }
     sc
 }
 
@@ -212,6 +237,7 @@ fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: O
     let mut dc = DynamicContext::default();
     dc.variables.clone_from(&env.variable_values);
     dc.resources = env.resources.clone();
+    dc.collations = collations();
     if let Some(result) = result {
         sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: "result".into() });
         dc.variables.push(result.clone());
@@ -275,9 +301,15 @@ fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) 
             }
             "param" => params.push(child),
             "context-item" => context_item = Some(child),
-            "collation" if trim(&attribute(&child, "uri")) != CODEPOINT_COLLATION => {
-                env.unusable = format!("collation {}", attribute(&child, "uri"));
-                return Arc::new(env);
+            "collation" => {
+                let uri = trim(&attribute(&child, "uri")).to_owned();
+                if uri != CODEPOINT_COLLATION && collations().resolve(&uri).is_err() {
+                    env.unusable = format!("collation {uri}");
+                    return Arc::new(env);
+                }
+                if trim(&attribute(&child, "default")) == "true" {
+                    env.default_collation = Some(uri);
+                }
             }
             "decimal-format" => {
                 if let Err(e) = read_decimal_format(&child, decimal_formats.get_or_insert_with(DecimalFormats::default)) {
