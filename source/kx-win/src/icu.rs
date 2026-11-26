@@ -323,6 +323,8 @@ struct IcuCollator {
     identical_tiebreak: bool,
     /// The identical strength: a match ICU finds is taken only if it compares equal to the pattern.
     verify: bool,
+    /// Not numeric: ICU's search matches collation elements, which a numeric collation's digits are not.
+    units: bool,
 }
 
 impl IcuCollator {
@@ -351,6 +353,10 @@ impl Collator for IcuCollator {
             key.extend_from_slice(normalize(s, Form::Nfd).as_bytes());
         }
         key
+    }
+
+    fn has_units(&self) -> bool {
+        self.units
     }
 
     fn find(&self, text: &str, pattern: &str, from_end: bool) -> Option<Range<usize>> {
@@ -518,7 +524,7 @@ impl UcaProvider for IcuProvider {
                 None => refuse(r.fallback, "a reorder code this ICU does not know".to_owned())?,
             }
         }
-        Ok(Arc::new(IcuCollator { raw: Mutex::new(raw), identical_tiebreak, verify: r.strength == Strength::Identical }))
+        Ok(Arc::new(IcuCollator { raw: Mutex::new(raw), identical_tiebreak, verify: r.strength == Strength::Identical, units: !r.numeric }))
     }
 
     fn description(&self) -> String {

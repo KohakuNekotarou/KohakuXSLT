@@ -209,14 +209,16 @@ fn normalize_unicode(s: &str, form: &str) -> R {
 }
 
 /// name($arg1 as xs:string?, $arg2 as xs:string?) and name(..., $collation as xs:string): under the default
-/// collation, or the one named.
+/// collation, or the one named; FOCH0004 for one without collation units.
 fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&Collation, &str, &str) -> Sequence) {
     define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?"], move |call, a| {
         let collation = call.collation(None)?;
+        collation.check_units()?;
         Ok(f(&collation, text(&a[0]), text(&a[1])))
     });
     define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?", "xs:string"], move |call, a| {
         let collation = call.collation(Some(&a[2]))?;
+        collation.check_units()?;
         Ok(f(&collation, text(&a[0]), text(&a[1])))
     });
 }

@@ -32,6 +32,11 @@ pub trait Collator: Send + Sync {
     /// The byte range of the first (from_end: the last) minimal match of pattern's collation units in text's (UTS #10
     /// DS4: no ignorable unit at either end). Called only with a text and a pattern that are not ignorable.
     fn find(&self, text: &str, pattern: &str, from_end: bool) -> Option<Range<usize>>;
+    /// Whether strings can be cut into collation units for substring matching (F&O 3.1 section 5.5; a numeric
+    /// collation's digits cannot be matched unit by unit).
+    fn has_units(&self) -> bool {
+        true
+    }
 }
 
 /// A collation and its URI.
@@ -82,6 +87,14 @@ impl Collation {
 
     pub fn equal(&self, a: &str, b: &str) -> bool {
         self.compare(a, b) == Ordering::Equal
+    }
+
+    /// FOCH0004 when the collation has no collation units for fn:contains and the other substring functions.
+    pub fn check_units(&self) -> Result<(), XPathError> {
+        match &self.collator {
+            Some(c) if !c.has_units() => Err(XPathError::new("FOCH0004", format!("the collation {} has no collation units to match substrings by", self.uri))),
+            _ => Ok(()),
+        }
     }
 
     /// The collation key of s (fn:collation-key): its UTF-8 octets in code point order.

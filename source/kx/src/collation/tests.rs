@@ -39,6 +39,31 @@ impl Collator for DashStar {
     }
 }
 
+/// A collator whose strings cannot be cut into collation units (as a numeric collation's cannot, for matching).
+struct NoUnits;
+
+impl Collator for NoUnits {
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        a.cmp(b)
+    }
+    fn key(&self, s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+    fn find(&self, _text: &str, _pattern: &str, _from_end: bool) -> Option<Range<usize>> {
+        None
+    }
+    fn has_units(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn substring_matching_needs_collation_units() {
+    let none = Collation::new("urn:no-units", Arc::new(NoUnits));
+    assert_eq!(none.check_units().map_err(|e| e.code), Err("FOCH0004".to_owned()));
+    assert!(dash_star().check_units().is_ok() && Collation::codepoint().check_units().is_ok());
+}
+
 fn dash_star() -> Collation {
     Collation::new(BLANKED, Arc::new(DashStar))
 }

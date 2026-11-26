@@ -68,6 +68,12 @@ fn substring_matching_examples_over_icu() {
         assert_eq!(eval(&format!("{function}('{a}', '{b}', '{BLANKED}')")), expected, "{function}('{a}', '{b}')");
     }
     assert_eq!(eval(&format!("contains((), '--***-*---', '{BLANKED}')")), "true");
+    // A numeric collation has no collation units ICU's search can match (qt3 fn-contains-32 and its kin).
+    let numeric = "http://www.w3.org/2013/collation/UCA?lang=en;numeric=yes";
+    for function in ["contains", "starts-with", "ends-with", "substring-before", "substring-after"] {
+        assert_eq!(eval(&format!("{function}('Chapter-001', 'Chapter-1', '{numeric}')")), "FOCH0004", "{function}");
+    }
+    assert_eq!(eval(&format!("compare('Chapter-001', 'Chapter-1', '{numeric}')")), "0");
     assert_eq!(eval(&format!("starts-with((), '--***-*---', '{BLANKED}')")), "true");
     assert_eq!(eval(&format!("ends-with((), '--***-*---', '{BLANKED}')")), "true");
 }
