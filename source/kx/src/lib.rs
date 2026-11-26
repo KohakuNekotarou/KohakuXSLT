@@ -10,6 +10,7 @@ pub mod json;
 pub mod regex;
 pub mod serialize;
 pub mod tree;
+pub mod unicode;
 pub mod xdm;
 pub mod xml;
 pub mod xpath;

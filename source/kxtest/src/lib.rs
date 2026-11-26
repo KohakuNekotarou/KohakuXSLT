@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod normtest;
 pub mod qt3;
 pub mod qt3run;
 pub mod suite_xml;

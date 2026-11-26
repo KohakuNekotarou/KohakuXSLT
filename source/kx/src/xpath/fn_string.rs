@@ -1,8 +1,8 @@
 //! The string functions of F&O 3.1: code points (section 5.2), comparing strings (5.3.6, 5.3.7, 5.3.9), functions on
 //! string values (5.4) and substring matching (5.5). Strings are compared under the Unicode codepoint collation, the
 //! only one this version has (any other is FOCH0002); positions and lengths count code points. fn:upper-case and
-//! fn:lower-case take Rust's standard case mappings; fn:normalize-unicode needs Unicode's normalization and comes
-//! later.
+//! fn:lower-case take Rust's standard case mappings; fn:normalize-unicode, the processor's own normalization
+//! (crate::unicode).
 
 use std::collections::HashMap;
 
@@ -12,6 +12,7 @@ use super::functions::{CallContext, FunctionLibrary, boolean_value, check_collat
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
 use crate::core::xmlchars;
+use crate::unicode::{Form, normalize};
 use crate::xdm::item::{Atomic, Item, Sequence, string_value};
 use crate::xdm::types::Type;
 
@@ -187,6 +188,22 @@ fn substring_after(x: &str, y: &str) -> Sequence {
     string(x.find(y).map_or("", |i| &x[i + y.len()..]))
 }
 
+/// fn:normalize-unicode (section 5.4.6): s in the form fn:upper-case(fn:normalize-space(form)) names - NFC, NFD,
+/// NFKC, NFKD or FULLY-NORMALIZED; "" leaves s as it is. FOCH0003 for any other.
+fn normalize_unicode(s: &str, form: &str) -> R {
+    let words: Vec<&str> = form.split(['\x20', '\t', '\n', '\r']).filter(|w| !w.is_empty()).collect();
+    let form = match words.join(" ").to_uppercase().as_str() {
+        "" => return Ok(string(s)),
+        "NFC" => Form::Nfc,
+        "NFD" => Form::Nfd,
+        "NFKC" => Form::Nfkc,
+        "NFKD" => Form::Nfkd,
+        "FULLY-NORMALIZED" => Form::FullyNormalized,
+        other => return Err(XPathError::new("FOCH0003", format!("the normalization form {other} is not supported"))),
+    };
+    Ok(string(normalize(s, form)))
+}
+
 /// name($arg1 as xs:string?, $arg2 as xs:string?) and name(..., $collation as xs:string).
 fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&str, &str) -> Sequence) {
     define(lib, FN_NAMESPACE, name, &["xs:string?", "xs:string?"], move |_, a| Ok(f(text(&a[0]), text(&a[1]))));
@@ -218,6 +235,8 @@ pub fn register_string_functions(lib: &mut FunctionLibrary) {
     // Unicode's default case conversion: full mappings, Final_Sigma, nothing tailored to a language (5.4.7, 5.4.8).
     define(lib, fn_, "upper-case", &["xs:string?"], |_, a| Ok(string(text(&a[0]).to_uppercase())));
     define(lib, fn_, "lower-case", &["xs:string?"], |_, a| Ok(string(text(&a[0]).to_lowercase())));
+    define(lib, fn_, "normalize-unicode", &["xs:string?"], |_, a| normalize_unicode(text(&a[0]), "NFC"));
+    define(lib, fn_, "normalize-unicode", &["xs:string?", "xs:string"], |_, a| normalize_unicode(text(&a[0]), text(&a[1])));
     define_matching(lib, "contains", contains);
     define_matching(lib, "starts-with", starts_with);
     define_matching(lib, "ends-with", ends_with);

@@ -88,6 +88,7 @@ fn has(kind: &str, value: &str) -> bool {
         "default-language" => value == "en",
         "format-integer-sequence" => kx::format::numbering::supports_numbering(value),
         "calendar" => kx::format::datetime::supports_calendar(value),
+        "unicode-normalization-form" => matches!(value, "NFC" | "NFD" | "NFKC" | "NFKD" | "FULLY-NORMALIZED"),
         _ => false,
     }
 }

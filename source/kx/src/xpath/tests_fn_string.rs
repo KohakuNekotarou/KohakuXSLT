@@ -35,7 +35,28 @@ fn fn_string_basics() {
     assert_eq!(run("translate((), 'a', 'b')"), "string \"\"");
     assert_eq!(run("upper-case('a')"), "string \"A\"");
     assert_eq!(run("lower-case('A')"), "string \"a\"");
-    assert_eq!(run("normalize-unicode('a')"), "KXNI0001");
+}
+
+#[test]
+fn fn_normalize_unicode() {
+    // F&O 3.1 section 5.4.6 and qt3 fn/normalize-unicode.xml.
+    assert_eq!(run("normalize-unicode('Nothing to normalize.')"), "string \"Nothing to normalize.\"");
+    assert_eq!(run("normalize-unicode(())"), "string \"\"");
+    assert_eq!(run("normalize-unicode((), 'NFC')"), "string \"\"");
+    assert_eq!(run("normalize-unicode('A\u{30A}') eq '\u{C5}'"), "boolean true");
+    assert_eq!(run("normalize-unicode('A\u{30A}', 'nFc') eq '\u{C5}'"), "boolean true");
+    assert_eq!(run("normalize-unicode('A\u{30A}', ' NFC ') eq '\u{C5}'"), "boolean true");
+    assert_eq!(run("normalize-unicode('\u{C5}') eq normalize-unicode('\u{212B}')"), "boolean true");
+    assert_eq!(run("normalize-unicode('\u{C5}', '') eq normalize-unicode('\u{212B}', '')"), "boolean false");
+    assert_eq!(run("normalize-unicode('\u{C5}', 'NFD') eq 'A\u{30A}'"), "boolean true");
+    assert_eq!(run("normalize-unicode('\u{FB01}', 'NFKC')"), "string \"fi\"");
+    assert_eq!(run("normalize-unicode('\u{FB01}', 'nfkd')"), "string \"fi\"");
+    assert_eq!(run("string-to-codepoints(normalize-unicode(codepoints-to-string(2494), 'FULLY-NORMALIZED'))"), "integer 32, integer 2494");
+    assert_eq!(run("string-to-codepoints(normalize-unicode('e\u{302}\u{FDD0}e\u{302}\u{FDD0}e\u{302}'))"), "integer 234, integer 64976, integer 234, integer 64976, integer 234");
+    assert_eq!(run("normalize-unicode('\u{E8}', 'chancesareyoudonotsupportthis123ifyoudowaoo')"), "FOCH0003");
+    assert_eq!(run("normalize-unicode('', ())"), "XPTY0004");
+    assert_eq!(run("normalize-unicode(12)"), "XPTY0004");
+    assert_eq!(run("normalize-unicode('a', 'NFC', 'x')"), "XPST0017");
 }
 
 #[test]
