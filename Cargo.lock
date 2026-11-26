@@ -20,6 +20,9 @@ dependencies = [
 [[package]]
 name = "kx-win"
 version = "0.1.0"
+dependencies = [
+ "kx",
+]
 
 [[package]]
 name = "kxrun"
