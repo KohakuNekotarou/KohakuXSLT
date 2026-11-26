@@ -1,6 +1,8 @@
 //! The only code of Kohaku XSLT that calls the Windows API: decoding the legacy encodings XML documents in Japan
-//! often use (Shift_JIS, EUC-JP) and others through the system's code pages, and the machine's timezone. Every unsafe
-//! block says why it is sound.
+//! often use (Shift_JIS, EUC-JP) and others through the system's code pages, the machine's timezone, and InDesign's
+//! ICU for the Unicode Collation Algorithm (icu). Every unsafe block says why it is sound.
+
+pub mod icu;
 
 /// The code pages of the encoding names this decodes (names in lower case).
 const CODE_PAGES: [(&str, u32); 34] = [
