@@ -40,8 +40,10 @@ struct Pending {
 pub(crate) struct TreeOut {
     builder: TreeBuilder,
     pending: Option<Pending>,
-    /// The namespace bindings each open element made, outermost first.
-    scopes: Vec<Vec<(String, String)>>,
+    /// The namespace bindings the open elements made, outermost first, in one list (a lookup goes through the
+    /// bindings, not the elements: a deep tree with few bindings stays linear), and where each element's begin.
+    bindings: Vec<(String, String)>,
+    scopes: Vec<usize>,
     last_atomic: bool,
     error: Option<XPathError>,
 }
@@ -55,12 +57,12 @@ impl TreeOut {
     pub(crate) fn document(base_uri: &str) -> Self {
         let mut builder = TreeBuilder::default();
         builder.start_document(base_uri);
-        Self { builder, pending: None, scopes: Vec::new(), last_atomic: false, error: None }
+        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), last_atomic: false, error: None }
     }
 
     /// A tree whose root is the first node written (an element, a text node ...), without a parent.
     pub(crate) fn parentless() -> Self {
-        Self { builder: TreeBuilder::default(), pending: None, scopes: Vec::new(), last_atomic: false, error: None }
+        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), last_atomic: false, error: None }
     }
 
     /// The tree built.
@@ -78,12 +80,12 @@ impl TreeOut {
         if prefix == "xml" {
             return Some(XML_NAMESPACE);
         }
-        making.iter().rev().chain(self.scopes.iter().rev().flat_map(|s| s.iter().rev())).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str())
+        making.iter().rev().chain(self.bindings.iter().rev()).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str())
     }
 
     /// A prefix for uri that is not bound to another URI.
     fn free_prefix(&self, uri: &str, making: &[(String, String)]) -> String {
-        if let Some((p, _)) = making.iter().chain(self.scopes.iter().flatten()).find(|(p, u)| u == uri && !p.is_empty() && self.bound(p, making) == Some(uri)) {
+        if let Some((p, _)) = making.iter().chain(self.bindings.iter()).find(|(p, u)| u == uri && !p.is_empty() && self.bound(p, making) == Some(uri)) {
             return p.clone();
         }
         (0..).map(|n| format!("ns{n}")).find(|p| self.bound(p, making).is_none()).unwrap_or_default()
@@ -131,7 +133,8 @@ impl TreeOut {
             self.builder.attribute(name_of(an), v, 0);
         }
         self.builder.end_start_tag();
-        self.scopes.push(making);
+        self.scopes.push(self.bindings.len());
+        self.bindings.extend(making);
         Ok(())
     }
 
@@ -217,7 +220,9 @@ impl Out for TreeOut {
     fn end_element(&mut self) -> R {
         self.flush()?;
         self.builder.end_element();
-        self.scopes.pop();
+        if let Some(begin) = self.scopes.pop() {
+            self.bindings.truncate(begin);
+        }
         self.last_atomic = false;
         Ok(())
     }
@@ -250,7 +255,9 @@ impl Out for TreeOut {
         let Some(p) = self.pending.as_mut() else {
             return Err(XPathError::new("XTDE0410", format!("the namespace node {prefix} comes after the element's children (or outside any element)")));
         };
-        if p.namespaces.iter().any(|d| d.prefix == prefix && d.uri != uri) || (p.name.prefix == prefix && !p.name.uri.is_empty() && p.name.uri != uri) {
+        // The prefix of the element's name is not a namespace node of the content: namespace fixup gives the element
+        // another prefix when this one takes it (section 5.7.3).
+        if p.namespaces.iter().any(|d| d.prefix == prefix && d.uri != uri) {
             return Err(XPathError::new("XTDE0430", format!("two namespace nodes bind the prefix {prefix}")));
         }
         if !p.namespaces.iter().any(|d| d.prefix == prefix) {

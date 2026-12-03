@@ -226,10 +226,9 @@ fn no_collection(uri: &str) -> XPathError {
 /// fn:collection: the items the host made the collection.
 fn collection(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
     let uri = collection_uri(call, a)?;
-    let resources = call.dynamic.resources.clone();
-    let items = resources.collections.get(&uri).ok_or_else(|| no_collection(&uri))?;
+    let items = call.dynamic.collection(&uri).ok_or_else(|| no_collection(&uri))?;
     call.dynamic.check_length(items.len())?;
-    Ok(items.clone())
+    Ok(items)
 }
 
 /// fn:uri-collection: the URIs the host gave for the collection.

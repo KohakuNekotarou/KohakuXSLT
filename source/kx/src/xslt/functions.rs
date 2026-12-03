@@ -28,6 +28,8 @@ pub(crate) struct XsltState {
     globals: Mutex<Vec<GlobalSlot>>,
     messages: Mutex<Vec<Message>>,
     selections: Mutex<Selections>,
+    /// The attribute sets being evaluated (section 9.11).
+    attribute_sets: Mutex<Vec<usize>>,
 }
 
 /// A node's identity (expr_path::node_key).
@@ -44,7 +46,31 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl XsltState {
     pub(crate) fn new(transformer: Transformer) -> Self {
         let globals = transformer.stylesheet.globals.iter().map(|_| GlobalSlot::Unevaluated).collect();
-        Self { transformer, current: Mutex::default(), globals: Mutex::new(globals), messages: Mutex::default(), selections: Mutex::default() }
+        Self {
+            transformer,
+            current: Mutex::default(),
+            globals: Mutex::new(globals),
+            messages: Mutex::default(),
+            selections: Mutex::default(),
+            attribute_sets: Mutex::default(),
+        }
+    }
+
+    /// Marks an attribute set as being evaluated: false when it already is.
+    pub(crate) fn enter_attribute_set(&self, set: usize) -> bool {
+        let mut sets = lock(&self.attribute_sets);
+        if sets.contains(&set) {
+            return false;
+        }
+        sets.push(set);
+        true
+    }
+
+    pub(crate) fn leave_attribute_set(&self, set: usize) {
+        let mut sets = lock(&self.attribute_sets);
+        if let Some(i) = sets.iter().rposition(|&s| s == set) {
+            sets.remove(i);
+        }
     }
 
     /// The nodes remembered for a selection pattern's expression and a tree (see selections).

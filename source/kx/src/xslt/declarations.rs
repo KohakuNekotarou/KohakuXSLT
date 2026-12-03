@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
 use super::compile::{Compiler, Local, is_decimal, not_yet, same_name, static_error};
-use super::instructions::{ContextUse, Function, Global, Mode, OnNoMatch, Param, Rule, Template, Value, VarRef, WithParam};
+use super::instructions::{AttributeSet, AttributeSetPart, ContextUse, Function, Global, Mode, OnNoMatch, Param, Rule, Template, Value, VarRef, WithParam};
 use super::patterns::{Pattern, compile_pattern};
+use super::strip::SpaceRule;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::{Document, NodeKind};
@@ -135,6 +136,147 @@ impl Compiler {
         }
         self.mode_decls.push(ModeDecl { mode, precedence: self.precedence, values });
         Ok(())
+    }
+
+    /// An xsl:strip-space or xsl:preserve-space declaration (section 4.4.2), empty (XTSE0010): the NameTests of its
+    /// elements attribute (XTSE0020 for a token that is none, XTSE0280 for a prefix not declared; an unprefixed name
+    /// in the default namespace for elements, as an XPath node test has it).
+    pub(super) fn space_declaration(&mut self, e: u32, strip: bool) -> Result<(), XPathError> {
+        for c in self.children(e) {
+            let text = self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
+            if !text && matches!(self.doc.kind_of(c), NodeKind::Element | NodeKind::Text) {
+                return Err(static_error("XTSE0010", format!("xsl:{} has no content", self.name(e).1)));
+            }
+        }
+        let Some(elements) = self.owned(e, "elements") else {
+            return Err(static_error("XTSE0010", format!("xsl:{} needs an elements attribute", self.name(e).1)));
+        };
+        let default_namespace = self.static_context(e)?.default_element_namespace;
+        let bindings = self.bindings(e);
+        let prefixed = |prefix: &str| match bindings.iter().find(|(p, _)| p == prefix) {
+            Some((_, uri)) => Ok(uri.clone()),
+            None => Err(static_error("XTSE0280", format!("the prefix {prefix} is not declared"))),
+        };
+        for token in elements.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()) {
+            let braced = token.strip_prefix("Q{").and_then(|t| t.split_once('}'));
+            let (uri, local, priority) = match (token, braced, token.split_once(':')) {
+                ("*", _, _) => (None, None, -0.5),
+                (_, Some((u, "*")), _) => (Some(u.to_owned()), None, -0.25),
+                (_, Some((u, l)), _) if xmlchars::is_ncname(l) => (Some(u.to_owned()), Some(l.to_owned()), 0.0),
+                (_, None, Some(("*", l))) if xmlchars::is_ncname(l) => (None, Some(l.to_owned()), -0.25),
+                (_, None, Some((p, "*"))) if xmlchars::is_ncname(p) => (Some(prefixed(p)?), None, -0.25),
+                (_, None, Some((p, l))) if xmlchars::is_ncname(p) && xmlchars::is_ncname(l) => (Some(prefixed(p)?), Some(l.to_owned()), 0.0),
+                (l, None, None) if xmlchars::is_ncname(l) => (Some(default_namespace.clone()), Some(l.to_owned()), 0.0),
+                _ => return Err(static_error("XTSE0020", format!("\"{token}\" in elements is not a NameTest"))),
+            };
+            self.space_tests.push(SpaceRule { uri, local, priority, precedence: self.precedence, strip });
+        }
+        Ok(())
+    }
+
+    /// The name tests of the stylesheet's xsl:strip-space and xsl:preserve-space declarations: XTSE0270 for one test
+    /// (the same names) in both at one import precedence.
+    pub(super) fn space_rules(&mut self) -> Result<Vec<SpaceRule>, XPathError> {
+        let tests = std::mem::take(&mut self.space_tests);
+        for s in tests.iter().filter(|t| t.strip) {
+            if tests.iter().any(|p| !p.strip && p.precedence == s.precedence && p.uri == s.uri && p.local == s.local) {
+                return Err(static_error("XTSE0270", "one name test is in both an xsl:strip-space and an xsl:preserve-space of one import precedence"));
+            }
+        }
+        Ok(tests)
+    }
+
+    /// An xsl:namespace-alias declaration (section 11.1.4), empty (XTSE0010): the URIs its stylesheet-prefix and
+    /// result-prefix stand for (#default: the default namespace, the null one where there is none; xml is always
+    /// bound; XTSE0812 for a prefix not declared), and the result prefix.
+    pub(super) fn namespace_alias(&self, e: u32) -> Result<Alias, XPathError> {
+        self.no_content(e)?;
+        let bindings = self.bindings(e);
+        let bound = |which: &str| -> Result<(String, String), XPathError> {
+            let Some(prefix) = self.attribute(e, which).map(|p| p.trim_matches(xmlchars::is_whitespace)) else {
+                return Err(static_error("XTSE0010", format!("xsl:namespace-alias needs a {which} attribute")));
+            };
+            if prefix == "#default" {
+                return Ok((String::new(), bindings.iter().find(|(p, _)| p.is_empty()).map_or_else(String::new, |(_, u)| u.clone())));
+            }
+            if prefix == "xml" {
+                return Ok((prefix.to_owned(), XML_NAMESPACE.to_owned()));
+            }
+            match bindings.iter().find(|(p, _)| p == prefix) {
+                Some((_, uri)) => Ok((prefix.to_owned(), uri.clone())),
+                None => Err(static_error("XTSE0812", format!("the prefix {prefix} of xsl:namespace-alias is not declared"))),
+            }
+        };
+        let (_, literal) = bound("stylesheet-prefix")?;
+        let (prefix, target) = bound("result-prefix")?;
+        Ok(Alias { literal, target, prefix })
+    }
+
+    /// XTSE0010 unless e has no content but whitespace, comments and processing instructions.
+    fn no_content(&self, e: u32) -> Result<(), XPathError> {
+        for c in self.children(e) {
+            let blank = self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
+            if !blank && matches!(self.doc.kind_of(c), NodeKind::Element | NodeKind::Text) {
+                return Err(static_error("XTSE0010", format!("xsl:{} has no content", self.name(e).1)));
+            }
+        }
+        Ok(())
+    }
+
+    /// An xsl:attribute-set declaration (section 10.2): its use-attribute-sets, then its xsl:attribute instructions
+    /// (XTSE0010 for other content) in a frame of their own.
+    pub(super) fn attribute_set_declaration(&mut self, e: u32) -> Result<(), XPathError> {
+        let name = self.required_name(e)?;
+        let Some(set) = self.set_names.iter().position(|n| same_name(n, &name)) else {
+            return Err(static_error("XTSE0710", format!("no attribute set is named {}", name.local)));
+        };
+        match self.attribute(e, "visibility").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
+            None | Some("public" | "private" | "final") => {}
+            Some("abstract") => return Err(not_yet("an abstract attribute set")),
+            Some(v) => return Err(static_error("XTSE0020", format!("visibility=\"{v}\" is not public, private, final or abstract"))),
+        }
+        self.yes_no(e, "streamable", false)?;
+        let uses = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
+        for c in self.children(e) {
+            let blank = self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
+            let attribute = self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "attribute");
+            if !blank && !attribute && matches!(self.doc.kind_of(c), NodeKind::Element | NodeKind::Text) {
+                return Err(static_error("XTSE0010", "an xsl:attribute-set contains only xsl:attribute instructions"));
+            }
+        }
+        self.scope.clear();
+        self.frame_size = 0;
+        let body = self.body(e)?;
+        self.set_parts[set].push((self.precedence, AttributeSetPart { uses, body, frame_size: self.frame_size }));
+        Ok(())
+    }
+
+    /// The attribute sets a [xsl:]use-attribute-sets value names (section 10.2.1): XTSE0710 for what is not an EQName
+    /// or names no set.
+    pub(super) fn used_attribute_sets(&self, e: u32, value: Option<&str>) -> Result<Vec<usize>, XPathError> {
+        let Some(value) = value else {
+            return Ok(Vec::new());
+        };
+        let mut sets = Vec::new();
+        for token in value.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()) {
+            let name = self.qname(e, token).map_err(|err| if err.code == "XTSE0020" { static_error("XTSE0710", err.message) } else { err })?;
+            match self.set_names.iter().position(|n| same_name(n, &name)) {
+                Some(set) => sets.push(set),
+                None => return Err(static_error("XTSE0710", format!("no attribute set is named {token}"))),
+            }
+        }
+        Ok(sets)
+    }
+
+    /// The attribute sets, each one's declarations the lower import precedence first, then in declaration order.
+    pub(super) fn attribute_sets(&mut self) -> Vec<AttributeSet> {
+        std::mem::take(&mut self.set_parts)
+            .into_iter()
+            .map(|mut parts| {
+                parts.sort_by_key(|(precedence, _)| *precedence);
+                AttributeSet { parts: parts.into_iter().map(|(_, part)| part).collect() }
+            })
+            .collect()
     }
 
     /// use-accumulators (section 18.2.2): #all, or the names of declared accumulators, each once (XTSE3300). This
@@ -557,4 +699,33 @@ impl Compiler {
         };
         Ok((context_use, as_type))
     }
+}
+
+/// A namespace alias (section 11.1.4): names in the literal namespace go to the target namespace, with the prefix.
+#[derive(Clone, Debug)]
+pub(super) struct Alias {
+    pub literal: String,
+    pub target: String,
+    pub prefix: String,
+}
+
+/// The namespace aliases in effect, from the declarations (with their import precedences) in declaration order:
+/// for each literal namespace the one of the highest import precedence - XTSE0810 when two there name different
+/// targets; of one target the last declared result prefix.
+pub(super) fn alias_winners(declared: Vec<(Alias, u32)>) -> Result<Vec<Alias>, XPathError> {
+    let mut won: Vec<(Alias, u32)> = Vec::new();
+    let mut conflicts: Vec<(String, u32)> = Vec::new();
+    for (alias, precedence) in declared {
+        match won.iter_mut().find(|(a, _)| a.literal == alias.literal) {
+            None => won.push((alias, precedence)),
+            Some(w) if precedence > w.1 => *w = (alias, precedence),
+            Some(w) if precedence == w.1 && w.0.target != alias.target => conflicts.push((alias.literal, precedence)),
+            Some(w) if precedence == w.1 => w.0.prefix = alias.prefix,
+            Some(_) => {}
+        }
+    }
+    if won.iter().any(|(a, p)| conflicts.iter().any(|(l, q)| *l == a.literal && q == p)) {
+        return Err(static_error("XTSE0810", "two xsl:namespace-alias declarations of one import precedence give a namespace different targets"));
+    }
+    Ok(won.into_iter().map(|(a, _)| a).collect())
 }

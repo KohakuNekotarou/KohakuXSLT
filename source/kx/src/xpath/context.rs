@@ -14,7 +14,7 @@ use crate::core::decimal::Decimal;
 use crate::core::error::XPathError;
 use crate::format::number::DecimalFormat;
 use crate::regex::Regex;
-use crate::tree::Document;
+use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xdm::types::XS_NAMESPACE;
@@ -182,6 +182,11 @@ pub struct DynamicContext {
     pub resources: Arc<Resources>,
     /// What fn:doc has read (or failed to), by absolute URI: the same URI is the same answer from then on.
     loaded_documents: HashMap<String, Result<Arc<Document>, String>>,
+    /// What a host language makes of each document fn:doc and fn:collection give (XSLT strips whitespace text
+    /// nodes), and what it made of them while it has been in effect: the same nodes each time.
+    document_filter: Option<DocumentFilter>,
+    filtered_documents: HashMap<String, Arc<Document>>,
+    filtered_collections: HashMap<String, Sequence>,
     /// What fn:unparsed-text and fn:json-doc have read (or failed to), by absolute URI, the same way.
     loaded_texts: HashMap<String, Result<Arc<TextResource>, String>>,
     /// The collations the evaluation can name (the host lends the UCA's implementation).
@@ -192,6 +197,9 @@ pub struct DynamicContext {
     /// variables, the stylesheet functions' bodies).
     pub extension: Option<Arc<dyn Any + Send + Sync>>,
 }
+
+/// A document as a host language wants the documents fn:doc and fn:collection give (DynamicContext::document_filter).
+pub type DocumentFilter = Arc<dyn Fn(Arc<Document>) -> Arc<Document> + Send + Sync>;
 
 /// The most compiled regular expressions a dynamic context keeps.
 const REGEXES_KEPT: usize = 64;
@@ -204,12 +212,52 @@ impl DynamicContext {
     /// resolver) - its base URI and document URI absolute_uri. static_base goes to the resolver (the rule about
     /// other machines). Why not, when there is none; the answer, either way, is kept.
     pub fn document(&mut self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, String> {
-        if let Some(answer) = self.loaded_documents.get(absolute_uri) {
-            return answer.clone();
+        if let Some(doc) = self.filtered_documents.get(absolute_uri) {
+            return Ok(doc.clone());
         }
-        let answer = self.resources.load_document(absolute_uri, static_base);
-        self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
-        answer
+        let answer = match self.loaded_documents.get(absolute_uri) {
+            Some(answer) => answer.clone(),
+            None => {
+                let answer = self.resources.load_document(absolute_uri, static_base);
+                self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
+                answer
+            }
+        };
+        let (Ok(doc), Some(filter)) = (&answer, &self.document_filter) else {
+            return answer;
+        };
+        let doc = filter(doc.clone());
+        self.filtered_documents.insert(absolute_uri.to_owned(), doc.clone());
+        Ok(doc)
+    }
+
+    /// The items the host made the collection uri (None: there is none), its document nodes as document_filter
+    /// makes them - the same ones each time.
+    pub fn collection(&mut self, uri: &str) -> Option<Sequence> {
+        if let Some(items) = self.filtered_collections.get(uri) {
+            return Some(items.clone());
+        }
+        let items = self.resources.collections.get(uri)?.clone();
+        let Some(filter) = &self.document_filter else {
+            return Some(items);
+        };
+        let items: Sequence = items
+            .into_iter()
+            .map(|item| match &item {
+                Item::Node(n) if n.index == 0 && n.kind() == NodeKind::Document => Item::Node(NodeRef::root(&filter(n.doc.clone()))),
+                _ => item,
+            })
+            .collect();
+        self.filtered_collections.insert(uri.to_owned(), items.clone());
+        Some(items)
+    }
+
+    /// Puts filter in effect for the documents fn:doc and fn:collection give (forgetting what the one before made),
+    /// and gives back the one before.
+    pub fn set_document_filter(&mut self, filter: Option<DocumentFilter>) -> Option<DocumentFilter> {
+        self.filtered_documents.clear();
+        self.filtered_collections.clear();
+        std::mem::replace(&mut self.document_filter, filter)
     }
 
     /// The text resource at absolute_uri (XPath 3.1's available text resources), its octets as they were the first

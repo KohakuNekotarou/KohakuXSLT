@@ -32,6 +32,24 @@ pub struct Stylesheet {
     pub(crate) functions: Vec<Function>,
     /// xsl:global-context-item (section 3.5.6): whether a global context item is wanted, and its type.
     pub(crate) global_context: (ContextUse, Option<SeqTypeC>),
+    /// xsl:strip-space and xsl:preserve-space (section 4.4.2).
+    pub(crate) space: Arc<super::strip::SpaceRules>,
+    /// The attribute sets (section 10.2), as [xsl:]use-attribute-sets refers to them.
+    pub(crate) attribute_sets: Vec<AttributeSet>,
+}
+
+/// An attribute set (section 10.2): the xsl:attribute-set declarations of its name, the lower import precedence
+/// first, then in declaration order.
+pub(crate) struct AttributeSet {
+    pub parts: Vec<AttributeSetPart>,
+}
+
+/// One xsl:attribute-set declaration: the sets its use-attribute-sets invokes, then its xsl:attribute instructions,
+/// which see only their own local variables (a frame of frame_size slots) and the global ones.
+pub(crate) struct AttributeSetPart {
+    pub uses: Vec<usize>,
+    pub body: Body,
+    pub frame_size: usize,
 }
 
 impl Stylesheet {
@@ -153,17 +171,17 @@ pub(crate) enum Instr {
     TextTemplate(Avt),
     ValueOf(Content),
     Sequence(Expr),
-    /// A literal result element: its name, the namespace nodes it copies, its attributes.
-    Element { name: OutName, namespaces: Vec<NamespaceDecl>, attributes: Vec<(OutName, Avt)>, body: Body },
+    /// A literal result element: its name, the namespace nodes it copies, its attributes, the attribute sets it uses.
+    Element { name: OutName, namespaces: Vec<NamespaceDecl>, attributes: Vec<(OutName, Avt)>, sets: Vec<usize>, body: Body },
     If { test: Expr, body: Body },
     Choose { whens: Vec<(Expr, Body)>, otherwise: Option<Body> },
     ForEach { select: Expr, body: Body },
     /// xsl:variable: its value goes to a slot of the frame.
     Variable { slot: usize, value: Value },
     CopyOf { select: Expr, copy_namespaces: bool },
-    Copy { select: Option<Expr>, copy_namespaces: bool, body: Body },
+    Copy { select: Option<Expr>, copy_namespaces: bool, sets: Vec<usize>, body: Body },
     /// xsl:element: the name (and namespace) value templates, and the namespaces in scope to resolve a prefix by.
-    ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, body: Body },
+    ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, sets: Vec<usize>, body: Body },
     ComputedAttribute { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, value: Content },
     Comment(Content),
     ProcessingInstruction { name: Avt, value: Content },

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
 use super::attribute_table::ATTRIBUTES;
-use super::declarations::RuleModes;
+use super::declarations::{RuleModes, alias_winners};
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, Value, VarRef};
 use super::output::read_output;
 use super::patterns::Pattern;
@@ -41,12 +41,15 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "import-schema", "key", "namespace-alias", "preserve-space", "strip-space",
+    "accumulator", "character-map", "decimal-format", "expose", "import-schema", "key",
     "use-package",
 ];
 
 /// The declarations this version reads.
-const DECLARATIONS: &[&str] = &["template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode"];
+const DECLARATIONS: &[&str] = &[
+    "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
+    "namespace-alias", "attribute-set",
+];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
@@ -86,6 +89,14 @@ pub(super) struct Compiler {
     pub(super) mode_decls: Vec<super::declarations::ModeDecl>,
     /// Whether the stylesheet declares an accumulator (use-accumulators may name one).
     pub(super) accumulators_declared: bool,
+    /// The name tests of xsl:strip-space and xsl:preserve-space, in declaration order (section 4.4.2).
+    pub(super) space_tests: Vec<super::strip::SpaceRule>,
+    /// The namespace aliases in effect (section 11.1.4): one for each literal namespace URI.
+    pub(super) aliases: Vec<super::declarations::Alias>,
+    /// The attribute sets' names (a set's index is its place), and each one's declarations with their import
+    /// precedences, in declaration order.
+    pub(super) set_names: Vec<QNameValue>,
+    pub(super) set_parts: Vec<Vec<(u32, super::instructions::AttributeSetPart)>>,
     pub(super) rules: Vec<(Rule, RuleModes)>,
     /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
     pub(super) calls: Vec<(usize, Vec<QNameValue>)>,
@@ -182,6 +193,10 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         mode_names: vec![None],
         mode_decls: Vec::new(),
         accumulators_declared: false,
+        space_tests: Vec::new(),
+        aliases: Vec::new(),
+        set_names: Vec::new(),
+        set_parts: Vec::new(),
         rules: Vec::new(),
         calls: Vec::new(),
         globals: Vec::new(),
@@ -241,6 +256,8 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         globals: Vec::new(),
         functions: Vec::new(),
         global_context: (ContextUse::Optional, None),
+        space: Arc::default(),
+        attribute_sets: Vec::new(),
     }))
 }
 
@@ -360,6 +377,7 @@ impl Compiler {
         let mut global_context: Option<(ContextUse, Option<SeqTypeC>)> = None;
         let mut global_context_modules = HashSet::new();
         let mut named: Vec<(QNameValue, usize, u32)> = Vec::new();
+        let mut aliases = Vec::new();
         let mut index = 0;
         for d in decls {
             self.enter(d.module);
@@ -367,14 +385,31 @@ impl Compiler {
                 index += 1;
                 continue;
             }
-            if self.doc.kind_of(d.element) == NodeKind::Element && self.name(d.element) == (XSLT_NAMESPACE, "template") {
-                if let Some(name) = self.attribute(d.element, "name") {
-                    named.push((self.qname(d.element, name)?, index, d.precedence));
+            if self.doc.kind_of(d.element) != NodeKind::Element || self.name(d.element).0 != XSLT_NAMESPACE {
+                continue;
+            }
+            let local = self.name(d.element).1.to_owned();
+            match local.as_str() {
+                "template" => {
+                    if let Some(name) = self.attribute(d.element, "name") {
+                        named.push((self.qname(d.element, name)?, index, d.precedence));
+                    }
+                    index += 1;
                 }
-                index += 1;
+                // Known before any literal result element is compiled.
+                "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),
+                "attribute-set" => {
+                    let name = self.required_name(d.element)?;
+                    if !self.set_names.iter().any(|n| same_name(n, &name)) {
+                        self.set_names.push(name);
+                    }
+                }
+                _ => {}
             }
         }
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
+        self.aliases = alias_winners(aliases)?;
+        self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
         self.declare_globals_and_functions(decls)?;
         self.enter(0);
         let default_mode = self.default_mode(root)?;
@@ -423,6 +458,9 @@ impl Compiler {
                             }
                             "function" => functions.push(self.function(child)?),
                             "mode" => self.mode_declaration(child)?,
+                            "strip-space" | "preserve-space" => self.space_declaration(child, local == "strip-space")?,
+                            "namespace-alias" => {}
+                            "attribute-set" => self.attribute_set_declaration(child)?,
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }
@@ -459,6 +497,8 @@ impl Compiler {
             globals,
             functions,
             global_context: global_context.unwrap_or((ContextUse::Optional, None)),
+            space: Arc::new(super::strip::SpaceRules { rules: self.space_rules()? }),
+            attribute_sets: self.attribute_sets(),
         })
     }
 
@@ -555,8 +595,8 @@ impl Compiler {
     /// (XTSE0090), a literal result element's in the XSLT namespace the ones section 11.1.2 defines (XTSE0805) - not
     /// where a version above 3.0 is in effect (section 3.10); expand-text is a boolean (XTSE0020), version a decimal
     /// (XTSE0110), extension-element-prefixes names declared prefixes (XTSE1430) of no reserved namespace (XTSE0085).
-    /// Attribute sets, types and validation on a literal result element come later (KXNI0001). Some(whether forwards
-    /// compatible behavior is in effect at e).
+    /// Types and validation on a literal result element come later (KXNI0001). Some(whether forwards compatible
+    /// behavior is in effect at e).
     pub(super) fn check_element(&mut self, e: u32, outer: bool) -> Result<Option<bool>, XPathError> {
         const STANDARD: &[&str] =
             &["default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "use-when", "version", "xpath-default-namespace"];
@@ -632,7 +672,7 @@ impl Compiler {
                 if !LITERAL.contains(&a_local) && !forwards {
                     return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
                 }
-                if matches!(a_local, "use-attribute-sets" | "type" | "validation") || (a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0")) {
+                if matches!(a_local, "type" | "validation") || (a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0")) {
                     return Err(not_yet(&format!("xsl:{a_local} on a literal result element")));
                 }
             }
@@ -971,13 +1011,15 @@ impl Compiler {
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;
                 let copy_namespaces = self.yes_no(e, "copy-namespaces", true)?;
-                Instr::Copy { select, copy_namespaces, body: self.body(e)? }
+                let sets = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
+                Instr::Copy { select, copy_namespaces, sets, body: self.body(e)? }
             }
             "element" => {
                 let name = self.required_avt(e, "name")?;
                 let namespace = self.optional_avt(e, "namespace")?;
                 let bindings = self.bindings(e);
-                Instr::ComputedElement { name, namespace, bindings, body: self.body(e)? }
+                let sets = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
+                Instr::ComputedElement { name, namespace, bindings, sets, body: self.body(e)? }
             }
             "attribute" => {
                 let name = self.required_avt(e, "name")?;
@@ -1056,14 +1098,22 @@ impl Compiler {
     pub(super) fn literal_element(&mut self, e: u32) -> Result<Instr, XPathError> {
         let names = self.doc.names();
         let n = self.doc.name_of(e);
-        let name = OutName { prefix: names.prefix(n.prefix).to_owned(), uri: names.uri(n.fp).to_owned(), local: names.local(n.fp).to_owned() };
+        let mut name = OutName { prefix: names.prefix(n.prefix).to_owned(), uri: names.uri(n.fp).to_owned(), local: names.local(n.fp).to_owned() };
+        // Namespace aliasing (section 11.1.4): a name in a literal namespace goes to its target namespace, with the
+        // result prefix; a namespace node of a literal namespace is not copied, one of a target namespace is.
+        if let Some(a) = self.aliases.iter().find(|a| a.literal == name.uri) {
+            (name.uri, name.prefix) = (a.target.clone(), a.prefix.clone());
+        }
         let excluded = self.excluded_uris(e)?;
         let namespaces = self
             .bindings(e)
             .into_iter()
-            .filter(|(_, u)| u != XSLT_NAMESPACE && !excluded.contains(u))
+            .filter(|(_, u)| {
+                self.aliases.iter().any(|a| a.target == *u) || (u != XSLT_NAMESPACE && !excluded.contains(u) && !self.aliases.iter().any(|a| a.literal == *u))
+            })
             .map(|(prefix, uri)| NamespaceDecl { prefix, uri })
             .collect();
+        let sets = self.used_attribute_sets(e, self.xsl_attribute(e, "use-attribute-sets"))?;
         let mut attributes = Vec::new();
         let first = self.doc.first_attribute_of(e);
         for a in first..first + self.doc.attribute_count_of(e) {
@@ -1072,12 +1122,18 @@ impl Compiler {
             if uri == XSLT_NAMESPACE {
                 continue;
             }
-            let aname = OutName { prefix: self.doc.names().prefix(an.prefix).to_owned(), uri, local: self.doc.names().local(an.fp).to_owned() };
+            let mut aname = OutName { prefix: self.doc.names().prefix(an.prefix).to_owned(), uri, local: self.doc.names().local(an.fp).to_owned() };
+            // An attribute in no namespace keeps its name (xslt30-test namespace-alias-1904).
+            if !aname.uri.is_empty()
+                && let Some(a) = self.aliases.iter().find(|a| a.literal == aname.uri)
+            {
+                (aname.uri, aname.prefix) = (a.target.clone(), a.prefix.clone());
+            }
             let value = self.doc.attribute_value(a).to_owned();
             attributes.push((aname, self.avt(e, &value)?));
         }
         let body = self.body(e)?;
-        Ok(Instr::Element { name, namespaces, attributes, body })
+        Ok(Instr::Element { name, namespaces, attributes, sets, body })
     }
 
     /// The namespace URIs excluded at e (section 11.1.3): the extension namespaces, and those

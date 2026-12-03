@@ -34,7 +34,7 @@ pub struct NamespaceBinding {
 
 /// Interned names: one number for (namespace URI, local name), others for prefixes and URIs. Code 0 is "" for
 /// prefixes and URIs; prefix code 1 is xml, URI code 1 the XML namespace.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct NameTable {
     uris: Vec<String>,
     uri_codes: HashMap<String, UriCode>,
@@ -195,6 +195,45 @@ impl Document {
             text: String::new(),
             ids: OnceLock::new(),
         }
+    }
+
+    /// A copy of the document without the nodes keep (one entry a node) leaves out, which have no children (XSLT's
+    /// whitespace stripping leaves out text nodes), and where each node went (NONE for one left out). One pass in
+    /// document order, so no tree is too deep; the attributes, namespaces and text stay as they are.
+    pub(crate) fn without(&self, keep: &[bool]) -> (Document, Vec<u32>) {
+        let mut place = vec![Self::NONE; self.nodes.len()];
+        let mut count = 0;
+        for (i, k) in keep.iter().enumerate() {
+            if *k {
+                place[i] = count;
+                count += 1;
+            }
+        }
+        let mut nodes = Vec::with_capacity(count as usize);
+        for (i, node) in self.nodes.iter().enumerate() {
+            if !keep[i] {
+                continue;
+            }
+            let mut copy = node.clone();
+            if copy.parent != Self::NONE {
+                copy.parent = place[copy.parent as usize];
+            }
+            let mut next = node.next;
+            while next != Self::NONE && !keep[next as usize] {
+                next = self.nodes[next as usize].next;
+            }
+            copy.next = if next == Self::NONE { Self::NONE } else { place[next as usize] };
+            nodes.push(copy);
+        }
+        let mut doc = Document::new();
+        doc.base_uri.clone_from(&self.base_uri);
+        doc.document_uri.clone_from(&self.document_uri);
+        doc.names = self.names.clone();
+        doc.nodes = nodes;
+        doc.attributes = self.attributes.iter().map(|a| AttributeEntry { element: place[a.element as usize], ..a.clone() }).collect();
+        doc.namespaces.clone_from(&self.namespaces);
+        doc.text.clone_from(&self.text);
+        (doc, place)
     }
 
     /// The document's IDs and IDREFs (made the first time they are asked for; the document is complete by then).

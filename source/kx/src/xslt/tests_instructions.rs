@@ -108,3 +108,26 @@ fn constructing_complex_content() {
     assert_eq!(run("<a><xsl:sequence select='map {}'/></a>"), "XTDE0450");
     assert_eq!(run("<a><xsl:attribute name='x'>1</xsl:attribute><xsl:attribute name='x'>2</xsl:attribute></a>"), "<a x=\"2\"/>");
 }
+
+#[test]
+fn a_namespace_node_and_the_prefix_of_the_element_name() {
+    // Section 5.7.1: XTDE0430 is for two namespace nodes of the content; one that takes the prefix of the element's
+    // name from it has namespace fixup give the element another prefix (xslt30-test namespace-2614, -alias-1903).
+    let probe = "<xsl:variable name='e' as='element()'>{}</xsl:variable><xsl:value-of select=\"namespace-uri($e), $e/namespace::ns, prefix-from-QName(node-name($e)) = 'ns'\"/>";
+    let element = "<xsl:element name='ns:e' xmlns:ns='urn:one'><xsl:namespace name='ns'>urn:two</xsl:namespace></xsl:element>";
+    assert_eq!(run(&probe.replace("{}", element)), "urn:one urn:two false");
+    let excluded = "<ns:e xmlns:ns='urn:one' xsl:exclude-result-prefixes='ns'><xsl:namespace name='ns'>urn:two</xsl:namespace></ns:e>";
+    assert_eq!(run(&probe.replace("{}", excluded)), "urn:one urn:two false");
+    // A namespace node the literal result element copies is one of the content (namespace-2618).
+    assert_eq!(run("<ns:e xmlns:ns='urn:one'><xsl:namespace name='ns'>urn:two</xsl:namespace></ns:e>"), "XTDE0430");
+}
+
+#[test]
+fn copy_without_select_keeps_the_focus() {
+    // Section 11.9.1: without select, xsl:copy's sequence constructor and its attribute sets see the focus as it is;
+    // with select, the item selected at position 1 of 1 (xslt30-test attribute-set-0107).
+    let body = "<xsl:for-each select='*/*'><xsl:copy><xsl:value-of select='position(), last()'/></xsl:copy></xsl:for-each>";
+    assert_eq!(run_on("<r><a/><b/></r>", body), "<a>1 2</a><b>2 2</b>");
+    let body = "<xsl:for-each select='*/*'><xsl:copy select='.'><xsl:value-of select='position(), last()'/></xsl:copy></xsl:for-each>";
+    assert_eq!(run_on("<r><a/><b/></r>", body), "<a>1 1</a><b>1 1</b>");
+}

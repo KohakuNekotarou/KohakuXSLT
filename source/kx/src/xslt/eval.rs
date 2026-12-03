@@ -2,15 +2,17 @@
 //! an Out. The evaluations of one transformation share one current dateTime, one deadline and one count of work
 //! (DynamicContext::begin_outer).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::functions::XsltState;
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, ModeRef, OutName, Stylesheet, Value, VarRef};
 use super::out::{Out, SequenceOut, TreeOut};
+use super::strip::{Stripped, strip};
 use super::templates::Candidates;
 use crate::core::error::XPathError;
 use crate::serialize::{Method, serialize};
-use crate::tree::{NodeKind, NodeRef};
+use crate::tree::{Document, NodeKind, NodeRef};
 use crate::core::xmlchars;
 use crate::xdm::item::{Item, QNameValue, Sequence, atomize, effective_boolean_value, string_value};
 use crate::xpath::sequence_types::coerce_argument;
@@ -99,7 +101,12 @@ impl Transformer {
         let state = Arc::new(XsltState::new(primed.clone()));
         let extension: Arc<dyn std::any::Any + Send + Sync> = state.clone();
         let saved = dc.extension.replace(extension);
+        // The documents fn:doc and fn:collection give are stripped as the stylesheet says (section 4.4).
+        let space = primed.stylesheet.space.clone();
+        let filter: Option<crate::xpath::context::DocumentFilter> = space.strips_any().then(|| Arc::new(move |d: Arc<Document>| strip(&d, &space).map_or(d, |(s, _)| s)) as _);
+        let saved_filter = dc.set_document_filter(filter);
         let result = primed.start(dc, state.clone());
+        dc.set_document_filter(saved_filter);
         dc.extension = saved;
         dc.end_outer();
         result.map(|principal| Results { principal, messages: state.take_messages() })
@@ -133,7 +140,8 @@ impl Transformer {
     fn primed(&self) -> Result<Transformer, XPathError> {
         let (context_use, as_type) = &self.stylesheet.global_context;
         let mut primed = self.clone();
-        match (&self.global_context_item, as_type) {
+        primed.strip_inputs();
+        match (&primed.global_context_item.clone(), as_type) {
             (None, _) if *context_use == ContextUse::Required => return Err(XPathError::new("XTDE3086", "the stylesheet requires a global context item, and none is supplied")),
             (Some(item), Some(t)) if *context_use != ContextUse::Absent => {
                 let converted = coerce_argument(vec![item.clone()], t).map_err(|e| retyped(e, "XTTE0590"))?;
@@ -142,6 +150,32 @@ impl Transformer {
             _ => {}
         }
         Ok(primed)
+    }
+
+    /// The global context item and the initial match selection in their documents stripped of whitespace text nodes
+    /// as the stylesheet says (section 4.4: each document once; a node stripped is as if it were not supplied).
+    fn strip_inputs(&mut self) {
+        let space = self.stylesheet.space.clone();
+        if !space.strips_any() {
+            return;
+        }
+        let mut copies: HashMap<u64, Option<Stripped>> = HashMap::new();
+        let mut moved = |item: Item| -> Option<Item> {
+            let Item::Node(n) = &item else {
+                return Some(item);
+            };
+            match copies.entry(n.doc.document_number()).or_insert_with(|| strip(&n.doc, &space)) {
+                None => Some(item),
+                Some((doc, place)) => {
+                    let index = place[n.index as usize];
+                    (index != Document::NONE).then(|| Item::Node(NodeRef { doc: doc.clone(), index, slot: n.slot }))
+                }
+            }
+        };
+        self.global_context_item = self.global_context_item.take().and_then(&mut moved);
+        if let Initial::Mode { select: Some(items), .. } = &mut self.initial {
+            *items = std::mem::take(items).into_iter().filter_map(&mut moved).collect();
+        }
     }
 
     /// The focus of the global variables and the initial template: the global context item, unless
@@ -281,7 +315,7 @@ impl Transformer {
     }
 
     /// The node xsl:copy copies (section 11.9.1): the context item, or select's one item.
-    fn copy(&self, select: &Option<Expr>, copy_namespaces: bool, body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+    fn copy(&self, select: &Option<Expr>, copy_namespaces: bool, sets: &[usize], body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let item = match select {
             Some(s) => match self.eval(s, ctx)?.as_slice() {
                 [item] => item.clone(),
@@ -290,8 +324,47 @@ impl Transformer {
             },
             None => ctx.item.clone().ok_or_else(|| XPathError::new("XTTE0945", "xsl:copy has no context item"))?,
         };
-        let focus = item.clone();
-        self.copy_item(&item, copy_namespaces, ctx, out, |s, ctx, out| s.with_focus(focus, ctx, |s, ctx| s.body(body, ctx, out)))
+        // The attribute sets only for an element (section 10.2.1). The content and the sets see the focus as it is,
+        // or with select the item selected at position 1 of 1 (section 11.9.1).
+        let sets = if matches!(&item, Item::Node(n) if n.kind() == NodeKind::Element) { sets } else { &[] };
+        let content = |s: &Self, ctx: &mut Ctx<'_>, out: &mut dyn Out| {
+            s.use_attribute_sets(sets, ctx, out)?;
+            s.body(body, ctx, out)
+        };
+        let focus = select.is_some().then(|| item.clone());
+        self.copy_item(&item, copy_namespaces, ctx, out, |s, ctx, out| match focus {
+            Some(focus) => s.with_focus(focus, ctx, |s, ctx| content(s, ctx, out)),
+            None => content(s, ctx, out),
+        })
+    }
+
+    /// The attributes of the attribute sets [xsl:]use-attribute-sets names, in order (section 10.2): each set's
+    /// declarations in turn, the sets one uses first, its xsl:attribute instructions in a frame of their own, the
+    /// focus as it is (as xsl:call-template). XTDE0640 for a set evaluated in the course of its own evaluation
+    /// (section 9.11); the depth is the stylesheet's, as many sets as it declares at the most.
+    pub(super) fn use_attribute_sets(&self, sets: &[usize], ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        for &set in sets {
+            if !ctx.state.enter_attribute_set(set) {
+                return Err(XPathError::new("XTDE0640", "an attribute set is used in the course of its own evaluation"));
+            }
+            let result = self.attribute_set(set, ctx, out);
+            ctx.state.leave_attribute_set(set);
+            result?;
+        }
+        Ok(())
+    }
+
+    fn attribute_set(&self, set: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        for part in &self.stylesheet.attribute_sets[set].parts {
+            self.use_attribute_sets(&part.uses, ctx, out)?;
+            ctx.dc.enter_call()?;
+            let frame = std::mem::replace(&mut ctx.frame, vec![Sequence::new(); part.frame_size]);
+            let result = self.body(&part.body, ctx, out);
+            ctx.frame = frame;
+            ctx.dc.leave_call();
+            result?;
+        }
+        Ok(())
     }
 
     /// A copy of item (section 11.9.1): an element or document node with content as its content, any other node
@@ -473,13 +546,13 @@ impl Transformer {
                         }
                     }
                 }
-                Instr::Copy { select, copy_namespaces, body } => {
+                Instr::Copy { select, copy_namespaces, sets, body } => {
                     // With select, the focus changes: there is no current template rule inside (section 6.8).
                     let rule = ctx.rule;
                     if select.is_some() {
                         ctx.rule = None;
                     }
-                    let result = self.copy(select, *copy_namespaces, body, ctx, out);
+                    let result = self.copy(select, *copy_namespaces, sets, body, ctx, out);
                     ctx.rule = rule;
                     result?;
                 }
@@ -516,11 +589,12 @@ impl Transformer {
                     let (normal, tunnel) = self.passed(params, ctx)?;
                     self.apply_one(mode, Candidates::Imported(rule.low..rule.precedence), &normal, &tunnel, ctx, out)?;
                 }
-                Instr::ComputedElement { name, namespace, bindings, body } => {
+                Instr::ComputedElement { name, namespace, bindings, sets, body } => {
                     let lexical = self.avt(name, ctx)?;
                     let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;
                     let name = Self::computed_name(&lexical, namespace, bindings, true, "XTDE0820", "XTDE0830")?;
                     out.start_element(&name, &[])?;
+                    self.use_attribute_sets(sets, ctx, out)?;
                     self.body(body, ctx, out)?;
                     out.end_element()?;
                 }
@@ -578,8 +652,9 @@ impl Transformer {
                     out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
                 }
                 Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
-                Instr::Element { name, namespaces, attributes, body } => {
+                Instr::Element { name, namespaces, attributes, sets, body } => {
                     out.start_element(name, namespaces)?;
+                    self.use_attribute_sets(sets, ctx, out)?;
                     for (attribute, value) in attributes {
                         let value = self.avt(value, ctx)?;
                         out.attribute(attribute, &value)?;
