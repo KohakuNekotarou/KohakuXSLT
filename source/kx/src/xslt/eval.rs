@@ -484,14 +484,18 @@ impl Transformer {
     /// would, then the sequence constructor's result (section 5.7.1); with terminate, the transformation ends with
     /// error-code (XTMM9000 by default, and for a value that is no EQName).
     fn message(&self, value: &Content, terminate: &Option<Avt>, error_code: &Option<Avt>, bindings: &[(String, String)], ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
-        let mut tree = TreeOut::document(&self.stylesheet.base_uri);
-        if let Some(select) = &value.select {
-            for item in self.eval(select, ctx)? {
-                tree.item(&item)?;
+        // Section 23.1: a dynamic error in evaluating select or the content does not fail the transformation; the
+        // message is then one that tells of it. What this processor does not implement, and its limits, still stop it.
+        let document = match self.message_document(value, ctx) {
+            Ok(document) => document,
+            Err(e) if !e.code.starts_with("KX") => {
+                let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+                tree.item(&Item::Atomic(crate::xdm::item::Atomic::string(format!("xsl:message could not be evaluated: {}: {}", e.code, e.message))))?;
+                tree.finish()?
             }
-        }
-        self.body(&value.body, ctx, &mut tree)?;
-        let content = vec![Item::Node(NodeRef::root(&tree.finish()?))];
+            Err(e) => return Err(e),
+        };
+        let content = vec![Item::Node(NodeRef::root(&document))];
         let stop = match terminate {
             None => false,
             Some(t) => match self.avt(t, ctx)?.trim() {
@@ -515,6 +519,18 @@ impl Transformer {
         let mut e = XPathError::new(code, format!("xsl:message terminated the transformation: {text}"));
         e.code_namespace = namespace;
         Err(e)
+    }
+
+    /// The document xsl:message makes (section 23.1): select's value copied, then the content.
+    fn message_document(&self, value: &Content, ctx: &mut Ctx<'_>) -> Result<std::sync::Arc<Document>, XPathError> {
+        let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+        if let Some(select) = &value.select {
+            for item in self.eval(select, ctx)? {
+                tree.item(&item)?;
+            }
+        }
+        self.body(&value.body, ctx, &mut tree)?;
+        tree.finish()
     }
 
     /// The strings xsl:value-of joins (section 11.4.2): select's atomized value; or the sequence constructor's

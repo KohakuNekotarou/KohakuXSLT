@@ -237,3 +237,17 @@ fn namespace_errors() {
     assert_eq!(run("<xsl:element name=':foo'/>"), "XTDE0820");
     assert_eq!(run("<out><xsl:attribute name=':a'/></out>"), "XTDE0850");
 }
+
+#[test]
+fn message_content_errors() {
+    // Section 23.1: a dynamic error in evaluating xsl:message's select or content does not fail the transformation;
+    // the message then is one that tells of the error. terminate still stops it, and its own value is no content.
+    for content in ["<xsl:attribute name='a'/>", "<xsl:value-of select='1 div 0'/>", "<xsl:sequence select='map{}'/>", "<xsl:sequence select='true#0'/>"] {
+        let (result, messages) = run_xsl_messages(&initial(&format!("<xsl:message>{content}</xsl:message><out/>")), None);
+        assert_eq!((result.as_str(), messages.len()), ("<out/>", 1), "{content}");
+    }
+    let (_, messages) = run_xsl_messages(&initial("<xsl:message select='1 div 0'/><out/>"), None);
+    assert!(messages[0].contains("FOAR0001"), "{messages:?}");
+    assert_eq!(run("<xsl:message terminate='yes' select='1 div 0'/>"), "XTMM9000");
+    assert_eq!(run("<xsl:message terminate='maybe'>x</xsl:message>"), "XTDE0030");
+}

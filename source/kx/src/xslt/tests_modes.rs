@@ -201,3 +201,14 @@ fn a_pattern_is_evaluated_once_per_document() {
     assert!(result.starts_with("<out>10000:") && result.matches('.').count() == 10_000, "{}", &result[..result.len().min(80)]);
     assert_eq!(messages, vec!["seen".to_owned()]);
 }
+
+#[test]
+fn template_mode_tokens() {
+    // Section 6.6.1 (XTSE0550): an invalid token in a template's mode list; a prefix not declared is XTSE0280.
+    let t = |modes: &str| run_xsl(&sheet(&format!("<xsl:template name='xsl:initial-template'>x</xsl:template><xsl:template match='p' mode='{modes}'/>")), None);
+    assert_eq!(t("name!1223"), "XTSE0550");
+    assert_eq!(t("a b c# a"), "XTSE0550");
+    assert_eq!(t("a b a"), "XTSE0550");
+    assert_eq!(t("u:a"), "XTSE0280");
+    assert_eq!(t("a f:b Q{urn:q}c"), "x");
+}

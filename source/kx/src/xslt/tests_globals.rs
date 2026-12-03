@@ -239,3 +239,22 @@ fn output_attributes_left_absent() {
     assert_eq!(s("<xsl:output method='html' version='4.01' html-version='5'/>", "<html><br/></html>"), "<!DOCTYPE html><html><br></html>");
     assert_eq!(s("<xsl:output method='html'/>", "<html><br/></html>"), "<!DOCTYPE html><html><br></html>");
 }
+
+#[test]
+fn names_that_begin_with_a_colon() {
+    // ':local' is no lexical QName (its prefix is no NCName), not an unprefixed name.
+    let s = |expr: &str| named(&format!("{MAIN}<xsl:value-of select=\"{expr}\"/></xsl:template>"));
+    assert_eq!(s("system-property(':version')"), "XTDE1390");
+    assert_eq!(s("function-available(':true')"), "XTDE1400");
+    assert_eq!(named(&format!("{MAIN}x</xsl:template><xsl:template name=':t'/>")), "XTSE0020");
+    assert_eq!(named(&format!("<xsl:output cdata-section-elements=':a'/>{MAIN}x</xsl:template>")), "XTSE0020");
+}
+
+#[test]
+fn current_by_a_dynamic_call() {
+    // Section 20.4.1: current called by a dynamic function call is evaluated as if the context item were absent.
+    assert_eq!(named(&format!("<xsl:variable name='f' select='current#0'/>{MAIN}<xsl:for-each select='1 to 2'><xsl:sequence select='$f()'/></xsl:for-each></xsl:template>")), "XTDE1360");
+    assert_eq!(named(&format!("{MAIN}<xsl:for-each select='1'><xsl:sequence select='current#0()'/></xsl:for-each></xsl:template>")), "XTDE1360");
+    assert_eq!(named(&format!("{MAIN}<xsl:for-each select='1'><xsl:sequence select=\"function-lookup(QName('http://www.w3.org/2005/xpath-functions', 'current'), 0)()\"/></xsl:for-each></xsl:template>")), "XTDE1360");
+    assert_eq!(named(&format!("{MAIN}<xsl:for-each select='1 to 2'><xsl:sequence select='current()'/></xsl:for-each></xsl:template>")), "1 2");
+}

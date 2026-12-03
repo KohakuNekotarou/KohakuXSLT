@@ -37,6 +37,8 @@ pub struct CallContext<'a> {
     pub dynamic: &'a mut DynamicContext,
     pub focus: Focus<'a>,
     pub site: &'a CallSite,
+    /// Whether it is a dynamic function call (through a function item), not a static one.
+    pub dynamic_call: bool,
 }
 
 /// A function's implementation: the arguments come converted to the parameters' types by the function conversion

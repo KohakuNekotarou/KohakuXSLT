@@ -21,7 +21,7 @@ fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mu
         let ty = def.parameter(i).ok_or_else(|| XPathError::new("XPTY0004", "a function was given an argument it has no parameter for"))?;
         *value = coerce_argument(std::mem::take(value), ty)?;
     }
-    let mut call = CallContext { dynamic: dc, focus, site };
+    let mut call = CallContext { dynamic: dc, focus, site, dynamic_call: false };
     (def.implementation)(&mut call, &mut values)
 }
 

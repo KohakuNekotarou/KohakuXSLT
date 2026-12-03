@@ -389,7 +389,8 @@ impl Compiler {
                 "#unnamed" => 0,
                 t if t.starts_with('#') => return Err(static_error("XTSE0550", format!("{t} cannot be a template's mode"))),
                 t => {
-                    let name = self.qname(e, t)?;
+                    // A token that is no EQName is XTSE0550; a prefix not declared stays XTSE0280.
+                    let name = self.qname(e, t).map_err(|err| if err.code == "XTSE0020" { static_error("XTSE0550", format!("\"{t}\" in mode=\"{list}\" is no mode name")) } else { err })?;
                     self.mode_index(name)
                 }
             };

@@ -219,7 +219,7 @@ fn call_checked(function: &Item, mut args: Vec<Sequence>, dc: &mut DynamicContex
             match &item.kind {
                 FunctionKind::Builtin { def, site, focus } => {
                     let focus = focus.as_ref().map_or(Focus::ABSENT, |f| Focus::of(&f.item, f.position, f.size));
-                    let mut call = CallContext { dynamic: dc, focus, site };
+                    let mut call = CallContext { dynamic: dc, focus, site, dynamic_call: true };
                     (def.implementation)(&mut call, &mut args)
                 }
                 FunctionKind::Inline { body, captured } => {

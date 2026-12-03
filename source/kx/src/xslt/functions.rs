@@ -153,7 +153,7 @@ fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>, code: &st
         return if crate::core::xmlchars::is_ncname(local) { Ok((uri.to_owned(), local.to_owned())) } else { Err(bad()) };
     }
     let (prefix, local) = text.split_once(':').unwrap_or(("", text));
-    if !crate::core::xmlchars::is_ncname(local) || (!prefix.is_empty() && !crate::core::xmlchars::is_ncname(prefix)) {
+    if !crate::core::xmlchars::is_ncname(local) || (text.contains(':') && !crate::core::xmlchars::is_ncname(prefix)) {
         return Err(bad());
     }
     let uri = if prefix.is_empty() { default_uri.to_owned() } else { call.site.namespaces.resolve(prefix).ok_or_else(bad)? };
@@ -305,7 +305,8 @@ pub(crate) fn library() -> Arc<FunctionLibrary> {
                 result: signature_type("item()"),
                 variadic: false,
                 implementation: Box::new(|call, _| {
-                    let item = state(call.dynamic).and_then(XsltState::current);
+                    // Section 20.4.1: by a dynamic function call (current#0()), as if the context item were absent.
+                    let item = if call.dynamic_call { None } else { state(call.dynamic).and_then(XsltState::current) };
                     item.map(|i| vec![i]).ok_or_else(|| XPathError::new("XTDE1360", "current() is called where there is no current item"))
                 }),
             });

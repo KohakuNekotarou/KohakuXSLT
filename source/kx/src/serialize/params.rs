@@ -165,7 +165,7 @@ fn expanded_name(doc: &Document, element: u32, token: &str) -> Option<ExpandedNa
         return (!uri.contains('{') && is_ncname(local)).then(|| ExpandedName { uri: uri.to_owned(), local: local.to_owned() });
     }
     let (prefix, local) = token.split_once(':').unwrap_or(("", token));
-    if !is_ncname(local) || (!prefix.is_empty() && !is_ncname(prefix)) {
+    if !is_ncname(local) || (token.contains(':') && !is_ncname(prefix)) {
         return None;
     }
     let names = doc.names();

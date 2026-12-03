@@ -195,6 +195,25 @@ fn copy_ast(a: &Ast) -> Ast {
     Ast::new(AstKind::Empty)
 }
 
+/// The functions that are static errors within a pattern (sections 19.2.1, 19.2.2, 15.5.1, 15.5.2), with their codes.
+const NOT_IN_PATTERNS: &[(&str, &str)] =
+    &[("current-group", "XTSE1060"), ("current-grouping-key", "XTSE1070"), ("current-merge-group", "XTSE3470"), ("current-merge-key", "XTSE3500")];
+
+/// The first function of NOT_IN_PATTERNS that a calls or names, with its code.
+fn not_in_patterns(a: &Ast) -> Option<(&'static str, &'static str)> {
+    let mut pending = vec![a];
+    while let Some(x) = pending.pop() {
+        if matches!(x.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef)
+            && is_fn(&x.name)
+            && let Some(&(name, code)) = NOT_IN_PATTERNS.iter().find(|(n, _)| *n == x.name.local)
+        {
+            return Some((name, code));
+        }
+        pending.extend(x.children.iter().map(|c| c.as_ref()));
+    }
+    None
+}
+
 /// Whether a calls current() (or names it).
 fn reads_current(a: &Ast) -> bool {
     let mut pending = vec![a];
@@ -287,6 +306,9 @@ fn test_priority(t: &NodeTest) -> f64 {
 pub(crate) fn compile_pattern(text: &str, sc: &StaticContext, vars: &[VarRef]) -> Result<Vec<(Pattern, f64)>, XPathError> {
     // A pattern is not an expression: text the parser does not take is no pattern (XTSE0340, not XPST0003).
     let ast = parse_xpath(text).map_err(|e| if e.code == "XPST0003" { XPathError::new("XTSE0340", format!("\"{text}\" is not a pattern: {}", e.message)) } else { e })?;
+    if let Some((name, code)) = not_in_patterns(&ast) {
+        return Err(XPathError::new(code, format!("the pattern \"{text}\" uses {name}, which no pattern may")));
+    }
     let mut alternatives: Vec<Box<Ast>> = Vec::new();
     let mut pending = vec![ast];
     while let Some(mut a) = pending.pop() {

@@ -147,3 +147,26 @@ fn a_pattern_that_does_not_parse() {
     assert_eq!(run_xsl(&stylesheet("<xsl:template match='processing-instruction(p:x)' xmlns:p='urn:p'/>"), None), "XTSE0340");
     assert_eq!(run_xsl(&stylesheet("<xsl:template match='a['/>"), None), "XTSE0340");
 }
+
+#[test]
+fn not_schema_aware() {
+    // Section 27.2: a processor that is not schema-aware rejects xsl:import-schema (XTSE1650), before what refers to
+    // a schema's types (XTSE1660).
+    let schema = "<xsl:import-schema namespace='urn:s'/>";
+    assert_eq!(run_xsl(&stylesheet(&format!("{schema}<xsl:template name='xsl:initial-template'>x</xsl:template>")), None), "XTSE1650");
+    assert_eq!(run_xsl(&stylesheet(&format!("{schema}<xsl:template name='xsl:initial-template'><xsl:copy select='1' type='Q{{urn:s}}t'/></xsl:template>")), None), "XTSE1650");
+    assert_eq!(run_xsl(&stylesheet("<xsl:template name='xsl:initial-template'><xsl:copy select='1' type='xs:integer'/></xsl:template>"), None), "XTSE1660");
+}
+
+#[test]
+fn grouping_and_merging_functions_in_a_pattern() {
+    // Sections 19.2.1, 19.2.2, 15.5.1, 15.5.2: current-group, current-grouping-key, current-merge-group and
+    // current-merge-key are static errors within a pattern.
+    let t = |pattern: &str| run_xsl(&stylesheet(&format!("<xsl:template name='xsl:initial-template'>x</xsl:template><xsl:template match=\"{pattern}\"/>")), None);
+    assert_eq!(t("x[. = current-group()]"), "XTSE1060");
+    assert_eq!(t("x[current-grouping-key()]"), "XTSE1070");
+    assert_eq!(t("x[. = current-merge-group('a')] | y"), "XTSE3470");
+    assert_eq!(t("x[. = fn:current-merge-key()]"), "XTSE3500");
+    assert_eq!(t("x[current-group#0]"), "XTSE1060");
+    assert_eq!(t("x[current()]"), "x");
+}

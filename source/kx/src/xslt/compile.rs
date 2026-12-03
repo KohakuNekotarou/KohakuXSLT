@@ -374,7 +374,7 @@ impl Compiler {
             return Ok(QNameValue { prefix: String::new(), uri: uri.to_owned(), local: local.to_owned() });
         }
         let (prefix, local) = text.split_once(':').unwrap_or(("", text));
-        if !xmlchars::is_ncname(local) || (!prefix.is_empty() && !xmlchars::is_ncname(prefix)) {
+        if !xmlchars::is_ncname(local) || (text.contains(':') && !xmlchars::is_ncname(prefix)) {
             return Err(static_error("XTSE0020", format!("\"{text}\" is not a QName")));
         }
         if prefix.is_empty() {
@@ -716,6 +716,11 @@ impl Compiler {
         if xslt {
             let permitted = |target: &str| target != "use-when" && (STANDARD.contains(&target) || own.is_some_and(|o| o.contains(&target)));
             self.evaluate_shadows(e, permitted)?;
+        }
+        // This processor is not schema-aware (section 27.2): an xsl:import-schema declaration that use-when keeps is
+        // XTSE1650, reported here so that it comes before what refers to the schema's types (XTSE1660).
+        if xslt && local == "import-schema" && !outermost && doc.kind_of(doc.parent_of(doc.parent_of(e))) == NodeKind::Document {
+            return Err(static_error("XTSE1650", "a processor that is not schema-aware has no xsl:import-schema"));
         }
         let own_version = match (xslt, local) {
             (true, "output") => None,
