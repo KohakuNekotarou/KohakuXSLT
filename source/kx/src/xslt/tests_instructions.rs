@@ -131,3 +131,55 @@ fn copy_without_select_keeps_the_focus() {
     let body = "<xsl:for-each select='*/*'><xsl:copy select='.'><xsl:value-of select='position(), last()'/></xsl:copy></xsl:for-each>";
     assert_eq!(run_on("<r><a/><b/></r>", body), "<a>1 1</a><b>1 1</b>");
 }
+
+#[test]
+fn xslt_functions_of_instructions_to_come() {
+    // Section G.2's functions are all known (function-available, xslt30-test use-when-0407a). Those whose instruction
+    // or declaration is still to come find what it would make absent, as the specification says then; the others
+    // are not implemented yet (KXNI0001), not unknown (XPST0017).
+    assert_eq!(run("<xsl:value-of select=\"function-available('key'), function-available('document', 2), function-available('copy-of', 1), function-available('current-group')\"/>"), "true true true true");
+    assert_eq!(run("<xsl:sequence select='current-group()'/>"), "XTDE1061");
+    assert_eq!(run("<xsl:sequence select='current-grouping-key()'/>"), "XTDE1071");
+    assert_eq!(run("<xsl:sequence select='current-merge-group()'/>"), "XTDE3480");
+    assert_eq!(run("<xsl:sequence select='current-merge-key()'/>"), "XTDE3510");
+    assert_eq!(run("<xsl:sequence select=\"key('k', 1)\"/>"), "XTDE1260");
+    assert_eq!(run("<xsl:sequence select=\"accumulator-after('a')\"/>"), "XTDE3340");
+    assert_eq!(run("<xsl:value-of select='string-length(regex-group(1))'/>"), "0");
+    for call in ["document('a.xml')", "copy-of(1)", "snapshot(1)", "current-output-uri()", "stream-available('a.xml')"] {
+        assert_eq!(run(&format!("<xsl:sequence select=\"{call}\"/>")), "KXNI0001", "{call}");
+    }
+}
+
+#[test]
+fn sequence_with_a_sequence_constructor() {
+    // Section 11.6 (xsl:sequence): select or the contained sequence constructor (XTSE3185 for both; xsl:fallback
+    // children do not count); neither gives the empty sequence.
+    assert_eq!(run("<out><xsl:sequence><xsl:value-of select='1'/><xsl:text>|</xsl:text><xsl:value-of select='2'/></xsl:sequence></out>"), "<out>1|2</out>");
+    assert_eq!(run("<xsl:value-of select='count(1)'/><xsl:sequence/>"), "1");
+    assert_eq!(run("<xsl:sequence select='1'><xsl:fallback>x</xsl:fallback></xsl:sequence>"), "1");
+    assert_eq!(run("<xsl:sequence select='1'><a/></xsl:sequence>"), "XTSE3185");
+}
+
+#[test]
+fn zero_length_text_nodes() {
+    // xsl:value-of and xsl:text construct a text node even when it is zero-length (section 11.4); a raw sequence keeps
+    // it, content drops it (section 5.7.1) after it has parted the atomic values on either side.
+    let length_and_count = |body: &str| run(&format!("<xsl:variable name='t' as='text()'>{body}</xsl:variable><xsl:value-of select='string-length($t), count($t)'/>"));
+    assert_eq!(length_and_count("<xsl:value-of select=\"''\"/>"), "0 1");
+    assert_eq!(length_and_count("<xsl:text/>"), "0 1");
+    assert_eq!(run("<out><xsl:sequence select=\"'a'\"/><xsl:text/><xsl:sequence select=\"'b'\"/></out>"), "<out>ab</out>");
+    assert_eq!(run("<out><xsl:sequence select=\"'a'\"/><xsl:sequence select=\"'b'\"/></out>"), "<out>a b</out>");
+    assert_eq!(run("<out><xsl:value-of select=\"''\"/></out>"), "<out/>");
+}
+
+#[test]
+fn simple_content_from_select_and_value_templates() {
+    // Section 5.7.2 for select and for value templates too: zero-length text nodes are discarded and adjacent text
+    // nodes merged before the strings are joined (the f:wrap example of section 11.4).
+    let w = "<xsl:variable name='w' as='text()*'><xsl:text>(</xsl:text><xsl:value-of select=\"'x'\"/><xsl:text>)</xsl:text></xsl:variable><xsl:variable name='t' as='text()'><xsl:text/></xsl:variable>";
+    assert_eq!(run(&format!("{w}<xsl:value-of select='$w'/>")), "(x)");
+    assert_eq!(run(&format!("{w}<xsl:value-of select='data($w)'/>")), "( x )");
+    assert_eq!(run(&format!("{w}<xsl:value-of select=\"'a', $t, 'b'\" separator='-'/>")), "a-b");
+    assert_eq!(run(&format!("{w}<out a='{{$w}}' b='{{$t, 1}}'/>")), "<out a=\"(x)\" b=\"1\"/>");
+    assert_eq!(run(&format!("{w}<out xsl:expand-text='yes'>{{$w}}</out>")), "<out>(x)</out>");
+}

@@ -234,7 +234,30 @@ impl Transformer {
         Ok(atoms.iter().map(|a| if let Item::Atomic(a) = a { a.canonical() } else { String::new() }).collect())
     }
 
-    /// An attribute value template's value: each expression's atomized value joined by spaces.
+    /// A sequence's strings as simple content takes them (section 5.7.2): zero-length text nodes discarded, adjacent
+    /// text nodes merged, then atomized and cast to strings.
+    fn simple_strings(items: &[Item]) -> Result<Vec<String>, XPathError> {
+        let mut out: Vec<String> = Vec::new();
+        let mut text: Option<String> = None;
+        for item in items {
+            match item {
+                Item::Node(n) if n.kind() == NodeKind::Text => text.get_or_insert_with(String::new).push_str(&n.string_value()),
+                _ => {
+                    if let Some(t) = text.take().filter(|t| !t.is_empty()) {
+                        out.push(t);
+                    }
+                    out.extend(Self::strings(std::slice::from_ref(item))?);
+                }
+            }
+        }
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            out.push(t);
+        }
+        Ok(out)
+    }
+
+    /// An attribute value template's value: each expression's value as simple content, joined by spaces (sections
+    /// 5.6, 5.7.2).
     fn avt(&self, avt: &Avt, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
         let mut out = String::new();
         for part in &avt.0 {
@@ -242,7 +265,7 @@ impl Transformer {
                 AvtPart::Text(t) => out.push_str(t),
                 AvtPart::Expr(e) => {
                     let value = self.eval(e, ctx)?;
-                    out.push_str(&Self::strings(&value)?.join(" "));
+                    out.push_str(&Self::simple_strings(&value)?.join(" "));
                 }
             }
         }
@@ -457,27 +480,11 @@ impl Transformer {
     fn value_of_strings(&self, select: &Option<Expr>, body: &Body, ctx: &mut Ctx<'_>) -> Result<Vec<String>, XPathError> {
         if let Some(select) = select {
             let value = self.eval(select, ctx)?;
-            return Self::strings(&value);
+            return Self::simple_strings(&value);
         }
         let mut items = SequenceOut::default();
         self.body(body, ctx, &mut items)?;
-        let mut out: Vec<String> = Vec::new();
-        let mut text: Option<String> = None;
-        for item in &items.items {
-            match item {
-                Item::Node(n) if n.kind() == NodeKind::Text => text.get_or_insert_with(String::new).push_str(&n.string_value()),
-                _ => {
-                    if let Some(t) = text.take().filter(|t| !t.is_empty()) {
-                        out.push(t);
-                    }
-                    out.extend(Self::strings(std::slice::from_ref(item))?);
-                }
-            }
-        }
-        if let Some(t) = text.filter(|t| !t.is_empty()) {
-            out.push(t);
-        }
-        Ok(out)
+        Self::simple_strings(&items.items)
     }
 
     /// Evaluates the sequence constructor body, writing to out.
@@ -644,7 +651,7 @@ impl Transformer {
                     }
                     out.namespace(&prefix, &uri)?;
                 }
-                Instr::Fallback(body) => self.body(body, ctx, out)?,
+                Instr::Block(body) => self.body(body, ctx, out)?,
                 Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
                 Instr::Document(body) => {
                     let mut tree = TreeOut::document(&self.stylesheet.base_uri);

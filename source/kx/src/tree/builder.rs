@@ -80,6 +80,13 @@ impl TreeBuilder {
         index
     }
 
+    /// A zero-length text node: one that only a transformation makes (XSLT 3.0 section 11.4), never inside an
+    /// element it builds, where such a node is dropped (section 5.7.1).
+    pub(crate) fn zero_length_text(&mut self) {
+        self.flush_text();
+        self.add_node(NodeKind::Text, NodeName::default(), "");
+    }
+
     fn flush_text(&mut self) {
         if self.pending_text.is_empty() {
             return;

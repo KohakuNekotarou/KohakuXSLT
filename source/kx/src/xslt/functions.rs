@@ -253,7 +253,46 @@ fn add_static_functions(lib: &mut FunctionLibrary) {
     ));
 }
 
-/// The library of the stylesheet's expressions: the static library and current().
+/// The functions of section G.2 whose instructions and declarations are still to come. With no xsl:for-each-group,
+/// xsl:merge, xsl:analyze-string, xsl:key or xsl:accumulator to compile, what those would set up is absent - the
+/// errors and value the specification gives then; the others are not implemented yet (KXNI0001).
+fn add_functions_to_come(lib: &mut FunctionLibrary) {
+    let mut add = |local: &str, params: &[&str], result: &str, implementation: crate::xpath::functions::FunctionImpl| {
+        lib.add(FunctionDef {
+            uri: FN_NAMESPACE.to_owned(),
+            local: local.to_owned(),
+            params: params.iter().map(|p| signature_type(p)).collect(),
+            result: signature_type(result),
+            variadic: false,
+            implementation,
+        });
+    };
+    let error = |code: &'static str, message: &'static str| -> crate::xpath::functions::FunctionImpl { Box::new(move |_, _| Err(XPathError::new(code, message))) };
+    let to_come = |name: &'static str| -> crate::xpath::functions::FunctionImpl {
+        Box::new(move |_, _| Err(XPathError::new("KXNI0001", format!("fn:{name} is not implemented yet"))))
+    };
+    add("current-group", &[], "item()*", error("XTDE1061", "current-group() is called where there is no current group"));
+    add("current-grouping-key", &[], "xs:anyAtomicType*", error("XTDE1071", "current-grouping-key() is called where there is no current grouping key"));
+    add("current-merge-group", &[], "item()*", error("XTDE3480", "current-merge-group() is called where there is no current merge group"));
+    add("current-merge-group", &["xs:string"], "item()*", error("XTDE3480", "current-merge-group() is called where there is no current merge group"));
+    add("current-merge-key", &[], "xs:anyAtomicType*", error("XTDE3510", "current-merge-key() is called where there is no current merge key"));
+    add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", error("XTDE1260", "key() names no xsl:key declaration"));
+    add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", error("XTDE1260", "key() names no xsl:key declaration"));
+    add("accumulator-before", &["xs:string"], "item()*", error("XTDE3340", "accumulator-before() names no xsl:accumulator declaration"));
+    add("accumulator-after", &["xs:string"], "item()*", error("XTDE3340", "accumulator-after() names no xsl:accumulator declaration"));
+    // No current captured substrings: the zero-length string (section 17.2).
+    add("regex-group", &["xs:integer"], "xs:string", Box::new(|_, _| Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(""))])));
+    add("document", &["item()*"], "node()*", to_come("document"));
+    add("document", &["item()*", "node()"], "node()*", to_come("document"));
+    add("copy-of", &[], "item()*", to_come("copy-of"));
+    add("copy-of", &["item()*"], "item()*", to_come("copy-of"));
+    add("snapshot", &[], "item()*", to_come("snapshot"));
+    add("snapshot", &["item()*"], "item()*", to_come("snapshot"));
+    add("current-output-uri", &[], "xs:anyURI?", to_come("current-output-uri"));
+    add("stream-available", &["xs:string?"], "xs:boolean", to_come("stream-available"));
+}
+
+/// The library of the stylesheet's expressions: the static library, current(), and the functions to come.
 pub(crate) fn library() -> Arc<FunctionLibrary> {
     static LIBRARY: OnceLock<Arc<FunctionLibrary>> = OnceLock::new();
     LIBRARY
@@ -270,6 +309,7 @@ pub(crate) fn library() -> Arc<FunctionLibrary> {
                     item.map(|i| vec![i]).ok_or_else(|| XPathError::new("XTDE1360", "current() is called where there is no current item"))
                 }),
             });
+            add_functions_to_come(&mut lib);
             Arc::new(lib)
         })
         .clone()

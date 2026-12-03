@@ -67,7 +67,7 @@ fn stylesheet_functions() {
     // Recursion, overloading by arity, the result converted to as (XTTE0780).
     let fact = "<xsl:function name='f:fact'><xsl:param name='n'/><xsl:sequence select='if ($n le 1) then 1 else $n * f:fact($n - 1)'/></xsl:function>";
     assert_eq!(named(&format!("{fact}{MAIN}<xsl:value-of select='f:fact(10)'/></xsl:template>")), "3628800");
-    assert_eq!(named(&format!("<xsl:function name='f:g'><xsl:param name='a'/>1</xsl:function><xsl:function name='f:g'><xsl:param name='a'/><xsl:param name='b'/>2</xsl:function>{MAIN}<xsl:value-of select=\"f:g(0), f:g(0, 0)\"/></xsl:template>")), "1 2");
+    assert_eq!(named(&format!("<xsl:function name='f:g'><xsl:param name='a'/>1</xsl:function><xsl:function name='f:g'><xsl:param name='a'/><xsl:param name='b'/>2</xsl:function>{MAIN}<xsl:value-of select=\"f:g(0), f:g(0, 0)\"/></xsl:template>")), "12"); // two text nodes, merged (5.7.2)
     assert_eq!(named(&format!("<xsl:function name='f:h' as='xs:integer'><xsl:sequence select=\"'x'\"/></xsl:function>{MAIN}<xsl:value-of select='f:h()'/></xsl:template>")), "XTTE0780");
     // A function's name is in a namespace (XTSE0740); one name and arity once (XTSE0770); a parameter has no default (XTSE0760).
     assert_eq!(named(&format!("<xsl:function name='g'/>{MAIN}</xsl:template>")), "XTSE0740");

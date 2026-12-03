@@ -227,6 +227,13 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
     if uri == XSLT_NAMESPACE {
         if local != "stylesheet" && local != "transform" {
             // Its attributes and those of its content first, as for a stylesheet (section 3.5 and those of each element).
+            if local == "package" {
+                // Read as a stylesheet module is, so that its static errors are reported; running a package waits for
+                // packages (section 3.5).
+                let decls = c.collect(root, &options.resources)?;
+                c.stylesheet(root, &decls)?;
+                return Err(not_yet("xsl:package"));
+            }
             c.check_attributes(root)?;
             return Err(static_error("XTSE0010", format!("xsl:{local} cannot be the outermost element of a stylesheet")));
         }
@@ -836,7 +843,7 @@ impl Compiler {
                     } else if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
                         // An extension instruction (section 24.2): this processor has none, so its fallback.
                         out.push(match self.fallbacks(child)? {
-                            Some(body) => Instr::Fallback(body),
+                            Some(body) => Instr::Block(body),
                             None => Instr::Unavailable(format!("Q{{{}}}{}", self.name(child).0, self.name(child).1)),
                         });
                     } else {
@@ -964,9 +971,7 @@ impl Compiler {
                         _ => {}
                     }
                 }
-                if text.is_empty() {
-                    return Ok(None);
-                }
+                // An empty xsl:text still constructs a (zero-length) text node (section 11.4.2).
                 self.text_instruction(e, &text)?
             }
             "if" => {
@@ -1044,8 +1049,13 @@ impl Compiler {
                 Instr::Message { value: self.content(e, "XTSE0010")?, terminate, error_code, bindings }
             }
             "sequence" => {
-                let select = self.attribute(e, "select").unwrap_or("()").to_owned();
-                Instr::Sequence(self.xpath(e, &select)?)
+                // select or the contained sequence constructor (XTSE3185 for both; xsl:fallback is not part of it).
+                let body = self.body(e)?;
+                match self.optional_xpath(e, "select")? {
+                    Some(_) if !body.is_empty() => return Err(static_error("XTSE3185", "xsl:sequence has both a select attribute and content")),
+                    Some(select) => Instr::Sequence(select),
+                    None => Instr::Block(body),
+                }
             }
             "apply-templates" => {
                 let implicit = self.attribute(e, "select").is_none();
@@ -1085,7 +1095,7 @@ impl Compiler {
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
             // With forwards compatible behavior, an element that is no instruction does its fallback (section 3.10).
             _ if self.forwards(e) => match self.fallbacks(e)? {
-                Some(body) => Instr::Fallback(body),
+                Some(body) => Instr::Block(body),
                 None => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction, and has no xsl:fallback"))),
             },
             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction"))),

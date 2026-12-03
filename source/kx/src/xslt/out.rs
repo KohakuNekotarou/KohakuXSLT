@@ -228,12 +228,14 @@ impl Out for TreeOut {
     }
 
     fn text(&mut self, text: &str) -> R {
+        // A zero-length text node adds nothing to content, but it parts the atomic values on either side (section
+        // 5.7.1: strings are joined only when adjacent, and the node is removed after that).
+        self.last_atomic = false;
         if text.is_empty() {
             return Ok(());
         }
         self.flush()?;
         self.builder.characters(text);
-        self.last_atomic = false;
         Ok(())
     }
 
@@ -364,7 +366,11 @@ impl Out for SequenceOut {
     fn text(&mut self, text: &str) -> R {
         match self.tree.as_mut() {
             Some(t) => t.text(text),
-            None if text.is_empty() => Ok(()),
+            // A raw sequence keeps a zero-length text node (section 11.4).
+            None if text.is_empty() => self.lone(|t| {
+                t.builder.zero_length_text();
+                Ok(())
+            }),
             None => self.lone(|t| t.text(text)),
         }
     }

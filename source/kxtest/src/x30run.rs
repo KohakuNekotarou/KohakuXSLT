@@ -531,7 +531,8 @@ impl Judge<'_> {
                     Err(e) => return self.note(&format!("{what} (no string value: {} {})", e.code, e.message)),
                 };
                 let mut expected = text.clone();
-                if is_true_attribute(assertion, "normalize-space") {
+                // normalize-space is true unless it says otherwise (catalog-schema.xsd).
+                if !matches!(attribute(assertion, "normalize-space").trim(), "false" | "0") {
                     actual = collapse_space(&actual);
                     expected = collapse_space(&expected);
                 }
@@ -822,12 +823,16 @@ mod tests {
         write(&format!("{root}/tests/t/name.xsl"), &initial("<out><xsl:value-of select='name(.)'/></out>"));
         let static_param = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='p' static='yes' select=\"'d'\"/><xsl:template name='xsl:initial-template'><out xsl:use-when=\"$p = 's'\"><xsl:value-of select='$p'/></out></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/static.xsl"), &static_param);
+        write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
         };
         let cases = [
             case("xml", "one.xsl", "", "<assert-xml><![CDATA[<out>1</out>]]></assert-xml>"),
             case("xml-space", "one.xsl", "", "<assert-xml><![CDATA[ <out>1</out>\n ]]></assert-xml>"),
+            // assert-string-value normalizes space unless normalize-space="false" (catalog-schema.xsd: default true).
+            case("string-spaced", "spaced.xsl", "", "<assert-string-value>s</assert-string-value>"),
+            case("string-exact", "spaced.xsl", "", "<assert-string-value normalize-space='false'>s</assert-string-value>"),
             case("assert", "one.xsl", "", "<assert>/out = '1'</assert>"),
             case("string", "one.xsl", "", "<assert-string-value>1</assert-string-value>"),
             case("wrong", "one.xsl", "", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
@@ -850,10 +855,11 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "error", "any", "not", "matches", "source", "source-select", "static"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "error", "any", "not", "matches", "source", "source-select", "static"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
+        assert!(verdict("string-exact").starts_with("fail"), "{}", verdict("string-exact"));
         assert!(verdict("wrong-error").starts_with("wrongError"), "{}", verdict("wrong-error"));
         assert!(verdict("streaming").starts_with("n/a"), "{}", verdict("streaming"));
         assert_eq!(verdict("old"), "(none)"); // not a case of XSLT 3.0

@@ -61,3 +61,15 @@ fn errors_name_their_codes() {
     assert_eq!(run_xsl(&initial("<xsl:value-of select='1 div 0'/>"), None), "FOAR0001");
     assert_eq!(run_xsl(&initial("<xsl:number/>"), None), "KXNI0001");
 }
+
+#[test]
+fn a_package_is_still_to_come() {
+    // Section 3.5: xsl:package as the outermost element is a package, not an error (KXNI0001 until packages come);
+    // it is read as a stylesheet is, so its static errors are reported.
+    let package = |content: &str| super::test_helpers::run_xsl(&format!("<xsl:package version='3.0' xmlns:xsl='{}'>{content}</xsl:package>", super::test_helpers::XSL), None);
+    assert_eq!(package("<xsl:template name='xsl:initial-template'>x</xsl:template>"), "KXNI0001");
+    assert_eq!(package("<xsl:param name='p' visibility='private'/>"), "XTSE0090");
+    // Its static parameters are known to its shadow attributes, as a stylesheet's are (xslt30-test accumulator-001).
+    assert_eq!(package("<xsl:param name='s' static='yes' select=\"'no'\"/><xsl:mode _streamable='{$s}'/>"), "KXNI0001");
+    assert_eq!(package("<xsl:template name='xsl:initial-template'><xsl:value-of select='$nope'/></xsl:template>"), "XPST0008");
+}

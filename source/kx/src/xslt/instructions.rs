@@ -193,8 +193,9 @@ pub(crate) enum Instr {
     CallTemplate { template: usize, params: Vec<WithParam> },
     NextMatch { params: Vec<WithParam> },
     ApplyImports { params: Vec<WithParam> },
-    /// The xsl:fallback children of an instruction this processor does not have (sections 3.10, 24.2.3).
-    Fallback(Body),
+    /// A sequence constructor evaluated where it stands: an xsl:sequence's content (section 11.6), or the xsl:fallback
+    /// children of an instruction this processor does not have (sections 3.10, 24.2.3).
+    Block(Body),
     /// An extension instruction this processor does not have, without xsl:fallback (its name): XTDE1450 when evaluated.
     Unavailable(String),
 }
