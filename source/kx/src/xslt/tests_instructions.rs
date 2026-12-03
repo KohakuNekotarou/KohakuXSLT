@@ -198,3 +198,42 @@ fn attributes_in_a_document_node() {
     assert_eq!(run("<xsl:variable name='v'><xsl:attribute name='a'/></xsl:variable><xsl:sequence select='$v'/>"), "XTDE0420");
     assert_eq!(run("<out><x/><xsl:attribute name='a'>1</xsl:attribute></out>"), "XTDE0410");
 }
+
+#[test]
+fn inherit_namespaces() {
+    // Sections 11.1.2, 11.2, 11.9.1: inherit-namespaces="no" keeps an element's namespace nodes from its children; a
+    // default namespace is undeclared for them, a prefix too (XML 1.0 serialization cannot write that).
+    assert_eq!(
+        run("<xsl:element name='d' namespace='urn:x' inherit-namespaces='no'><x:s xmlns:x='urn:x'><e/></x:s></xsl:element>"),
+        "<d xmlns=\"urn:x\"><x:s xmlns=\"\" xmlns:x=\"urn:x\"><e/></x:s></d>"
+    );
+    let prefixes = |path: &str, tree: &str| run(&format!("<xsl:variable name='t'>{tree}</xsl:variable><xsl:value-of select='sort(in-scope-prefixes($t/{path}))'/>"));
+    // A literal result element child has the stylesheet's namespace nodes of its own; xsl:element's has none.
+    assert_eq!(prefixes("d/e", "<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><xsl:element name='e'/></d>"), "xml");
+    assert_eq!(prefixes("d/e", "<d xmlns:p='urn:p'><xsl:element name='e'/></d>"), "p xml");
+    assert_eq!(prefixes("d/e", "<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><e/></d>"), "p xml");
+    assert_eq!(prefixes("d/e/f", "<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><xsl:element name='e'><xsl:element name='f'/></xsl:element></d>"), "xml");
+    assert_eq!(prefixes("d/*", "<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><xsl:element name='p:e'/></d>"), "p xml");
+    // Only the namespace nodes made for that element stay with it; an outer element's pass on (xslt30-test
+    // element-0306): its own binding of a prefix gives way to the outer one.
+    assert_eq!(prefixes("o/*/e", "<o xmlns:q='urn:q'><xsl:element name='d' namespace='urn:x' inherit-namespaces='no'><xsl:element name='e'/></xsl:element></o>"), "q xml");
+    assert_eq!(prefixes("o/d/e", "<o xmlns:q='urn:q'><d xmlns:q='urn:q2' xsl:inherit-namespaces='no'><xsl:element name='e'/></d></o>"), "q xml");
+    assert_eq!(run("<o xmlns:q='urn:q'><d xmlns:q='urn:q2' xsl:inherit-namespaces='no'><xsl:element name='e'/></d></o>"), "<o xmlns:q=\"urn:q\"><d xmlns:q=\"urn:q2\"><e xmlns:q=\"urn:q\"/></d></o>");
+    let copy = "<xsl:variable name='s'><a xmlns:p='urn:p'/></xsl:variable><xsl:for-each select='$s/a'><xsl:copy inherit-namespaces='no'><c/></xsl:copy></xsl:for-each>";
+    assert_eq!(prefixes("a/c", copy), "xml");
+    assert_eq!(run("<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><xsl:element name='e'/></d>"), "<d xmlns:p=\"urn:p\"><e/></d>");
+}
+
+#[test]
+fn namespace_errors() {
+    // Section 5.7.1: XTDE0440 for a default namespace node on an element in no namespace; sections 11.2, 11.3, 11.7:
+    // the xmlns namespace is no element's, attribute's or namespace node's (XTDE0835, XTDE0865, XTDE0905); a name
+    // that starts with a colon is no QName (XTDE0820, XTDE0850).
+    assert_eq!(run("<out><xsl:namespace name=''>urn:d</xsl:namespace></out>"), "XTDE0440");
+    assert_eq!(run("<x:out xmlns:x='urn:x'><xsl:namespace name=''>urn:d</xsl:namespace></x:out>"), "<x:out xmlns:x=\"urn:x\" xmlns=\"urn:d\"/>");
+    assert_eq!(run("<out><xsl:namespace name='p'>http://www.w3.org/2000/xmlns/</xsl:namespace></out>"), "XTDE0905");
+    assert_eq!(run("<xsl:element name='e' namespace='http://www.w3.org/2000/xmlns/'/>"), "XTDE0835");
+    assert_eq!(run("<out><xsl:attribute name='a:b' namespace='http://www.w3.org/2000/xmlns/'/></out>"), "XTDE0865");
+    assert_eq!(run("<xsl:element name=':foo'/>"), "XTDE0820");
+    assert_eq!(run("<out><xsl:attribute name=':a'/></out>"), "XTDE0850");
+}

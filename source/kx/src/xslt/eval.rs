@@ -14,6 +14,7 @@ use crate::core::error::XPathError;
 use crate::serialize::{Method, serialize};
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::core::xmlchars;
+use crate::xml::XMLNS_NAMESPACE;
 use crate::xdm::item::{Item, QNameValue, Sequence, atomize, effective_boolean_value, string_value};
 use crate::xpath::sequence_types::coerce_argument;
 use crate::xpath::{DynamicContext, Focus, evaluate_with_focus};
@@ -340,9 +341,13 @@ impl Transformer {
 
     /// A lexical QName (or URIQualifiedName) made the name of a computed element or attribute (sections 11.2, 11.3):
     /// with namespace given, that URI (and the lexical prefix); else the prefix from bindings - the default namespace
-    /// for an unprefixed element name, none for an attribute's. invalid: the code for what is not a QName; unbound:
-    /// for a prefix not in scope.
-    fn computed_name(lexical: &str, namespace: Option<String>, bindings: &[(String, String)], element: bool, invalid: &str, unbound: &str) -> Result<OutName, XPathError> {
+    /// for an unprefixed element name, none for an attribute's. The codes: for what is not a QName, for a prefix not
+    /// in scope, for the namespace http://www.w3.org/2000/xmlns/.
+    fn computed_name(lexical: &str, namespace: Option<String>, bindings: &[(String, String)], element: bool, [invalid, unbound, xmlns]: [&str; 3]) -> Result<OutName, XPathError> {
+        // Any string is an xs:anyURI (XSD 1.1, the types of this processor); the xmlns namespace is no node's.
+        if namespace.as_deref() == Some(XMLNS_NAMESPACE) {
+            return Err(XPathError::new(xmlns, "a name cannot be in the xmlns namespace"));
+        }
         let text = lexical.trim_matches(xmlchars::is_whitespace);
         if let Some(rest) = text.strip_prefix("Q{")
             && let Some((uri, local)) = rest.split_once('}')
@@ -351,7 +356,7 @@ impl Transformer {
             return Ok(OutName { prefix: String::new(), uri: namespace.unwrap_or_else(|| uri.to_owned()), local: local.to_owned() });
         }
         let (prefix, local) = text.split_once(':').unwrap_or(("", text));
-        if !xmlchars::is_ncname(local) || (!prefix.is_empty() && !xmlchars::is_ncname(prefix)) {
+        if !xmlchars::is_ncname(local) || (text.contains(':') && !xmlchars::is_ncname(prefix)) {
             return Err(XPathError::new(invalid, format!("\"{text}\" is not a QName")));
         }
         let uri = match namespace {
@@ -369,8 +374,9 @@ impl Transformer {
         Ok(OutName { prefix: prefix.to_owned(), uri, local: local.to_owned() })
     }
 
-    /// The node xsl:copy copies (section 11.9.1): the context item, or select's one item.
-    fn copy(&self, select: &Option<Expr>, copy_namespaces: bool, sets: &[usize], body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+    /// The node xsl:copy copies (section 11.9.1): the context item, or select's one item; [copy-namespaces,
+    /// inherit-namespaces].
+    fn copy(&self, select: &Option<Expr>, [copy_namespaces, inherit]: [bool; 2], sets: &[usize], body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let item = match select {
             Some(s) => match self.eval(s, ctx)?.as_slice() {
                 [item] => item.clone(),
@@ -383,6 +389,9 @@ impl Transformer {
         // or with select the item selected at position 1 of 1 (section 11.9.1).
         let sets = if matches!(&item, Item::Node(n) if n.kind() == NodeKind::Element) { sets } else { &[] };
         let content = |s: &Self, ctx: &mut Ctx<'_>, out: &mut dyn Out| {
+            if !inherit {
+                out.no_inherit();
+            }
             s.use_attribute_sets(sets, ctx, out)?;
             s.body(body, ctx, out)
         };
@@ -498,7 +507,7 @@ impl Transformer {
         }
         let (code, namespace) = match error_code {
             None => ("XTMM9000".to_owned(), ERR_NAMESPACE.to_owned()),
-            Some(c) => match Self::computed_name(&self.avt(c, ctx)?, None, bindings, false, "XTMM9000", "XTMM9000") {
+            Some(c) => match Self::computed_name(&self.avt(c, ctx)?, None, bindings, false, ["XTMM9000"; 3]) {
                 Ok(name) => (name.local, name.uri),
                 Err(_) => ("XTMM9000".to_owned(), ERR_NAMESPACE.to_owned()),
             },
@@ -586,13 +595,13 @@ impl Transformer {
                         }
                     }
                 }
-                Instr::Copy { select, copy_namespaces, sets, body } => {
+                Instr::Copy { select, copy_namespaces, inherit, sets, body } => {
                     // With select, the focus changes: there is no current template rule inside (section 6.8).
                     let rule = ctx.rule;
                     if select.is_some() {
                         ctx.rule = None;
                     }
-                    let result = self.copy(select, *copy_namespaces, sets, body, ctx, out);
+                    let result = self.copy(select, [*copy_namespaces, *inherit], sets, body, ctx, out);
                     ctx.rule = rule;
                     result?;
                 }
@@ -629,11 +638,14 @@ impl Transformer {
                     let (normal, tunnel) = self.passed(params, ctx)?;
                     self.apply_one(mode, Candidates::Imported(rule.low..rule.precedence), &normal, &tunnel, ctx, out)?;
                 }
-                Instr::ComputedElement { name, namespace, bindings, sets, body } => {
+                Instr::ComputedElement { name, namespace, bindings, sets, inherit, body } => {
                     let lexical = self.avt(name, ctx)?;
                     let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;
-                    let name = Self::computed_name(&lexical, namespace, bindings, true, "XTDE0820", "XTDE0830")?;
+                    let name = Self::computed_name(&lexical, namespace, bindings, true, ["XTDE0820", "XTDE0830", "XTDE0835"])?;
                     out.start_element(&name, &[])?;
+                    if !inherit {
+                        out.no_inherit();
+                    }
                     self.use_attribute_sets(sets, ctx, out)?;
                     self.body(body, ctx, out)?;
                     out.end_element()?;
@@ -644,7 +656,7 @@ impl Transformer {
                     if namespace.is_none() && lexical.trim() == "xmlns" {
                         return Err(XPathError::new("XTDE0855", "an attribute cannot be named xmlns"));
                     }
-                    let name = Self::computed_name(&lexical, namespace, bindings, false, "XTDE0850", "XTDE0860")?;
+                    let name = Self::computed_name(&lexical, namespace, bindings, false, ["XTDE0850", "XTDE0860", "XTDE0865"])?;
                     let text = self.content(value, ctx)?;
                     out.attribute(&name, &text)?;
                 }
@@ -682,6 +694,10 @@ impl Transformer {
                     if (prefix == "xml") != (uri == crate::xml::XML_NAMESPACE) {
                         return Err(XPathError::new("XTDE0925", "the prefix xml and the XML namespace go only together"));
                     }
+                    // Any string is an xs:anyURI (XSD 1.1, the types of this processor); the xmlns namespace is none.
+                    if uri == XMLNS_NAMESPACE {
+                        return Err(XPathError::new("XTDE0905", "a namespace node cannot bind the xmlns namespace"));
+                    }
                     out.namespace(&prefix, &uri)?;
                 }
                 Instr::Block(body) => self.body(body, ctx, out)?,
@@ -692,8 +708,11 @@ impl Transformer {
                     out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
                 }
                 Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
-                Instr::Element { name, namespaces, attributes, sets, body } => {
+                Instr::Element { name, namespaces, attributes, sets, inherit, body } => {
                     out.start_element(name, namespaces)?;
+                    if !inherit {
+                        out.no_inherit();
+                    }
                     self.use_attribute_sets(sets, ctx, out)?;
                     for (attribute, value) in attributes {
                         let value = self.avt(value, ctx)?;

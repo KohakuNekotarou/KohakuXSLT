@@ -71,7 +71,8 @@ fn numbering_picture(name: &str) -> Option<&'static str> {
 /// Whether this processor has what a dependency names (feature, or another kind with its value).
 fn has(kind: &str, value: &str) -> bool {
     match kind {
-        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5"),
+        // XSD_1.1: this processor's types are XSD 1.1's (any string an xs:anyURI ...), as qt3run's xsd-version.
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1"),
         "unicode-version" => value.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major <= 16),
         "year_component_values" => true,
         "additional_normalization_form" | "unparsed_text_encoding" | "default_output_encoding" | "default_calendar_in_date_formatting_functions" => true,
@@ -884,6 +885,8 @@ mod tests {
             // assert-serialization: the whitespace around a document type declaration is no difference.
             case("doctype", "xhtml.xsl", "", "<assert-serialization><![CDATA[<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body></body></html>]]></assert-serialization>"),
             case("doctype-other", "xhtml.xsl", "", "<assert-serialization><![CDATA[<!DOCTYPE html SYSTEM \"x\"><html xmlns=\"http://www.w3.org/1999/xhtml\"><body></body></html>]]></assert-serialization>"),
+            // This processor's types are XSD 1.1's (as qt3run's xsd-version).
+            case("xsd10", "one.xsl", "<dependencies><feature value='XSD_1.1' satisfied='false'/></dependencies>", "<assert>true()</assert>"),
             case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
             case("source-select", "name.xsl", "<environment><source role='.' select='/r/a'><content><![CDATA[<r><a/></r>]]></content></source></environment>", "<assert-xml><![CDATA[<out>a</out>]]></assert-xml>"),
@@ -906,6 +909,7 @@ mod tests {
         assert!(verdict("string-exact").starts_with("fail"), "{}", verdict("string-exact"));
         assert!(verdict("wrong-error").starts_with("wrongError"), "{}", verdict("wrong-error"));
         assert!(verdict("streaming").starts_with("n/a"), "{}", verdict("streaming"));
+        assert!(verdict("xsd10").starts_with("n/a"), "{}", verdict("xsd10"));
         assert_eq!(verdict("old"), "(none)"); // not a case of XSLT 3.0
     }
 }

@@ -742,13 +742,8 @@ impl Compiler {
                     return Err(static_error("XTSE0090", format!("xsl:{local} has no attribute {a_local}")));
                 }
             }
-            if !xslt && a_uri == XSLT_NAMESPACE {
-                if !LITERAL.contains(&a_local) && !forwards {
-                    return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
-                }
-                if a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0") {
-                    return Err(not_yet(&format!("xsl:{a_local} on a literal result element")));
-                }
+            if !xslt && a_uri == XSLT_NAMESPACE && !LITERAL.contains(&a_local) && !forwards {
+                return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
             }
             // This processor is not schema-aware (section 27.2, XTSE1660): no [xsl:]type, and [xsl:]validation and
             // [xsl:]default-validation only strip, preserve or lax - which change nothing where there are no types.
@@ -1128,15 +1123,17 @@ impl Compiler {
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;
                 let copy_namespaces = self.yes_no(e, "copy-namespaces", true)?;
+                let inherit = self.yes_no(e, "inherit-namespaces", true)?;
                 let sets = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
-                Instr::Copy { select, copy_namespaces, sets, body: self.body(e)? }
+                Instr::Copy { select, copy_namespaces, inherit, sets, body: self.body(e)? }
             }
             "element" => {
                 let name = self.required_avt(e, "name")?;
                 let namespace = self.optional_avt(e, "namespace")?;
                 let bindings = self.bindings(e);
+                let inherit = self.yes_no(e, "inherit-namespaces", true)?;
                 let sets = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
-                Instr::ComputedElement { name, namespace, bindings, sets, body: self.body(e)? }
+                Instr::ComputedElement { name, namespace, bindings, sets, inherit, body: self.body(e)? }
             }
             "attribute" => {
                 let name = self.required_avt(e, "name")?;
@@ -1238,6 +1235,11 @@ impl Compiler {
             .map(|(prefix, uri)| NamespaceDecl { prefix, uri })
             .collect();
         let sets = self.used_attribute_sets(e, self.xsl_attribute(e, "use-attribute-sets"))?;
+        let inherit = match self.xsl_attribute(e, "inherit-namespaces").map(str::trim) {
+            None | Some("yes" | "true" | "1") => true,
+            Some("no" | "false" | "0") => false,
+            Some(v) => return Err(static_error("XTSE0020", format!("xsl:inherit-namespaces=\"{v}\" is not yes or no"))),
+        };
         let mut attributes = Vec::new();
         let first = self.doc.first_attribute_of(e);
         for a in first..first + self.doc.attribute_count_of(e) {
@@ -1257,7 +1259,7 @@ impl Compiler {
             attributes.push((aname, self.avt(e, &value)?));
         }
         let body = self.body(e)?;
-        Ok(Instr::Element { name, namespaces, attributes, sets, body })
+        Ok(Instr::Element { name, namespaces, attributes, sets, inherit, body })
     }
 
     /// The namespace URIs excluded at e (section 11.1.3): the extension namespaces, and those

@@ -177,17 +177,18 @@ pub(crate) enum Instr {
     TextTemplate(Avt),
     ValueOf(Content),
     Sequence(Expr),
-    /// A literal result element: its name, the namespace nodes it copies, its attributes, the attribute sets it uses.
-    Element { name: OutName, namespaces: Vec<NamespaceDecl>, attributes: Vec<(OutName, Avt)>, sets: Vec<usize>, body: Body },
+    /// A literal result element: its name, the namespace nodes it copies, its attributes, the attribute sets it uses;
+    /// inherit: whether its children have its namespace nodes ([xsl:]inherit-namespaces, here and below).
+    Element { name: OutName, namespaces: Vec<NamespaceDecl>, attributes: Vec<(OutName, Avt)>, sets: Vec<usize>, inherit: bool, body: Body },
     If { test: Expr, body: Body },
     Choose { whens: Vec<(Expr, Body)>, otherwise: Option<Body> },
     ForEach { select: Expr, body: Body },
     /// xsl:variable: its value goes to a slot of the frame.
     Variable { slot: usize, value: Value },
     CopyOf { select: Expr, copy_namespaces: bool },
-    Copy { select: Option<Expr>, copy_namespaces: bool, sets: Vec<usize>, body: Body },
+    Copy { select: Option<Expr>, copy_namespaces: bool, inherit: bool, sets: Vec<usize>, body: Body },
     /// xsl:element: the name (and namespace) value templates, and the namespaces in scope to resolve a prefix by.
-    ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, sets: Vec<usize>, body: Body },
+    ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, sets: Vec<usize>, inherit: bool, body: Body },
     ComputedAttribute { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, value: Content },
     Comment(Content),
     ProcessingInstruction { name: Avt, value: Content },

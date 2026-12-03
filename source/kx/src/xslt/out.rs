@@ -34,6 +34,8 @@ pub(crate) trait Out {
     fn processing_instruction(&mut self, target: &str, data: &str) -> R;
     /// A namespace node for the element being built.
     fn namespace(&mut self, prefix: &str, uri: &str) -> R;
+    /// The element being built does not pass its namespace nodes to its children (inherit-namespaces="no").
+    fn no_inherit(&mut self);
     /// An item: an atomic value, or a node as it is (xsl:sequence).
     fn item(&mut self, item: &Item) -> R;
     /// A copy of a node (xsl:copy-of): a new node, its namespaces copied unless copy_namespaces is false (then only
@@ -45,6 +47,7 @@ struct Pending {
     name: OutName,
     namespaces: Vec<NamespaceDecl>,
     attributes: Vec<(OutName, String)>,
+    inherit: bool,
 }
 
 pub(crate) struct TreeOut {
@@ -54,6 +57,8 @@ pub(crate) struct TreeOut {
     /// bindings, not the elements: a deep tree with few bindings stays linear), and where each element's begin.
     bindings: Vec<(String, String)>,
     scopes: Vec<usize>,
+    /// For each open element, whether its children have its namespace nodes.
+    inherits: Vec<bool>,
     last_atomic: bool,
     error: Option<XPathError>,
 }
@@ -67,12 +72,12 @@ impl TreeOut {
     pub(crate) fn document(base_uri: &str) -> Self {
         let mut builder = TreeBuilder::default();
         builder.start_document(base_uri);
-        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), last_atomic: false, error: None }
+        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None }
     }
 
     /// A tree whose root is the first node written (an element, a text node ...), without a parent.
     pub(crate) fn parentless() -> Self {
-        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), last_atomic: false, error: None }
+        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None }
     }
 
     /// The tree built.
@@ -85,12 +90,13 @@ impl TreeOut {
         self.builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))
     }
 
-    /// The URI prefix is bound to in the output so far, with the bindings about to be made.
+    /// The URI prefix is bound to in the output so far, with the bindings about to be made (None for a prefix
+    /// undeclared; the default namespace undeclared is "").
     fn bound<'a>(&'a self, prefix: &str, making: &'a [(String, String)]) -> Option<&'a str> {
         if prefix == "xml" {
             return Some(XML_NAMESPACE);
         }
-        making.iter().rev().chain(self.bindings.iter().rev()).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str())
+        making.iter().rev().chain(self.bindings.iter().rev()).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str()).filter(|u| prefix.is_empty() || !u.is_empty())
     }
 
     /// A prefix for uri that is not bound to another URI.
@@ -105,21 +111,42 @@ impl TreeOut {
     fn flush(&mut self) -> R {
         let Some(p) = self.pending.take() else { return Ok(()) };
         let mut making: Vec<(String, String)> = Vec::new();
+        // The child of an element that does not pass on the namespace nodes made for it (inherit-namespaces="no",
+        // sections 11.1.2, 11.2.3, 11.9.1) has none of them: each binding that element made is undone - undeclared,
+        // or the binding of an outer element, which passes its own on, restored. This element's own come over them.
+        let mut restored: Vec<String> = Vec::new();
+        if self.inherits.last() == Some(&false)
+            && let Some(&begin) = self.scopes.last()
+        {
+            let (outer, own) = self.bindings.split_at(begin);
+            for (prefix, uri) in own {
+                if !uri.is_empty() {
+                    let outer_uri = outer.iter().rev().find(|(q, _)| q == prefix).map_or("", |(_, u)| u.as_str());
+                    making.push((prefix.clone(), outer_uri.to_owned()));
+                    restored.push(prefix.clone());
+                }
+            }
+        }
+        let make = |making: &mut Vec<(String, String)>, restored: &mut Vec<String>, prefix: &str, uri: &str| {
+            making.retain(|(q, _)| q != prefix);
+            restored.retain(|q| q != prefix);
+            making.push((prefix.to_owned(), uri.to_owned()));
+        };
         for d in &p.namespaces {
             if d.prefix == "xml" || self.bound(&d.prefix, &making) == Some(d.uri.as_str()) || (d.prefix.is_empty() && d.uri.is_empty() && self.bound("", &making).is_none()) {
                 continue;
             }
-            making.push((d.prefix.clone(), d.uri.clone()));
+            make(&mut making, &mut restored, &d.prefix, &d.uri);
         }
         let mut name = p.name.clone();
         let element_bound = self.bound(&name.prefix, &making).unwrap_or("").to_owned();
         if element_bound != name.uri {
-            let declared_here = making.iter().any(|(q, _)| *q == name.prefix);
+            let declared_here = making.iter().any(|(q, u)| *q == name.prefix && !u.is_empty() && !restored.contains(q));
             if declared_here {
                 name.prefix = self.free_prefix(&name.uri, &making);
             }
             if self.bound(&name.prefix, &making) != Some(name.uri.as_str()) {
-                making.push((name.prefix.clone(), name.uri.clone()));
+                make(&mut making, &mut restored, &name.prefix, &name.uri);
             }
         }
         let mut attributes = Vec::with_capacity(p.attributes.len());
@@ -130,10 +157,10 @@ impl TreeOut {
             } else if an.prefix.is_empty() || self.bound(&an.prefix, &making).is_some_and(|u| u != an.uri) {
                 an.prefix = self.free_prefix(&an.uri, &making);
                 if self.bound(&an.prefix, &making).is_none() {
-                    making.push((an.prefix.clone(), an.uri.clone()));
+                    make(&mut making, &mut restored, &an.prefix, &an.uri);
                 }
             } else if self.bound(&an.prefix, &making).is_none() {
-                making.push((an.prefix.clone(), an.uri.clone()));
+                make(&mut making, &mut restored, &an.prefix, &an.uri);
             }
             attributes.push((an, v));
         }
@@ -144,6 +171,7 @@ impl TreeOut {
         }
         self.builder.end_start_tag();
         self.scopes.push(self.bindings.len());
+        self.inherits.push(p.inherit);
         self.bindings.extend(making);
         Ok(())
     }
@@ -214,7 +242,7 @@ impl Out for TreeOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         self.flush()?;
         self.last_atomic = false;
-        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new() });
+        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new(), inherit: true });
         Ok(())
     }
 
@@ -234,6 +262,7 @@ impl Out for TreeOut {
         if let Some(begin) = self.scopes.pop() {
             self.bindings.truncate(begin);
         }
+        self.inherits.pop();
         self.last_atomic = false;
         Ok(())
     }
@@ -269,6 +298,10 @@ impl Out for TreeOut {
         let Some(p) = self.pending.as_mut() else {
             return Err(misplaced(top, &format!("the namespace node {prefix}")));
         };
+        // A default namespace for an element in no namespace (section 5.7.1).
+        if prefix.is_empty() && p.name.uri.is_empty() {
+            return Err(XPathError::new("XTDE0440", "an element in no namespace cannot have a default namespace"));
+        }
         // The prefix of the element's name is not a namespace node of the content: namespace fixup gives the element
         // another prefix when this one takes it (section 5.7.3).
         if p.namespaces.iter().any(|d| d.prefix == prefix && d.uri != uri) {
@@ -278,6 +311,12 @@ impl Out for TreeOut {
             p.namespaces.push(NamespaceDecl { prefix: prefix.to_owned(), uri: uri.to_owned() });
         }
         Ok(())
+    }
+
+    fn no_inherit(&mut self) {
+        if let Some(p) = self.pending.as_mut() {
+            p.inherit = false;
+        }
     }
 
     fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
@@ -405,6 +444,12 @@ impl Out for SequenceOut {
         match self.tree.as_mut() {
             Some(t) => t.namespace(prefix, uri),
             None => Err(XPathError::new("KXNI0001", "a namespace node without an element is not implemented yet")),
+        }
+    }
+
+    fn no_inherit(&mut self) {
+        if let Some(t) = self.tree.as_mut() {
+            t.no_inherit();
         }
     }
 

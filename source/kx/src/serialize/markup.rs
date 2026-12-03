@@ -93,6 +93,9 @@ pub struct MarkupWriter<'a> {
     /// Text other than white space has been written outside any element.
     top_text: bool,
     escape_uri: bool,
+    /// undeclare-prefixes: a prefix undeclared in the tree is undeclared in the output (XML 1.1 only); else it is
+    /// left declared.
+    undeclare: bool,
     /// The content of the meta element added to head; None when none is added.
     content_type: Option<String>,
     open: Vec<Open>,
@@ -150,6 +153,7 @@ impl<'a> MarkupWriter<'a> {
             doctype_done: false,
             top_text: false,
             escape_uri: params.escape_uri_attributes,
+            undeclare: params.undeclare_prefixes,
             content_type,
             open: Vec::new(),
             bindings: Vec::new(),
@@ -451,7 +455,8 @@ impl<'a> MarkupWriter<'a> {
         for d in &tag.declared {
             let used_by_attribute = tag.attributes.iter().any(|(p, _, _, _)| *p == d.prefix);
             let dropped = normalized && ([XHTML_NAMESPACE, SVG_NAMESPACE, MATHML_NAMESPACE].contains(&d.uri.as_str()) || d.prefix.is_empty()) && !used_by_attribute;
-            if d.prefix != "xml" && !dropped && !self.bound_to(&d.prefix, &d.uri) {
+            let kept_undeclared = !d.prefix.is_empty() && d.uri.is_empty() && !self.undeclare;
+            if d.prefix != "xml" && !dropped && !kept_undeclared && !self.bound_to(&d.prefix, &d.uri) {
                 self.declare(&d.prefix, &d.uri);
             }
         }
