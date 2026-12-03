@@ -4,7 +4,7 @@
 //! compiled in its element's static context: the in-scope namespaces, the [xsl:]xpath-default-namespace and
 //! [xsl:]default-collation in effect, and the variables in scope.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
@@ -18,10 +18,10 @@ use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::serialize::SerializationParams;
 use crate::tree::{Document, NodeKind, in_scope_bindings};
-use crate::xdm::item::QNameValue;
+use crate::xdm::item::{QNameValue, Sequence};
 use crate::xml::{NamespaceDecl, XML_NAMESPACE};
 use crate::xpath::functions::FunctionLibrary;
-use crate::xpath::sequence_types::parse_resolved_sequence_type;
+use crate::xpath::sequence_types::{SeqTypeC, parse_resolved_sequence_type};
 use crate::xpath::{StaticContext, compile_xpath};
 
 #[derive(Clone, Default)]
@@ -30,6 +30,8 @@ pub struct CompileOptions {
     pub base_uri: String,
     /// Where xsl:include and xsl:import read their modules (by default files, as fn:doc reads them).
     pub resources: Arc<crate::xpath::resources::Resources>,
+    /// The static parameters' values (section 9.6), supplied before the stylesheet is compiled.
+    pub static_params: Vec<(QNameValue, crate::xdm::item::Sequence)>,
 }
 
 /// How deeply sequence constructors may stand inside one another in a stylesheet (literal result elements and
@@ -39,9 +41,23 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "global-context-item", "import-schema", "key", "mode", "namespace-alias",
-    "preserve-space", "strip-space", "use-package",
+    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "import-schema", "key", "mode", "namespace-alias", "preserve-space", "strip-space",
+    "use-package",
 ];
+
+/// The declarations this version reads.
+const DECLARATIONS: &[&str] = &["template", "output", "variable", "param", "function", "global-context-item", "include", "import"];
+
+/// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
+const PARTS_TO_COME: &[&str] = &[
+    "accept", "accumulator-rule", "catch", "example-element", "matching-substring", "merge-action", "merge-key", "merge-source", "non-matching-substring",
+    "on-completion", "output-character", "override", "package", "sort",
+];
+
+/// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
+pub(super) fn element_implemented(local: &str) -> bool {
+    ATTRIBUTES.iter().any(|(name, _)| *name == local) && !INSTRUCTIONS_TO_COME.contains(&local) && !DECLARATIONS_TO_COME.contains(&local) && !PARTS_TO_COME.contains(&local)
+}
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
@@ -88,6 +104,21 @@ pub(super) struct Compiler {
     /// By global variable (the index of Compiler::globals): whether it is the binding of its name in scope (the one of
     /// the highest import precedence).
     pub(super) global_wins: Vec<bool>,
+    /// The static variables declared so far, in stylesheet tree order (super::static_eval), and each one's value by
+    /// (module, element).
+    pub(super) statics: Vec<super::static_eval::StaticVar>,
+    pub(super) static_values: HashMap<(usize, u32), Sequence>,
+    /// The static parameters' values supplied.
+    pub(super) static_params: Vec<(QNameValue, Sequence)>,
+    /// The dynamic context of the static expressions: one execution scope for the compilation.
+    pub(super) static_dc: crate::xpath::DynamicContext,
+    /// By module: the shadow attributes' values (section 3.13.2), by element.
+    pub(super) shadows: super::static_eval::Shadows,
+    /// By module: whether some element in it designates an extension namespace.
+    pub(super) extensions: Vec<bool>,
+    /// The import precedence of each stylesheet level, once the walk has left it (None while it is walked): a level
+    /// left has a lower precedence than every level still being walked, and of those the outer one is the higher.
+    pub(super) level_precedence: Vec<Option<u32>>,
 }
 
 pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
@@ -157,21 +188,33 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         level_low: 0,
         declaring_name: None,
         global_wins: Vec::new(),
+        statics: Vec::new(),
+        static_values: HashMap::new(),
+        static_params: options.static_params.clone(),
+        static_dc: crate::xpath::DynamicContext::default(),
+        shadows: vec![HashMap::new()],
+        extensions: vec![false],
+        level_precedence: vec![None],
     };
+    c.static_dc.resources = options.resources.clone();
+    c.static_dc.begin_outer()?;
     let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };
-    c.check_attributes(root)?;
-    if c.excluded[0].contains(&root) && c.name(root).0 != XSLT_NAMESPACE {
-        return Err(static_error("XTSE0010", "the literal result element used as the stylesheet is excluded by its xsl:use-when"));
-    }
     let (uri, local) = c.name(root);
+    let (uri, local) = (uri.to_owned(), local.to_owned());
     if uri == XSLT_NAMESPACE {
         if local != "stylesheet" && local != "transform" {
+            // Its attributes and those of its content first, as for a stylesheet (section 3.5 and those of each element).
+            c.check_attributes(root)?;
             return Err(static_error("XTSE0010", format!("xsl:{local} cannot be the outermost element of a stylesheet")));
         }
         let decls = c.collect(root, &options.resources)?;
         return c.stylesheet(root, &decls).map(Arc::new);
+    }
+    c.check_attributes(root)?;
+    if c.excluded[0].contains(&root) {
+        return Err(static_error("XTSE0010", "the literal result element used as the stylesheet is excluded by its xsl:use-when"));
     }
     if c.xsl_attribute(root, "version").is_none() {
         return Err(static_error("XTSE0150", "a literal result element used as the stylesheet needs an xsl:version attribute"));
@@ -191,6 +234,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         mode_names: vec![None],
         globals: Vec::new(),
         functions: Vec::new(),
+        global_context: (ContextUse::Optional, None),
     }))
 }
 
@@ -208,8 +252,15 @@ impl Compiler {
         (names.uri(n.fp), names.local(n.fp))
     }
 
-    /// The value of e's attribute in namespace uri with local name local.
+    /// The value of e's attribute in namespace uri with local name local; for an attribute in no namespace, the value
+    /// its shadow attribute gave when it has one (section 3.13.2).
     pub(super) fn attribute_in(&self, e: u32, uri: &str, local: &str) -> Option<&str> {
+        if uri.is_empty()
+            && let Some(shadows) = self.shadows[self.module].get(&e)
+            && let Some((_, value)) = shadows.iter().find(|(name, _)| name == local)
+        {
+            return Some(value);
+        }
         let names = self.doc.names();
         let first = self.doc.first_attribute_of(e);
         (first..first + self.doc.attribute_count_of(e)).find(|&a| {
@@ -276,20 +327,29 @@ impl Compiler {
     /// A stylesheet whose main module's root is root, from the declarations of its modules (super::modules): the
     /// unknown ones reported before anything is compiled, the named templates (the one of the highest import
     /// precedence of each name), the globals and functions declared, then each compiled in its module.
-    pub(super) fn stylesheet(&mut self, root: u32, decls: &[super::modules::Decl]) -> Result<Stylesheet, XPathError> {
+    pub(super) fn stylesheet(&mut self, root: u32, all: &[super::modules::Decl]) -> Result<Stylesheet, XPathError> {
         let mut templates: Vec<Template> = Vec::new();
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
-        for d in decls {
+        // An XSLT element that is no declaration is an error, or with forwards compatible behavior set aside.
+        let mut decls = Vec::with_capacity(all.len());
+        for d in all {
             self.enter(d.module);
             if self.doc.kind_of(d.element) == NodeKind::Element
                 && let (XSLT_NAMESPACE, local) = self.name(d.element)
-                && !matches!(local, "template" | "output" | "variable" | "param" | "function")
+                && !DECLARATIONS.contains(&local)
                 && !DECLARATIONS_TO_COME.contains(&local)
             {
+                if self.forwards(d.element) {
+                    continue;
+                }
                 return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration")));
             }
+            decls.push(*d);
         }
+        let decls = decls.as_slice();
+        let mut global_context: Option<(ContextUse, Option<SeqTypeC>)> = None;
+        let mut global_context_modules = HashSet::new();
         let mut named: Vec<(QNameValue, usize, u32)> = Vec::new();
         let mut index = 0;
         for d in decls {
@@ -332,7 +392,22 @@ impl Compiler {
                                 let index = templates.len();
                                 templates.push(self.template(child, index)?);
                             }
-                            "output" => read_output(&self.doc, child, &mut output, &mut output_method_given)?,
+                            "output" => {
+                                let attributes = self.own_attributes(child);
+                                read_output(&self.doc, child, &attributes, &mut output, &mut output_method_given)?;
+                            }
+                            "global-context-item" => {
+                                if !global_context_modules.insert(d.module) {
+                                    return Err(static_error("XTSE3087", "a stylesheet module has two xsl:global-context-item declarations"));
+                                }
+                                let declared = self.global_context_item(child)?;
+                                match &global_context {
+                                    Some(earlier) if format!("{earlier:?}") != format!("{declared:?}") => {
+                                        return Err(static_error("XTSE3087", "the xsl:global-context-item declarations of the stylesheet differ"));
+                                    }
+                                    _ => global_context = Some(declared),
+                                }
+                            }
                             "variable" | "param" => {
                                 let index = globals.len();
                                 globals.push(self.global(child, local == "param", index)?);
@@ -373,76 +448,77 @@ impl Compiler {
             mode_names: self.mode_names.clone(),
             globals,
             functions,
+            global_context: global_context.unwrap_or((ContextUse::Optional, None)),
         })
     }
 
-    /// The attributes of the stylesheet's elements (sections 3.5, 11.1.2), before anything is compiled: an XSLT
-    /// element's attributes in no namespace or the XSLT namespace are its own or the standard ones (XTSE0090), a
-    /// literal result element's in the XSLT namespace the ones section 11.1.2 defines (XTSE0805) - not where a
-    /// version above 3.0 is in effect (forwards-compatible, section 3.10); expand-text is a boolean (XTSE0020), version
-    /// a decimal (XTSE0110). [xsl:]use-when, attribute sets, types and validation on a literal result element come
-    /// later (KXNI0001). The children of a top-level element in another namespace are data, not checked.
-    pub(super) fn check_attributes(&mut self, root: u32) -> Result<(), XPathError> {
-        const STANDARD: &[&str] =
-            &["default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "use-when", "version", "xpath-default-namespace"];
-        const LITERAL: &[&str] = &[
-            "default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "inherit-namespaces",
-            "type", "use-attribute-sets", "use-when", "validation", "version", "xpath-default-namespace",
-        ];
+    /// xsl:global-context-item (section 3.5.6): use (required, optional or absent; XTSE0020) and the item type as
+    /// (none with use="absent", XTSE3089).
+    fn global_context_item(&mut self, e: u32) -> Result<(ContextUse, Option<SeqTypeC>), XPathError> {
+        let context_use = match self.attribute(e, "use").map(str::trim) {
+            None | Some("optional") => ContextUse::Optional,
+            Some("required") => ContextUse::Required,
+            Some("absent") => ContextUse::Absent,
+            Some(other) => return Err(static_error("XTSE0020", format!("use=\"{other}\" is not required, optional or absent"))),
+        };
+        let as_type = match self.owned(e, "as") {
+            Some(_) if context_use == ContextUse::Absent => return Err(static_error("XTSE3089", "xsl:global-context-item use=\"absent\" has no as")),
+            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            None => None,
+        };
+        Ok((context_use, as_type))
+    }
+
+    /// The attributes in no namespace of XSLT element e, as its shadow attributes make them (section 3.13.2).
+    pub(super) fn own_attributes(&self, e: u32) -> Vec<(String, String)> {
+        let shadows = self.shadows[self.module].get(&e);
+        let shadowed = |local: &str| shadows.is_some_and(|s| s.iter().any(|(n, _)| n == local));
+        let names = self.doc.names();
+        let first = self.doc.first_attribute_of(e);
+        let mut out: Vec<(String, String)> = (first..first + self.doc.attribute_count_of(e))
+            .filter_map(|a| {
+                let n = self.doc.attribute_name(a);
+                let local = names.local(n.fp);
+                (names.uri(n.fp).is_empty() && !local.starts_with('_') && !shadowed(local)).then(|| (local.to_owned(), self.doc.attribute_value(a).to_owned()))
+            })
+            .collect();
+        out.extend(shadows.into_iter().flatten().cloned());
+        out
+    }
+
+    /// Whether forwards compatible behavior is in effect at e (section 3.10): the [xsl:]version of e, or of its
+    /// nearest ancestor that has one, is above 3.0 (xsl:output's version is the output's).
+    pub(super) fn forwards(&self, e: u32) -> bool {
+        let mut x = e;
+        while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
+            let version = match self.name(x) {
+                (XSLT_NAMESPACE, "output") => None,
+                (XSLT_NAMESPACE, _) => self.attribute(x, "version"),
+                _ => self.xsl_attribute(x, "version"),
+            };
+            if let Some(v) = version {
+                return v.trim().parse::<f64>().is_ok_and(|v| v > 3.0);
+            }
+            x = self.doc.parent_of(x);
+        }
+        false
+    }
+
+    /// The attributes of the stylesheet's elements (sections 3.5, 3.13, 11.1.2), before anything is compiled: from
+    /// start (whose parent has forwards compatible behavior when outer) down, in document order, each element checked
+    /// (Compiler::check_element). The children of a top-level element in another namespace are data, not checked.
+    pub(super) fn check_from(&mut self, start: u32, outer: bool) -> Result<(), XPathError> {
+        let doc = self.doc.clone();
+        let root = child_nodes(&doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element).unwrap_or(Document::NONE);
+        let stylesheet_root = root != Document::NONE && doc.names().uri(doc.name_of(root).fp) == XSLT_NAMESPACE;
         // Each element with whether a version above 3.0 is in effect at its parent (so no element looks at its
         // ancestors: a deep stylesheet costs its size, not its size times its depth).
-        let doc = self.doc.clone();
-        let mut pending = vec![(root, false)];
+        let mut pending = vec![(start, outer)];
         while let Some((e, outer)) = pending.pop() {
-            // Names borrowed from the document, not from the compiler (which marks exclusions as it goes).
-            let n = doc.name_of(e);
-            let (uri, local) = (doc.names().uri(n.fp), doc.names().local(n.fp));
-            let xslt = uri == XSLT_NAMESPACE;
-            let own_version = if xslt { self.attribute(e, "version") } else { self.xsl_attribute(e, "version") };
-            let forwards = own_version.map_or(outer, |v| v.trim().parse::<f64>().is_ok_and(|v| v > 3.0));
-            let own = ATTRIBUTES.iter().find(|(name, _)| *name == local).map(|(_, a)| *a);
-            let use_when = if xslt { self.attribute(e, "use-when") } else { self.xsl_attribute(e, "use-when") }.map(str::to_owned);
-            if let Some(text) = use_when
-                && !self.use_when(e, &text)?
-            {
-                // Excluded with its content; the outermost element keeps its attributes (section 3.13.1).
-                self.excluded[self.module].insert(e);
-                if e != root {
-                    continue;
-                }
-            }
-            let first = self.doc.first_attribute_of(e);
-            for a in first..first + self.doc.attribute_count_of(e) {
-                let n = self.doc.attribute_name(a);
-                let names = self.doc.names();
-                let (a_uri, a_local) = (names.uri(n.fp), names.local(n.fp));
-                let value = self.doc.attribute_value(a).trim();
-                let standard = if xslt { a_uri.is_empty() } else { a_uri == XSLT_NAMESPACE };
-                if xslt && a_uri.is_empty() && a_local.starts_with('_') {
-                    return Err(not_yet("a shadow attribute (section 3.13.2)"));
-                }
-                if standard && a_local == "expand-text" && !matches!(value, "yes" | "no" | "true" | "false" | "1" | "0") {
-                    return Err(static_error("XTSE0020", format!("[xsl:]expand-text=\"{value}\" is not yes or no")));
-                }
-                if standard && a_local == "version" && !is_decimal(value) {
-                    return Err(static_error("XTSE0110", format!("[xsl:]version=\"{value}\" is not a number")));
-                }
-                if xslt && own.is_some() && (a_uri.is_empty() || a_uri == XSLT_NAMESPACE) {
-                    let known = a_uri.is_empty() && (STANDARD.contains(&a_local) || own.is_some_and(|o| o.contains(&a_local)));
-                    if !known && !forwards {
-                        return Err(static_error("XTSE0090", format!("xsl:{local} has no attribute {a_local}")));
-                    }
-                }
-                if !xslt && a_uri == XSLT_NAMESPACE {
-                    if !LITERAL.contains(&a_local) && !forwards {
-                        return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
-                    }
-                    if matches!(a_local, "use-attribute-sets" | "type" | "validation") || (a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0")) {
-                        return Err(not_yet(&format!("xsl:{a_local} on a literal result element")));
-                    }
-                }
-            }
-            let data = !xslt && e != root && self.doc.parent_of(e) == root;
+            let Some(forwards) = self.check_element(e, outer)? else {
+                continue;
+            };
+            let data = stylesheet_root && e != root && doc.parent_of(e) == root && doc.names().uri(doc.name_of(e).fp) != XSLT_NAMESPACE;
             if !data && !self.excluded[self.module].contains(&e) {
                 // In reverse, so that the elements come off the stack in document order (static evaluation needs it).
                 pending.extend(child_nodes(&doc, e).into_iter().rev().filter(|&c| doc.kind_of(c) == NodeKind::Element).map(|c| (c, forwards)));
@@ -451,18 +527,149 @@ impl Compiler {
         Ok(())
     }
 
-    /// Whether [xsl:]use-when's expression at e is true (section 3.13.1): evaluated statically - no focus, the core
-    /// functions and system-property() - its errors reported. function-available(), element-available(),
-    /// type-available() and static variables come later (KXNI0001).
-    fn use_when(&self, e: u32, text: &str) -> Result<bool, XPathError> {
-        const STATIC_FUNCTIONS: &[&str] = &["function-available", "element-available", "type-available"];
-        let later = |err: XPathError| {
-            let missing = (err.code == "XPST0017" && STATIC_FUNCTIONS.iter().any(|f| err.message.contains(&format!(" {f}#")))) || err.code == "XPST0008";
-            if missing { not_yet("a use-when that calls function-available() and the like, or reads a static variable,") } else { err }
+    /// The whole stylesheet tree under root, checked (a simplified stylesheet module).
+    pub(super) fn check_attributes(&mut self, root: u32) -> Result<(), XPathError> {
+        self.check_from(root, false)
+    }
+
+    /// The outermost element of a module checked alone (its declarations are checked as the modules are walked):
+    /// whether forwards compatible behavior is in effect there.
+    pub(super) fn check_root(&mut self, root: u32) -> Result<bool, XPathError> {
+        Ok(self.check_element(root, false)?.unwrap_or(false))
+    }
+
+    /// Element e of the stylesheet, before anything is compiled (outer: forwards compatible behavior at its parent):
+    /// its [xsl:]use-when (a shadow _use-when first), which may exclude it with its content (None; the outermost
+    /// element keeps its attributes, section 3.13.1); then an XSLT element's other shadow attributes (section 3.13.2);
+    /// then its attributes - an XSLT element's in no namespace or the XSLT namespace are its own or the standard ones
+    /// (XTSE0090), a literal result element's in the XSLT namespace the ones section 11.1.2 defines (XTSE0805) - not
+    /// where a version above 3.0 is in effect (section 3.10); expand-text is a boolean (XTSE0020), version a decimal
+    /// (XTSE0110), extension-element-prefixes names declared prefixes (XTSE1430) of no reserved namespace (XTSE0085).
+    /// Attribute sets, types and validation on a literal result element come later (KXNI0001). Some(whether forwards
+    /// compatible behavior is in effect at e).
+    pub(super) fn check_element(&mut self, e: u32, outer: bool) -> Result<Option<bool>, XPathError> {
+        const STANDARD: &[&str] =
+            &["default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "use-when", "version", "xpath-default-namespace"];
+        const LITERAL: &[&str] = &[
+            "default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "inherit-namespaces",
+            "type", "use-attribute-sets", "use-when", "validation", "version", "xpath-default-namespace",
+        ];
+        // Names borrowed from the document, not from the compiler (which marks exclusions as it goes).
+        let doc = self.doc.clone();
+        let n = doc.name_of(e);
+        let (uri, local) = (doc.names().uri(n.fp), doc.names().local(n.fp));
+        let xslt = uri == XSLT_NAMESPACE;
+        let outermost = doc.kind_of(doc.parent_of(e)) == NodeKind::Document;
+        let own = ATTRIBUTES.iter().find(|(name, _)| *name == local).map(|(_, a)| *a);
+        if xslt {
+            self.evaluate_shadows(e, |target| target == "use-when")?;
+        }
+        let use_when = if xslt { self.attribute(e, "use-when") } else { self.xsl_attribute(e, "use-when") }.map(str::to_owned);
+        if let Some(text) = use_when
+            && !self.use_when(e, &text)?
+        {
+            self.excluded[self.module].insert(e);
+            if !outermost {
+                return Ok(None);
+            }
+        }
+        if xslt {
+            let permitted = |target: &str| target != "use-when" && (STANDARD.contains(&target) || own.is_some_and(|o| o.contains(&target)));
+            self.evaluate_shadows(e, permitted)?;
+        }
+        let own_version = match (xslt, local) {
+            (true, "output") => None,
+            (true, _) => self.attribute(e, "version"),
+            (false, _) => self.xsl_attribute(e, "version"),
         };
-        let compiled = compile_xpath(text, &self.static_context(e)?).map_err(later)?;
-        let value = crate::xpath::evaluate(&compiled, &mut crate::xpath::DynamicContext::default()).map_err(later)?;
-        crate::xdm::item::effective_boolean_value(&value)
+        let forwards = own_version.map_or(outer, |v| v.trim().parse::<f64>().is_ok_and(|v| v > 3.0));
+        let mut extension_lists = Vec::new();
+        let first = doc.first_attribute_of(e);
+        for a in first..first + doc.attribute_count_of(e) {
+            let an = doc.attribute_name(a);
+            let names = doc.names();
+            let a_uri = names.uri(an.fp);
+            let mut a_local = names.local(an.fp);
+            let mut value = doc.attribute_value(a).trim();
+            if xslt && a_uri.is_empty() {
+                // _N stands for N, whose own attribute is then set aside (also its errors).
+                let shadow_of = |name: &str| self.shadows[self.module].get(&e).and_then(|s| s.iter().find(|(t, _)| t == name)).map(|(_, v)| v.as_str());
+                if let Some(target) = a_local.strip_prefix('_') {
+                    if let Some(v) = shadow_of(target) {
+                        (a_local, value) = (target, v.trim());
+                    }
+                } else if shadow_of(a_local).is_some() {
+                    continue;
+                }
+            }
+            let standard = if xslt { a_uri.is_empty() } else { a_uri == XSLT_NAMESPACE };
+            if standard && a_local == "expand-text" && !matches!(value, "yes" | "no" | "true" | "false" | "1" | "0") {
+                return Err(static_error("XTSE0020", format!("[xsl:]expand-text=\"{value}\" is not yes or no")));
+            }
+            if standard && a_local == "version" && !(xslt && local == "output") && !is_decimal(value) {
+                return Err(static_error("XTSE0110", format!("[xsl:]version=\"{value}\" is not a number")));
+            }
+            if standard && a_local == "extension-element-prefixes" {
+                extension_lists.push(value.to_owned());
+            }
+            if xslt && own.is_some() && (a_uri.is_empty() || a_uri == XSLT_NAMESPACE) {
+                let known = a_uri.is_empty() && (STANDARD.contains(&a_local) || own.is_some_and(|o| o.contains(&a_local)));
+                if !known && !forwards {
+                    return Err(static_error("XTSE0090", format!("xsl:{local} has no attribute {a_local}")));
+                }
+            }
+            if !xslt && a_uri == XSLT_NAMESPACE {
+                if !LITERAL.contains(&a_local) && !forwards {
+                    return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
+                }
+                if matches!(a_local, "use-attribute-sets" | "type" | "validation") || (a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0")) {
+                    return Err(not_yet(&format!("xsl:{a_local} on a literal result element")));
+                }
+            }
+        }
+        for list in extension_lists {
+            self.check_extension_prefixes(e, &list)?;
+        }
+        Ok(Some(forwards))
+    }
+
+    /// [xsl:]extension-element-prefixes on e (section 24.2.1): each prefix declared there (#default: the default
+    /// namespace; XTSE1430), none of a reserved namespace (XTSE0085).
+    fn check_extension_prefixes(&mut self, e: u32, list: &str) -> Result<(), XPathError> {
+        let bindings = self.bindings(e);
+        for token in list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()) {
+            let prefix = if token == "#default" { "" } else { token };
+            let Some((_, uri)) = bindings.iter().find(|(p, _)| p == prefix) else {
+                return Err(static_error("XTSE1430", format!("the extension element prefix {token} is not declared")));
+            };
+            if uri == XSLT_NAMESPACE || super::declarations::RESERVED_NAMESPACES.contains(&uri.as_str()) {
+                return Err(static_error("XTSE0085", format!("the extension element prefix {token} is bound to a reserved namespace")));
+            }
+            self.extensions[self.module] = true;
+        }
+        Ok(())
+    }
+
+    /// The extension namespaces in effect at e (section 24.2.1): those [xsl:]extension-element-prefixes designates on
+    /// e and its ancestors.
+    pub(super) fn extension_uris(&self, e: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.extensions[self.module] {
+            return out;
+        }
+        let mut x = e;
+        while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
+            let list = if self.name(x).0 == XSLT_NAMESPACE { self.attribute(x, "extension-element-prefixes") } else { self.xsl_attribute(x, "extension-element-prefixes") };
+            if let Some(list) = list {
+                let bindings = self.bindings(x);
+                for token in list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()) {
+                    let prefix = if token == "#default" { "" } else { token };
+                    out.extend(bindings.iter().filter(|(p, _)| p == prefix).map(|(_, u)| u.clone()));
+                }
+            }
+            x = self.doc.parent_of(x);
+        }
+        out
     }
 
     /// e's children but the elements [xsl:]use-when excludes (none when e itself is excluded).
@@ -576,6 +783,12 @@ impl Compiler {
                         if let Some(instruction) = self.instruction(child)? {
                             out.push(instruction);
                         }
+                    } else if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
+                        // An extension instruction (section 24.2): this processor has none, so its fallback.
+                        out.push(match self.fallbacks(child)? {
+                            Some(body) => Instr::Fallback(body),
+                            None => Instr::Unavailable(format!("Q{{{}}}{}", self.name(child).0, self.name(child).1)),
+                        });
                     } else {
                         out.push(self.literal_element(child)?);
                     }
@@ -637,8 +850,31 @@ impl Compiler {
         }
     }
 
+    /// The sequence constructors of e's xsl:fallback children, one after another (section 24.2.3); None when it has
+    /// none.
+    pub(super) fn fallbacks(&mut self, e: u32) -> Result<Option<Body>, XPathError> {
+        let mut body = Vec::new();
+        let mut any = false;
+        for child in self.children(e) {
+            if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "fallback") {
+                any = true;
+                body.extend(self.body(child)?);
+            }
+        }
+        Ok(any.then_some(body))
+    }
+
+    /// A variable or parameter that is not top-level is not static (section 9.6; XTSE0020).
+    pub(super) fn not_static(&self, e: u32) -> Result<(), XPathError> {
+        if self.yes_no(e, "static", false)? {
+            return Err(static_error("XTSE0020", format!("a local xsl:{} is not static", self.name(e).1)));
+        }
+        Ok(())
+    }
+
     /// An xsl:variable (section 9.3): its value compiled outside its own scope, then the name bound to a new slot.
     pub(super) fn variable(&mut self, e: u32) -> Result<Instr, XPathError> {
+        self.not_static(e)?;
         let Some(name) = self.owned(e, "name") else {
             return Err(static_error("XTSE0010", "xsl:variable needs a name attribute"));
         };
@@ -795,6 +1031,11 @@ impl Compiler {
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fallback" => return Ok(None),
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
+            // With forwards compatible behavior, an element that is no instruction does its fallback (section 3.10).
+            _ if self.forwards(e) => match self.fallbacks(e)? {
+                Some(body) => Instr::Fallback(body),
+                None => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction, and has no xsl:fallback"))),
+            },
             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction"))),
         }))
     }
@@ -829,10 +1070,11 @@ impl Compiler {
         Ok(Instr::Element { name, namespaces, attributes, body })
     }
 
-    /// The namespace URIs [xsl:]exclude-result-prefixes excludes at e (on e and its ancestors): #all is every
-    /// namespace in scope there, #default the default one (XTSE0808 for a prefix not declared).
+    /// The namespace URIs excluded at e (section 11.1.3): the extension namespaces, and those
+    /// [xsl:]exclude-result-prefixes excludes on e and its ancestors - #all is every namespace in scope there,
+    /// #default the default one (XTSE0808 for a prefix not declared).
     pub(super) fn excluded_uris(&self, e: u32) -> Result<Vec<String>, XPathError> {
-        let mut out = Vec::new();
+        let mut out = self.extension_uris(e);
         let mut x = e;
         while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
             let list = if self.name(x).0 == XSLT_NAMESPACE { self.attribute(x, "exclude-result-prefixes") } else { self.xsl_attribute(x, "exclude-result-prefixes") };
@@ -936,7 +1178,7 @@ impl Compiler {
 
 /// The index of the } that ends the expression beginning at start (string literals, comments and nested braces
 /// skipped); None when there is none.
-fn expression_end(chars: &[char], start: usize) -> Option<usize> {
+pub(super) fn expression_end(chars: &[char], start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = start;
     while i < chars.len() {

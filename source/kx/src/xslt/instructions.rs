@@ -30,6 +30,8 @@ pub struct Stylesheet {
     pub(crate) mode_names: Vec<Option<QNameValue>>,
     pub(crate) globals: Vec<Global>,
     pub(crate) functions: Vec<Function>,
+    /// xsl:global-context-item (section 3.5.6): whether a global context item is wanted, and its type.
+    pub(crate) global_context: (ContextUse, Option<SeqTypeC>),
 }
 
 impl Stylesheet {
@@ -67,6 +69,8 @@ pub(crate) struct Global {
     /// A stylesheet parameter: whether it is required.
     pub param: Option<bool>,
     pub frame_size: usize,
+    /// A static variable's or parameter's value, known when the stylesheet was compiled (section 9.6).
+    pub fixed: Option<crate::xdm::item::Sequence>,
 }
 
 /// A stylesheet function (section 10.3): its parameters are the first slots of its frame.
@@ -149,6 +153,10 @@ pub(crate) enum Instr {
     CallTemplate { template: usize, params: Vec<WithParam> },
     NextMatch { params: Vec<WithParam> },
     ApplyImports { params: Vec<WithParam> },
+    /// The xsl:fallback children of an instruction this processor does not have (sections 3.10, 24.2.3).
+    Fallback(Body),
+    /// An extension instruction this processor does not have, without xsl:fallback (its name): XTDE1450 when evaluated.
+    Unavailable(String),
 }
 
 /// What simple content is made of (section 5.7.2): select's value, or the sequence constructor's, joined by the

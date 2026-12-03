@@ -114,7 +114,7 @@ impl Transformer {
         let frame = vec![Sequence::new(); decl.frame_size];
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.frame, frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
         (ctx.position, ctx.size, ctx.mode) = (0, 0, self.stylesheet.default_mode);
-        if let Some(item) = &self.global_context_item {
+        if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
         let result = self.global_value(decl, ctx);
@@ -126,6 +126,9 @@ impl Transformer {
     /// A global variable's value, or a stylesheet parameter's: the one supplied (converted to as, XTTE0590), else
     /// its default (XTDE0050 for a required one, or one whose as does not allow the empty sequence it would get).
     pub(super) fn global_value(&self, decl: &super::instructions::Global, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        if let Some(value) = &decl.fixed {
+            return Ok(value.clone());
+        }
         let Some(required) = decl.param else {
             return self.value(&decl.value, ctx, "XTTE0570");
         };

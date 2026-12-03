@@ -53,12 +53,24 @@ pub(crate) fn module_options(modules: &[(&str, &str)]) -> CompileOptions {
         let doc = parse_document(text.as_bytes(), &options).expect("the module parses");
         resources.documents.insert(uri, doc);
     }
-    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources) }
+    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources), static_params: Vec::new() }
 }
 
 /// run_xsl with the main stylesheet at MAIN_URI and its modules prepared; serialized: by its output definition.
 pub(crate) fn run_modules(xsl: &str, modules: &[(&str, &str)], source: Option<&str>, serialized: bool) -> String {
     run_full(xsl, source, &module_options(modules), |_| {}, |_| {}, serialized)
+}
+
+/// run_xsl with static parameters (name, value as xs:untypedAtomic) given when the stylesheet is compiled.
+pub(crate) fn run_static(xsl: &str, params: &[(&str, &str)]) -> String {
+    let static_params = params
+        .iter()
+        .map(|(name, value)| {
+            let name = crate::xdm::item::QNameValue { prefix: String::new(), uri: String::new(), local: (*name).to_owned() };
+            (name, vec![Item::Atomic(crate::xdm::item::Atomic::from_string(*value, crate::xdm::types::Type::UntypedAtomic))])
+        })
+        .collect();
+    run_full(xsl, None, &CompileOptions { static_params, ..CompileOptions::default() }, |_| {}, |_| {}, false)
 }
 
 fn run_xsl_with(xsl: &str, source: Option<&str>, seen: impl FnOnce(&super::Results)) -> String {

@@ -7,19 +7,17 @@ use crate::serialize::SerializationParams;
 use crate::serialize::params::PARAMETER_NAMES;
 use crate::tree::Document;
 
-/// Reads the attributes of the xsl:output element e into params (method_given: whether method was among them).
-pub(crate) fn read_output(doc: &Document, e: u32, params: &mut SerializationParams, method_given: &mut bool) -> Result<(), XPathError> {
-    let names = doc.names();
-    let first = doc.first_attribute_of(e);
-    for a in first..first + doc.attribute_count_of(e) {
-        let an = doc.attribute_name(a);
-        if !names.uri(an.fp).is_empty() {
-            continue; // an attribute of another namespace is the implementation's to read, or to set aside
-        }
-        let name = names.local(an.fp);
-        let value = doc.attribute_value(a);
+/// Reads the attributes in no namespace of the xsl:output element e (as its shadow attributes make them) into params
+/// (method_given: whether method was among them). An attribute of another namespace is the implementation's to read,
+/// or to set aside.
+pub(crate) fn read_output(doc: &Document, e: u32, attributes: &[(String, String)], params: &mut SerializationParams, method_given: &mut bool) -> Result<(), XPathError> {
+    const STANDARD: &[&str] =
+        &["default-collation", "default-mode", "default-validation", "exclude-result-prefixes", "expand-text", "extension-element-prefixes", "use-when", "xpath-default-namespace"];
+    for (name, value) in attributes {
+        let (name, value) = (name.as_str(), value.as_str());
         match name {
             "name" | "build-tree" | "parameter-document" => {}
+            s if STANDARD.contains(&s) => {}
             "use-character-maps" => return Err(XPathError::new("KXNI0001", "xsl:output use-character-maps is not implemented yet")),
             n if PARAMETER_NAMES.contains(&n) => {
                 params.set_lexical(doc, e, n, value).map_err(|err| if err.code == "SEPM0017" { XPathError::new("XTSE0020", err.message) } else { err })?;

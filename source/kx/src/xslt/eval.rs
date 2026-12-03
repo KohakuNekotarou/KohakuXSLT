@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::functions::XsltState;
-use super::instructions::{Avt, AvtPart, Body, Content, Expr, Instr, ModeRef, OutName, Stylesheet, Value, VarRef};
+use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, ModeRef, OutName, Stylesheet, Value, VarRef};
 use super::out::{Out, SequenceOut, TreeOut};
 use super::templates::Candidates;
 use crate::core::error::XPathError;
@@ -94,11 +94,12 @@ impl Transformer {
 
     /// Runs the transformation in dc.
     pub fn run(&self, dc: &mut DynamicContext) -> Result<Results, XPathError> {
+        let primed = self.primed()?;
         dc.begin_outer()?;
-        let state = Arc::new(XsltState::new(self.clone()));
+        let state = Arc::new(XsltState::new(primed.clone()));
         let extension: Arc<dyn std::any::Any + Send + Sync> = state.clone();
         let saved = dc.extension.replace(extension);
-        let result = self.start(dc, state.clone());
+        let result = primed.start(dc, state.clone());
         dc.extension = saved;
         dc.end_outer();
         result.map(|principal| Results { principal, messages: state.take_messages() })
@@ -127,11 +128,33 @@ impl Transformer {
         serialize(&results.principal, &params, &mut || dc.tick())
     }
 
+    /// The transformation with its global context item as xsl:global-context-item wants it (section 3.5.6): XTDE3086
+    /// when one is required and none is supplied; converted to its type (XTTE0590).
+    fn primed(&self) -> Result<Transformer, XPathError> {
+        let (context_use, as_type) = &self.stylesheet.global_context;
+        let mut primed = self.clone();
+        match (&self.global_context_item, as_type) {
+            (None, _) if *context_use == ContextUse::Required => return Err(XPathError::new("XTDE3086", "the stylesheet requires a global context item, and none is supplied")),
+            (Some(item), Some(t)) if *context_use != ContextUse::Absent => {
+                let converted = coerce_argument(vec![item.clone()], t).map_err(|e| retyped(e, "XTTE0590"))?;
+                primed.global_context_item = converted.into_iter().next();
+            }
+            _ => {}
+        }
+        Ok(primed)
+    }
+
+    /// The focus of the global variables and the initial template: the global context item, unless
+    /// xsl:global-context-item use="absent".
+    pub(super) fn global_focus(&self) -> Option<&Item> {
+        if self.stylesheet.global_context.0 == ContextUse::Absent { None } else { self.global_context_item.as_ref() }
+    }
+
     /// The raw result (section 2.3.6) made a tree when build_tree says so: the principal result.
     fn start(&self, dc: &mut DynamicContext, state: Arc<XsltState>) -> Result<Sequence, XPathError> {
         let s = &self.stylesheet;
         let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state };
-        if let Some(item) = &self.global_context_item {
+        if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
         let mut tree = self.build_tree.then(|| TreeOut::document(&s.base_uri));
@@ -533,6 +556,8 @@ impl Transformer {
                     }
                     out.namespace(&prefix, &uri)?;
                 }
+                Instr::Fallback(body) => self.body(body, ctx, out)?,
+                Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
                 Instr::Document(body) => {
                     let mut tree = TreeOut::document(&self.stylesheet.base_uri);
                     self.body(body, ctx, &mut tree)?;

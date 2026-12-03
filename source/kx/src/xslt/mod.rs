@@ -13,6 +13,7 @@ mod modules;
 mod out;
 mod output;
 mod patterns;
+mod static_eval;
 mod templates;
 #[cfg(test)]
 mod test_helpers;
@@ -24,6 +25,8 @@ mod tests_globals;
 mod tests_instructions;
 #[cfg(test)]
 mod tests_modules;
+#[cfg(test)]
+mod tests_static;
 #[cfg(test)]
 mod tests_templates;
 

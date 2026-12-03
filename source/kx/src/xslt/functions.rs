@@ -100,11 +100,11 @@ const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("xsd-version", "1.1"),
 ];
 
-/// An EQName's (namespace URI, local name), a prefix resolved in the call's static context (XTDE1390 for what is
-/// not one, or an unbound prefix).
-fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>) -> Result<(String, String), XPathError> {
+/// An EQName's (namespace URI, local name), a prefix resolved in the call's static context, an unprefixed name in
+/// default_uri (code: the error for what is not one, or an unbound prefix).
+fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>, code: &str, default_uri: &str) -> Result<(String, String), XPathError> {
     let text = text.trim();
-    let bad = || XPathError::new("XTDE1390", format!("\"{text}\" is not an EQName in scope"));
+    let bad = || XPathError::new(code, format!("\"{text}\" is not an EQName in scope"));
     if let Some((uri, local)) = text.strip_prefix("Q{").and_then(|t| t.split_once('}')) {
         return if crate::core::xmlchars::is_ncname(local) { Ok((uri.to_owned(), local.to_owned())) } else { Err(bad()) };
     }
@@ -112,16 +112,109 @@ fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>) -> Result
     if !crate::core::xmlchars::is_ncname(local) || (!prefix.is_empty() && !crate::core::xmlchars::is_ncname(prefix)) {
         return Err(bad());
     }
-    let uri = if prefix.is_empty() { String::new() } else { call.site.namespaces.resolve(prefix).ok_or_else(bad)? };
+    let uri = if prefix.is_empty() { default_uri.to_owned() } else { call.site.namespaces.resolve(prefix).ok_or_else(bad)? };
     Ok((uri, local.to_owned()))
 }
 
-/// The library: the core functions, current(), system-property() and available-system-properties().
-pub(crate) fn library() -> Arc<FunctionLibrary> {
+/// The string argument of a call (the empty string for the empty sequence).
+fn string_argument(args: &[Sequence], i: usize) -> Result<String, XPathError> {
+    Ok(args[i].first().map(crate::xdm::item::string_value).transpose()?.unwrap_or_default())
+}
+
+fn boolean(value: bool) -> Sequence {
+    vec![Item::Atomic(crate::xdm::item::Atomic::boolean(value))]
+}
+
+/// The names of XML Schema's built-in types that are not atomic (section 3.14).
+const OTHER_BUILT_IN_TYPES: &[&str] = &["anyType", "anySimpleType", "untyped", "NMTOKENS", "IDREFS", "ENTITIES"];
+
+/// fn:function-available (section 20.2.1): whether the call's static context has a function of that name (with that
+/// arity); an unprefixed name is in the standard function namespace (XTDE1400).
+fn function_available(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1400", FN_NAMESPACE)?;
+    let library = call.site.library.as_deref().unwrap_or_else(|| core_functions());
+    let available = match args.get(1).and_then(|a| a.first()) {
+        Some(Item::Atomic(arity)) => {
+            let arity = arity.as_integer().map(ToString::to_string).unwrap_or_default();
+            arity.parse::<usize>().is_ok_and(|n| library.find(&uri, &local, n).is_some())
+        }
+        _ => library.has_name(&uri, &local),
+    };
+    Ok(boolean(available))
+}
+
+/// The library of the static expressions (section 9.7): the core functions, system-property(),
+/// available-system-properties(), function-available(), element-available() and type-available().
+pub(crate) fn static_library() -> Arc<FunctionLibrary> {
     static LIBRARY: OnceLock<Arc<FunctionLibrary>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
             let mut lib = core_functions().clone();
+            add_static_functions(&mut lib);
+            Arc::new(lib)
+        })
+        .clone()
+}
+
+fn add_static_functions(lib: &mut FunctionLibrary) {
+    let def = |local: &str, params: &[&str], result: &str, implementation: crate::xpath::functions::FunctionImpl| FunctionDef {
+        uri: FN_NAMESPACE.to_owned(),
+        local: local.to_owned(),
+        params: params.iter().map(|p| signature_type(p)).collect(),
+        result: signature_type(result),
+        variadic: false,
+        implementation,
+    };
+    lib.add(def(
+        "system-property",
+        &["xs:string"],
+        "xs:string",
+        Box::new(|call, args| {
+            let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1390", "")?;
+            let value = if uri == super::XSLT_NAMESPACE { SYSTEM_PROPERTIES.iter().find(|(n, _)| *n == local).map_or("", |(_, v)| *v) } else { "" };
+            Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(value))])
+        }),
+    ));
+    lib.add(def(
+        "available-system-properties",
+        &[],
+        "xs:QName*",
+        Box::new(|_, _| {
+            let name = |local: &str| crate::xdm::item::QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: local.into() };
+            Ok(SYSTEM_PROPERTIES.iter().map(|(n, _)| Item::Atomic(crate::xdm::item::Atomic::qname(name(n)))).collect())
+        }),
+    ));
+    lib.add(def("function-available", &["xs:string"], "xs:boolean", Box::new(function_available)));
+    lib.add(def("function-available", &["xs:string", "xs:integer"], "xs:boolean", Box::new(function_available)));
+    // element-available (section 20.2.2): an XSLT element this processor implements; it has no extension instructions.
+    lib.add(def(
+        "element-available",
+        &["xs:string"],
+        "xs:boolean",
+        Box::new(|call, args| {
+            let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1440", "")?;
+            Ok(boolean(uri == super::XSLT_NAMESPACE && super::compile::element_implemented(&local)))
+        }),
+    ));
+    // type-available (section 20.2.3): the built-in types (section 3.14).
+    lib.add(def(
+        "type-available",
+        &["xs:string"],
+        "xs:boolean",
+        Box::new(|call, args| {
+            let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1428", "")?;
+            let built_in = crate::xdm::types::Type::named(&local).is_some() || OTHER_BUILT_IN_TYPES.contains(&local.as_str());
+            Ok(boolean(uri == crate::xdm::types::XS_NAMESPACE && built_in))
+        }),
+    ));
+}
+
+/// The library of the stylesheet's expressions: the static library and current().
+pub(crate) fn library() -> Arc<FunctionLibrary> {
+    static LIBRARY: OnceLock<Arc<FunctionLibrary>> = OnceLock::new();
+    LIBRARY
+        .get_or_init(|| {
+            let mut lib = (*static_library()).clone();
             lib.add(FunctionDef {
                 uri: FN_NAMESPACE.to_owned(),
                 local: "current".to_owned(),
@@ -131,30 +224,6 @@ pub(crate) fn library() -> Arc<FunctionLibrary> {
                 implementation: Box::new(|call, _| {
                     let item = state(call.dynamic).and_then(XsltState::current);
                     item.map(|i| vec![i]).ok_or_else(|| XPathError::new("XTDE1360", "current() is called where there is no current item"))
-                }),
-            });
-            lib.add(FunctionDef {
-                uri: FN_NAMESPACE.to_owned(),
-                local: "system-property".to_owned(),
-                params: vec![signature_type("xs:string")],
-                result: signature_type("xs:string"),
-                variadic: false,
-                implementation: Box::new(|call, args| {
-                    let name = args[0].first().map(crate::xdm::item::string_value).transpose()?.unwrap_or_default();
-                    let (uri, local) = eqname(&name, call)?;
-                    let value = if uri == super::XSLT_NAMESPACE { SYSTEM_PROPERTIES.iter().find(|(n, _)| *n == local).map_or("", |(_, v)| *v) } else { "" };
-                    Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(value))])
-                }),
-            });
-            lib.add(FunctionDef {
-                uri: FN_NAMESPACE.to_owned(),
-                local: "available-system-properties".to_owned(),
-                params: Vec::new(),
-                result: signature_type("xs:QName*"),
-                variadic: false,
-                implementation: Box::new(|_, _| {
-                    let name = |local: &str| crate::xdm::item::QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: local.into() };
-                    Ok(SYSTEM_PROPERTIES.iter().map(|(n, _)| Item::Atomic(crate::xdm::item::Atomic::qname(name(n)))).collect())
                 }),
             });
             Arc::new(lib)

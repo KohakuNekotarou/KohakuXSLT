@@ -126,8 +126,10 @@ fn attributes_are_checked() {
     assert_eq!(s("<out xsl:bogus='1'/>"), "XTSE0805");
     assert_eq!(s("<out xsl:expand-text='yes'>{1}</out>"), "<out>1</out>");
     assert_eq!(s("<xsl:value-of select='1' expand-text='maybe'/>"), "XTSE0020");
-    // Shadow attributes come with M3b.
-    assert_eq!(s("<xsl:value-of _select='1'/>"), "KXNI0001");
+    // Under an outermost element that is not a stylesheet, the attributes are checked before that is reported.
+    assert_eq!(run_xsl(&format!("<xsl:package version='3.0' xmlns:xsl='{XSL}'><xsl:param name='p' visibility='private'/></xsl:package>"), None), "XTSE0090");
+    // A shadow attribute (M3b, tests_static) gives the attribute it shadows its value.
+    assert_eq!(s("<xsl:value-of _select='1'/>"), "1");
 }
 
 #[test]

@@ -111,6 +111,8 @@ struct Environment {
     context: Option<Item>,
     /// Sources with role "$name" and params: stylesheet parameters.
     params: Vec<(QNameValue, Sequence)>,
+    /// Params with static="yes": the static parameters, given when the stylesheet is compiled.
+    static_params: Vec<(QNameValue, Sequence)>,
     /// A stylesheet the environment names (used when the test names none).
     stylesheet: Option<PathBuf>,
     resources: Arc<Resources>,
@@ -234,11 +236,9 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                 }
             }
             "param" => {
-                if trim(&attribute(&child, "static")) == "yes" {
-                    env.unusable = "static parameters (M3b)".into();
-                    return Arc::new(env);
-                }
+                let statics = trim(&attribute(&child, "static")) == "yes";
                 match param_value(&child, None) {
+                    Ok(v) if statics => env.static_params.push((param_name(&child), v)),
                     Ok(v) => env.params.push((param_name(&child), v)),
                     Err(e) => {
                         env.failed = format!("environment: param: {} {}", e.code, e.message);
@@ -281,6 +281,7 @@ impl Outcome {
 struct Test {
     stylesheet: Option<PathBuf>,
     params: Vec<(QNameValue, Sequence)>,
+    static_params: Vec<(QNameValue, Sequence)>,
     initial: Initial,
     /// An initial mode's select: evaluated with the source as its context item when the case runs.
     mode_select: Option<NodeRef>,
@@ -292,18 +293,16 @@ struct Test {
 }
 
 fn read_test(test: &NodeRef, folder: &Path) -> Test {
-    let mut t = Test { stylesheet: None, params: Vec::new(), initial: Initial::Default, mode_select: None, tree: true, serialize: false, unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, tree: true, serialize: false, unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
             "param" => {
-                if trim(&attribute(&child, "static")) == "yes" {
-                    t.unusable = "static parameters (M3b)".into();
-                } else {
-                    match param_value(&child, None) {
-                        Ok(v) => t.params.push((param_name(&child), v)),
-                        Err(e) => t.failed = format!("param: {} {}", e.code, e.message),
-                    }
+                let statics = trim(&attribute(&child, "static")) == "yes";
+                match param_value(&child, None) {
+                    Ok(v) if statics => t.static_params.push((param_name(&child), v)),
+                    Ok(v) => t.params.push((param_name(&child), v)),
+                    Err(e) => t.failed = format!("param: {} {}", e.code, e.message),
                 }
             }
             "initial-template" => {
@@ -349,7 +348,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         Ok(d) => d,
         Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone() }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect() }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
@@ -806,6 +805,8 @@ mod tests {
         write(&format!("{root}/tests/t/one.xsl"), &initial("<out>1</out>"));
         write(&format!("{root}/tests/t/bad.xsl"), &format!("<xsl:stylesheet xmlns:xsl='{XSL}'/>"));
         write(&format!("{root}/tests/t/count.xsl"), &initial("<out><xsl:value-of select='count(//a)'/></out>"));
+        let static_param = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='p' static='yes' select=\"'d'\"/><xsl:template name='xsl:initial-template'><out xsl:use-when=\"$p = 's'\"><xsl:value-of select='$p'/></out></xsl:template></xsl:stylesheet>");
+        write(&format!("{root}/tests/t/static.xsl"), &static_param);
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
         };
@@ -822,6 +823,7 @@ mod tests {
             case("streaming", "one.xsl", "<dependencies><feature value='streaming'/></dependencies>", "<assert>true()</assert>"),
             case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
+            format!("<test-case name='static'><test><stylesheet file='static.xsl'/><param name='p' static='yes' select=\"'s'\"/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result><assert-xml><![CDATA[<out>s</out>]]></assert-xml></result></test-case>"),
             "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
         ];
         write(
@@ -832,7 +834,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "error", "any", "not", "matches", "source"] {
+        for name in ["xml", "xml-space", "assert", "string", "error", "any", "not", "matches", "source", "static"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));

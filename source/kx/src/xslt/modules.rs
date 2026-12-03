@@ -4,7 +4,7 @@
 //! Import precedence is the levels' post-order number (a level after its children): a level's descendants have the
 //! numbers low..precedence, which is what xsl:apply-imports looks in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
@@ -40,6 +40,8 @@ struct Frame {
     level: usize,
     begins_level: bool,
     uri: String,
+    /// Whether forwards compatible behavior is in effect at the module's outermost element.
+    forwards: bool,
 }
 
 struct Level {
@@ -83,30 +85,49 @@ impl Compiler {
         Err(static_error("XTSE0165", format!("{} is not a stylesheet module", self.modules[m].base_uri)))
     }
 
+    /// The top-level nodes of a module whose outermost element is root (none when its use-when excludes it).
+    fn top_level(&self, root: u32) -> Vec<u32> {
+        if self.excluded[self.module].contains(&root) { Vec::new() } else { child_nodes(&self.doc, root) }
+    }
+
     /// The declarations of the stylesheet whose main module (module 0) has the root element root, in the order they
-    /// compile: the levels by import precedence, lowest first; each level's in declaration order. Each module read
-    /// has its attributes checked and its [xsl:]use-when applied first. XTSE0180 for a module that includes itself,
-    /// XTSE0210 for one that imports itself, XTSE0165 for one that cannot be read.
+    /// compile: the levels by import precedence, lowest first; each level's in declaration order. The modules are
+    /// walked in stylesheet tree order (section 9.6), each element checked when the walk reaches it - its use-when, its
+    /// shadow attributes - and each static variable evaluated there, so a static expression sees the ones before it.
+    /// XTSE0180 for a module that includes itself, XTSE0210 for one that imports itself, XTSE0165 for one that cannot
+    /// be read; XTSE3450 for static variables of one name, at different import precedences, that are not consistent.
     pub(super) fn collect(&mut self, root: u32, resources: &Resources) -> Result<Vec<Decl>, XPathError> {
         self.enter(0);
+        let forwards = self.check_root(root)?;
         if self.attribute(root, "version").is_none() {
             return Err(static_error("XTSE0010", format!("xsl:{} needs a version attribute", self.name(root).1)));
         }
         let mut levels = vec![Level { low: 0, precedence: 0, decls: Vec::new() }];
+        self.level_precedence = vec![None];
         let mut counter = 0;
-        let mut stack = vec![Frame { module: 0, nodes: self.children(root), next: 0, level: 0, begins_level: true, uri: self.modules[0].base_uri.clone() }];
+        let mut stack = vec![Frame { module: 0, nodes: self.top_level(root), next: 0, level: 0, begins_level: true, uri: self.modules[0].base_uri.clone(), forwards }];
         while let Some(top) = stack.last_mut() {
             if top.next >= top.nodes.len() {
                 if top.begins_level {
                     levels[top.level].precedence = counter;
+                    self.level_precedence[top.level] = Some(counter);
                     counter += 1;
                 }
                 stack.pop();
                 continue;
             }
-            let (m, node, level) = (top.module, top.nodes[top.next], top.level);
+            let (m, node, level, forwards) = (top.module, top.nodes[top.next], top.level, top.forwards);
             top.next += 1;
             self.enter(m);
+            if self.doc.kind_of(node) == NodeKind::Element {
+                self.check_from(node, forwards)?;
+                if self.excluded[m].contains(&node) {
+                    continue;
+                }
+                if self.is_static_declaration(node)? {
+                    self.declare_static(node, level)?;
+                }
+            }
             let kind = match self.name(node) {
                 (XSLT_NAMESPACE, "include") if self.doc.kind_of(node) == NodeKind::Element => "include",
                 (XSLT_NAMESPACE, "import") if self.doc.kind_of(node) == NodeKind::Element => "import",
@@ -138,38 +159,55 @@ impl Compiler {
             let doc = resources.load_document(&uri, &base).map_err(|why| static_error("XTSE0165", format!("the module {uri} cannot be read: {why}")))?;
             self.modules.push(Module { doc, base_uri: uri.clone() });
             self.excluded.push(HashSet::new());
+            self.shadows.push(HashMap::new());
+            self.extensions.push(false);
             let n = self.modules.len() - 1;
             self.enter(n);
             let (module_root, simplified) = self.module_root(n)?;
-            self.check_attributes(module_root)?;
-            let nodes = if simplified {
+            if simplified {
                 // The module is one template rule (section 3.8): it goes into its level as a declaration.
+                self.check_attributes(module_root)?;
                 if !self.excluded[n].contains(&module_root) {
-                    let target = if kind == "include" { level } else { levels.len() };
                     if kind == "import" {
                         levels.push(Level { low: counter, precedence: counter, decls: vec![(n, module_root, true)] });
+                        self.level_precedence.push(Some(counter));
                         counter += 1;
                     } else {
-                        levels[target].decls.push((n, module_root, true));
+                        levels[level].decls.push((n, module_root, true));
                     }
                 } else if kind == "import" {
                     levels.push(Level { low: counter, precedence: counter, decls: Vec::new() });
+                    self.level_precedence.push(Some(counter));
                     counter += 1;
                 }
                 continue;
-            } else {
-                if self.attribute(module_root, "version").is_none() {
-                    return Err(static_error("XTSE0010", format!("the module {uri} needs a version attribute")));
-                }
-                self.children(module_root)
-            };
+            }
+            let forwards = self.check_root(module_root)?;
+            if self.attribute(module_root, "version").is_none() {
+                return Err(static_error("XTSE0010", format!("the module {uri} needs a version attribute")));
+            }
+            let nodes = self.top_level(module_root);
             let (level, begins_level) = if kind == "include" {
                 (level, false)
             } else {
                 levels.push(Level { low: counter, precedence: 0, decls: Vec::new() });
+                self.level_precedence.push(None);
                 (levels.len() - 1, true)
             };
-            stack.push(Frame { module: n, nodes, next: 0, level, begins_level, uri });
+            stack.push(Frame { module: n, nodes, next: 0, level, begins_level, uri, forwards });
+        }
+        // A static variable declared after one of its name with a lower import precedence is consistent with it
+        // (section 9.6): the value used before it is the one used after.
+        let mut by_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (i, v) in self.statics.iter().enumerate() {
+            let earlier = by_name.entry((v.name.uri.clone(), v.name.local.clone())).or_default();
+            for &j in earlier.iter() {
+                let w = &self.statics[j];
+                if levels[w.level].precedence < levels[v.level].precedence && !Compiler::consistent(w, v)? {
+                    return Err(static_error("XTSE3450", format!("the static variables named {} are not consistent", v.name.local)));
+                }
+            }
+            earlier.push(i);
         }
         let mut order: Vec<usize> = (0..levels.len()).collect();
         order.sort_by_key(|&l| levels[l].precedence);

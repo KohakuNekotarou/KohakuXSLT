@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
 use super::compile::{Compiler, Local, is_decimal, not_yet, same_name, static_error};
-use super::instructions::{ContextUse, Function, Global, Mode, Param, Rule, Template, VarRef, WithParam};
+use super::instructions::{ContextUse, Function, Global, Mode, Param, Rule, Template, Value, VarRef, WithParam};
 use super::patterns::compile_pattern;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
@@ -18,7 +18,7 @@ use crate::xpath::functions::FunctionDef;
 use crate::xpath::sequence_types::{SeqTypeC, parse_resolved_sequence_type};
 
 /// Namespaces a stylesheet function's name may not be in (section 3.7.1, XTSE0080).
-const RESERVED_NAMESPACES: &[&str] = &[
+pub(super) const RESERVED_NAMESPACES: &[&str] = &[
     XSLT_NAMESPACE,
     "http://www.w3.org/2005/xpath-functions",
     "http://www.w3.org/2001/XMLSchema",
@@ -128,6 +128,7 @@ impl Compiler {
     /// An xsl:param of a template (section 9.2): in scope for the parameters after it and the body (XTSE0580 for a
     /// name twice, XTSE0010 for required="yes" with a default value).
     pub(super) fn param(&mut self, e: u32, before: &[Param]) -> Result<Param, XPathError> {
+        self.not_static(e)?;
         let Some(name) = self.owned(e, "name") else {
             return Err(static_error("XTSE0010", "xsl:param needs a name attribute"));
         };
@@ -197,9 +198,6 @@ impl Compiler {
             }
             match self.name(child).1 {
                 "variable" | "param" => {
-                    if self.yes_no(child, "static", false)? {
-                        return Err(not_yet("a static variable or parameter (static=\"yes\")"));
-                    }
                     let name = self.required_name(child)?;
                     global_names.push((name.clone(), self.globals.len(), d.precedence));
                     self.globals.push(name);
@@ -261,11 +259,19 @@ impl Compiler {
         self.qname(e, name)
     }
 
-    /// A global xsl:variable or xsl:param (section 9.5): its value, in a frame of its own.
+    /// A global xsl:variable or xsl:param (section 9.5): its value, in a frame of its own; a static one's value is the
+    /// one its declaration was given (section 9.6). A stylesheet parameter does not tunnel (XTSE0020).
     /// (index: its place among the stylesheet's globals.)
     pub(super) fn global(&mut self, e: u32, param: bool, index: usize) -> Result<Global, XPathError> {
         let name = self.required_name(e)?;
         debug_assert!(same_name(&self.globals[index], &name));
+        if param && self.yes_no(e, "tunnel", false)? {
+            return Err(static_error("XTSE0020", format!("the stylesheet parameter {} does not tunnel", name.local)));
+        }
+        if let Some(fixed) = self.static_values.get(&(self.module, e)).cloned() {
+            let value = Value { select: None, body: Vec::new(), as_type: None, base_uri: String::new() };
+            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed) });
+        }
         self.scope.clear();
         self.frame_size = 0;
         let required = if param { Some(self.yes_no(e, "required", false)?) } else { None };
@@ -276,7 +282,7 @@ impl Compiler {
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
         }
-        Ok(Global { name, value, param: required, frame_size: self.frame_size })
+        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None })
     }
 
     /// An xsl:function (section 10.3): its parameters (no default value, XTSE0760; a name twice, XTSE0580), the
@@ -292,6 +298,7 @@ impl Compiler {
         for (i, &n) in nodes.iter().enumerate() {
             match self.doc.kind_of(n) {
                 NodeKind::Element if self.name(n) == (XSLT_NAMESPACE, "param") => {
+                    self.not_static(n)?;
                     let pname = self.required_name(n)?;
                     if names.iter().any(|p| same_name(p, &pname)) {
                         return Err(static_error("XTSE0580", format!("two parameters are named {}", pname.local)));

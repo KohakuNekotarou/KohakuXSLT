@@ -4,10 +4,10 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt <xsl> [<xml>] [-p name=value]...
+//!   kxrun xslt <xsl> [<xml>] [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
-//!                                 xs:untypedAtomic stylesheet parameter, name a QName as Q{uri}local or local)
-//!                                 and prints the result
+//!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
+//!                                 Q{uri}local or local) and prints the result
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -32,7 +32,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt <stylesheet> [<xml file>] [-p name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
     ExitCode::from(2)
 }
 
@@ -94,28 +94,30 @@ fn evaluate_xpath(xml_path: Option<&str>, expression: &str) -> ExitCode {
 /// Stylesheet parameters by name.
 type Params = Vec<(QNameValue, Sequence)>;
 
-/// After the stylesheet: an optional XML file, then -p name=value pairs (None: not that shape).
-fn xslt_arguments<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, Params)> {
+/// After the stylesheet: an optional XML file, then -p name=value pairs (stylesheet parameters) and -s name=value
+/// pairs (static parameters), mixed (None: not that shape).
+fn xslt_arguments<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, Params, Params)> {
     let (xml, mut pairs) = match rest.first() {
-        Some(first) if *first != "-p" => (Some(*first), &rest[1..]),
+        Some(first) if *first != "-p" && *first != "-s" => (Some(*first), &rest[1..]),
         _ => (None, rest),
     };
-    let mut params = Vec::new();
-    while let ["-p", pair, more @ ..] = pairs {
+    let (mut params, mut static_params) = (Vec::new(), Vec::new());
+    while let [flag @ ("-p" | "-s"), pair, more @ ..] = pairs {
         let (name, value) = pair.split_once('=')?;
         let (uri, local) = match name.strip_prefix("Q{").and_then(|n| n.split_once('}')) {
             Some((uri, local)) => (uri.to_owned(), local.to_owned()),
             None => (String::new(), name.to_owned()),
         };
-        params.push((QNameValue { prefix: String::new(), uri, local }, vec![Item::Atomic(Atomic::from_string(value, Type::UntypedAtomic))]));
+        let param = (QNameValue { prefix: String::new(), uri, local }, vec![Item::Atomic(Atomic::from_string(value, Type::UntypedAtomic))]);
+        if *flag == "-s" { static_params.push(param) } else { params.push(param) }
         pairs = more;
     }
-    pairs.is_empty().then_some((xml, params))
+    pairs.is_empty().then_some((xml, params, static_params))
 }
 
-fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params) -> ExitCode {
+fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params) -> ExitCode {
     let (stylesheet, xml_path) = (stylesheet.to_owned(), xml_path.map(str::to_owned));
-    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params)) {
+    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params, static_params)) {
         Ok(code) => code,
         Err(e) => {
             print(&e);
@@ -126,12 +128,12 @@ fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params) -> ExitCode {
 
 /// Compiles the stylesheet, runs it with the document at xml_path as the global context item, and prints the
 /// principal result serialized.
-fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params) -> ExitCode {
+fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params) -> ExitCode {
     let host = host();
     let result = (|| -> Result<String, String> {
         let doc = kx::api::read_document(stylesheet, &host)?;
         let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
-        let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources };
+        let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params };
         let compiled = kx::xslt::compile(&doc, &options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;
@@ -197,7 +199,7 @@ fn main() -> ExitCode {
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
         ["xslt", stylesheet, rest @ ..] => match xslt_arguments(rest) {
-            Some((xml, params)) => xslt(stylesheet, xml, params),
+            Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params),
             None => usage(),
         },
         _ => usage(),
