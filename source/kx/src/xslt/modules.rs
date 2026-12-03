@@ -52,6 +52,23 @@ struct Level {
 }
 
 impl Compiler {
+    /// The input-type-annotations of the module whose outermost element is root (sections 3.7, 4.4.1): strip, preserve
+    /// or unspecified (XTSE0020); XTSE0265 when one module says strip and another preserve (seen: the one said
+    /// before). Without type annotations, neither changes anything here.
+    fn input_type_annotations(&self, root: u32, seen: &mut Option<String>) -> Result<(), XPathError> {
+        match self.attribute(root, "input-type-annotations").map(str::trim) {
+            None | Some("unspecified") => Ok(()),
+            Some(value @ ("strip" | "preserve")) => match seen {
+                Some(earlier) if earlier != value => Err(static_error("XTSE0265", "one stylesheet module says input-type-annotations=\"strip\" and another \"preserve\"")),
+                _ => {
+                    *seen = Some(value.to_owned());
+                    Ok(())
+                }
+            },
+            Some(other) => Err(static_error("XTSE0020", format!("input-type-annotations=\"{other}\" is not strip, preserve or unspecified"))),
+        }
+    }
+
     /// Makes module m the one being read.
     pub(super) fn enter(&mut self, m: usize) {
         if self.module != m || !Arc::ptr_eq(&self.doc, &self.modules[m].doc) {
@@ -102,6 +119,8 @@ impl Compiler {
         if self.attribute(root, "version").is_none() {
             return Err(static_error("XTSE0010", format!("xsl:{} needs a version attribute", self.name(root).1)));
         }
+        let mut annotations = None;
+        self.input_type_annotations(root, &mut annotations)?;
         let mut levels = vec![Level { low: 0, precedence: 0, decls: Vec::new() }];
         self.level_precedence = vec![None];
         let mut counter = 0;
@@ -186,6 +205,7 @@ impl Compiler {
             if self.attribute(module_root, "version").is_none() {
                 return Err(static_error("XTSE0010", format!("the module {uri} needs a version attribute")));
             }
+            self.input_type_annotations(module_root, &mut annotations)?;
             let nodes = self.top_level(module_root);
             let (level, begins_level) = if kind == "include" {
                 (level, false)

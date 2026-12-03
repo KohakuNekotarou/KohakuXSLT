@@ -11,7 +11,7 @@ use super::XSLT_NAMESPACE;
 use super::attribute_table::ATTRIBUTES;
 use super::declarations::{RuleModes, alias_winners};
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, Value, VarRef};
-use super::output::read_output;
+use super::output::OutputDecl;
 use super::patterns::Pattern;
 use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
 use crate::core::error::XPathError;
@@ -44,6 +44,37 @@ const DECLARATIONS_TO_COME: &[&str] = &[
     "accumulator", "character-map", "decimal-format", "expose", "import-schema", "key",
     "use-package",
 ];
+
+/// Section D's XSLT elements that must be empty: only comments, processing instructions and whitespace that is
+/// stripped (XTSE0260).
+const EMPTY_ELEMENTS: &[&str] = &[
+    "accept", "context-item", "copy-of", "decimal-format", "expose", "global-context-item", "import", "include", "mode", "namespace-alias", "number", "output",
+    "output-character", "preserve-space", "strip-space",
+];
+
+/// Section D's XSLT elements that hold only certain XSLT elements, besides whitespace (XTSE0010 for others).
+const ELEMENT_CONTENT: &[(&str, &[&str])] = &[
+    ("accumulator", &["accumulator-rule"]),
+    ("analyze-string", &["matching-substring", "non-matching-substring", "fallback"]),
+    ("apply-imports", &["with-param"]),
+    ("apply-templates", &["sort", "with-param"]),
+    ("attribute-set", &["attribute"]),
+    ("call-template", &["with-param"]),
+    ("character-map", &["output-character"]),
+    ("choose", &["when", "otherwise"]),
+    ("evaluate", &["with-param", "fallback"]),
+    ("fork", &["fallback", "sequence", "for-each-group"]),
+    ("merge", &["merge-source", "merge-action", "fallback"]),
+    ("merge-source", &["merge-key"]),
+    ("next-iteration", &["with-param"]),
+    ("next-match", &["with-param", "fallback"]),
+    ("override", &["template", "function", "variable", "param", "attribute-set"]),
+    ("use-package", &["accept", "override"]),
+];
+
+/// The declarations whose name may not be in a reserved namespace (section 3.7.1, XTSE0080; xsl:function's is checked
+/// with its other rules).
+const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute-set", "variable", "param", "output", "key", "decimal-format", "accumulator", "character-map"];
 
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
@@ -270,7 +301,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
 
 /// XSLT's defaults for the serialization parameters (section 26 and the serialization specification's table for
 /// xsl:output): an XML declaration is written.
-fn xslt_output_defaults() -> SerializationParams {
+pub(super) fn xslt_output_defaults() -> SerializationParams {
     SerializationParams { omit_xml_declaration: false, ..SerializationParams::default() }
 }
 
@@ -361,6 +392,7 @@ impl Compiler {
         let mut templates: Vec<Template> = Vec::new();
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
+        let mut outputs: Vec<OutputDecl> = Vec::new();
         // An XSLT element that is no declaration is an error, or with forwards compatible behavior set aside.
         let mut decls = Vec::with_capacity(all.len());
         for d in all {
@@ -443,10 +475,7 @@ impl Compiler {
                                 let index = templates.len();
                                 templates.push(self.template(child, index)?);
                             }
-                            "output" => {
-                                let attributes = self.own_attributes(child);
-                                read_output(&self.doc, child, &attributes, &mut output, &mut output_method_given)?;
-                            }
+                            "output" => outputs.push(OutputDecl { precedence: d.precedence, module: d.module, element: child, attributes: self.own_attributes(child) }),
                             "global-context-item" => {
                                 if !global_context_modules.insert(d.module) {
                                     return Err(static_error("XTSE3087", "a stylesheet module has two xsl:global-context-item declarations"));
@@ -479,6 +508,7 @@ impl Compiler {
                 _ => {}
             }
         }
+        self.output_definitions(&outputs, &mut output, &mut output_method_given)?;
         self.enter(0);
         for (t, passed) in &self.calls {
             let params = &templates[*t].params;
@@ -571,14 +601,46 @@ impl Compiler {
         // Each element with whether a version above 3.0 is in effect at its parent (so no element looks at its
         // ancestors: a deep stylesheet costs its size, not its size times its depth).
         let mut pending = vec![(start, outer)];
+        // XSLT elements whose content is checked once the use-when of their children is known.
+        let mut contents = Vec::new();
         while let Some((e, outer)) = pending.pop() {
             let Some(forwards) = self.check_element(e, outer)? else {
                 continue;
             };
+            if !forwards && doc.names().uri(doc.name_of(e).fp) == XSLT_NAMESPACE {
+                contents.push(e);
+            }
             let data = stylesheet_root && e != root && doc.parent_of(e) == root && doc.names().uri(doc.name_of(e).fp) != XSLT_NAMESPACE;
             if !data && !self.excluded[self.module].contains(&e) {
                 // In reverse, so that the elements come off the stack in document order (static evaluation needs it).
                 pending.extend(child_nodes(&doc, e).into_iter().rev().filter(|&c| doc.kind_of(c) == NodeKind::Element).map(|c| (c, forwards)));
+            }
+        }
+        contents.into_iter().try_for_each(|e| self.check_content(e))
+    }
+
+    /// The content of the XSLT element e where section D gives it no sequence constructor: none (EMPTY_ELEMENTS,
+    /// XTSE0260 for an element or text that is not stripped whitespace), or only the elements ELEMENT_CONTENT names
+    /// (XTSE0010 for another element or text).
+    fn check_content(&self, e: u32) -> Result<(), XPathError> {
+        let local = self.name(e).1;
+        let blank = |c: u32| self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
+        if EMPTY_ELEMENTS.contains(&local) {
+            let preserved = self.preserves_space(e);
+            if self.children(e).into_iter().any(|c| matches!(self.doc.kind_of(c), NodeKind::Element | NodeKind::Text) && (!blank(c) || preserved)) {
+                return Err(static_error("XTSE0260", format!("xsl:{local} must be empty")));
+            }
+        } else if let Some((_, allowed)) = ELEMENT_CONTENT.iter().find(|(name, _)| *name == local) {
+            for c in self.children(e) {
+                let fits = match self.doc.kind_of(c) {
+                    NodeKind::Element => self.name(c).0 == XSLT_NAMESPACE && allowed.contains(&self.name(c).1),
+                    NodeKind::Text => blank(c),
+                    _ => true,
+                };
+                if !fits {
+                    let names: Vec<String> = allowed.iter().map(|a| format!("xsl:{a}")).collect();
+                    return Err(static_error("XTSE0010", format!("xsl:{local} holds only {}", names.join(", "))));
+                }
             }
         }
         Ok(())
@@ -679,10 +741,37 @@ impl Compiler {
                 if !LITERAL.contains(&a_local) && !forwards {
                     return Err(static_error("XTSE0805", format!("xsl:{a_local} is not an attribute of a literal result element")));
                 }
-                if matches!(a_local, "type" | "validation") || (a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0")) {
+                if a_local == "inherit-namespaces" && matches!(value, "no" | "false" | "0") {
                     return Err(not_yet(&format!("xsl:{a_local} on a literal result element")));
                 }
             }
+            // This processor is not schema-aware (section 27.2, XTSE1660): no [xsl:]type, and [xsl:]validation and
+            // [xsl:]default-validation only strip, preserve or lax - which change nothing where there are no types.
+            let known = if xslt { a_uri.is_empty() && (STANDARD.contains(&a_local) || own.is_some_and(|o| o.contains(&a_local))) } else { a_uri == XSLT_NAMESPACE };
+            if known {
+                match a_local {
+                    "type" => return Err(static_error("XTSE1660", "a processor that is not schema-aware has no [xsl:]type attribute")),
+                    // default-validation is preserve or strip (section 3.7), validation also lax.
+                    "validation" | "default-validation" => match value {
+                        "strip" | "preserve" => {}
+                        "lax" if a_local == "validation" => {}
+                        "strict" => return Err(static_error("XTSE1660", format!("a processor that is not schema-aware has no [xsl:]{a_local}=\"strict\""))),
+                        other => return Err(static_error("XTSE0020", format!("[xsl:]{a_local}=\"{other}\" is not a value it takes"))),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        // XTSE0080 (section 3.7.1): a declaration's name in a reserved namespace (xsl:initial-template is the one
+        // template name there); a name that is no QName is reported where the declaration is read.
+        if xslt
+            && NAMED_IN_NO_RESERVED_NAMESPACE.contains(&local)
+            && let Some(text) = self.attribute(e, "name").map(str::to_owned)
+            && let Ok(name) = self.qname(e, &text)
+            && super::declarations::RESERVED_NAMESPACES.contains(&name.uri.as_str())
+            && !(local == "template" && name.uri == XSLT_NAMESPACE && name.local == "initial-template")
+        {
+            return Err(static_error("XTSE0080", format!("the name {text} of xsl:{local} is in a reserved namespace")));
         }
         for list in extension_lists {
             self.check_extension_prefixes(e, &list)?;
@@ -826,11 +915,29 @@ impl Compiler {
 
     fn body_nodes(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
         let mut out = Vec::new();
-        for &child in nodes {
+        let mut i = 0;
+        while i < nodes.len() {
+            let child = nodes[i];
+            i += 1;
             match self.doc.kind_of(child) {
-                NodeKind::Text => {
-                    let text = self.doc.text_of(child).to_owned();
-                    if text.chars().all(xmlchars::is_whitespace) && !self.preserves_space(parent) {
+                // Comments and processing instructions are removed and the text nodes around them merged, then a
+                // whitespace text node is stripped (section 4.3).
+                NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction => {
+                    let mut text = String::new();
+                    let mut run = child;
+                    loop {
+                        if self.doc.kind_of(run) == NodeKind::Text {
+                            text.push_str(self.doc.text_of(run));
+                        }
+                        match nodes.get(i) {
+                            Some(&next) if matches!(self.doc.kind_of(next), NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction) => {
+                                run = next;
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if text.is_empty() || (text.chars().all(xmlchars::is_whitespace) && !self.preserves_space(parent)) {
                         continue;
                     }
                     out.push(self.text_instruction(parent, &text)?);
@@ -1046,7 +1153,9 @@ impl Compiler {
                 let terminate = self.optional_avt(e, "terminate")?;
                 let error_code = self.optional_avt(e, "error-code")?;
                 let bindings = self.bindings(e);
-                Instr::Message { value: self.content(e, "XTSE0010")?, terminate, error_code, bindings }
+                // select and the sequence constructor may come together (section 23.1).
+                let value = Content { select: self.optional_xpath(e, "select")?, body: self.body(e)?, separator: None, spaced: false };
+                Instr::Message { value, terminate, error_code, bindings }
             }
             "sequence" => {
                 // select or the contained sequence constructor (XTSE3185 for both; xsl:fallback is not part of it).

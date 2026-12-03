@@ -32,7 +32,7 @@ fn patterns_match() {
     assert_eq!(t(".[. instance of element(chapter)]"), "<out>[chapter]</out>");
     assert_eq!(run("<xsl:template match='/'><out><xsl:apply-templates select='//@x'/></out></xsl:template><xsl:template match='@x'>@<xsl:value-of select='.'/></xsl:template>"), "<out>@1</out>");
     assert_eq!(run("<xsl:template match='/'>root</xsl:template>"), "root");
-    assert_eq!(run("<xsl:template match='para['>x</xsl:template>"), "XPST0003");
+    assert_eq!(run("<xsl:template match='para['>x</xsl:template>"), "XTSE0340");
 }
 
 #[test]

@@ -24,6 +24,19 @@ use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, lo
 /// How long one case may run.
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
 
+/// The standard errors' namespace in braces, as the catalog may write it before a code.
+const ERR_IN_BRACES: &str = "Q{http://www.w3.org/2005/xqt-errors}";
+
+/// An error's code as the catalog writes it: the local name for the standard errors, Q{uri}local for one in a
+/// namespace of its own.
+fn code_of(e: &XPathError) -> String {
+    if e.code_namespace.is_empty() || ERR_IN_BRACES.strip_prefix("Q{").and_then(|s| s.strip_suffix('}')) == Some(e.code_namespace.as_str()) {
+        e.code.clone()
+    } else {
+        format!("Q{{{}}}{}", e.code_namespace, e.code)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct X30RunOptions {
     /// Only the test set of this name ("" for all).
@@ -287,7 +300,7 @@ struct Outcome {
 
 impl Outcome {
     fn error_text(&self) -> String {
-        self.error.as_ref().map(|e| format!("{}: {}", e.code, e.message)).unwrap_or_default()
+        self.error.as_ref().map(|e| format!("{}: {}", code_of(e), e.message)).unwrap_or_default()
     }
 }
 
@@ -467,7 +480,7 @@ impl Judge<'_> {
             "error" => {
                 let code = trim(&attribute(assertion, "code")).to_owned();
                 match &self.outcome.error {
-                    Some(e) if !is_own_error(&e.code) && (code == "*" || code == e.code) => Tri::True,
+                    Some(e) if !is_own_error(&e.code) && (code == "*" || code_of(e) == code.strip_prefix(ERR_IN_BRACES).unwrap_or(&code)) => Tri::True,
                     Some(_) => self.note(&format!("the error {code}")),
                     None => self.note(&format!("an error {code}")),
                 }
@@ -608,7 +621,7 @@ fn judge_case(outcome: &Outcome, assertion: &NodeRef, folder: &Path) -> Verdict 
     let mut judge = Judge { folder, outcome, why: String::new() };
     let t = judge.check(assertion);
     if t == Tri::True {
-        return Verdict::new("pass", outcome.error.as_ref().map(|e| e.code.clone()).unwrap_or_default());
+        return Verdict::new("pass", outcome.error.as_ref().map(code_of).unwrap_or_default());
     }
     if t == Tri::Unknown {
         return Verdict::new("n/a", judge.why);
@@ -823,6 +836,7 @@ mod tests {
         write(&format!("{root}/tests/t/name.xsl"), &initial("<out><xsl:value-of select='name(.)'/></out>"));
         let static_param = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='p' static='yes' select=\"'d'\"/><xsl:template name='xsl:initial-template'><out xsl:use-when=\"$p = 's'\"><xsl:value-of select='$p'/></out></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/static.xsl"), &static_param);
+        write(&format!("{root}/tests/t/coded.xsl"), &initial("<xsl:message terminate='yes' error-code='Q{{urn:e}}E1'/>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
@@ -833,6 +847,8 @@ mod tests {
             // assert-string-value normalizes space unless normalize-space="false" (catalog-schema.xsd: default true).
             case("string-spaced", "spaced.xsl", "", "<assert-string-value>s</assert-string-value>"),
             case("string-exact", "spaced.xsl", "", "<assert-string-value normalize-space='false'>s</assert-string-value>"),
+            // An error code in a namespace of its own is compared as Q{uri}local.
+            case("coded", "coded.xsl", "", "<error code='Q{urn:e}E1'/>"),
             case("assert", "one.xsl", "", "<assert>/out = '1'</assert>"),
             case("string", "one.xsl", "", "<assert-string-value>1</assert-string-value>"),
             case("wrong", "one.xsl", "", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
@@ -855,7 +871,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "error", "any", "not", "matches", "source", "source-select", "static"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));

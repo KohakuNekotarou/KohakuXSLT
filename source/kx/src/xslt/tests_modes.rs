@@ -66,7 +66,7 @@ fn named_modes_and_their_declarations() {
         assert_eq!(run_xsl(&sheet(&format!("<xsl:mode {bad}/>")), Some(SOURCE)), "XTSE0020", "{bad}");
     }
     assert_eq!(run_xsl(&sheet("<xsl:mode name='m' visibility='final'/>"), Some(SOURCE)), "tu");
-    assert_eq!(run_xsl(&sheet("<xsl:mode><xsl:fallback/></xsl:mode>"), Some(SOURCE)), "XTSE0010");
+    assert_eq!(run_xsl(&sheet("<xsl:mode><xsl:fallback/></xsl:mode>"), Some(SOURCE)), "XTSE0260");
     // Streaming is asked for and not done (section 27.5); the warnings are the processor's to give or not.
     assert_eq!(run_xsl(&sheet(&format!("<xsl:mode streamable='yes' warning-on-no-match='yes' warning-on-multiple-match='no'/>{RULES}")), Some(SOURCE)), "t<B/>");
     // use-accumulators names declared accumulators (XTSE3300); #all and none are always right.

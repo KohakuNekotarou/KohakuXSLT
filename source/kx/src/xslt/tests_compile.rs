@@ -42,6 +42,17 @@ fn whitespace_in_the_stylesheet() {
 }
 
 #[test]
+fn comments_in_the_stylesheet_text() {
+    // Section 4.3: comments and processing instructions are removed and the text around them merged before
+    // whitespace text nodes are stripped; a text value template may span a comment.
+    assert_eq!(run_xsl(&initial("<out xsl:expand-text='yes'> <!--c--> {1} <?p?> </out>"), None), "<out>  1  </out>");
+    assert_eq!(run_xsl(&initial("<out xsl:expand-text='yes'>{1<!--c-->+1}</out>"), None), "<out>2</out>");
+    assert_eq!(run_xsl(&initial("<out> <!--c--> </out>"), None), "<out/>");
+    // A comment alone is no text, even where space is preserved.
+    assert_eq!(run_xsl(&initial("<xsl:variable name='v' as='item()*' xml:space='preserve'><!--c--></xsl:variable><xsl:value-of select='count($v)'/>"), None), "0");
+}
+
+#[test]
 fn value_of_and_literal_result_elements() {
     assert_eq!(run_xsl(&initial("<out><xsl:value-of select=\"'a', 'b'\" separator='-'/></out>"), None), "<out>a-b</out>");
     assert_eq!(run_xsl(&initial("<out><xsl:value-of select='1 to 3'/></out>"), None), "<out>1 2 3</out>");
@@ -72,4 +83,67 @@ fn a_package_is_still_to_come() {
     // Its static parameters are known to its shadow attributes, as a stylesheet's are (xslt30-test accumulator-001).
     assert_eq!(package("<xsl:param name='s' static='yes' select=\"'no'\"/><xsl:mode _streamable='{$s}'/>"), "KXNI0001");
     assert_eq!(package("<xsl:template name='xsl:initial-template'><xsl:value-of select='$nope'/></xsl:template>"), "XPST0008");
+}
+
+#[test]
+fn content_of_xslt_elements() {
+    // Section D's content models: an element that must be empty takes only comments, processing instructions and
+    // whitespace that is stripped (XTSE0260); one that holds only certain elements takes no others and no text
+    // (XTSE0010).
+    assert_eq!(run_xsl(&stylesheet("<xsl:strip-space elements='*'>*</xsl:strip-space>"), None), "XTSE0260");
+    assert_eq!(run_xsl(&stylesheet("<xsl:strip-space elements='*' xml:space='preserve'> </xsl:strip-space>"), None), "XTSE0260");
+    assert_eq!(run_xsl(&stylesheet("<xsl:strip-space elements='*'> <!--c--> </xsl:strip-space><xsl:template name='xsl:initial-template'>ok</xsl:template>"), None), "ok");
+    assert_eq!(run_xsl(&initial("<xsl:copy-of select='1'><in/></xsl:copy-of>"), None), "XTSE0260");
+    assert_eq!(run_xsl(&stylesheet("<xsl:include href='a.xsl'>text</xsl:include>"), None), "XTSE0260");
+    assert_eq!(run_xsl(&stylesheet("<xsl:template match='a'><xsl:apply-imports><xsl:fallback/></xsl:apply-imports></xsl:template>"), None), "XTSE0010");
+    assert_eq!(run_xsl(&initial("<xsl:call-template name='t'>x</xsl:call-template>"), None), "XTSE0010");
+    assert_eq!(run_xsl(&initial("<xsl:apply-templates select='()'> <xsl:with-param name='p' select='1'/> </xsl:apply-templates>ok"), None), "ok");
+}
+
+#[test]
+fn a_basic_processor_has_no_types_or_validation() {
+    // Section 27.2 (XTSE1660): a processor that is not schema-aware rejects [xsl:]type, and [xsl:]validation and
+    // default-validation other than strip, preserve or lax; those three change nothing here.
+    let xs = |body: &str| run_xsl(&format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"), None);
+    assert_eq!(xs("<xsl:element name='e' type='xs:untyped'/>"), "XTSE1660");
+    assert_eq!(xs("<xsl:element name='e' validation='strict'/>"), "XTSE1660");
+    assert_eq!(xs("<xsl:element name='e' validation='lax'/>"), "<e/>");
+    assert_eq!(xs("<xsl:element name='e' validation='bogus'/>"), "XTSE0020");
+    assert_eq!(xs("<out xsl:type='xs:untyped'/>"), "XTSE1660");
+    assert_eq!(xs("<out xsl:validation='preserve'/>"), "<out xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>");
+    assert_eq!(run_xsl(&format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' default-validation='strict'><xsl:template name='xsl:initial-template'>ok</xsl:template></xsl:stylesheet>"), None), "XTSE1660");
+}
+
+#[test]
+fn names_in_reserved_namespaces() {
+    // XTSE0080 (section 3.7.1): a named template, mode, attribute set, variable or parameter, or named output
+    // definition in a reserved namespace; the template name xsl:initial-template is allowed.
+    assert_eq!(run_xsl(&stylesheet("<xsl:template name='xsl:main'/>"), None), "XTSE0080");
+    assert_eq!(run_xsl(&stylesheet("<xsl:variable name='xsl:v' select='1'/>"), None), "XTSE0080");
+    assert_eq!(run_xsl(&initial("<xsl:variable name='fn:v' select='1' xmlns:fn='http://www.w3.org/2005/xpath-functions'/>"), None), "XTSE0080");
+    assert_eq!(run_xsl(&stylesheet("<xsl:mode name='xsl:m'/>"), None), "XTSE0080");
+    assert_eq!(run_xsl(&stylesheet("<xsl:attribute-set name='xsl:s'/>"), None), "XTSE0080");
+    assert_eq!(run_xsl(&stylesheet("<xsl:output name='xsl:o'/>"), None), "XTSE0080");
+}
+
+#[test]
+fn function_parameters_and_attributes() {
+    // A function parameter is required and no tunnel parameter (section 9.2: XTSE0020 for another value);
+    // override-extension-function and override are yes or no.
+    let f = |attrs: &str, param: &str| {
+        run_xsl(&format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:f='urn:f'><xsl:function name='f:f' {attrs}><xsl:param name='p' {param}/><xsl:sequence select='$p'/></xsl:function><xsl:template name='xsl:initial-template'><xsl:value-of select='f:f(1)'/></xsl:template></xsl:stylesheet>"), None)
+    };
+    assert_eq!(f("", ""), "1");
+    assert_eq!(f("override-extension-function='no'", "required='yes' tunnel='no'"), "1");
+    assert_eq!(f("", "tunnel='yes'"), "XTSE0020");
+    assert_eq!(f("", "required='no'"), "XTSE0020");
+    assert_eq!(f("override-extension-function=' '", ""), "XTSE0020");
+    assert_eq!(f("override='c'", ""), "XTSE0020");
+}
+
+#[test]
+fn a_pattern_that_does_not_parse() {
+    // XTSE0340, not XPST0003: a pattern is not an expression.
+    assert_eq!(run_xsl(&stylesheet("<xsl:template match='processing-instruction(p:x)' xmlns:p='urn:p'/>"), None), "XTSE0340");
+    assert_eq!(run_xsl(&stylesheet("<xsl:template match='a['/>"), None), "XTSE0340");
 }

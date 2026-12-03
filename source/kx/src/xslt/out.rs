@@ -15,6 +15,16 @@ use crate::xml::{Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
 type R = Result<(), XPathError>;
 
+/// An attribute or namespace node with no element to go on (section 5.7.1): in a document node's content (top: no
+/// element is open) XTDE0420, else after an element's children XTDE0410.
+fn misplaced(top: bool, what: &str) -> XPathError {
+    if top {
+        XPathError::new("XTDE0420", format!("{what} is in the content of a document node"))
+    } else {
+        XPathError::new("XTDE0410", format!("{what} comes after the element's children"))
+    }
+}
+
 pub(crate) trait Out {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R;
     fn attribute(&mut self, name: &OutName, value: &str) -> R;
@@ -209,8 +219,9 @@ impl Out for TreeOut {
     }
 
     fn attribute(&mut self, name: &OutName, value: &str) -> R {
+        let top = self.scopes.is_empty();
         let Some(p) = self.pending.as_mut() else {
-            return Err(XPathError::new("XTDE0410", format!("the attribute {} comes after the element's children (or outside any element)", name.local)));
+            return Err(misplaced(top, &format!("the attribute {}", name.local)));
         };
         p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
         p.attributes.push((name.clone(), value.to_owned()));
@@ -254,8 +265,9 @@ impl Out for TreeOut {
     }
 
     fn namespace(&mut self, prefix: &str, uri: &str) -> R {
+        let top = self.scopes.is_empty();
         let Some(p) = self.pending.as_mut() else {
-            return Err(XPathError::new("XTDE0410", format!("the namespace node {prefix} comes after the element's children (or outside any element)")));
+            return Err(misplaced(top, &format!("the namespace node {prefix}")));
         };
         // The prefix of the element's name is not a namespace node of the content: namespace fixup gives the element
         // another prefix when this one takes it (section 5.7.3).

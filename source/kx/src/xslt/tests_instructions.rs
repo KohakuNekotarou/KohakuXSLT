@@ -85,7 +85,12 @@ fn messages() {
     assert_eq!(result, "<out/>");
     assert_eq!(messages, vec!["hi".to_owned(), "2".to_owned()]);
     assert_eq!(run("<xsl:message terminate='yes'>stop</xsl:message>"), "XTMM9000");
-    assert_eq!(run("<xsl:message terminate=\"{'y' || 'es'}\" error-code='Q{{urn:e}}E1'>x</xsl:message>"), "E1");
+    assert_eq!(run("<xsl:message terminate=\"{'y' || 'es'}\" error-code='Q{{urn:e}}E1'>x</xsl:message>"), "Q{urn:e}E1");
+    // Section 23.1: an error code that is no EQName is XTMM9000; select and content together make one document,
+    // select's value copied first (an array flattened, adjacent atomic values parted by a space).
+    assert_eq!(run("<xsl:message terminate='yes' error-code='{23}CODE'>x</xsl:message>"), "XTMM9000");
+    let (_, messages) = run_xsl_messages(&initial("<xsl:message select=\"'a', ['b', 'c']\">!</xsl:message><out/>"), None);
+    assert_eq!(messages, vec!["a b c!".to_owned()]);
 }
 
 #[test]
@@ -182,4 +187,14 @@ fn simple_content_from_select_and_value_templates() {
     assert_eq!(run(&format!("{w}<xsl:value-of select=\"'a', $t, 'b'\" separator='-'/>")), "a-b");
     assert_eq!(run(&format!("{w}<out a='{{$w}}' b='{{$t, 1}}'/>")), "<out a=\"(x)\" b=\"1\"/>");
     assert_eq!(run(&format!("{w}<out xsl:expand-text='yes'>{{$w}}</out>")), "<out>(x)</out>");
+}
+
+#[test]
+fn attributes_in_a_document_node() {
+    // Section 5.7.1: an attribute or namespace node in a document node's content is XTDE0420; after an element's
+    // children, XTDE0410.
+    assert_eq!(run("<xsl:document><xsl:attribute name='a'>1</xsl:attribute></xsl:document>"), "XTDE0420");
+    assert_eq!(run("<xsl:document><xsl:namespace name='p'>urn:p</xsl:namespace></xsl:document>"), "XTDE0420");
+    assert_eq!(run("<xsl:variable name='v'><xsl:attribute name='a'/></xsl:variable><xsl:sequence select='$v'/>"), "XTDE0420");
+    assert_eq!(run("<out><x/><xsl:attribute name='a'>1</xsl:attribute></out>"), "XTDE0410");
 }

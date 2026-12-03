@@ -83,3 +83,30 @@ fn module_errors() {
     assert_eq!(m(&format!("<xsl:include href='none.xsl'/>{MAIN}</xsl:template>"), &[]), "XTSE0165");
     assert_eq!(m(&format!("<xsl:include href='data.xml'/>{MAIN}</xsl:template>"), &[("data.xml", "<doc/>")]), "XTSE0165");
 }
+
+#[test]
+fn output_definitions_conflict() {
+    // XTSE1560: two xsl:output of one output definition at the same import precedence give an attribute different
+    // values, unless one of higher precedence gives it too; a named definition is not the unnamed one; XTSE1570 for
+    // a method that is not an EQName or no method of this processor.
+    let run = |body: &str, modules: &[(&str, &str)]| run_modules(&sheet(&format!("{body}{MAIN}<out><b/></out></xsl:template>")), modules, None, true);
+    assert_eq!(run("<xsl:output indent='no'/><xsl:output indent='yes'/>", &[]), "XTSE1560");
+    assert_eq!(run("<xsl:output indent='yes' omit-xml-declaration='yes'/><xsl:output indent='true'/>", &[]), "<out>\n  <b/>\n</out>");
+    let b = sheet("<xsl:output indent='yes'/>");
+    assert_eq!(run("<xsl:output indent='no'/><xsl:include href='b.xsl'/>", &[("b.xsl", &b)]), "XTSE1560");
+    let clash = sheet("<xsl:output indent='yes'/><xsl:output indent='no'/>");
+    assert_eq!(run("<xsl:import href='a.xsl'/><xsl:output indent='yes' omit-xml-declaration='yes'/>", &[("a.xsl", &clash)]), "<out>\n  <b/>\n</out>");
+    assert_eq!(run("<xsl:output name='o' method='text'/><xsl:output omit-xml-declaration='yes'/>", &[]), "<out><b/></out>");
+    assert_eq!(run("<xsl:output name='o' indent='no'/><xsl:output name='o' indent='yes'/>", &[]), "XTSE1560");
+    assert_eq!(run("<xsl:output method='your::xml'/>", &[]), "XTSE1570");
+    assert_eq!(run("<xsl:output method='bogus'/>", &[]), "XTSE1570");
+}
+
+#[test]
+fn input_type_annotations_agree() {
+    // XTSE0265: one module says strip and another preserve.
+    let root = |value: &str, body: &str| format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' input-type-annotations='{value}'>{body}</xsl:stylesheet>");
+    let main = root("strip", &format!("<xsl:include href='a.xsl'/>{MAIN}ok</xsl:template>"));
+    assert_eq!(run_modules(&main, &[("a.xsl", &root("preserve", ""))], None, false), "XTSE0265");
+    assert_eq!(run_modules(&main, &[("a.xsl", &root("unspecified", ""))], None, false), "ok");
+}

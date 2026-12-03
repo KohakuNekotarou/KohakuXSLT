@@ -439,17 +439,18 @@ impl Transformer {
         result
     }
 
-    /// xsl:message (section 23.1): its content (a document node, or select's value) kept; with terminate, the
-    /// transformation ends with error-code (XTMM9000 by default).
+    /// xsl:message (section 23.1): its content kept, a new document - select's value copied first, as xsl:copy-of
+    /// would, then the sequence constructor's result (section 5.7.1); with terminate, the transformation ends with
+    /// error-code (XTMM9000 by default, and for a value that is no EQName).
     fn message(&self, value: &Content, terminate: &Option<Avt>, error_code: &Option<Avt>, bindings: &[(String, String)], ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
-        let content = match &value.select {
-            Some(select) => self.eval(select, ctx)?,
-            None => {
-                let mut tree = TreeOut::document(&self.stylesheet.base_uri);
-                self.body(&value.body, ctx, &mut tree)?;
-                vec![Item::Node(NodeRef::root(&tree.finish()?))]
+        let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+        if let Some(select) = &value.select {
+            for item in self.eval(select, ctx)? {
+                tree.item(&item)?;
             }
-        };
+        }
+        self.body(&value.body, ctx, &mut tree)?;
+        let content = vec![Item::Node(NodeRef::root(&tree.finish()?))];
         let stop = match terminate {
             None => false,
             Some(t) => match self.avt(t, ctx)?.trim() {
@@ -465,10 +466,10 @@ impl Transformer {
         }
         let (code, namespace) = match error_code {
             None => ("XTMM9000".to_owned(), ERR_NAMESPACE.to_owned()),
-            Some(c) => {
-                let name = Self::computed_name(&self.avt(c, ctx)?, None, bindings, false, "XTDE1310", "XTDE1310")?;
-                (name.local, name.uri)
-            }
+            Some(c) => match Self::computed_name(&self.avt(c, ctx)?, None, bindings, false, "XTMM9000", "XTMM9000") {
+                Ok(name) => (name.local, name.uri),
+                Err(_) => ("XTMM9000".to_owned(), ERR_NAMESPACE.to_owned()),
+            },
         };
         let mut e = XPathError::new(code, format!("xsl:message terminated the transformation: {text}"));
         e.code_namespace = namespace;

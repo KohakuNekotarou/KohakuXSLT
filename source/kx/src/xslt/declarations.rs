@@ -568,6 +568,9 @@ impl Compiler {
     /// first slots of its frame, then its body.
     pub(super) fn function(&mut self, e: u32) -> Result<Function, XPathError> {
         let name = self.required_name(e)?;
+        // This processor has no extension functions for these to override; still yes or no (XTSE0020).
+        self.yes_no(e, "override-extension-function", true)?;
+        self.yes_no(e, "override", true)?;
         self.scope.clear();
         self.frame_size = 0;
         let nodes = self.children(e);
@@ -581,6 +584,10 @@ impl Compiler {
                     let pname = self.required_name(n)?;
                     if names.iter().any(|p| same_name(p, &pname)) {
                         return Err(static_error("XTSE0580", format!("two parameters are named {}", pname.local)));
+                    }
+                    // A function parameter is always required and never a tunnel parameter (section 9.2).
+                    if !self.yes_no(n, "required", true)? || self.yes_no(n, "tunnel", false)? {
+                        return Err(static_error("XTSE0020", "a parameter of a stylesheet function is required and is no tunnel parameter"));
                     }
                     let has_content = self.children(n).into_iter().any(|c| self.doc.kind_of(c) != NodeKind::Text || !self.doc.text_of(c).chars().all(xmlchars::is_whitespace));
                     if self.attribute(n, "select").is_some() || has_content {

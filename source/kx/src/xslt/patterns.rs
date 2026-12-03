@@ -285,7 +285,8 @@ fn test_priority(t: &NodeTest) -> f64 {
 /// The alternatives of the pattern text, in order, each with its default priority; sc and vars as the expressions
 /// of the element that holds the pattern have them.
 pub(crate) fn compile_pattern(text: &str, sc: &StaticContext, vars: &[VarRef]) -> Result<Vec<(Pattern, f64)>, XPathError> {
-    let ast = parse_xpath(text)?;
+    // A pattern is not an expression: text the parser does not take is no pattern (XTSE0340, not XPST0003).
+    let ast = parse_xpath(text).map_err(|e| if e.code == "XPST0003" { XPathError::new("XTSE0340", format!("\"{text}\" is not a pattern: {}", e.message)) } else { e })?;
     let mut alternatives: Vec<Box<Ast>> = Vec::new();
     let mut pending = vec![ast];
     while let Some(mut a) = pending.pop() {

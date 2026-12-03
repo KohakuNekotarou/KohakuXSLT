@@ -84,7 +84,7 @@ fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure
     };
     let stylesheet = match compile(&doc, options) {
         Ok(s) => s,
-        Err(e) => return e.code,
+        Err(e) => return code_of(&e),
     };
     let mut transformer = Transformer::new(stylesheet);
     if let Some(source) = source {
@@ -94,13 +94,18 @@ fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure
     configure(&mut transformer);
     let mut dc = DynamicContext::default();
     match transformer.run(&mut dc) {
-        Ok(results) if serialized => transformer.serialize(&results, &mut dc).unwrap_or_else(|e| e.code),
+        Ok(results) if serialized => transformer.serialize(&results, &mut dc).unwrap_or_else(|e| code_of(&e)),
         Ok(results) => {
             seen(&results);
             describe(&results)
         }
-        Err(e) => e.code,
+        Err(e) => code_of(&e),
     }
+}
+
+/// An error's code: the local name for the standard errors, Q{uri}local for one in a namespace of its own.
+fn code_of(e: &crate::core::error::XPathError) -> String {
+    if e.code_namespace.is_empty() || e.code_namespace == crate::xpath::context::ERR_NAMESPACE { e.code.clone() } else { format!("Q{{{}}}{}", e.code_namespace, e.code) }
 }
 
 fn describe(results: &super::Results) -> String {
