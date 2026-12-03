@@ -52,10 +52,11 @@ fn stylesheet_parameters() {
     assert_eq!(run_xsl_configured(&s, None, |t| t.params = vec![(name("p"), untyped("21")), (name("q"), untyped("x"))]), "42 x");
     assert_eq!(run_xsl_configured(&s, None, |t| t.params = vec![(name("q"), untyped("x"))]), "10 x");
     assert_eq!(run_xsl_configured(&s, None, |t| t.params = vec![(name("p"), untyped("21"))]), "XTDE0050");
-    assert_eq!(run_xsl_configured(&s, None, |t| t.params = vec![(name("p"), untyped("z")), (name("q"), untyped("x"))]), "FORG0001");
-    // A parameter that is not used needs no value.
+    // A cast that fails is the parameter's type error (XTTE0590: its supplied value cannot be converted).
+    assert_eq!(run_xsl_configured(&s, None, |t| t.params = vec![(name("p"), untyped("z")), (name("q"), untyped("x"))]), "XTTE0590");
+    // A required parameter needs a value when the stylesheet is primed, used or not (section 2.3.2).
     let unused = stylesheet(&format!("<xsl:param name='q' required='yes'/>{MAIN}ok</xsl:template>"));
-    assert_eq!(run_xsl(&unused, None), "ok");
+    assert_eq!(run_xsl(&unused, None), "XTDE0050");
 }
 
 #[test]
@@ -257,4 +258,47 @@ fn current_by_a_dynamic_call() {
     assert_eq!(named(&format!("{MAIN}<xsl:for-each select='1'><xsl:sequence select='current#0()'/></xsl:for-each></xsl:template>")), "XTDE1360");
     assert_eq!(named(&format!("{MAIN}<xsl:for-each select='1'><xsl:sequence select=\"function-lookup(QName('http://www.w3.org/2005/xpath-functions', 'current'), 0)()\"/></xsl:for-each></xsl:template>")), "XTDE1360");
     assert_eq!(named(&format!("{MAIN}<xsl:for-each select='1 to 2'><xsl:sequence select='current()'/></xsl:for-each></xsl:template>")), "1 2");
+}
+
+#[test]
+fn required_parameters_when_primed() {
+    // Section 2.3.2 (XTDE0050): a stylesheet parameter that is required, explicitly or implicitly, and has no value
+    // supplied is an error when the stylesheet is primed, whether it is used or not.
+    assert_eq!(named(&format!("<xsl:param name='p' required='yes'/>{MAIN}x</xsl:template>")), "XTDE0050");
+    assert_eq!(named(&format!("<xsl:param name='p' as='xs:integer'/>{MAIN}x</xsl:template>")), "XTDE0050");
+    assert_eq!(named(&format!("<xsl:param name='p' as='xs:integer?'/>{MAIN}x</xsl:template>")), "x");
+    assert_eq!(named(&format!("<xsl:param name='p' required='no'/>{MAIN}x</xsl:template>")), "x");
+}
+
+#[test]
+fn conversion_failures_are_type_errors() {
+    // Sections 9.4, 9.9, 10.3, 6.?: a value that cannot be converted to the required type - a cast of an
+    // xs:untypedAtomic that fails included - is the declaration's type error (xslt30-test variable-0115, as-1602).
+    assert_eq!(named(&format!("{MAIN}<xsl:variable name='v' as='xs:integer'><a/></xsl:variable><xsl:value-of select='$v'/></xsl:template>")), "XTTE0570");
+    assert_eq!(named(&format!("{MAIN}<xsl:call-template name='t'/></xsl:template><xsl:template name='t' as='xs:double'>hello</xsl:template>")), "XTTE0505");
+    assert_eq!(named(&format!("{MAIN}<xsl:value-of select='f:g()'/></xsl:template><xsl:function name='f:g' as='xs:double'>hello</xsl:function>")), "XTTE0780");
+    assert_eq!(named(&format!("{MAIN}<xsl:variable name='v' as='xs:integer'>12</xsl:variable><xsl:value-of select='$v'/></xsl:template>")), "12");
+}
+
+#[test]
+fn empty_expressions_in_value_templates() {
+    // Section 5.6.1: an expression in curly brackets may be empty or only comments - its value is then the empty
+    // sequence (xslt30-test avt-2102, cvt-033).
+    assert_eq!(named(&format!("{MAIN}<out a='x{{}}y{{}}z' b='{{ }}' c='x{{(:c:)}}y{{ (:c(:d:):) }}z' e='{{ (:}}}}:) }}'/></xsl:template>")), "<out a=\"xyz\" b=\"\" c=\"xyz\" e=\"\"/>");
+    assert_eq!(named("<xsl:template name='xsl:initial-template' expand-text='yes'><out><a>{}</a><d>x{ (: c :) }y{}z</d></out></xsl:template>"), "<out><a/><d>xyz</d></out>");
+    assert_eq!(named(&format!("{MAIN}<out a='{{(:c}}'/></xsl:template>")), "XTSE0350");
+}
+
+#[test]
+fn deterministic_functions() {
+    // Section 10.3.4: new-each-time="no" - a call with the same arguments returns the same nodes (xslt30-test
+    // function-1025); "yes" makes them anew, and so does this processor for "maybe" (elidable: either is right).
+    let t = |net: &str| named(&format!("<xsl:function name='f:e' as='element()' new-each-time='{net}'><xsl:param name='n'/><e><xsl:value-of select='$n'/></e></xsl:function>{MAIN}<xsl:variable name='es' select='(1, 2, 1, 2, 3, 1.0) ! f:e(.)'/><xsl:value-of select='count($es | ())'/></xsl:template>"));
+    assert_eq!(t("no"), "4");
+    assert_eq!(t("yes"), "6");
+    assert_eq!(t("maybe"), "6");
+    // Nodes by identity: two equal elements are two arguments.
+    assert_eq!(named(&format!("<xsl:function name='f:e' new-each-time='no'><xsl:param name='n'/><e/></xsl:function>{MAIN}<xsl:variable name='a'><a/></xsl:variable><xsl:variable name='b'><a/></xsl:variable><xsl:value-of select='count((f:e($a), f:e($b), f:e($a)) | ())'/></xsl:template>")), "2");
+    // An argument with a function item is not kept.
+    assert_eq!(named(&format!("<xsl:function name='f:e' new-each-time='no'><xsl:param name='n'/><e/></xsl:function>{MAIN}<xsl:value-of select='count((f:e(true#0), f:e(true#0)) | ())'/></xsl:template>")), "2");
 }

@@ -30,6 +30,9 @@ pub(crate) struct XsltState {
     selections: Mutex<Selections>,
     /// The attribute sets being evaluated (section 9.11).
     attribute_sets: Mutex<Vec<usize>>,
+    /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
+    /// and the key of its arguments (globals::call_key).
+    results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
 }
 
 /// A node's identity (expr_path::node_key).
@@ -53,7 +56,17 @@ impl XsltState {
             messages: Mutex::default(),
             selections: Mutex::default(),
             attribute_sets: Mutex::default(),
+            results: Mutex::default(),
         }
+    }
+
+    /// A deterministic function's result for the key, if it was called with it.
+    pub(crate) fn result_of(&self, key: &(usize, Vec<String>)) -> Option<Sequence> {
+        lock(&self.results).get(key).cloned()
+    }
+
+    pub(crate) fn keep_result(&self, key: (usize, Vec<String>), value: Sequence) {
+        lock(&self.results).insert(key, value);
     }
 
     /// Marks an attribute set as being evaluated: false when it already is.

@@ -58,8 +58,8 @@ fn static_parameters() {
     // A supplied value is converted to as (xs:untypedAtomic to xs:integer), or XTTE0590.
     let typed = initial("<xsl:param name='p' static='yes' as='xs:integer' required='yes'/>", "<out><xsl:value-of select='$p + 1'/></out>");
     assert_eq!(run_static(&typed, &[("p", "7")]), "<out>8</out>");
-    // (A cast that fails keeps its own error, as for a stylesheet parameter supplied when the transformation runs.)
-    assert_eq!(run_static(&typed, &[("p", "x")]), "FORG0001");
+    // A cast that fails is the parameter's type error too (its supplied value cannot be converted).
+    assert_eq!(run_static(&typed, &[("p", "x")]), "XTTE0590");
     assert_eq!(run_static(&initial("<xsl:param name='p' static='yes' as='element()' required='yes'/>", "<out/>"), &[("p", "x")]), "XTTE0590");
     // A default that does not match as: the type error of a parameter's default.
     assert_eq!(run_static(&initial("<xsl:param name='p' static='yes' as='xs:integer' select=\"xs:date('2014-03-03')\"/>", "<out/>"), &[]), "XTTE0600");
@@ -235,4 +235,17 @@ fn backwards_compatible_behavior() {
     assert_eq!(run_xsl(&module("<xsl:variable name='v' select='1' version='3.0'/>"), None), "<out>1</out>");
     assert_eq!(run_xsl(&module("<xsl:variable name='v' select='1'/>"), None), "XTDE0160");
     assert_eq!(run_xsl(&module("<xsl:variable name='v'>1</xsl:variable>"), None), "XTDE0160");
+}
+
+#[test]
+fn static_variable_content() {
+    // Section 9.6: a static variable has empty content - what use-when leaves (xslt30-test use-when-0421); select and
+    // content together are XTSE0620 (use-when-0431); a static xsl:variable without select is XTSE0010.
+    let v = |attributes: &str, content: &str| run_xsl(&format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:variable name='x' static='yes' {attributes}>{content}</xsl:variable><xsl:template name='xsl:initial-template'><xsl:value-of select='$x'/></xsl:template></xsl:stylesheet>"), None);
+    assert_eq!(v("select='1'", "<a xsl:use-when='false()'/>"), "1");
+    // Comments and processing instructions are no content (section 4.3).
+    assert_eq!(v("select='1'", " <!-- c --> <?p x?> <a xsl:use-when='false()'/>"), "1");
+    assert_eq!(v("select='1'", "<a use-when='false()'/>"), "XTSE0620");
+    assert_eq!(v("select='1'", "<a/>"), "XTSE0620");
+    assert_eq!(v("", "<a/>"), "XTSE0010");
 }

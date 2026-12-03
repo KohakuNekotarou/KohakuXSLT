@@ -132,11 +132,14 @@ struct Environment {
     resources: Arc<Resources>,
 }
 
-/// The value of a param element's select (with its as, when it has one), evaluated in an empty context.
-/// A catalog element's select (treat as its as), evaluated with context as its context item.
+/// The value of a catalog element's select, evaluated with context as its context item. catalog-schema.xsd calls its
+/// as a hint, but the cases read it as a cast (static-013b, -013c): a plain atomic type (xs:NAME, no occurrence
+/// indicator) is cast to; another as is left as it is.
 fn param_value(element: &NodeRef, context: Option<&Item>) -> Result<Sequence, XPathError> {
     let select = attribute(element, "select");
-    let text = if has_attribute(element, "as") { format!("({select}) treat as {}", attribute(element, "as")) } else { select };
+    let as_type = trim(&attribute(element, "as")).to_owned();
+    let plain = as_type.strip_prefix("xs:").is_some_and(|local| !local.is_empty() && local.bytes().all(|b| b.is_ascii_alphabetic()));
+    let text = if plain && !select.trim().is_empty() { format!("({select}) cast as {as_type}") } else { select };
     let mut sc = StaticContext::default();
     for (prefix, uri) in namespaces_of(element) {
         if !prefix.is_empty() {
@@ -835,6 +838,26 @@ mod tests {
 
     fn initial(body: &str) -> String {
         format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>")
+    }
+
+    #[test]
+    fn a_param_is_cast_to_a_plain_atomic_as() {
+        // The value is cast to a plain atomic as (xslt30-test static-013b: select="111" as="xs:untypedAtomic" is the
+        // xs:untypedAtomic 111; static-013c: as="xs:string" the string, which a parameter of xs:integer rejects).
+        let value = |param: &str| {
+            let doc = parse_document(param.as_bytes(), &ParseOptions::default()).unwrap();
+            param_value(&NodeRef::document_element(&doc), None).unwrap()
+        };
+        let ty = |v: &Sequence| match v.as_slice() {
+            [Item::Atomic(a)] => a.ty(),
+            _ => panic!("not one atomic value"),
+        };
+        assert_eq!(ty(&value("<param as='xs:untypedAtomic' select='111'/>")), kx::xdm::types::Type::UntypedAtomic);
+        assert_eq!(ty(&value("<param as='xs:string' select='111'/>")), kx::xdm::types::Type::String);
+        assert_eq!(ty(&value("<param as='xs:string' select=\"'a'\"/>")), kx::xdm::types::Type::String);
+        // Another as is left as it is.
+        assert_eq!(value("<param as='xs:string*' select='1, 2'/>").len(), 2);
+        assert_eq!(ty(&value("<param as='item()' select='1'/>")), kx::xdm::types::Type::Integer);
     }
 
     /// case name -> (verdict, detail), from an x30run TSV.

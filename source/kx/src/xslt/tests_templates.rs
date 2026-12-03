@@ -130,3 +130,15 @@ fn misplaced_elements_and_the_context_item() {
     assert_eq!(run("<xsl:template match='/'><xsl:call-template name='t'/></xsl:template><xsl:template name='t'><xsl:context-item as='element()'/>x</xsl:template>"), "XTTE0590");
     assert_eq!(s("<xsl:template name='t'><xsl:context-item use='absent' as='item()'/></xsl:template><xsl:template name='xsl:initial-template'/>"), "XTSE3088");
 }
+
+#[test]
+fn current_in_a_pattern_is_the_item_matched() {
+    // Section 5.5.3 (xslt30-test conflict-resolution-0503, -1501): current() in a predicate of a pattern is the item
+    // being matched, not the node the predicate filters.
+    let t = |pattern: &str, source: &str| {
+        run_xsl(&stylesheet(&format!("<xsl:template match='*'><xsl:copy><xsl:apply-templates/></xsl:copy></xsl:template><xsl:template match=\"{pattern}\"><xsl:copy><xsl:attribute name='r'>y</xsl:attribute><xsl:apply-templates/></xsl:copy></xsl:template>")), Some(source))
+    };
+    assert_eq!(t("*[name()=name(current())]/*", "<doc><a><a/></a><a><b/></a></doc>"), "<doc><a><a r=\"y\"/></a><a><b/></a></doc>");
+    assert_eq!(t("*[name()=name(current())][2]/*", "<doc><a><a/></a><a><a/></a><a><b/></a></doc>"), "<doc><a><a/></a><a><a r=\"y\"/></a><a><b/></a></doc>");
+    assert_eq!(t("a[current()/self::b]", "<doc><a/></doc>"), "<doc><a/></doc>");
+}

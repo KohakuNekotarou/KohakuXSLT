@@ -550,7 +550,7 @@ impl Compiler {
         }
         if let Some(fixed) = self.static_values.get(&(self.module, e)).cloned() {
             let value = Value { select: None, body: Vec::new(), as_type: None, base_uri: String::new() };
-            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed) });
+            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true });
         }
         self.scope.clear();
         self.frame_size = 0;
@@ -562,16 +562,27 @@ impl Compiler {
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
         }
-        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None })
+        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true })
     }
 
     /// An xsl:function (section 10.3): its parameters (no default value, XTSE0760; a name twice, XTSE0580), the
     /// first slots of its frame, then its body.
     pub(super) fn function(&mut self, e: u32) -> Result<Function, XPathError> {
         let name = self.required_name(e)?;
-        // This processor has no extension functions for these to override; still yes or no (XTSE0020).
-        self.yes_no(e, "override-extension-function", true)?;
+        // This processor has no extension functions for these to override; still yes or no, and the same when both
+        // are present (section 10.3.1, XTSE0020).
+        let overrides = self.yes_no(e, "override-extension-function", true)?;
+        if self.attribute(e, "override-extension-function").is_some() && self.attribute(e, "override").is_some() && self.yes_no(e, "override", true)? != overrides {
+            return Err(static_error("XTSE0020", "xsl:function's override-extension-function and override differ"));
+        }
         self.yes_no(e, "override", true)?;
+        // new-each-time is yes, no or maybe, cache a boolean (XTSE0020).
+        let deterministic = match self.attribute(e, "new-each-time") {
+            Some(value) if value.trim() == "maybe" => false,
+            Some(_) => !self.yes_no(e, "new-each-time", true)?,
+            None => false,
+        };
+        self.yes_no(e, "cache", false)?;
         self.scope.clear();
         self.frame_size = 0;
         let nodes = self.children(e);
@@ -590,7 +601,7 @@ impl Compiler {
                     if !self.yes_no(n, "required", true)? || self.yes_no(n, "tunnel", false)? {
                         return Err(static_error("XTSE0020", "a parameter of a stylesheet function is required and is no tunnel parameter"));
                     }
-                    let has_content = self.children(n).into_iter().any(|c| self.doc.kind_of(c) != NodeKind::Text || !self.doc.text_of(c).chars().all(xmlchars::is_whitespace));
+                    let has_content = self.has_content(n);
                     if self.attribute(n, "select").is_some() || has_content {
                         return Err(static_error("XTSE0760", "a parameter of a stylesheet function has no default value"));
                     }
@@ -614,7 +625,7 @@ impl Compiler {
             None => None,
         };
         let body = self.body_of(e, &nodes[rest..])?;
-        Ok(Function { name, params, as_type, body, frame_size: self.frame_size })
+        Ok(Function { name, params, as_type, body, frame_size: self.frame_size, deterministic })
     }
 
     /// The variables an expression at e sees beyond its local ones: the global ones in scope (of each name the one
@@ -702,10 +713,20 @@ impl Compiler {
         }
         let as_type = match self.owned(e, "as") {
             Some(_) if context_use == ContextUse::Absent => return Err(static_error("XTSE3088", "xsl:context-item use=\"absent\" has no as")),
-            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            Some(text) => Some(self.item_type(e, &text)?),
             None => None,
         };
         Ok((context_use, as_type))
+    }
+
+    /// The as of xsl:context-item and xsl:global-context-item: an ItemType, a sequence type of exactly one item
+    /// (XTSE0020 for an occurrence indicator or empty-sequence()).
+    pub(super) fn item_type(&mut self, e: u32, text: &str) -> Result<crate::xpath::sequence_types::SeqTypeC, XPathError> {
+        let t = parse_resolved_sequence_type(text, &self.static_context(e)?)?;
+        if t.empty_sequence || t.occurrence.is_some() {
+            return Err(static_error("XTSE0020", format!("xsl:{} as=\"{}\" is no item type", self.name(e).1, text.trim())));
+        }
+        Ok(t)
     }
 }
 

@@ -522,6 +522,9 @@ impl Compiler {
                 return Err(static_error("XTSE0690", format!("xsl:call-template does not pass the required parameter {}", p.name.local)));
             }
         }
+        for (g, global) in globals.iter_mut().enumerate() {
+            global.visible = self.global_wins.get(g).copied().unwrap_or(true);
+        }
         let modes = self.modes(default_mode)?;
         let rules = std::mem::take(&mut self.rules).into_iter().map(|(r, _)| r).collect();
         Ok(Stylesheet {
@@ -555,7 +558,7 @@ impl Compiler {
         };
         let as_type = match self.owned(e, "as") {
             Some(_) if context_use == ContextUse::Absent => return Err(static_error("XTSE3089", "xsl:global-context-item use=\"absent\" has no as")),
-            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            Some(text) => Some(self.item_type(e, &text)?),
             None => None,
         };
         Ok((context_use, as_type))
@@ -840,6 +843,16 @@ impl Compiler {
     }
 
     /// e's children but the elements [xsl:]use-when excludes (none when e itself is excluded).
+    /// Whether e has content (section 4.3): an element, or text that is not all white space - comments and
+    /// processing instructions are none, nor what use-when excludes.
+    pub(super) fn has_content(&self, e: u32) -> bool {
+        self.children(e).into_iter().any(|c| match self.doc.kind_of(c) {
+            NodeKind::Element => true,
+            NodeKind::Text => !self.doc.text_of(c).chars().all(xmlchars::is_whitespace),
+            _ => false,
+        })
+    }
+
     pub(super) fn children(&self, e: u32) -> Vec<u32> {
         let excluded = &self.excluded[self.module];
         if excluded.contains(&e) {
@@ -1381,7 +1394,7 @@ impl Compiler {
                         parts.push(AvtPart::Text(std::mem::take(&mut fixed)));
                     }
                     let expression: String = chars[i + 1..end].iter().collect();
-                    let expression = if expression.trim().is_empty() { "()".to_owned() } else { expression };
+                    let expression = if blank_expression(&expression) { "()".to_owned() } else { expression };
                     parts.push(AvtPart::Expr(self.xpath(e, &expression)?));
                     i = end + 1;
                 }
@@ -1453,6 +1466,27 @@ pub(super) fn expression_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 /// Whether a version attribute's value is 1.0 (as a decimal: "1" and "1.00" too).
+/// Whether an expression of a value template is only white space and comments (section 5.6.1: its value is then the
+/// empty sequence). Comments nest; an unclosed one is no blank (the parser reports it).
+pub(super) fn blank_expression(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < chars.len() {
+        if chars[i] == '(' && chars.get(i + 1) == Some(&':') {
+            depth += 1;
+            i += 2;
+        } else if depth > 0 && chars[i] == ':' && chars.get(i + 1) == Some(&')') {
+            depth -= 1;
+            i += 2;
+        } else if depth > 0 || xmlchars::is_whitespace(chars[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    depth == 0
+}
+
 fn version_one(version: Option<&str>) -> bool {
     version.is_some_and(|v| {
         let v = v.trim();

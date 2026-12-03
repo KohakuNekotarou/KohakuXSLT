@@ -45,8 +45,8 @@ struct RuleMatching<'r, 'a> {
 }
 
 impl Matching for RuleMatching<'_, '_> {
-    fn evaluate(&mut self, e: &Expr, item: &Item) -> Result<Sequence, XPathError> {
-        self.transformer.with_focus(item.clone(), self.ctx, |s, ctx| s.eval(e, ctx))
+    fn evaluate(&mut self, e: &Expr, item: &Item, current: &Item) -> Result<Sequence, XPathError> {
+        self.transformer.with_focus(item.clone(), self.ctx, |s, ctx| s.eval_with_current(e, ctx, Some(current.clone())))
     }
 
     fn selected(&mut self, e: &Expr, root: &NodeRef, node: &NodeRef) -> Result<bool, XPathError> {
@@ -55,7 +55,8 @@ impl Matching for RuleMatching<'_, '_> {
         if let Some(nodes) = state.selection(&key) {
             return Ok(nodes.contains(&node_key(node)));
         }
-        match self.evaluate(e, &Item::Node(root.clone())) {
+        let root_item = Item::Node(root.clone());
+        match self.evaluate(e, &root_item, &root_item) {
             Ok(items) => {
                 let nodes: HashSet<NodeKey> = items.iter().filter_map(|i| if let Item::Node(n) = i { Some(node_key(n)) } else { None }).collect();
                 let found = nodes.contains(&node_key(node));

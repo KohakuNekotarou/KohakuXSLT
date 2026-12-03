@@ -30,7 +30,8 @@ pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
 
 /// A type error of the function conversion rules (XPTY0004) as XSLT's code for where it happened.
 pub(super) fn retyped(e: XPathError, code: &str) -> XPathError {
-    if e.code == "XPTY0004" { XPathError::new(code, e.message) } else { e }
+    // A value that cannot be converted is the type error, a failed cast of an xs:untypedAtomic (FORG0001) included.
+    if e.code == "XPTY0004" || e.code == "FORG0001" { XPathError::new(code, e.message) } else { e }
 }
 
 /// How a transformation is entered (section 2.3.3).
@@ -202,6 +203,7 @@ impl Transformer {
 
     /// The raw result (section 2.3.6) made a tree when build_tree says so: the principal result.
     fn start(&self, dc: &mut DynamicContext, state: Arc<XsltState>) -> Result<Sequence, XPathError> {
+        self.check_required_parameters()?;
         let s = &self.stylesheet;
         let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state };
         if let Some(item) = self.global_focus() {
@@ -239,6 +241,13 @@ impl Transformer {
 
     /// The value of expr in ctx: its external variables given the values of the XSLT variables they are.
     pub(super) fn eval(&self, expr: &Expr, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        let current = ctx.item.clone();
+        self.eval_with_current(expr, ctx, current)
+    }
+
+    /// The value of expr with current as current() (section 20.4.1: the context item where the expression's
+    /// evaluation begins, but the item being matched in a pattern).
+    pub(super) fn eval_with_current(&self, expr: &Expr, ctx: &mut Ctx<'_>, current: Option<Item>) -> Result<Sequence, XPathError> {
         let mut values = vec![Sequence::new(); expr.vars.len()];
         for &i in expr.xpath.used_externals() {
             values[i] = match expr.vars[i] {
@@ -251,7 +260,7 @@ impl Transformer {
             Some(item) => Focus::of(item, ctx.position, ctx.size),
             None => Focus::ABSENT,
         };
-        ctx.state.push_current(ctx.item.clone());
+        ctx.state.push_current(current);
         let result = evaluate_with_focus(&expr.xpath, ctx.dc, focus);
         ctx.state.pop_current();
         ctx.dc.variables = saved;

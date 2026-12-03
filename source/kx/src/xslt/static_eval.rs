@@ -9,7 +9,6 @@ use super::XSLT_NAMESPACE;
 use super::compile::{Compiler, expression_end, same_name, static_error};
 use super::eval::retyped;
 use crate::core::error::XPathError;
-use crate::core::xmlchars;
 use crate::tree::NodeKind;
 use crate::xdm::item::{Item, QNameValue, Sequence, atomize};
 use crate::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
@@ -150,11 +149,14 @@ impl Compiler {
     pub(super) fn declare_static(&mut self, e: u32, level: usize) -> Result<(), XPathError> {
         let param = self.name(e).1 == "param";
         let name = self.required_name(e)?;
-        let has_content = self.children(e).into_iter().any(|c| self.doc.kind_of(c) != NodeKind::Text || !self.doc.text_of(c).chars().all(xmlchars::is_whitespace));
+        let has_content = self.has_content(e);
+        let select = self.owned(e, "select");
+        if has_content && select.is_some() {
+            return Err(static_error("XTSE0620", format!("the static {} {} has both a select attribute and content", if param { "parameter" } else { "variable" }, name.local)));
+        }
         if has_content {
             return Err(static_error("XTSE0010", format!("the static {} {} has content", if param { "parameter" } else { "variable" }, name.local)));
         }
-        let select = self.owned(e, "select");
         if !param && select.is_none() {
             return Err(static_error("XTSE0010", format!("the static variable {} needs a select attribute", name.local)));
         }

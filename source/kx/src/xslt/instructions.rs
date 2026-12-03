@@ -95,6 +95,8 @@ pub(crate) struct Global {
     pub frame_size: usize,
     /// A static variable's or parameter's value, known when the stylesheet was compiled (section 9.6).
     pub fixed: Option<crate::xdm::item::Sequence>,
+    /// Not masked by another of its name with a higher import precedence (section 9.5).
+    pub visible: bool,
 }
 
 /// A stylesheet function (section 10.3): its parameters are the first slots of its frame.
@@ -104,6 +106,8 @@ pub(crate) struct Function {
     pub as_type: Option<SeqTypeC>,
     pub body: Body,
     pub frame_size: usize,
+    /// new-each-time="no" (section 10.3.4): a call with the same arguments returns the same result.
+    pub deterministic: bool,
 }
 
 /// A template rule (section 6.4): a template's match pattern - one alternative of it, or all with a priority given.

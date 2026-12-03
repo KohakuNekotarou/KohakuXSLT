@@ -488,8 +488,9 @@ fn path(parts: Vec<&mut Ast>, text: &str, sc: &StaticContext, vars: &[VarRef]) -
 
 /// What matching a pattern asks of the transformation.
 pub(crate) trait Matching {
-    /// The value of e with item as its context item (and as current()).
-    fn evaluate(&mut self, e: &Expr, item: &Item) -> Result<Sequence, XPathError>;
+    /// The value of e with item as its context item and current as current() - the item being matched (section
+    /// 5.5.3).
+    fn evaluate(&mut self, e: &Expr, item: &Item, current: &Item) -> Result<Sequence, XPathError>;
     /// Whether node is among the nodes e selects with root as its context item - e evaluated once for each root in
     /// a transformation.
     fn selected(&mut self, e: &Expr, root: &NodeRef, node: &NodeRef) -> Result<bool, XPathError>;
@@ -504,9 +505,9 @@ impl Pattern {
     pub(crate) fn matches(&self, item: &Item, m: &mut dyn Matching) -> Result<bool, XPathError> {
         match (self, item) {
             (Pattern::Root, Item::Node(n)) => Ok(n.kind() == NodeKind::Document),
-            (Pattern::Predicate(e), _) => Ok(!m.evaluate(e, item)?.is_empty()),
-            (Pattern::Path(p), Item::Node(n)) => p.matches(p.steps.len() - 1, n, m),
-            (Pattern::Selection(s), Item::Node(n)) if s.per_item => Ok(selects(&m.evaluate(&s.expr, item)?, n)),
+            (Pattern::Predicate(e), _) => Ok(!m.evaluate(e, item, item)?.is_empty()),
+            (Pattern::Path(p), Item::Node(n)) => p.matches(p.steps.len() - 1, n, item, m),
+            (Pattern::Selection(s), Item::Node(n)) if s.per_item => Ok(selects(&m.evaluate(&s.expr, item, item)?, n)),
             (Pattern::Selection(s), Item::Node(n)) => m.selected(&s.expr, &root_of(n), n),
             _ => Ok(false),
         }
@@ -523,7 +524,8 @@ impl Pattern {
 }
 
 impl PathPattern {
-    fn matches(&self, i: usize, node: &NodeRef, m: &mut dyn Matching) -> Result<bool, XPathError> {
+    /// Whether node matches steps 0..=i; matched is the item the whole pattern is matched against (current()).
+    fn matches(&self, i: usize, node: &NodeRef, matched: &Item, m: &mut dyn Matching) -> Result<bool, XPathError> {
         let step = &self.steps[i];
         let kind = node.kind();
         if step.document_self {
@@ -531,7 +533,7 @@ impl PathPattern {
                 return Ok(false);
             }
             return match &step.self_filter {
-                Some(f) => Ok(selects(&m.evaluate(f, &Item::Node(node.clone()))?, node)),
+                Some(f) => Ok(selects(&m.evaluate(f, &Item::Node(node.clone()), matched)?, node)),
                 None => Ok(true),
             };
         }
@@ -546,8 +548,8 @@ impl PathPattern {
         let parent = node.parent();
         if step.filter.is_some() || step.self_filter.is_some() {
             let selected = match (&parent, &step.filter, &step.self_filter) {
-                (_, None, Some(f)) | (None, Some(_), Some(f)) => m.evaluate(f, &Item::Node(node.clone()))?,
-                (Some(p), Some(f), _) => m.evaluate(f, &Item::Node(p.clone()))?,
+                (_, None, Some(f)) | (None, Some(_), Some(f)) => m.evaluate(f, &Item::Node(node.clone()), matched)?,
+                (Some(p), Some(f), _) => m.evaluate(f, &Item::Node(p.clone()), matched)?,
                 _ => return Ok(false),
             };
             if !selects(&selected, node) {
@@ -570,7 +572,7 @@ impl PathPattern {
         if step.descendant_before {
             let mut ancestor = parent;
             while let Some(a) = ancestor {
-                if self.matches(i - 1, &a, m)? {
+                if self.matches(i - 1, &a, matched, m)? {
                     return Ok(true);
                 }
                 ancestor = a.parent();
@@ -578,7 +580,7 @@ impl PathPattern {
             return Ok(false);
         }
         match parent {
-            Some(p) => self.matches(i - 1, &p, m),
+            Some(p) => self.matches(i - 1, &p, matched, m),
             None => Ok(false),
         }
     }

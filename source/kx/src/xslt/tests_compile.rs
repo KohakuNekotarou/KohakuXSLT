@@ -139,6 +139,28 @@ fn function_parameters_and_attributes() {
     assert_eq!(f("", "required='no'"), "XTSE0020");
     assert_eq!(f("override-extension-function=' '", ""), "XTSE0020");
     assert_eq!(f("override='c'", ""), "XTSE0020");
+    // Section 10.3.1: both present, they must have the same value (xslt30-test function-0117).
+    assert_eq!(f("override-extension-function='1' override='no'", ""), "XTSE0020");
+    assert_eq!(f("override-extension-function='yes' override='true'", ""), "1");
+    // A comment is no default value (section 4.3).
+    let commented = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:f='urn:f'><xsl:function name='f:f'><xsl:param name='p'> <!-- c --> </xsl:param><xsl:sequence select='$p'/></xsl:function><xsl:template name='xsl:initial-template'><xsl:value-of select='f:f(1)'/></xsl:template></xsl:stylesheet>");
+    assert_eq!(run_xsl(&commented, None), "1");
+    // new-each-time is yes, no or maybe (as booleans are written: true, 1 ...), cache a boolean (function-0118).
+    assert_eq!(f("new-each-time='Yes'", ""), "XTSE0020");
+    assert_eq!(f("new-each-time='maybe'", ""), "1");
+    assert_eq!(f("new-each-time=' no '", ""), "1");
+    assert_eq!(f("cache='often'", ""), "XTSE0020");
+    assert_eq!(f("cache='false'", ""), "1");
+}
+
+#[test]
+fn context_item_takes_an_item_type() {
+    // Section 10.1.3: xsl:context-item's as is an ItemType - no occurrence indicator (xslt30-test context-item-901).
+    let t = |as_type: &str| run_xsl(&format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:template name='t'><xsl:context-item as=\"{as_type}\"/><xsl:sequence select='.'/></xsl:template><xsl:template name='xsl:initial-template'><xsl:for-each select='1 to 2'><xsl:call-template name='t'/></xsl:for-each></xsl:template></xsl:stylesheet>"), None);
+    assert_eq!(t("xs:integer?"), "XTSE0020");
+    assert_eq!(t("item()*"), "XTSE0020");
+    assert_eq!(t("xs:integer"), "1 2");
+    assert_eq!(t("function() as xs:integer?"), "XTTE0590");
 }
 
 #[test]
