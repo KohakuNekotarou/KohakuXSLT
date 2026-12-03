@@ -205,6 +205,8 @@ pub(crate) enum Instr {
     Block(Body),
     /// An extension instruction this processor does not have, without xsl:fallback (its name): XTDE1450 when evaluated.
     Unavailable(String),
+    /// A dynamic error when evaluated (an element of backwards compatible behavior, XTDE0160).
+    Fail { code: &'static str, message: String },
 }
 
 /// What simple content is made of (section 5.7.2): select's value, or the sequence constructor's, joined by the

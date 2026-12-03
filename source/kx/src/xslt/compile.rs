@@ -581,6 +581,12 @@ impl Compiler {
     /// Whether forwards compatible behavior is in effect at e (section 3.10): the [xsl:]version of e, or of its
     /// nearest ancestor that has one, is above 3.0 (xsl:output's version is the output's).
     pub(super) fn forwards(&self, e: u32) -> bool {
+        self.effective_version(e).is_some_and(|v| v.trim().parse::<f64>().is_ok_and(|v| v > 3.0))
+    }
+
+    /// The effective version of e (section 3.9), as written: the [xsl:]version of the nearest ancestor-or-self that
+    /// has one (not xsl:output's, which is another thing); None when none has one.
+    pub(super) fn effective_version(&self, e: u32) -> Option<&str> {
         let mut x = e;
         while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
             let version = match self.name(x) {
@@ -588,12 +594,22 @@ impl Compiler {
                 (XSLT_NAMESPACE, _) => self.attribute(x, "version"),
                 _ => self.xsl_attribute(x, "version"),
             };
-            if let Some(v) = version {
-                return v.trim().parse::<f64>().is_ok_and(|v| v > 3.0);
+            if version.is_some() {
+                return version;
             }
             x = self.doc.parent_of(x);
         }
-        false
+        None
+    }
+
+    /// For an element of XSLT 1.0 behavior (section 3.9: the effective version 1.0), the instruction that is XTDE0160
+    /// when it is evaluated: this processor has no backwards compatible behavior for XSLT 1.0. 2.0 behavior is 3.0's,
+    /// and another version below 3.0 is taken as 2.0 (implementation-defined). None for another element.
+    pub(super) fn backwards(&self, e: u32) -> Option<Instr> {
+        let v = self.effective_version(e).filter(|v| version_one(Some(v)))?.trim().to_owned();
+        let (uri, local) = self.name(e);
+        let name = if uri == XSLT_NAMESPACE { format!("xsl:{local}") } else { local.to_owned() };
+        Some(Instr::Fail { code: "XTDE0160", message: format!("{name} has the effective version {v}, and this processor has no backwards compatible behavior for it") })
     }
 
     /// The attributes of the stylesheet's elements (sections 3.5, 3.13, 11.1.2), before anything is compiled: from
@@ -910,7 +926,13 @@ impl Compiler {
         self.depth += 1;
         let result = self.body_nodes(parent, nodes);
         self.depth -= 1;
-        result
+        // Compiled all the same, so that its static errors are reported; an empty one stays empty (what a static
+        // rule says of content is said of it).
+        let body = result?;
+        Ok(match self.backwards(parent) {
+            Some(fail) if !body.is_empty() => vec![fail],
+            _ => body,
+        })
     }
 
     fn body_nodes(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
@@ -943,10 +965,15 @@ impl Compiler {
                     out.push(self.text_instruction(parent, &text)?);
                 }
                 NodeKind::Element => {
+                    let fail = self.backwards(child);
                     if self.name(child).0 == XSLT_NAMESPACE {
                         if let Some(instruction) = self.instruction(child)? {
-                            out.push(instruction);
+                            out.push(fail.unwrap_or(instruction));
                         }
+                    } else if let Some(fail) = fail {
+                        // Still compiled, for its static errors.
+                        self.literal_element(child)?;
+                        out.push(fail);
                     } else if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
                         // An extension instruction (section 24.2): this processor has none, so its fallback.
                         out.push(match self.fallbacks(child)? {
@@ -1060,6 +1087,9 @@ impl Compiler {
         let body = self.body(e)?;
         if select.is_some() && !body.is_empty() {
             return Err(static_error("XTSE0620", "a variable has both a select attribute and content"));
+        }
+        if let Some(fail) = self.backwards(e) {
+            return Ok(Value { select: None, body: vec![fail], as_type, base_uri: self.element_base_uri(e) });
         }
         Ok(Value { select, body, as_type, base_uri: self.element_base_uri(e) })
     }

@@ -702,6 +702,7 @@ impl Transformer {
                 }
                 Instr::Block(body) => self.body(body, ctx, out)?,
                 Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
+                Instr::Fail { code, message } => return Err(XPathError::new(*code, message.clone())),
                 Instr::Document(body) => {
                     let mut tree = TreeOut::document(&self.stylesheet.base_uri);
                     self.body(body, ctx, &mut tree)?;

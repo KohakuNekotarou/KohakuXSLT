@@ -212,3 +212,27 @@ fn global_context_item() {
     assert_eq!(run_modules(&gci("<xsl:include href='a.xsl'/><xsl:global-context-item use='optional'/>", "<out/>"), &[("a.xsl", &a)], Some("<doc/>"), false), "XTSE3087");
     assert_eq!(run_modules(&gci("<xsl:include href='a.xsl'/><xsl:global-context-item use=' required '/>", "<out/>"), &[("a.xsl", &a)], Some("<doc/>"), false), "<out/>");
 }
+
+#[test]
+fn backwards_compatible_behavior() {
+    // Section 3.9: this processor has no XSLT 1.0 behavior, so an element whose effective version is 1.0 is XTDE0160
+    // when it is evaluated; 2.0 behavior is 3.0's, and another version below 3.0 is taken as 2.0 (implementation-
+    // defined; xslt30-test version-018). Static errors are reported as ever.
+    let sheet = |version: &str, body: &str| format!("<xsl:stylesheet version='{version}' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>");
+    assert_eq!(run_xsl(&sheet("3.0", "<out><x xsl:version='1.0'/></out>"), None), "XTDE0160");
+    assert_eq!(run_xsl(&sheet("3.0", "<out><xsl:value-of select='1' version='1.0'/></out>"), None), "XTDE0160");
+    assert_eq!(run_xsl(&sheet("1.0", "<out/>"), None), "XTDE0160");
+    assert_eq!(run_xsl(&sheet("1.0", "text"), None), "XTDE0160");
+    assert_eq!(run_xsl(&sheet("1", "<out/>"), None), "XTDE0160");
+    assert_eq!(run_xsl(&sheet("2.0", "<out/>"), None), "<out/>");
+    assert_eq!(run_xsl(&sheet("2.5", "<out/>"), None), "<out/>");
+    assert_eq!(run_xsl(&sheet("1.5", "<out/>"), None), "<out/>");
+    assert_eq!(run_xsl(&sheet("1.00", "<out/>"), None), "XTDE0160");
+    assert_eq!(run_xsl(&sheet("1.0", "<xsl:if/>"), None), "XTSE0010");
+    // Only what is evaluated: a template of version 3.0 runs in a stylesheet of 1.0, until it uses a 1.0 global.
+    let three = "<xsl:template name='xsl:initial-template' version='3.0'><out><xsl:value-of select='$v'/></out></xsl:template>";
+    let module = |variable: &str| format!("<xsl:stylesheet version='1.0' xmlns:xsl='{XSL}'>{variable}{three}</xsl:stylesheet>");
+    assert_eq!(run_xsl(&module("<xsl:variable name='v' select='1' version='3.0'/>"), None), "<out>1</out>");
+    assert_eq!(run_xsl(&module("<xsl:variable name='v' select='1'/>"), None), "XTDE0160");
+    assert_eq!(run_xsl(&module("<xsl:variable name='v'>1</xsl:variable>"), None), "XTDE0160");
+}

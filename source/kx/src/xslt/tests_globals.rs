@@ -213,7 +213,8 @@ fn default_output_method() {
     // principal module's version is 1.0), html in no namespace gives html, and text other than whitespace before
     // the first element gives xml.
     let x = |version: &str, body: &str| {
-        serialize_xsl(&format!("<xsl:stylesheet version='{version}' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"), None)
+        // The template of version 3.0: a stylesheet of version 1.0 is not run (no backwards compatible behavior).
+        serialize_xsl(&format!("<xsl:stylesheet version='{version}' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' version='3.0'>{body}</xsl:template></xsl:stylesheet>"), None)
     };
     let xhtml = "<html xmlns='http://www.w3.org/1999/xhtml'><head/></html>";
     assert!(x("3.0", xhtml).contains("http-equiv"), "{}", x("3.0", xhtml));
