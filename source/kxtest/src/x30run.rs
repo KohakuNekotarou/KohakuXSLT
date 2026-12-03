@@ -313,14 +313,14 @@ struct Test {
     /// An initial mode's select: evaluated with the source as its context item when the case runs.
     mode_select: Option<NodeRef>,
     /// output tree="no": the raw result, not a tree.
-    tree: bool,
+    tree: Option<bool>,
     serialize: bool,
     unusable: String,
     failed: String,
 }
 
 fn read_test(test: &NodeRef, folder: &Path) -> Test {
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, tree: true, serialize: false, unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, tree: None, serialize: false, unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -360,7 +360,9 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
             }
             "output" => {
                 t.serialize = trim(&attribute(&child, "serialize")) == "yes";
-                t.tree = trim(&attribute(&child, "tree")) != "no";
+                if has_attribute(&child, "tree") {
+                    t.tree = Some(trim(&attribute(&child, "tree")) != "no");
+                }
             }
             "package" => t.unusable = "packages".into(),
             _ => {}
@@ -383,7 +385,9 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     transformer.global_context_item = env.context.clone();
     transformer.params = env.params.iter().chain(&test.params).cloned().collect();
     transformer.initial = test.initial.clone();
-    transformer.build_tree = test.tree;
+    if let Some(tree) = test.tree {
+        transformer.build_tree = tree;
+    }
     if let (Initial::Mode { name, .. }, Some(select)) = (&test.initial, &test.mode_select) {
         match param_value(select, env.context.as_ref()) {
             Ok(items) => transformer.initial = Initial::Mode { name: name.clone(), select: Some(items) },
@@ -595,7 +599,12 @@ impl Judge<'_> {
         let trimmed = expected.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
         let expected = if trimmed.starts_with('<') && trimmed.ends_with('>') { trimmed.to_owned() } else { expected };
         let actual = strip_declaration(actual);
-        if actual == expected || same_xml(&actual, &expected, is_true_attribute(assertion, "ignore-prefixes")) {
+        if actual == expected {
+            return Tri::True;
+        }
+        // A document type declaration is compared apart (its whitespace collapsed), the rest as XML.
+        let ((actual_doctype, actual_rest), (expected_doctype, expected_rest)) = (split_doctype(&actual), split_doctype(&expected));
+        if actual_doctype == expected_doctype && same_xml(actual_rest, expected_rest, is_true_attribute(assertion, "ignore-prefixes")) {
             return Tri::True;
         }
         self.note(what)
@@ -611,6 +620,19 @@ fn strip_declaration(s: &str) -> String {
         return t[end + 2..].trim_start_matches(['\r', '\n']).to_owned();
     }
     t.to_owned()
+}
+
+/// A serialization's leading document type declaration (no internal subset), its whitespace collapsed, and the
+/// rest; None and all of s when it has none.
+fn split_doctype(s: &str) -> (Option<String>, &str) {
+    let t = s.trim_start_matches([' ', '\t', '\r', '\n']);
+    if t.starts_with("<!DOCTYPE")
+        && let Some(end) = t.find('>')
+        && !t[..end].contains('[')
+    {
+        return (Some(collapse_space(&t[..=end])), &t[end + 1..]);
+    }
+    (None, s)
 }
 
 fn expects_error(node: &NodeRef) -> bool {
@@ -837,6 +859,8 @@ mod tests {
         let static_param = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='p' static='yes' select=\"'d'\"/><xsl:template name='xsl:initial-template'><out xsl:use-when=\"$p = 's'\"><xsl:value-of select='$p'/></out></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/static.xsl"), &static_param);
         write(&format!("{root}/tests/t/coded.xsl"), &initial("<xsl:message terminate='yes' error-code='Q{{urn:e}}E1'/>"));
+        let xhtml = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output method='xhtml' html-version='5'/><xsl:template name='xsl:initial-template'><html xmlns='http://www.w3.org/1999/xhtml'><body/></html></xsl:template></xsl:stylesheet>");
+        write(&format!("{root}/tests/t/xhtml.xsl"), &xhtml);
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
@@ -857,6 +881,9 @@ mod tests {
             case("any", "one.xsl", "", "<any-of><error code='XTDE0001'/><assert-xml><![CDATA[<out>1</out>]]></assert-xml></any-of>"),
             case("not", "one.xsl", "", "<not><assert>/out = '2'</assert></not>"),
             case("streaming", "one.xsl", "<dependencies><feature value='streaming'/></dependencies>", "<assert>true()</assert>"),
+            // assert-serialization: the whitespace around a document type declaration is no difference.
+            case("doctype", "xhtml.xsl", "", "<assert-serialization><![CDATA[<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body></body></html>]]></assert-serialization>"),
+            case("doctype-other", "xhtml.xsl", "", "<assert-serialization><![CDATA[<!DOCTYPE html SYSTEM \"x\"><html xmlns=\"http://www.w3.org/1999/xhtml\"><body></body></html>]]></assert-serialization>"),
             case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
             case("source-select", "name.xsl", "<environment><source role='.' select='/r/a'><content><![CDATA[<r><a/></r>]]></content></source></environment>", "<assert-xml><![CDATA[<out>a</out>]]></assert-xml>"),
@@ -871,10 +898,11 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static", "doctype"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
+        assert!(verdict("doctype-other").starts_with("fail"), "{}", verdict("doctype-other"));
         assert!(verdict("string-exact").starts_with("fail"), "{}", verdict("string-exact"));
         assert!(verdict("wrong-error").starts_with("wrongError"), "{}", verdict("wrong-error"));
         assert!(verdict("streaming").starts_with("n/a"), "{}", verdict("streaming"));

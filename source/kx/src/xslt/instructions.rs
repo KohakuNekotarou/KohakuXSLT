@@ -19,6 +19,12 @@ pub struct Stylesheet {
     pub(crate) output: SerializationParams,
     /// Whether xsl:output gave the method (else it follows the result's first element, section 26.1).
     pub(crate) output_method_given: bool,
+    /// Whether html in the XHTML namespace as the result's first element makes the default method xhtml: not when
+    /// the principal stylesheet module's outermost element has the version 1.0 (section 26.1).
+    pub(crate) xhtml_by_default: bool,
+    /// Whether the raw result is made a tree (section 2.3.6): the unnamed output definition's build-tree, else yes
+    /// but for the json and adaptive methods.
+    pub(crate) build_tree: bool,
     pub(crate) base_uri: String,
     /// The template rules, in declaration order (a union pattern without a priority is one rule per alternative).
     pub(crate) rules: Vec<Rule>,

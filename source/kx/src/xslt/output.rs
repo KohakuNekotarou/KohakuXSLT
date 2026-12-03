@@ -39,8 +39,10 @@ impl Compiler {
     /// checked; within a definition an attribute takes the value of the declarations of the highest import
     /// precedence that give it (XTSE1560 when they give different values), and cdata-section-elements and
     /// suppress-indentation take the names of all of them. The unnamed definition is read into params (method_given:
-    /// whether it gives a method); a named one waits for xsl:result-document.
-    pub(super) fn output_definitions(&mut self, decls: &[OutputDecl], params: &mut SerializationParams, method_given: &mut bool) -> Result<(), XPathError> {
+    /// whether it gives a method); a named one waits for xsl:result-document. Some(the unnamed definition's
+    /// build-tree) when it gives one.
+    pub(super) fn output_definitions(&mut self, decls: &[OutputDecl], params: &mut SerializationParams, method_given: &mut bool) -> Result<Option<bool>, XPathError> {
+        let mut build_tree = None;
         let mut definitions: Vec<(Option<QNameValue>, Vec<&OutputDecl>)> = Vec::new();
         for d in decls {
             self.enter(d.module);
@@ -80,8 +82,22 @@ impl Compiler {
                 continue;
             }
             for (attribute, d, value, _) in &chosen {
+                if *attribute == "build-tree" {
+                    build_tree = Some(compared(value) == "yes");
+                }
                 self.enter(d.module);
                 read_output(&self.doc, d.element, &[((*attribute).to_owned(), (*value).to_owned())], params, method_given)?;
+            }
+            let mut given: Vec<String> = chosen.iter().map(|c| c.0.to_owned()).collect();
+            if let Some((_, d, href, _)) = chosen.iter().find(|c| c.0 == "parameter-document") {
+                self.enter(d.module);
+                given.extend(self.parameter_document(d.element, href, params, method_given)?);
+            }
+            // Without html-version, the html method takes the HTML version from version (section 26); with neither,
+            // the implementation's default (5.0) stands.
+            let gives = |a: &str| given.iter().any(|g| g == a);
+            if params.method == crate::serialize::params::Method::Html && gives("version") && !gives("html-version") {
+                params.html_version = None;
             }
             for d in members {
                 for (attribute, value) in d.attributes.iter().filter(|(a, _)| GATHERED.contains(&a.as_str())) {
@@ -93,7 +109,31 @@ impl Compiler {
                 }
             }
         }
-        Ok(())
+        Ok(build_tree)
+    }
+
+    /// An xsl:output's parameter-document (section 26): the output:serialization-parameters document at href (against
+    /// the element e's base URI) read over params, its cdata-section-elements and suppress-indentation joining those
+    /// of params; the names of the parameters it gives. A document that cannot be found is ignored; one that is
+    /// ill-formed or no parameter document is SEPM0017.
+    fn parameter_document(&self, e: u32, href: &str, params: &mut SerializationParams, method_given: &mut bool) -> Result<Vec<String>, XPathError> {
+        let base = self.element_base_uri(e);
+        let href = href.trim();
+        let uri = if crate::core::uri::is_absolute(href) || base.is_empty() { href.to_owned() } else { crate::core::uri::resolve_reference(href, &base).unwrap_or_else(|| href.to_owned()) };
+        let resources = &self.static_dc.resources;
+        let doc = match resources.load_document(&uri, &base) {
+            Ok(doc) => doc,
+            Err(why) if resources.load_text(&uri, &base).is_ok() => return Err(XPathError::new("SEPM0017", format!("the parameter document {uri} is not well-formed: {why}"))),
+            Err(_) => return Ok(Vec::new()),
+        };
+        let (cdata, suppress) = (std::mem::take(&mut params.cdata_section_elements), std::mem::take(&mut params.suppress_indentation));
+        let given = params
+            .apply_element(&crate::tree::NodeRef::document_element(&doc))
+            .map_err(|err| if err.code.starts_with("SE") { err } else { XPathError::new("SEPM0017", format!("{uri} is no parameter document: {}", err.message)) })?;
+        params.cdata_section_elements.splice(0..0, cdata);
+        params.suppress_indentation.splice(0..0, suppress);
+        *method_given |= given.iter().any(|g| g == "method");
+        Ok(given)
     }
 }
 
@@ -106,7 +146,17 @@ pub(crate) fn read_output(doc: &Document, e: u32, attributes: &[(String, String)
     for (name, value) in attributes {
         let (name, value) = (name.as_str(), value.as_str());
         match name {
-            "name" | "build-tree" | "parameter-document" => {}
+            "name" => {}
+            "build-tree" => {
+                if !matches!(compared(value), "yes" | "no") {
+                    return Err(XPathError::new("XTSE0020", format!("build-tree=\"{value}\" is not yes or no")));
+                }
+            }
+            // Read by Compiler::output_definitions, for the definition it belongs to.
+            "parameter-document" => {}
+            // A zero-length value leaves the parameter absent (section 26), over a value of lower precedence too.
+            "doctype-system" if value.is_empty() => params.doctype_system = None,
+            "doctype-public" if value.is_empty() => params.doctype_public = None,
             s if STANDARD.contains(&s) => {}
             "use-character-maps" => return Err(XPathError::new("KXNI0001", "xsl:output use-character-maps is not implemented yet")),
             n if PARAMETER_NAMES.contains(&n) => {

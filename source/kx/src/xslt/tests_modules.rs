@@ -110,3 +110,18 @@ fn input_type_annotations_agree() {
     assert_eq!(run_modules(&main, &[("a.xsl", &root("preserve", ""))], None, false), "XTSE0265");
     assert_eq!(run_modules(&main, &[("a.xsl", &root("unspecified", ""))], None, false), "ok");
 }
+
+#[test]
+fn output_parameter_document() {
+    // Section 26: parameter-document names an output:serialization-parameters document, read with the stylesheet
+    // (relative to the xsl:output's base URI); its parameters take precedence over the declaration's attributes,
+    // cdata-section-elements joining. A document that cannot be found is ignored; one that is not a parameter
+    // document is a serialization error (SEPM0017).
+    const OUT: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
+    let params = format!("<output:serialization-parameters xmlns:output='{OUT}'><output:use-character-maps><output:character-map character='a' map-string='AAA'/></output:use-character-maps><output:omit-xml-declaration value='yes'/><output:cdata-section-elements value='c'/></output:serialization-parameters>");
+    let run = |output: &str, body: &str| run_modules(&sheet(&format!("{output}{MAIN}{body}</xsl:template>")), &[("p/params.xml", &params), ("wrong.xml", "<serialization-parameters/>")], None, true);
+    assert_eq!(run("<xsl:output parameter-document='p/params.xml' omit-xml-declaration='no'/>", "<test>a</test>"), "<test>AAA</test>");
+    assert_eq!(run("<xsl:output parameter-document='p/params.xml' cdata-section-elements='b'/>", "<t><b>x</b><c>y</c></t>"), "<t><b><![CDATA[x]]></b><c><![CDATA[y]]></c></t>");
+    assert_eq!(run("<xsl:output parameter-document='none.xml' omit-xml-declaration='yes'/>", "<test>a</test>"), "<test>a</test>");
+    assert_eq!(run("<xsl:output parameter-document='wrong.xml'/>", "<test>a</test>"), "SEPM0017");
+}

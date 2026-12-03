@@ -286,6 +286,8 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         simplified: Some(0),
         output: xslt_output_defaults(),
         output_method_given: false,
+        xhtml_by_default: !version_one(c.xsl_attribute(root, "version")),
+        build_tree: true,
         base_uri: c.base_uri,
         rules,
         modes: vec![Mode { rules: vec![0], initial: true, ..Mode::default() }],
@@ -389,6 +391,7 @@ impl Compiler {
     /// unknown ones reported before anything is compiled, the named templates (the one of the highest import
     /// precedence of each name), the globals and functions declared, then each compiled in its module.
     pub(super) fn stylesheet(&mut self, root: u32, all: &[super::modules::Decl]) -> Result<Stylesheet, XPathError> {
+        let xhtml_by_default = !version_one(self.attribute(root, "version"));
         let mut templates: Vec<Template> = Vec::new();
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
@@ -508,7 +511,7 @@ impl Compiler {
                 _ => {}
             }
         }
-        self.output_definitions(&outputs, &mut output, &mut output_method_given)?;
+        let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
         self.enter(0);
         for (t, passed) in &self.calls {
             let params = &templates[*t].params;
@@ -526,6 +529,8 @@ impl Compiler {
             simplified: None,
             output,
             output_method_given,
+            xhtml_by_default,
+            build_tree,
             base_uri: self.base_uri.clone(),
             rules,
             modes,
@@ -1408,4 +1413,13 @@ pub(super) fn expression_end(chars: &[char], start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Whether a version attribute's value is 1.0 (as a decimal: "1" and "1.00" too).
+fn version_one(version: Option<&str>) -> bool {
+    version.is_some_and(|v| {
+        let v = v.trim();
+        let (whole, fraction) = v.split_once('.').unwrap_or((v, ""));
+        !whole.is_empty() && whole.trim_start_matches('0') == "1" && fraction.bytes().all(|b| b == b'0')
+    })
 }

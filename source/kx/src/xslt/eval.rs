@@ -69,7 +69,8 @@ pub struct Transformer {
     /// The stylesheet parameters' values.
     pub params: Vec<(QNameValue, Sequence)>,
     pub initial: Initial,
-    /// The raw result made a tree (a document node), as build-tree="yes" does; false: the raw result itself.
+    /// The raw result made a tree (a document node), as build-tree="yes" does; false: the raw result itself. The
+    /// stylesheet's unnamed output definition sets it; the host may change it (section 2.3.6).
     pub build_tree: bool,
 }
 
@@ -91,7 +92,8 @@ pub(super) struct Ctx<'a> {
 
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, build_tree: true }
+        let build_tree = stylesheet.build_tree;
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, build_tree }
     }
 
     /// Runs the transformation in dc.
@@ -112,8 +114,11 @@ impl Transformer {
         result.map(|principal| Results { principal, messages: state.take_messages() })
     }
 
-    /// The principal result serialized by the unnamed output definition (the method html when it gives none and the
-    /// result's first element is html in no namespace, section 26.1).
+    /// The principal result serialized by the unnamed output definition (when it gives no method: html for html in no
+    /// namespace as the result's first element, xhtml for html in the XHTML namespace, xml when text other than
+    /// whitespace comes first; section 26.1); with U+FEFF first when byte-order-mark asks for
+    /// one and the encoding is a Unicode one, which the encoding stage writes as the byte order mark (Serialization
+    /// 3.1 section 3; another encoding has none, and the parameter is ignored).
     pub fn serialize(&self, results: &Results, dc: &mut DynamicContext) -> Result<String, XPathError> {
         let mut params = self.stylesheet.output.clone();
         if !self.stylesheet.output_method_given
@@ -121,18 +126,28 @@ impl Transformer {
             && root.kind() == NodeKind::Document
         {
             let doc = &root.doc;
-            let mut c = doc.first_child_of(0);
-            while c != crate::tree::Document::NONE && doc.kind_of(c) != NodeKind::Element {
+            let mut c = doc.first_child_of(root.index);
+            while c != Document::NONE && doc.kind_of(c) != NodeKind::Element {
+                if doc.kind_of(c) == NodeKind::Text && !doc.text_of(c).chars().all(xmlchars::is_whitespace) {
+                    c = Document::NONE;
+                    break;
+                }
                 c = doc.next_sibling_of(c);
             }
-            if c != crate::tree::Document::NONE {
+            if c != Document::NONE {
                 let e = NodeRef::node(doc, c);
                 if e.namespace_uri().is_empty() && e.local_name().eq_ignore_ascii_case("html") {
                     params.method = Method::Html;
+                } else if self.stylesheet.xhtml_by_default && e.namespace_uri() == crate::serialize::html::XHTML_NAMESPACE && e.local_name() == "html" {
+                    params.method = Method::Xhtml;
                 }
             }
         }
-        serialize(&results.principal, &params, &mut || dc.tick())
+        let out = serialize(&results.principal, &params, &mut || dc.tick())?;
+        if params.byte_order_mark && matches!(crate::serialize::encoding::Encoding::from_name(&params.encoding)?, crate::serialize::encoding::Encoding::Unicode) {
+            return Ok(format!("\u{feff}{out}"));
+        }
+        Ok(out)
     }
 
     /// The transformation with its global context item as xsl:global-context-item wants it (section 3.5.6): XTDE3086
@@ -190,6 +205,23 @@ impl Transformer {
         let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state };
         if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
+        }
+        // With an item-separator the tree is made by sequence normalization from the raw result (section 2.3.6.1);
+        // without one, the same tree is built as the result comes.
+        if self.build_tree
+            && let Some(separator) = s.output.item_separator.as_deref()
+        {
+            let mut items = SequenceOut::default();
+            self.initial_call(&mut ctx, &mut items)?;
+            let normal = crate::serialize::normalize::normalize(&items.items, Some(separator), &mut || ctx.dc.tick())?;
+            let mut tree = TreeOut::document(&s.base_uri);
+            for n in &normal {
+                match n {
+                    crate::serialize::normalize::Normal::Text(t) => tree.text(t)?,
+                    crate::serialize::normalize::Normal::Node(node) => tree.copy(node, true)?,
+                }
+            }
+            return Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))]);
         }
         let mut tree = self.build_tree.then(|| TreeOut::document(&s.base_uri));
         let mut items = SequenceOut::default();

@@ -200,13 +200,20 @@ impl SerializationParams {
     /// past. SEPM0017 for what the schema does not allow, SEPM0019 for a parameter given twice, SEPM0018 for a
     /// character mapped twice; XPTY0004 for another element.
     pub fn from_element(element: &NodeRef) -> Result<Self, XPathError> {
+        let mut params = Self::default();
+        params.apply_element(element)?;
+        Ok(params)
+    }
+
+    /// The parameters an output:serialization-parameters element gives (as from_element reads them) set over self's:
+    /// the names of those it gives.
+    pub fn apply_element(&mut self, element: &NodeRef) -> Result<Vec<String>, XPathError> {
         if element.kind() != NodeKind::Element || element.namespace_uri() != OUTPUT_NAMESPACE || element.local_name() != "serialization-parameters" {
             return Err(XPathError::new("XPTY0004", "the serialization parameters must be an output:serialization-parameters element"));
         }
         let doc = &element.doc;
         let e = element.index;
         no_attributes_but_namespaced(doc, e, &[])?;
-        let mut params = Self::default();
         let mut seen: Vec<(String, String)> = Vec::new();
         let mut c = doc.first_child_of(e);
         while c != Document::NONE {
@@ -218,7 +225,7 @@ impl SerializationParams {
                         return Err(XPathError::new("SEPM0019", format!("the parameter {} is given more than once", key.1)));
                     }
                     if key.0 == OUTPUT_NAMESPACE {
-                        params.read(doc, c, &key.1)?;
+                        self.read(doc, c, &key.1)?;
                     } else if key.0.is_empty() {
                         // The schema's ##other: another namespace, never none.
                         return Err(invalid(format!("{} is in no namespace (a parameter is output:{0})", key.1)));
@@ -230,7 +237,7 @@ impl SerializationParams {
             }
             c = doc.next_sibling_of(c);
         }
-        Ok(params)
+        Ok(seen.into_iter().filter(|(uri, _)| uri == OUTPUT_NAMESPACE).map(|(_, name)| name).collect())
     }
 
     /// One parameter element of the output namespace.

@@ -182,3 +182,59 @@ fn system_properties() {
     // And so in use-when.
     assert_eq!(named(&format!("{MAIN}<xsl:value-of select='1' use-when=\"system-property('xsl:version') = '3.0'\"/></xsl:template>")), "1");
 }
+
+#[test]
+fn result_tree_construction() {
+    // Section 2.3.6.1: the raw result is made a tree as the unnamed output definition's build-tree says (yes by
+    // default, no for the json and adaptive methods; XTSE0020 for another value), by sequence normalization with its
+    // item-separator.
+    let s = |output: &str, body: &str| serialize_xsl(&stylesheet(&format!("{output}{MAIN}{body}</xsl:template>")), None);
+    assert_eq!(s("<xsl:output method='text' item-separator='~'/>", "<xsl:sequence select='1 to 3'/>"), "1~2~3");
+    assert_eq!(s("<xsl:output method='text'/>", "<xsl:sequence select='1 to 3'/>"), "1 2 3");
+    assert_eq!(s("<xsl:output method='json'/>", "<xsl:sequence select=\"map{'a': 1}\"/>"), "{\"a\":1}");
+    assert_eq!(s("<xsl:output method='json' build-tree='yes'/>", "<xsl:sequence select=\"map{'a': 1}\"/>"), "XTDE0450");
+    assert_eq!(s("<xsl:output build-tree='maybe'/>", "<out/>"), "XTSE0020");
+}
+
+#[test]
+fn byte_order_mark() {
+    // Serialization 3.1 section 3: byte-order-mark="yes" puts a byte order mark before the octets; the principal
+    // result's serialization starts with U+FEFF, which a Unicode encoding writes as one. Another encoding has none.
+    let s = |output: &str| serialize_xsl(&stylesheet(&format!("{output}{MAIN}<out/></xsl:template>")), None);
+    assert_eq!(s("<xsl:output byte-order-mark='yes' omit-xml-declaration='yes'/>"), "\u{feff}<out/>");
+    assert_eq!(s("<xsl:output byte-order-mark='yes' method='text' encoding='utf-16'/>"), "\u{feff}");
+    assert_eq!(s("<xsl:output byte-order-mark='yes' omit-xml-declaration='yes' encoding='iso-8859-1'/>"), "<out/>");
+    assert_eq!(s("<xsl:output omit-xml-declaration='yes'/>"), "<out/>");
+}
+
+#[test]
+fn default_output_method() {
+    // Section 26.1: without a method, html in the XHTML namespace as the first element gives xhtml (xml when the
+    // principal module's version is 1.0), html in no namespace gives html, and text other than whitespace before
+    // the first element gives xml.
+    let x = |version: &str, body: &str| {
+        serialize_xsl(&format!("<xsl:stylesheet version='{version}' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"), None)
+    };
+    let xhtml = "<html xmlns='http://www.w3.org/1999/xhtml'><head/></html>";
+    assert!(x("3.0", xhtml).contains("http-equiv"), "{}", x("3.0", xhtml));
+    assert!(x("2.0", xhtml).contains("http-equiv"));
+    assert!(!x("1.0", xhtml).contains("http-equiv"));
+    assert_eq!(x("3.0", "<HTML><br/></HTML>"), "<!DOCTYPE html><HTML><br></HTML>");
+    // The document type declaration goes immediately before the first element (Serialization 3.1 section 7.4.6).
+    assert_eq!(x("3.0", "<xsl:text> </xsl:text><html><br/></html>"), " <!DOCTYPE html><html><br></html>");
+    assert_eq!(x("3.0", "<xsl:text>x</xsl:text><html><br/></html>"), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>x<html><br/></html>");
+}
+
+#[test]
+fn output_attributes_left_absent() {
+    // Section 26: doctype-system and doctype-public of zero length leave the parameter absent, also over an imported
+    // module's value; without html-version, the html method takes its HTML version from version (SESU0013 for one
+    // the serializer does not have).
+    let s = |output: &str, body: &str| serialize_xsl(&stylesheet(&format!("{output}{MAIN}{body}</xsl:template>")), None);
+    assert_eq!(s("<xsl:output omit-xml-declaration='yes' doctype-system='' doctype-public=''/>", "<a/>"), "<a/>");
+    assert_eq!(s("<xsl:output omit-xml-declaration='yes' doctype-system='d.dtd'/>", "<a/>"), "<!DOCTYPE a SYSTEM \"d.dtd\"><a/>");
+    assert_eq!(s("<xsl:output method='html' version='0.0'/>", "<a/>"), "SESU0013");
+    assert_eq!(s("<xsl:output method='html' version='4.01'/>", "<html><br/></html>"), "<html><br></html>");
+    assert_eq!(s("<xsl:output method='html' version='4.01' html-version='5'/>", "<html><br/></html>"), "<!DOCTYPE html><html><br></html>");
+    assert_eq!(s("<xsl:output method='html'/>", "<html><br/></html>"), "<!DOCTYPE html><html><br></html>");
+}
