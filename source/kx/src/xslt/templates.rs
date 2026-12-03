@@ -1,13 +1,17 @@
 //! Template rules and named templates at run time (XSLT 3.0 sections 6, 10.1): the call of a template (its frame,
 //! its parameters, its context item), xsl:apply-templates choosing a rule in a mode, and the built-in rules.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::eval::{Ctx, Params, Transformer, retyped, same_name};
-use super::instructions::{ContextUse, Expr, Rule, Template, WithParam};
+use super::instructions::{ContextUse, Expr, OnNoMatch, Rule, Template, WithParam};
 use super::out::{Out, SequenceOut};
+use super::functions::NodeKey;
+use super::patterns::Matching;
+use crate::xpath::expr_path::node_key;
 use crate::core::error::XPathError;
-use crate::tree::{NodeKind, NodeRef};
+use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xpath::sequence_types::{coerce_argument, matches_sequence};
 
@@ -16,6 +20,58 @@ use crate::xpath::sequence_types::{coerce_argument, matches_sequence};
 pub(super) enum Candidates {
     From(usize),
     Imported(std::ops::Range<u32>),
+}
+
+/// The children of node, in order.
+fn children(node: &NodeRef) -> Sequence {
+    let mut out = Vec::new();
+    let mut c = node.doc.first_child_of(node.index);
+    while c != crate::tree::Document::NONE {
+        out.push(Item::Node(NodeRef::node(&node.doc, c)));
+        c = node.doc.next_sibling_of(c);
+    }
+    out
+}
+
+fn attributes(node: &NodeRef) -> Sequence {
+    iterate_axis(node, Axis::Attribute).map(Item::Node).collect()
+}
+
+/// Patterns matched in a transformation: their expressions evaluated in its context, the nodes of a selection
+/// pattern remembered for each tree in its XsltState.
+struct RuleMatching<'r, 'a> {
+    transformer: &'r Transformer,
+    ctx: &'r mut Ctx<'a>,
+}
+
+impl Matching for RuleMatching<'_, '_> {
+    fn evaluate(&mut self, e: &Expr, item: &Item) -> Result<Sequence, XPathError> {
+        self.transformer.with_focus(item.clone(), self.ctx, |s, ctx| s.eval(e, ctx))
+    }
+
+    fn selected(&mut self, e: &Expr, root: &NodeRef, node: &NodeRef) -> Result<bool, XPathError> {
+        let state = self.ctx.state.clone();
+        let key = (std::ptr::from_ref(e) as usize, node_key(root));
+        if let Some(nodes) = state.selection(&key) {
+            return Ok(nodes.contains(&node_key(node)));
+        }
+        match self.evaluate(e, &Item::Node(root.clone())) {
+            Ok(items) => {
+                let nodes: HashSet<NodeKey> = items.iter().filter_map(|i| if let Item::Node(n) = i { Some(node_key(n)) } else { None }).collect();
+                let found = nodes.contains(&node_key(node));
+                state.remember_selection(key, Arc::new(nodes));
+                Ok(found)
+            }
+            // The expression does not depend on the item: its error is the same for every node of the tree, which
+            // then matches nothing (a limit's error ends the transformation).
+            Err(error) => {
+                if !error.code.starts_with("KXLM") {
+                    state.remember_selection(key, Arc::new(HashSet::new()));
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 impl Transformer {
@@ -96,8 +152,12 @@ impl Transformer {
         Ok((normal, tunnel))
     }
 
-    /// xsl:apply-templates (section 6.3): each item, the context item in turn, processed in mode.
+    /// xsl:apply-templates (section 6.3): each item, the context item in turn, processed in mode. In a typed mode an
+    /// element or attribute is XTTE3100 (section 6.6.3: this processor's nodes are untyped).
     pub(super) fn apply(&self, items: Sequence, mode: usize, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        if self.stylesheet.modes[mode].typed && items.iter().any(|i| matches!(i, Item::Node(n) if matches!(n.kind(), NodeKind::Element | NodeKind::Attribute))) {
+            return Err(XPathError::new("XTTE3100", "xsl:apply-templates selects an untyped element or attribute in a mode whose nodes are typed"));
+        }
         let size = items.len();
         let saved = (ctx.item.take(), ctx.position, ctx.size);
         let mut result = Ok(());
@@ -135,6 +195,22 @@ impl Transformer {
                 break;
             }
         }
+        if let Some((place, r)) = chosen
+            && s.modes[mode].fail_on_multiple
+        {
+            // Section 6.4: on-multiple-match="fail" - another template's rule of the same import precedence and
+            // priority (they come next in the mode's order) matching too is XTDE0540.
+            let chosen_rule = &s.rules[r];
+            for &other in &s.modes[mode].rules[place + 1..] {
+                let o = &s.rules[other];
+                if o.precedence != chosen_rule.precedence || o.priority.total_cmp(&chosen_rule.priority).is_ne() {
+                    break;
+                }
+                if o.template != chosen_rule.template && !imported.as_ref().is_some_and(|range| !range.contains(&o.precedence)) && self.rule_matches(o, &item, ctx)? {
+                    return Err(XPathError::new("XTDE0540", "the rules of two templates with the same import precedence and priority match the item"));
+                }
+            }
+        }
         let saved = (ctx.mode, ctx.rule);
         ctx.mode = mode;
         let result = match chosen {
@@ -155,7 +231,7 @@ impl Transformer {
     /// but a limit's (KXLM) ends the transformation.
     pub(super) fn rule_matches(&self, rule: &Rule, item: &Item, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
         for pattern in &rule.patterns {
-            let matched = pattern.matches(item, &mut |e: &Expr, it: &Item| self.with_focus(it.clone(), ctx, |s, ctx| s.eval(e, ctx)));
+            let matched = pattern.matches(item, &mut RuleMatching { transformer: self, ctx });
             match matched {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
@@ -166,31 +242,65 @@ impl Transformer {
         Ok(false)
     }
 
-    /// The built-in template rule of a mode with no xsl:mode (text-only-copy, section 6.7.1): document and element
-    /// nodes apply templates to their children, arrays to their members (parameters passed on); text and attribute
-    /// nodes and atomic values become text; anything else gives nothing.
+    /// The built-in template rule of mode for item (section 6.7), as the mode's on-no-match chooses; the templates it
+    /// applies are applied in the same mode, with the parameters passed on.
+    /// - text-only-copy (the default): document and element nodes apply templates to their children, arrays to their
+    ///   members; text and attribute nodes and atomic values become text; anything else gives nothing.
+    /// - deep-copy: the item copied (a node with all it holds).
+    /// - shallow-copy: the item copied, an element's or document node's content made by applying templates to its
+    ///   attributes, then to its children.
+    /// - deep-skip: a document node applies templates to its children; anything else gives nothing.
+    /// - shallow-skip: document and element nodes apply templates to their attributes, then to their children,
+    ///   arrays to their members; anything else gives nothing.
+    /// - fail: XTDE0555.
     pub(super) fn built_in(&self, item: &Item, mode: usize, normal: &[(QNameValue, Sequence)], tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
-        let inner = match item {
-            Item::Node(n) => match n.kind() {
-                NodeKind::Document | NodeKind::Element => {
-                    let mut children = Vec::new();
-                    let mut c = n.doc.first_child_of(n.index);
-                    while c != crate::tree::Document::NONE {
-                        children.push(Item::Node(NodeRef::node(&n.doc, c)));
-                        c = n.doc.next_sibling_of(c);
-                    }
-                    children
-                }
-                NodeKind::Text | NodeKind::Attribute => return out.text(&n.string_value()),
-                _ => return Ok(()),
-            },
-            Item::Atomic(a) => return out.text(&a.canonical()),
-            Item::Array(a) => a.members().iter().flat_map(|m| m.iter().cloned()).collect(),
-            Item::Map(_) | Item::Function(_) => return Ok(()),
+        let node = if let Item::Node(n) = item { Some(n) } else { None };
+        let kind = node.map(NodeRef::kind);
+        let container = matches!(kind, Some(NodeKind::Document | NodeKind::Element));
+        let apply = |items: Sequence, ctx: &mut Ctx<'_>, out: &mut dyn Out| -> Result<(), XPathError> {
+            ctx.dc.enter_call()?;
+            let result = self.apply(items, mode, normal, tunnel, ctx, out);
+            ctx.dc.leave_call();
+            result
         };
-        ctx.dc.enter_call()?;
-        let result = self.apply(inner, mode, normal, tunnel, ctx, out);
-        ctx.dc.leave_call();
-        result
+        let members = |item: &Item| match item {
+            Item::Array(a) => Some(a.members().iter().flat_map(|m| m.iter().cloned()).collect::<Sequence>()),
+            _ => None,
+        };
+        match self.stylesheet.modes[mode].on_no_match {
+            OnNoMatch::TextOnlyCopy => match (node, kind) {
+                (Some(n), _) if container => apply(children(n), ctx, out),
+                (Some(n), Some(NodeKind::Text | NodeKind::Attribute)) => out.text(&n.string_value()),
+                (Some(_), _) => Ok(()),
+                (None, _) => match item {
+                    Item::Atomic(a) => out.text(&a.canonical()),
+                    _ => members(item).map_or(Ok(()), |m| apply(m, ctx, out)),
+                },
+            },
+            OnNoMatch::DeepCopy => match node {
+                Some(n) => out.copy(n, true),
+                None => out.item(item),
+            },
+            OnNoMatch::ShallowCopy => self.copy_item(item, true, ctx, out, |_, ctx, out| match node {
+                Some(n) => {
+                    apply(attributes(n), ctx, out)?;
+                    apply(children(n), ctx, out)
+                }
+                None => Ok(()),
+            }),
+            OnNoMatch::DeepSkip => match node {
+                Some(n) if kind == Some(NodeKind::Document) => apply(children(n), ctx, out),
+                _ => Ok(()),
+            },
+            OnNoMatch::ShallowSkip => match node {
+                Some(n) if container => {
+                    apply(attributes(n), ctx, out)?;
+                    apply(children(n), ctx, out)
+                }
+                Some(_) => Ok(()),
+                None => members(item).map_or(Ok(()), |m| apply(m, ctx, out)),
+            },
+            OnNoMatch::Fail => Err(XPathError::new("XTDE0555", "no template rule matches the item, and the mode's on-no-match is fail")),
+        }
     }
 }

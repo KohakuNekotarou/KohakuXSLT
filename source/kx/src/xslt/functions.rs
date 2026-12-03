@@ -2,6 +2,7 @@
 //! compiled with: the core functions and these. They reach the transformation through the dynamic context's
 //! extension (XsltState).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::eval::{Message, Transformer};
@@ -26,7 +27,15 @@ pub(crate) struct XsltState {
     current: Mutex<Vec<Option<Item>>>,
     globals: Mutex<Vec<GlobalSlot>>,
     messages: Mutex<Vec<Message>>,
+    selections: Mutex<Selections>,
 }
+
+/// A node's identity (expr_path::node_key).
+pub(crate) type NodeKey = (u64, u32, i32);
+
+/// The nodes a selection pattern's equivalent expression selects in a tree (patterns::Matching::selected): by the
+/// expression (its address in the stylesheet) and the root of the tree.
+type Selections = HashMap<(usize, NodeKey), Arc<HashSet<NodeKey>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -35,7 +44,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl XsltState {
     pub(crate) fn new(transformer: Transformer) -> Self {
         let globals = transformer.stylesheet.globals.iter().map(|_| GlobalSlot::Unevaluated).collect();
-        Self { transformer, current: Mutex::default(), globals: Mutex::new(globals), messages: Mutex::default() }
+        Self { transformer, current: Mutex::default(), globals: Mutex::new(globals), messages: Mutex::default(), selections: Mutex::default() }
+    }
+
+    /// The nodes remembered for a selection pattern's expression and a tree (see selections).
+    pub(crate) fn selection(&self, key: &(usize, NodeKey)) -> Option<Arc<HashSet<NodeKey>>> {
+        lock(&self.selections).get(key).cloned()
+    }
+
+    pub(crate) fn remember_selection(&self, key: (usize, NodeKey), nodes: Arc<HashSet<NodeKey>>) {
+        lock(&self.selections).insert(key, nodes);
     }
 
     /// The value of global g if it has one; else it is marked as being evaluated (XTDE0640 when it already is).

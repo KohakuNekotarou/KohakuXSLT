@@ -102,5 +102,9 @@ fn constructing_complex_content() {
     assert_eq!(run("<a><xsl:sequence select=\"'', ''\"/></a>"), "<a> </a>");
     assert_eq!(run("<xsl:variable name='t'><b/></xsl:variable><a><xsl:sequence select='$t'/></a>"), "<a><b/></a>");
     assert_eq!(run("<a><xsl:sequence select='true#0'/></a>"), "XTDE0450");
+    // An array stands for its members, flattened (section 5.7.1); a map is XTDE0450.
+    assert_eq!(run("<a><xsl:sequence select=\"[1, [2, 'x'], []], 3\"/></a>"), "<a>1 2 x 3</a>");
+    assert_eq!(run("<xsl:variable name='t'><b/></xsl:variable><a><xsl:sequence select='[[$t/b]]'/></a>"), "<a><b/></a>");
+    assert_eq!(run("<a><xsl:sequence select='map {}'/></a>"), "XTDE0450");
     assert_eq!(run("<a><xsl:attribute name='x'>1</xsl:attribute><xsl:attribute name='x'>2</xsl:attribute></a>"), "<a x=\"2\"/>");
 }

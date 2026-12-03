@@ -290,8 +290,22 @@ impl Transformer {
             },
             None => ctx.item.clone().ok_or_else(|| XPathError::new("XTTE0945", "xsl:copy has no context item"))?,
         };
-        let Item::Node(node) = &item else {
-            return out.item(&item);
+        let focus = item.clone();
+        self.copy_item(&item, copy_namespaces, ctx, out, |s, ctx, out| s.with_focus(focus, ctx, |s, ctx| s.body(body, ctx, out)))
+    }
+
+    /// A copy of item (section 11.9.1): an element or document node with content as its content, any other node
+    /// copied, any other item itself.
+    pub(super) fn copy_item(
+        &self,
+        item: &Item,
+        copy_namespaces: bool,
+        ctx: &mut Ctx<'_>,
+        out: &mut dyn Out,
+        content: impl FnOnce(&Self, &mut Ctx<'_>, &mut dyn Out) -> Result<(), XPathError>,
+    ) -> Result<(), XPathError> {
+        let Item::Node(node) = item else {
+            return out.item(item);
         };
         match node.kind() {
             NodeKind::Element => {
@@ -307,12 +321,12 @@ impl Transformer {
                     Vec::new()
                 };
                 out.start_element(&name, &namespaces)?;
-                self.with_focus(item.clone(), ctx, |s, ctx| s.body(body, ctx, out))?;
+                content(self, ctx, out)?;
                 out.end_element()
             }
             NodeKind::Document => {
                 let mut tree = TreeOut::document(node.doc.base_uri());
-                self.with_focus(item.clone(), ctx, |s, ctx| s.body(body, ctx, &mut tree))?;
+                content(self, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))
             }
             _ => out.copy(node, copy_namespaces),

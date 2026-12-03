@@ -6,13 +6,16 @@
 //! document-node() there is a self step. Predicates that are surely boolean and do not read the focus's position
 //! (position(), last()) are evaluated on the node itself (self::test[...]): the same answer as from the parent,
 //! without selecting every sibling. A predicate pattern (.[...]) is evaluated with the item as its context.
-//! Patterns that begin with a function call (id, key, doc, root) or a variable, and the axes but child, attribute,
-//! namespace and descendant, come later (KXNI0001).
+//! Any other selection pattern - one that begins with a variable or a call of doc, id, element-with-id or root, a
+//! step on the self or descendant-or-self axis, a parenthesized one, intersect and except - is matched through its
+//! equivalent expression root(.)//(EE) (section 5.5.3): evaluated once for each tree, the nodes it selects
+//! remembered (Matching::selected), unless it calls current(). key() comes with xsl:key (KXNI0001).
 
 use super::instructions::{Expr, VarRef};
 use crate::core::error::{Place, XPathError};
 use crate::tree::{Axis, NodeKind, NodeRef};
 use crate::xdm::item::{Item, Sequence};
+use crate::xpath::expr_path::root_of;
 use crate::xpath::StaticContext;
 use crate::xpath::ast::{Ast, AstKind, NodeTest, NodeTestKind};
 use crate::xpath::compiler::compile_ast;
@@ -26,12 +29,26 @@ pub(crate) enum Pattern {
     Path(PathPattern),
     /// .[...] (or "."): the expression's value is not empty for the item.
     Predicate(Expr),
+    Selection(Selection),
 }
 
 pub(crate) struct PathPattern {
     steps: Vec<PatternStep>,
     /// The path begins with '/' (its first step's node a child, or with '//' a descendant, of a document node).
     rooted: bool,
+    /// Its first step names an element (typed="strict" looks at it, section 6.6.3).
+    names_element_first: bool,
+}
+
+/// A selection pattern matched through its equivalent expression root(.)//(EE) (section 5.5.3): the nodes it
+/// matches are the ones that selects.
+pub(crate) struct Selection {
+    expr: Expr,
+    /// It calls current(), so it is evaluated with each item as its focus; else once for each tree. (That holds as the
+    /// patterns of template rules see global variables only: one that sees a local variable is to be evaluated with
+    /// each item too.)
+    per_item: bool,
+    names_element_first: bool,
 }
 
 struct PatternStep {
@@ -54,8 +71,193 @@ fn not_a_pattern(text: &str) -> XPathError {
     XPathError::new("XTSE0340", format!("\"{text}\" is not a pattern"))
 }
 
-fn later(text: &str) -> XPathError {
-    XPathError::new("KXNI0001", format!("the pattern \"{text}\" (a function call or a variable, or an axis other than child, attribute, namespace and descendant) is not implemented yet"))
+/// The axes a step of a pattern may use (section 5.5.2: ForwardAxisP).
+const PATTERN_AXES: &[Axis] = &[Axis::Child, Axis::Descendant, Axis::Attribute, Axis::SelfAxis, Axis::DescendantOrSelf, Axis::Namespace];
+
+/// The functions a pattern may begin with (section 5.5.2: FunctionCallP), in the standard function namespace.
+const PATTERN_FUNCTIONS: &[&str] = &["doc", "id", "element-with-id", "key", "root"];
+
+/// Checks that a (an alternative of a pattern, its parentheses gone as the parser drops them) is a selection pattern
+/// of section 5.5.2's grammar (XTSE0340): unions, intersections and differences of paths, whose steps are steps on
+/// the forward axes of PATTERN_AXES or parenthesized patterns, a path beginning with '/', a variable or a call of
+/// PATTERN_FUNCTIONS whose arguments are variables and literals. key() comes with xsl:key (KXNI0001). (A variable
+/// or call later in a path is let through: written in parentheses it is a pattern, and the parser keeps no trace of
+/// them.)
+fn check_selection(ast: &Ast, text: &str) -> Result<(), XPathError> {
+    let mut pending = vec![ast];
+    while let Some(a) = pending.pop() {
+        match a.kind {
+            AstKind::Union | AstKind::IntersectExcept | AstKind::Path => pending.extend(a.children.iter().map(|c| c.as_ref())),
+            AstKind::Root | AstKind::VarRef => {}
+            AstKind::Step if PATTERN_AXES.contains(&a.axis) => {}
+            AstKind::FunctionCall if is_fn(&a.name) && PATTERN_FUNCTIONS.contains(&a.name.local.as_str()) => {
+                if a.name.local == "key" {
+                    return Err(XPathError::new("KXNI0001", format!("the pattern \"{text}\" (key() comes with xsl:key) is not implemented yet")));
+                }
+                let literal = |c: &Ast| matches!(c.kind, AstKind::VarRef | AstKind::String | AstKind::Integer | AstKind::Decimal | AstKind::Double);
+                if !a.children.iter().all(|c| literal(c)) || (a.name.local == "root" && !a.children.is_empty()) {
+                    return Err(not_a_pattern(text));
+                }
+            }
+            AstKind::Postfix if a.children.len() > 1 && a.children[1..].iter().all(|c| c.kind == AstKind::Predicate) => pending.push(&a.children[0]),
+            _ => return Err(not_a_pattern(text)),
+        }
+    }
+    Ok(())
+}
+
+/// Makes the first step of each relative path in a (a selection pattern) match a parentless node as well (section
+/// 5.5.3): a step on the child axis becomes child-or-top, and document-node() with no axis written is a self step.
+/// (attribute-or-top and namespace-or-top are the attribute and namespace axes: this tree has no parentless attribute
+/// or namespace node.) Whether one of those steps names an element.
+fn adjust_relative_paths(ast: &mut Ast) -> bool {
+    let mut names_element = false;
+    let mut pending = vec![ast];
+    while let Some(a) = pending.pop() {
+        match a.kind {
+            AstKind::Union | AstKind::IntersectExcept => pending.extend(a.children.iter_mut().map(|c| c.as_mut())),
+            AstKind::Step => names_element |= adjust_first_step(a),
+            AstKind::Path => {
+                // The first part begins the path; a later one holds relative paths of its own only when it is a
+                // parenthesized pattern.
+                for (i, part) in a.children.iter_mut().enumerate() {
+                    match part.kind {
+                        AstKind::Step if i == 0 => names_element |= adjust_first_step(part),
+                        AstKind::Step => {}
+                        _ => pending.push(part.as_mut()),
+                    }
+                }
+            }
+            AstKind::Postfix => {
+                if let Some(first) = a.children.first_mut() {
+                    pending.push(first.as_mut());
+                }
+            }
+            _ => {}
+        }
+    }
+    names_element
+}
+
+/// The step child::T[P] made child-or-top::T[P] as top::T[P] | child::T[P]: the context node when it is parentless,
+/// or its children, its predicates applied to each on its own. The section defines child-or-top to select a parentless
+/// node instead of its children, which would leave the children of a parentless element unmatched by the pattern T
+/// that its example says matches every T, and count a parentless T and its children together in T[1]; the section's
+/// note asks that T[1] go on counting a node among its parent's children, and the path patterns match them so.
+fn adjust_first_step(step: &mut Ast) -> bool {
+    let kind = step.test.as_ref().map(|t| t.kind);
+    let names_element = kind == Some(NodeTestKind::Name) && !matches!(step.axis, Axis::Attribute | Axis::Namespace);
+    match step.axis {
+        Axis::Child if kind == Some(NodeTestKind::Document) && !step.explicit_axis => step.axis = Axis::SelfAxis,
+        Axis::Child => {
+            let mut top = copy_ast(step);
+            top.axis = Axis::Top;
+            let (line, column) = (step.line, step.column);
+            let child = std::mem::replace(step, Ast::new(AstKind::Union));
+            step.children = vec![Box::new(top), Box::new(child)];
+            (step.line, step.column) = (line, column);
+        }
+        _ => {}
+    }
+    names_element
+}
+
+/// A copy of a, made without recursion (a predicate may nest deeper than the stack would take).
+fn copy_ast(a: &Ast) -> Ast {
+    // The nodes breadth first, each with the place of its parent: the children of a node stand together, after it.
+    let mut nodes: Vec<(&Ast, usize)> = vec![(a, 0)];
+    let mut i = 0;
+    while i < nodes.len() {
+        let node = nodes[i].0;
+        nodes.extend(node.children.iter().map(|c| (c.as_ref(), i)));
+        i += 1;
+    }
+    // Built from the last, so that the children of each node are built before it (and gathered last first).
+    let mut built: Vec<Vec<Box<Ast>>> = nodes.iter().map(|_| Vec::new()).collect();
+    for j in (0..nodes.len()).rev() {
+        let (node, parent) = nodes[j];
+        let mut copy = Ast::new(node.kind);
+        copy.text.clone_from(&node.text);
+        copy.name.clone_from(&node.name);
+        copy.children = std::mem::take(&mut built[j]);
+        copy.children.reverse();
+        copy.ops.clone_from(&node.ops);
+        copy.axis = node.axis;
+        copy.explicit_axis = node.explicit_axis;
+        copy.test.clone_from(&node.test);
+        copy.seq_type.clone_from(&node.seq_type);
+        (copy.line, copy.column) = (node.line, node.column);
+        if j == 0 {
+            return copy;
+        }
+        built[parent].push(Box::new(copy));
+    }
+    Ast::new(AstKind::Empty)
+}
+
+/// Whether a calls current() (or names it).
+fn reads_current(a: &Ast) -> bool {
+    let mut pending = vec![a];
+    while let Some(x) = pending.pop() {
+        if matches!(x.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef) && is_fn(&x.name) && x.name.local == "current" {
+            return true;
+        }
+        pending.extend(x.children.iter().map(|c| c.as_ref()));
+    }
+    false
+}
+
+/// The default priority of an alternative of a pattern (section 6.5) the path patterns do not cover: an
+/// intersection's or difference's is its first operand's; a step on a forward axis without predicates has its node
+/// test's; '/' -0.5; anything else 0.5.
+fn default_priority(ast: &Ast) -> f64 {
+    let mut a = ast;
+    while a.kind == AstKind::IntersectExcept && !a.children.is_empty() {
+        a = &a.children[0];
+    }
+    match a.kind {
+        AstKind::Root => -0.5,
+        AstKind::Step if a.children.is_empty() && PATTERN_AXES.contains(&a.axis) => a.test.as_deref().map_or(0.5, test_priority),
+        _ => 0.5,
+    }
+}
+
+/// Whether every path in a (a selection pattern) begins with '/', a variable or a function call: its value is then
+/// the same with any node of a tree as its context node.
+fn context_free(ast: &Ast) -> bool {
+    let mut pending = vec![ast];
+    while let Some(a) = pending.pop() {
+        match a.kind {
+            AstKind::Union | AstKind::IntersectExcept => pending.extend(a.children.iter().map(|c| c.as_ref())),
+            AstKind::Path | AstKind::Postfix => match a.children.first() {
+                Some(first) => pending.push(first),
+                None => return false,
+            },
+            AstKind::Root | AstKind::VarRef | AstKind::FunctionCall => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The alternative ast as a selection pattern: its equivalent expression root(.)//(EE) compiled. When EE's value
+/// does not depend on the context node (context_free), root(.)//(EE) selects what EE alone does with the root as
+/// its context: that is evaluated, once rather than for every node of the tree.
+fn selection(ast: &mut Ast, sc: &StaticContext, vars: &[VarRef]) -> Result<(Pattern, f64), XPathError> {
+    let priority = default_priority(ast);
+    let per_item = reads_current(ast);
+    let mut ee = std::mem::replace(ast, Ast::new(AstKind::Empty));
+    let names_element_first = adjust_relative_paths(&mut ee);
+    let equivalent = if context_free(&ee) {
+        ee
+    } else {
+        let mut wrapper = parse_xpath("root(.)//(.)")?;
+        if let Some(last) = wrapper.children.last_mut() {
+            **last = ee;
+        }
+        *wrapper
+    };
+    Ok((Pattern::Selection(Selection { expr: expr(&equivalent, sc, vars)?, per_item, names_element_first }), priority))
 }
 
 /// The default priority of a single step's node test (section 6.5's table).
@@ -93,7 +295,39 @@ pub(crate) fn compile_pattern(text: &str, sc: &StaticContext, vars: &[VarRef]) -
             alternatives.push(a);
         }
     }
-    alternatives.iter_mut().map(|a| alternative(a, text, sc, vars)).collect()
+    let whole = alternatives.len() == 1 && begins_with_dot(text);
+    alternatives.iter_mut().map(|a| alternative(a, text, whole, sc, vars)).collect()
+}
+
+/// Whether text, past whitespace and comments, begins with '.': a predicate pattern is written so, as a whole pattern
+/// (section 5.5.2), and the parser keeps no trace of parentheses around one.
+fn begins_with_dot(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if !b[i..].starts_with(b"(:") {
+            return b.get(i) == Some(&b'.');
+        }
+        // A comment, comments nested in it.
+        let mut depth = 0usize;
+        while i < b.len() {
+            if b[i..].starts_with(b"(:") {
+                depth += 1;
+                i += 2;
+            } else if b[i..].starts_with(b":)") {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 /// Functions that return xs:boolean (fn namespace, written unprefixed or fn:).
@@ -135,30 +369,42 @@ fn expr(ast: &Ast, sc: &StaticContext, vars: &[VarRef]) -> Result<Expr, XPathErr
     Ok(Expr { xpath: compile_ast(ast, sc)?, vars: vars.to_vec() })
 }
 
-fn alternative(ast: &mut Ast, text: &str, sc: &StaticContext, vars: &[VarRef]) -> Result<(Pattern, f64), XPathError> {
+/// One alternative of a pattern; whole when the pattern is this alternative alone, not in parentheses (a predicate
+/// pattern is that or XTSE0340).
+fn alternative(ast: &mut Ast, text: &str, whole: bool, sc: &StaticContext, vars: &[VarRef]) -> Result<(Pattern, f64), XPathError> {
     match ast.kind {
-        AstKind::ContextItem => Ok((Pattern::Predicate(expr(ast, sc, vars)?), -1.0)),
-        AstKind::Postfix if ast.children.first().is_some_and(|c| c.kind == AstKind::ContextItem) => {
+        AstKind::ContextItem if whole => return Ok((Pattern::Predicate(expr(ast, sc, vars)?), -1.0)),
+        AstKind::Postfix if whole && ast.children.first().is_some_and(|c| c.kind == AstKind::ContextItem) => {
             if !ast.children[1..].iter().all(|c| c.kind == AstKind::Predicate) {
                 return Err(not_a_pattern(text));
             }
             let priority = if ast.children.len() > 1 { 1.0 } else { -1.0 };
-            Ok((Pattern::Predicate(expr(ast, sc, vars)?), priority))
+            return Ok((Pattern::Predicate(expr(ast, sc, vars)?), priority));
         }
-        AstKind::Root => Ok((Pattern::Root, -0.5)),
-        AstKind::Step => path(vec![ast], text, sc, vars),
-        AstKind::Path => path(ast.children.iter_mut().map(|c| c.as_mut()).collect(), text, sc, vars),
-        AstKind::FunctionCall | AstKind::VarRef | AstKind::Postfix | AstKind::IntersectExcept => Err(later(text)),
-        _ => Err(not_a_pattern(text)),
+        _ => {}
+    }
+    check_selection(ast, text)?;
+    let fast = match ast.kind {
+        AstKind::Root => Some((Pattern::Root, -0.5)),
+        AstKind::Step => path(vec![ast], text, sc, vars)?,
+        AstKind::Path => path(ast.children.iter_mut().map(|c| c.as_mut()).collect(), text, sc, vars)?,
+        _ => None,
+    };
+    match fast {
+        Some(p) => Ok(p),
+        None => selection(ast, sc, vars),
     }
 }
 
-fn path(parts: Vec<&mut Ast>, text: &str, sc: &StaticContext, vars: &[VarRef]) -> Result<(Pattern, f64), XPathError> {
+/// A path pattern matched step by step from its last (see the module's description); None for one that is not
+/// that simple (a selection pattern).
+fn path(parts: Vec<&mut Ast>, text: &str, sc: &StaticContext, vars: &[VarRef]) -> Result<Option<(Pattern, f64)>, XPathError> {
     let mut rooted = false;
     let mut steps: Vec<PatternStep> = Vec::new();
     let mut descendant = false;
     let mut slashes = false;
     let mut last_test = None;
+    let mut names_element_first = false;
     for (i, part) in parts.into_iter().enumerate() {
         match part.kind {
             AstKind::Root if i == 0 => rooted = true,
@@ -173,14 +419,14 @@ fn path(parts: Vec<&mut Ast>, text: &str, sc: &StaticContext, vars: &[VarRef]) -
                     Axis::Child | Axis::Descendant => NodeKind::Element,
                     Axis::Attribute => NodeKind::Attribute,
                     Axis::Namespace => NodeKind::Namespace,
-                    _ => return Err(later(text)),
+                    _ => return Ok(None),
                 };
                 if part.axis == Axis::Descendant && !part.children.is_empty() {
-                    return Err(later(text));
+                    return Ok(None);
                 }
                 let first = steps.is_empty() && !rooted && !descendant;
                 let compiled = resolve_node_test(&test, sc, principal == NodeKind::Element, Place { line: part.line, column: part.column })?;
-                let document_self = first && part.axis == Axis::Child && test.kind == NodeTestKind::Document;
+                let document_self = first && part.axis == Axis::Child && !part.explicit_axis && test.kind == NodeTestKind::Document;
                 let has_predicates = !part.children.is_empty();
                 let tests = part.children.iter().all(|p| p.children.first().is_some_and(|e| surely_boolean(e) && !reads_position(e)));
                 let on_self = has_predicates && (tests || document_self);
@@ -193,30 +439,38 @@ fn path(parts: Vec<&mut Ast>, text: &str, sc: &StaticContext, vars: &[VarRef]) -
                 } else {
                     None
                 };
+                if first {
+                    names_element_first = test.kind == NodeTestKind::Name && principal == NodeKind::Element;
+                }
                 steps.push(PatternStep { principal, test: compiled, filter, self_filter, document_self, descendant_before: descendant || part.axis == Axis::Descendant });
                 descendant = false;
                 last_test = Some(test);
             }
-            AstKind::FunctionCall | AstKind::VarRef | AstKind::Postfix => return Err(later(text)),
-            _ => return Err(not_a_pattern(text)),
+            _ => return Ok(None),
         }
     }
     if descendant {
         return Err(not_a_pattern(text));
     }
     if steps.is_empty() {
-        return if rooted { Ok((Pattern::Root, -0.5)) } else { Err(not_a_pattern(text)) };
+        return if rooted { Ok(Some((Pattern::Root, -0.5))) } else { Err(not_a_pattern(text)) };
     }
     let only = !rooted && !slashes && steps.len() == 1 && steps[0].filter.is_none() && steps[0].self_filter.is_none();
     let priority = match (only, &last_test) {
         (true, Some(t)) => test_priority(t),
         _ => 0.5,
     };
-    Ok((Pattern::Path(PathPattern { steps, rooted }), priority))
+    Ok(Some((Pattern::Path(PathPattern { steps, rooted, names_element_first }), priority)))
 }
 
-/// Evaluates a pattern's expression with an item as its context item (and as current()).
-pub(crate) type Evaluate<'a> = dyn FnMut(&Expr, &Item) -> Result<Sequence, XPathError> + 'a;
+/// What matching a pattern asks of the transformation.
+pub(crate) trait Matching {
+    /// The value of e with item as its context item (and as current()).
+    fn evaluate(&mut self, e: &Expr, item: &Item) -> Result<Sequence, XPathError>;
+    /// Whether node is among the nodes e selects with root as its context item - e evaluated once for each root in
+    /// a transformation.
+    fn selected(&mut self, e: &Expr, root: &NodeRef, node: &NodeRef) -> Result<bool, XPathError>;
+}
 
 fn selects(selected: &[Item], node: &NodeRef) -> bool {
     selected.iter().any(|s| matches!(s, Item::Node(m) if m == node))
@@ -224,18 +478,29 @@ fn selects(selected: &[Item], node: &NodeRef) -> bool {
 
 impl Pattern {
     /// Whether the item matches; an error evaluating a predicate is the evaluator's to report.
-    pub(crate) fn matches(&self, item: &Item, eval: &mut Evaluate<'_>) -> Result<bool, XPathError> {
+    pub(crate) fn matches(&self, item: &Item, m: &mut dyn Matching) -> Result<bool, XPathError> {
         match (self, item) {
             (Pattern::Root, Item::Node(n)) => Ok(n.kind() == NodeKind::Document),
-            (Pattern::Predicate(e), _) => Ok(!eval(e, item)?.is_empty()),
-            (Pattern::Path(p), Item::Node(n)) => p.matches(p.steps.len() - 1, n, eval),
+            (Pattern::Predicate(e), _) => Ok(!m.evaluate(e, item)?.is_empty()),
+            (Pattern::Path(p), Item::Node(n)) => p.matches(p.steps.len() - 1, n, m),
+            (Pattern::Selection(s), Item::Node(n)) if s.per_item => Ok(selects(&m.evaluate(&s.expr, item)?, n)),
+            (Pattern::Selection(s), Item::Node(n)) => m.selected(&s.expr, &root_of(n), n),
             _ => Ok(false),
+        }
+    }
+
+    /// Whether the first step of a relative path in it names an element (section 6.6.3, typed="strict").
+    pub(crate) fn names_element_first(&self) -> bool {
+        match self {
+            Pattern::Path(p) => p.names_element_first,
+            Pattern::Selection(s) => s.names_element_first,
+            Pattern::Root | Pattern::Predicate(_) => false,
         }
     }
 }
 
 impl PathPattern {
-    fn matches(&self, i: usize, node: &NodeRef, eval: &mut Evaluate<'_>) -> Result<bool, XPathError> {
+    fn matches(&self, i: usize, node: &NodeRef, m: &mut dyn Matching) -> Result<bool, XPathError> {
         let step = &self.steps[i];
         let kind = node.kind();
         if step.document_self {
@@ -243,7 +508,7 @@ impl PathPattern {
                 return Ok(false);
             }
             return match &step.self_filter {
-                Some(f) => Ok(selects(&eval(f, &Item::Node(node.clone()))?, node)),
+                Some(f) => Ok(selects(&m.evaluate(f, &Item::Node(node.clone()))?, node)),
                 None => Ok(true),
             };
         }
@@ -258,8 +523,8 @@ impl PathPattern {
         let parent = node.parent();
         if step.filter.is_some() || step.self_filter.is_some() {
             let selected = match (&parent, &step.filter, &step.self_filter) {
-                (_, None, Some(f)) | (None, Some(_), Some(f)) => eval(f, &Item::Node(node.clone()))?,
-                (Some(p), Some(f), _) => eval(f, &Item::Node(p.clone()))?,
+                (_, None, Some(f)) | (None, Some(_), Some(f)) => m.evaluate(f, &Item::Node(node.clone()))?,
+                (Some(p), Some(f), _) => m.evaluate(f, &Item::Node(p.clone()))?,
                 _ => return Ok(false),
             };
             if !selects(&selected, node) {
@@ -282,7 +547,7 @@ impl PathPattern {
         if step.descendant_before {
             let mut ancestor = parent;
             while let Some(a) = ancestor {
-                if self.matches(i - 1, &a, eval)? {
+                if self.matches(i - 1, &a, m)? {
                     return Ok(true);
                 }
                 ancestor = a.parent();
@@ -290,7 +555,7 @@ impl PathPattern {
             return Ok(false);
         }
         match parent {
-            Some(p) => self.matches(i - 1, &p, eval),
+            Some(p) => self.matches(i - 1, &p, m),
             None => Ok(false),
         }
     }

@@ -26,6 +26,8 @@ mod tests_instructions;
 #[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
+mod tests_modes;
+#[cfg(test)]
 mod tests_static;
 #[cfg(test)]
 mod tests_templates;

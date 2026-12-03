@@ -49,11 +49,13 @@ impl Transformer {
             Initial::Mode { name, select } => {
                 let mode = match name {
                     None => s.default_mode,
+                    // Section 2.3.3: a mode that is not public and that no template rule names is not an initial mode.
                     Some(n) => s
                         .mode_names
                         .iter()
                         .position(|m| m.as_ref().is_some_and(|m| same_name(m, n)))
-                        .ok_or_else(|| XPathError::new("XTDE0045", format!("the stylesheet has no mode named {}", n.local)))?,
+                        .filter(|&m| s.modes[m].initial)
+                        .ok_or_else(|| XPathError::new("XTDE0045", format!("the stylesheet has no mode named {} that can be the initial mode", n.local)))?,
                 };
                 let items = match (select, &self.global_context_item) {
                     (Some(items), _) => items.clone(),

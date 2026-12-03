@@ -228,7 +228,21 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                         return Arc::new(env);
                     }
                 };
-                let item = Item::Node(NodeRef::root(&doc));
+                let mut item = Item::Node(NodeRef::root(&doc));
+                // select: the item of the document the source stands for, the document its context.
+                if has_attribute(&child, "select") {
+                    match param_value(&child, Some(&item)) {
+                        Ok(v) if v.len() == 1 => item = v.into_iter().next().unwrap_or(item),
+                        Ok(v) => {
+                            env.failed = format!("environment: source select gives {} items", v.len());
+                            return Arc::new(env);
+                        }
+                        Err(e) => {
+                            env.failed = format!("environment: source select: {} {}", e.code, e.message);
+                            return Arc::new(env);
+                        }
+                    }
+                }
                 if role == "." {
                     env.context = Some(item);
                 } else if let Some(name) = role.strip_prefix('$') {
@@ -805,6 +819,7 @@ mod tests {
         write(&format!("{root}/tests/t/one.xsl"), &initial("<out>1</out>"));
         write(&format!("{root}/tests/t/bad.xsl"), &format!("<xsl:stylesheet xmlns:xsl='{XSL}'/>"));
         write(&format!("{root}/tests/t/count.xsl"), &initial("<out><xsl:value-of select='count(//a)'/></out>"));
+        write(&format!("{root}/tests/t/name.xsl"), &initial("<out><xsl:value-of select='name(.)'/></out>"));
         let static_param = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='p' static='yes' select=\"'d'\"/><xsl:template name='xsl:initial-template'><out xsl:use-when=\"$p = 's'\"><xsl:value-of select='$p'/></out></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/static.xsl"), &static_param);
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
@@ -823,6 +838,7 @@ mod tests {
             case("streaming", "one.xsl", "<dependencies><feature value='streaming'/></dependencies>", "<assert>true()</assert>"),
             case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
+            case("source-select", "name.xsl", "<environment><source role='.' select='/r/a'><content><![CDATA[<r><a/></r>]]></content></source></environment>", "<assert-xml><![CDATA[<out>a</out>]]></assert-xml>"),
             format!("<test-case name='static'><test><stylesheet file='static.xsl'/><param name='p' static='yes' select=\"'s'\"/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result><assert-xml><![CDATA[<out>s</out>]]></assert-xml></result></test-case>"),
             "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
         ];
@@ -834,7 +850,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "error", "any", "not", "matches", "source", "static"] {
+        for name in ["xml", "xml-space", "assert", "string", "error", "any", "not", "matches", "source", "source-select", "static"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));

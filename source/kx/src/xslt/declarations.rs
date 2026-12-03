@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
 use super::compile::{Compiler, Local, is_decimal, not_yet, same_name, static_error};
-use super::instructions::{ContextUse, Function, Global, Mode, Param, Rule, Template, Value, VarRef, WithParam};
-use super::patterns::compile_pattern;
+use super::instructions::{ContextUse, Function, Global, Mode, OnNoMatch, Param, Rule, Template, Value, VarRef, WithParam};
+use super::patterns::{Pattern, compile_pattern};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::{Document, NodeKind};
@@ -46,25 +46,162 @@ fn priority(text: &str) -> Result<f64, XPathError> {
     }
 }
 
+/// One xsl:mode declaration (section 6.6.1): its mode, its import precedence, and the attributes it gives with
+/// their values as compared.
+pub(super) struct ModeDecl {
+    mode: usize,
+    precedence: u32,
+    values: Vec<(&'static str, String)>,
+}
+
+/// The attributes of xsl:mode that give its mode a property (all but name).
+const MODE_PROPERTIES: &[&str] =
+    &["on-no-match", "on-multiple-match", "streamable", "typed", "use-accumulators", "visibility", "warning-on-multiple-match", "warning-on-no-match"];
+
+/// Of the xsl:mode declarations of mode, the value of attribute attr with the highest import precedence (section
+/// 6.6.1): XTSE0545 for two values there.
+fn effective<'d>(decls: &'d [ModeDecl], mode: usize, attr: &str) -> Result<Option<&'d str>, XPathError> {
+    let mut best: Option<(u32, &str)> = None;
+    let mut conflict = false;
+    for d in decls.iter().filter(|d| d.mode == mode) {
+        for (_, value) in d.values.iter().filter(|(a, _)| *a == attr) {
+            match best {
+                Some((p, _)) if d.precedence < p => {}
+                Some((p, b)) if d.precedence == p => conflict |= b != value,
+                _ => {
+                    best = Some((d.precedence, value));
+                    conflict = false;
+                }
+            }
+        }
+    }
+    if conflict {
+        return Err(static_error("XTSE0545", format!("two xsl:mode declarations of one import precedence give {attr} two values")));
+    }
+    Ok(best.map(|(_, v)| v))
+}
+
 impl Compiler {
+    /// An xsl:mode declaration (section 6.6.1), empty (XTSE0010): its attributes' values checked (XTSE0020; the
+    /// unnamed mode is private; use-accumulators XTSE3300) and kept for its mode's properties.
+    pub(super) fn mode_declaration(&mut self, e: u32) -> Result<(), XPathError> {
+        for c in self.children(e) {
+            let text = self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
+            if !text && matches!(self.doc.kind_of(c), NodeKind::Element | NodeKind::Text) {
+                return Err(static_error("XTSE0010", "xsl:mode has no content"));
+            }
+        }
+        let mode = match self.owned(e, "name") {
+            Some(n) => {
+                let name = self.qname(e, n.trim_matches(xmlchars::is_whitespace))?;
+                self.mode_index(name)
+            }
+            None => 0,
+        };
+        let mut values: Vec<(&'static str, String)> = Vec::new();
+        let choices: [(&'static str, &[&str]); 3] = [
+            ("on-no-match", &["deep-copy", "shallow-copy", "deep-skip", "shallow-skip", "text-only-copy", "fail"]),
+            ("on-multiple-match", &["fail", "use-last"]),
+            ("visibility", &["public", "private", "final"]),
+        ];
+        for (attr, allowed) in choices {
+            if let Some(v) = self.owned(e, attr) {
+                let v = v.trim_matches(xmlchars::is_whitespace);
+                if !allowed.contains(&v) {
+                    return Err(static_error("XTSE0020", format!("{attr}=\"{v}\" is not one of {}", allowed.join(", "))));
+                }
+                values.push((attr, v.to_owned()));
+            }
+        }
+        if mode == 0 && values.iter().any(|(a, v)| *a == "visibility" && v != "private") {
+            return Err(static_error("XTSE0020", "the unnamed mode is private"));
+        }
+        for attr in ["streamable", "warning-on-no-match", "warning-on-multiple-match"] {
+            if self.attribute(e, attr).is_some() {
+                values.push((attr, if self.yes_no(e, attr, false)? { "yes" } else { "no" }.to_owned()));
+            }
+        }
+        if let Some(v) = self.owned(e, "typed") {
+            let v = match v.trim_matches(xmlchars::is_whitespace) {
+                "yes" | "true" | "1" => "yes",
+                "no" | "false" | "0" => "no",
+                s @ ("strict" | "lax" | "unspecified") => s,
+                other => return Err(static_error("XTSE0020", format!("typed=\"{other}\" is not a boolean, strict, lax or unspecified"))),
+            };
+            values.push(("typed", v.to_owned()));
+        }
+        if let Some(list) = self.owned(e, "use-accumulators") {
+            values.push(("use-accumulators", self.use_accumulators(&list)?));
+        }
+        self.mode_decls.push(ModeDecl { mode, precedence: self.precedence, values });
+        Ok(())
+    }
+
+    /// use-accumulators (section 18.2.2): #all, or the names of declared accumulators, each once (XTSE3300). This
+    /// processor has no accumulators yet: a name is XTSE3300, or KXNI0001 when the stylesheet declares one.
+    fn use_accumulators(&self, list: &str) -> Result<String, XPathError> {
+        let tokens: Vec<&str> = list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).collect();
+        match tokens.as_slice() {
+            [] => Ok(String::new()),
+            ["#all"] => Ok("#all".to_owned()),
+            _ if self.accumulators_declared => Err(not_yet("use-accumulators naming an accumulator")),
+            _ => Err(static_error("XTSE3300", format!("use-accumulators=\"{list}\" names no declared accumulator"))),
+        }
+    }
+
     /// Each mode with its rules (the ones for all modes among them), the one to choose first first: the highest
-    /// priority, of equals the last declared (section 6.4).
-    pub(super) fn modes(&self) -> Vec<Mode> {
-        let mut modes: Vec<Mode> = self.mode_names.iter().map(|_| Mode { rules: Vec::new() }).collect();
+    /// priority, of equals the last declared (section 6.4); and its properties, of each attribute of its xsl:mode
+    /// declarations the value of the highest import precedence (XTSE0545). typed="strict" with a rule whose pattern
+    /// begins with a step that names an element is XTSE3105 (this processor has no element declarations, section
+    /// 6.6.3). A mode can be the initial mode (section 2.3.3) when it is the unnamed mode, the default mode of the
+    /// stylesheet (default_mode), or public: xsl:stylesheet is a package that exposes every mode as public (section
+    /// 3.5), so a mode is public unless an xsl:mode declares it private, and a mode no xsl:mode declares counts when a
+    /// template rule names it.
+    pub(super) fn modes(&self, default_mode: usize) -> Result<Vec<Mode>, XPathError> {
+        let mut modes: Vec<Mode> = self.mode_names.iter().map(|_| Mode::default()).collect();
+        let mut named = vec![false; modes.len()];
         for (i, (_, which)) in self.rules.iter().enumerate() {
             match which {
                 RuleModes::All => modes.iter_mut().for_each(|m| m.rules.push(i)),
-                RuleModes::Some(list) => list.iter().for_each(|&m| modes[m].rules.push(i)),
+                RuleModes::Some(list) => {
+                    for &m in list {
+                        modes[m].rules.push(i);
+                        named[m] = true;
+                    }
+                }
             }
         }
-        for m in &mut modes {
+        for (m, mode) in modes.iter_mut().enumerate() {
             // The one to choose first first: the highest import precedence, then priority, then the last declared.
-            m.rules.sort_by(|&a, &b| {
+            mode.rules.sort_by(|&a, &b| {
                 let (ra, rb) = (&self.rules[a].0, &self.rules[b].0);
                 rb.precedence.cmp(&ra.precedence).then(rb.priority.total_cmp(&ra.priority)).then(b.cmp(&a))
             });
+            for attr in MODE_PROPERTIES {
+                effective(&self.mode_decls, m, attr)?;
+            }
+            mode.on_no_match = match effective(&self.mode_decls, m, "on-no-match")? {
+                Some("deep-copy") => OnNoMatch::DeepCopy,
+                Some("shallow-copy") => OnNoMatch::ShallowCopy,
+                Some("deep-skip") => OnNoMatch::DeepSkip,
+                Some("shallow-skip") => OnNoMatch::ShallowSkip,
+                Some("fail") => OnNoMatch::Fail,
+                _ => OnNoMatch::TextOnlyCopy,
+            };
+            mode.fail_on_multiple = effective(&self.mode_decls, m, "on-multiple-match")? == Some("fail");
+            let typed = effective(&self.mode_decls, m, "typed")?;
+            mode.typed = matches!(typed, Some("yes" | "strict" | "lax"));
+            if typed == Some("strict") && mode.rules.iter().any(|&r| self.rules[r].0.patterns.iter().any(Pattern::names_element_first)) {
+                return Err(static_error("XTSE3105", "a template rule of a mode with typed=\"strict\" begins its pattern with an element name, and there is no element declaration"));
+            }
+            let declared = self.mode_decls.iter().any(|d| d.mode == m);
+            let public = match effective(&self.mode_decls, m, "visibility")? {
+                Some(v) => v != "private",
+                None => declared || named[m],
+            };
+            mode.initial = m == 0 || m == default_mode || public;
         }
-        modes
+        Ok(modes)
     }
 
     /// The mode named name, registered when first named.

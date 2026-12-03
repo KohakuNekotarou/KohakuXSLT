@@ -20,6 +20,10 @@ pub enum Axis {
     Attribute,
     Namespace,
     SelfAxis,
+    /// The "top" half of XSLT 3.0's child-or-top (section 5.5.3, for the meaning of a pattern; no expression names
+    /// it): the context node itself when it is a parentless element, text, comment or processing instruction, else
+    /// nothing. Its principal node kind is element.
+    Top,
 }
 
 enum Mode {
@@ -70,6 +74,11 @@ pub fn iterate_axis(origin: &NodeRef, axis: Axis) -> AxisIter {
         Axis::Parent => {
             if let Some(parent) = origin.parent() {
                 it.mode = Mode::Single(parent);
+            }
+        }
+        Axis::Top => {
+            if tree && origin.parent().is_none() && matches!(kind, NodeKind::Element | NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction) {
+                it.mode = Mode::Single(origin.clone());
             }
         }
         Axis::Child => {

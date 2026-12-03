@@ -715,6 +715,7 @@ impl Parser {
                 return Err(self.fail_about(at, "is not the name of an axis"));
             };
             step.axis = axis;
+            step.explicit_axis = true;
             self.take();
             self.take(); // "::"
             step.test = Some(Box::new(self.node_test()?));

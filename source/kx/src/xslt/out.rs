@@ -286,7 +286,19 @@ impl Out for TreeOut {
                     _ => self.copy_into(n, true),
                 }
             }
-            _ => Err(XPathError::new("XTDE0450", "a function item cannot be part of a tree")),
+            // An array stands for its members, flattened (section 5.7.1): taken apart from a list of our own, so
+            // that no nesting of arrays is too deep.
+            Item::Array(_) => {
+                let mut pending = vec![item.clone()];
+                while let Some(next) = pending.pop() {
+                    match next {
+                        Item::Array(a) => pending.extend(a.members().iter().rev().flat_map(|m| m.iter().rev().cloned())),
+                        other => self.item(&other)?,
+                    }
+                }
+                Ok(())
+            }
+            Item::Map(_) | Item::Function(_) => Err(XPathError::new("XTDE0450", "a function item cannot be part of a tree")),
         }
     }
 }

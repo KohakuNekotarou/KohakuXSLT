@@ -41,12 +41,12 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "import-schema", "key", "mode", "namespace-alias", "preserve-space", "strip-space",
+    "accumulator", "attribute-set", "character-map", "decimal-format", "expose", "import-schema", "key", "namespace-alias", "preserve-space", "strip-space",
     "use-package",
 ];
 
 /// The declarations this version reads.
-const DECLARATIONS: &[&str] = &["template", "output", "variable", "param", "function", "global-context-item", "include", "import"];
+const DECLARATIONS: &[&str] = &["template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode"];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
@@ -82,6 +82,10 @@ pub(super) struct Compiler {
     pub(super) template_names: Vec<(QNameValue, usize)>,
     /// The modes named so far, the unnamed one (None) first.
     pub(super) mode_names: Vec<Option<QNameValue>>,
+    /// The xsl:mode declarations read (section 6.6.1).
+    pub(super) mode_decls: Vec<super::declarations::ModeDecl>,
+    /// Whether the stylesheet declares an accumulator (use-accumulators may name one).
+    pub(super) accumulators_declared: bool,
     pub(super) rules: Vec<(Rule, RuleModes)>,
     /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
     pub(super) calls: Vec<(usize, Vec<QNameValue>)>,
@@ -176,6 +180,8 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         frame_size: 0,
         template_names: Vec::new(),
         mode_names: vec![None],
+        mode_decls: Vec::new(),
+        accumulators_declared: false,
         rules: Vec::new(),
         calls: Vec::new(),
         globals: Vec::new(),
@@ -229,7 +235,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         output_method_given: false,
         base_uri: c.base_uri,
         rules,
-        modes: vec![Mode { rules: vec![0] }],
+        modes: vec![Mode { rules: vec![0], initial: true, ..Mode::default() }],
         default_mode: 0,
         mode_names: vec![None],
         globals: Vec::new(),
@@ -335,6 +341,9 @@ impl Compiler {
         let mut decls = Vec::with_capacity(all.len());
         for d in all {
             self.enter(d.module);
+            if self.doc.kind_of(d.element) == NodeKind::Element && self.name(d.element) == (XSLT_NAMESPACE, "accumulator") {
+                self.accumulators_declared = true;
+            }
             if self.doc.kind_of(d.element) == NodeKind::Element
                 && let (XSLT_NAMESPACE, local) = self.name(d.element)
                 && !DECLARATIONS.contains(&local)
@@ -413,6 +422,7 @@ impl Compiler {
                                 globals.push(self.global(child, local == "param", index)?);
                             }
                             "function" => functions.push(self.function(child)?),
+                            "mode" => self.mode_declaration(child)?,
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }
@@ -434,7 +444,7 @@ impl Compiler {
                 return Err(static_error("XTSE0690", format!("xsl:call-template does not pass the required parameter {}", p.name.local)));
             }
         }
-        let modes = self.modes();
+        let modes = self.modes(default_mode)?;
         let rules = std::mem::take(&mut self.rules).into_iter().map(|(r, _)| r).collect();
         Ok(Stylesheet {
             templates,

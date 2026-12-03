@@ -93,9 +93,31 @@ pub(crate) struct Rule {
     pub low: u32,
 }
 
+#[derive(Default)]
 pub(crate) struct Mode {
     /// Indexes of Stylesheet::rules: highest priority first, of equal priorities the last declared first.
     pub rules: Vec<usize>,
+    pub on_no_match: OnNoMatch,
+    /// on-multiple-match="fail": XTDE0540 when rules of two templates with the same import precedence and priority
+    /// match an item (section 6.4).
+    pub fail_on_multiple: bool,
+    /// typed="yes", "strict" or "lax" (section 6.6.3): the elements and attributes xsl:apply-templates selects in it
+    /// are to be typed, and this processor's are all untyped (XTTE3100).
+    pub typed: bool,
+    /// Whether it can be the initial mode (section 2.3.3).
+    pub initial: bool,
+}
+
+/// The built-in template rules of a mode (section 6.7): what is done with an item no template rule matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OnNoMatch {
+    #[default]
+    TextOnlyCopy,
+    DeepCopy,
+    ShallowCopy,
+    DeepSkip,
+    ShallowSkip,
+    Fail,
 }
 
 /// An xsl:param of a template (section 9.2): its slot, its default value and type.

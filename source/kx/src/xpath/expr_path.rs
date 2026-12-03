@@ -220,7 +220,7 @@ impl SetOp {
 }
 
 /// A node's identity, to look it up in a set.
-fn node_key(node: &NodeRef) -> (u64, u32, i32) {
+pub(crate) fn node_key(node: &NodeRef) -> (u64, u32, i32) {
     (node.doc.document_number(), node.index, node.slot)
 }
 
