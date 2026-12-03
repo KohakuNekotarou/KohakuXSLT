@@ -526,6 +526,15 @@ fn same_element(doc: &Document, a: u32, b: u32, ignore_prefixes: bool) -> bool {
 /// text, comments and processing instructions. Not recursive.
 /// Whitespace text outside the elements (at the top of either fragment) is not compared: canonical XML drops it.
 pub(crate) fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
+    compare_xml(a, b, ignore_prefixes, false)
+}
+
+/// Whether a and b are the same XML but for whitespace text nodes anywhere (not a pass: a note on a failure).
+pub(crate) fn same_xml_but_whitespace(a: &str, b: &str, ignore_prefixes: bool) -> bool {
+    compare_xml(a, b, ignore_prefixes, true)
+}
+
+fn compare_xml(a: &str, b: &str, ignore_prefixes: bool, blank_anywhere: bool) -> bool {
     // Both in one document, so their names share codes: <z><z>a</z><z>b</z></z>.
     let Ok(doc) = parse_document(format!("<z><z>{a}</z><z>{b}</z></z>").as_bytes(), &ParseOptions::default()) else {
         return false;
@@ -553,7 +562,7 @@ pub(crate) fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
                     return false;
                 }
                 let (mut cx, mut cy) = (children(x), children(y));
-                if x == first {
+                if x == first || blank_anywhere {
                     // Outside the result's elements, whitespace text is dropped, as canonicalization drops it.
                     let blank = |c: &u32| doc.kind_of(*c) == NodeKind::Text && doc.text_of(*c).chars().all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r'));
                     cx.retain(|c| !blank(c));
@@ -1111,6 +1120,8 @@ mod tests {
         assert!(same_xml(" <a/> <b/>", "<a/><b/>", false));
         assert!(!same_xml("<a> </a>", "<a/>", false));
         assert!(!same_xml("x<a/>", "<a/>", false));
+        assert!(same_xml_but_whitespace("<a> <b/>\n</a>", "<a><b/></a>", false));
+        assert!(!same_xml_but_whitespace("<a> x<b/></a>", "<a><b/></a>", false));
     }
 
     /// case name -> verdict, from a qt3run TSV.

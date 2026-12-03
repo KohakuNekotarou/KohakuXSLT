@@ -302,3 +302,31 @@ fn deterministic_functions() {
     // An argument with a function item is not kept.
     assert_eq!(named(&format!("<xsl:function name='f:e' new-each-time='no'><xsl:param name='n'/><e/></xsl:function>{MAIN}<xsl:value-of select='count((f:e(true#0), f:e(true#0)) | ())'/></xsl:template>")), "2");
 }
+
+#[test]
+fn initial_template_and_mode_parameters() {
+    // Sections 2.3.3, 2.3.4: the initial template, or the template rules of the initial mode, are called with the
+    // parameters supplied - non-tunnel and tunnel (xslt30-test initial-template-002, initial-mode-004).
+    let s = stylesheet("<xsl:template name='t'><xsl:param name='a'/><xsl:param name='f:b' tunnel='yes'/><xsl:value-of select='$a, $f:b'/><xsl:call-template name='u'/></xsl:template><xsl:template name='u'><xsl:param name='f:b' tunnel='yes'/>-<xsl:value-of select='$f:b'/></xsl:template><xsl:template match='.'><xsl:param name='a'/><xsl:value-of select='. + $a'/></xsl:template><xsl:template name='r'><xsl:param name='a' required='yes'/></xsl:template>");
+    let supplied = |t: &mut super::eval::Transformer| {
+        t.initial_params = vec![(name("a"), vec![integer(1)])];
+        t.initial_tunnel_params = vec![(f("b"), vec![integer(2)])];
+    };
+    assert_eq!(run_xsl_configured(&s, None, |t| { t.initial = Initial::Template(name("t")); supplied(t) }), "1 2-2");
+    assert_eq!(run_xsl_configured(&s, None, |t| { t.initial = Initial::Mode { name: None, select: Some(vec![integer(5)]) }; supplied(t) }), "6");
+    assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Template(name("r"))), "XTDE0700");
+}
+
+#[test]
+fn variables_not_referenced_are_not_evaluated() {
+    // Section 9.11 (implementation-dependent there): a local variable no expression refers to is not evaluated - its value
+    // would only raise an error (xslt30-test param-0301: a function's unused variable that refers to the global
+    // variable the function is computing).
+    assert_eq!(named(&format!("<xsl:variable name='x' select='f:f(1)'/><xsl:function name='f:f'><xsl:param name='a'/><xsl:variable name='b' select='$x'/><xsl:sequence select='$a + 2'/></xsl:function>{MAIN}<xsl:value-of select='$x'/></xsl:template>")), "3");
+    assert_eq!(named(&format!("{MAIN}<xsl:variable name='e' select='error()'/>ok</xsl:template>")), "ok");
+    assert_eq!(named(&format!("{MAIN}<xsl:variable name='e' select='error()'/><xsl:value-of select='$e'/></xsl:template>")), "FOER0000");
+    // Referred to from a nested sequence constructor, or by another variable that is: evaluated.
+    assert_eq!(named(&format!("{MAIN}<xsl:variable name='a' select='1'/><xsl:variable name='b' select='$a + 1'/><xsl:if test='true()'><xsl:value-of select='$b'/></xsl:if></xsl:template>")), "2");
+    // A shadowed variable that is not referenced; the one that shadows it is.
+    assert_eq!(named(&format!("{MAIN}<xsl:variable name='a' select='error()'/><xsl:for-each select='1'><xsl:variable name='a' select='5'/><xsl:value-of select='$a'/></xsl:for-each></xsl:template>")), "5");
+}

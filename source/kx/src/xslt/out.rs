@@ -214,6 +214,11 @@ impl Receiver for Copier<'_> {
     fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]) {
         let r = self.out.start_element(&out_name(name), if self.copy_namespaces { declared_here } else { &[] });
         self.keep(r);
+        // copy-namespaces="no" holds for every element copied (section 11.9.2): the namespace nodes fixup gives
+        // one are not its copied children's.
+        if !self.copy_namespaces {
+            self.out.no_inherit();
+        }
     }
     fn attribute(&mut self, name: Name<'_>, value: &str, _flags: u8) {
         let r = self.out.attribute(&out_name(name), value);

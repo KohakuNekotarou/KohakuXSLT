@@ -222,6 +222,12 @@ fn inherit_namespaces() {
     let copy = "<xsl:variable name='s'><a xmlns:p='urn:p'/></xsl:variable><xsl:for-each select='$s/a'><xsl:copy inherit-namespaces='no'><c/></xsl:copy></xsl:for-each>";
     assert_eq!(prefixes("a/c", copy), "xml");
     assert_eq!(run("<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><xsl:element name='e'/></d>"), "<d xmlns:p=\"urn:p\"><e/></d>");
+    // Section 11.9.2: copy-namespaces="no" holds for the descendants copied too - each has only the namespace nodes
+    // its names need, not its copied parent's; an outer element's still pass on (xslt30-test copy-1221).
+    let deep = "<xsl:variable name='s'><w xmlns:w='urn:w'><a xmlns:a='urn:a' a:t='1'><b xmlns='urn:b'/></a></w></xsl:variable><xsl:variable name='r'><o xmlns:q='urn:q'><xsl:copy-of select='$s/w/a' copy-namespaces='no'/></o></xsl:variable>";
+    assert_eq!(run(&format!("{deep}<xsl:value-of select='sort(in-scope-prefixes($r/o/a))'/>")), "a q xml");
+    assert_eq!(run(&format!("{deep}<xsl:value-of select='sort(in-scope-prefixes($r/o/a/*))'/>")), " q xml");
+    assert_eq!(run(&format!("{deep}<xsl:value-of select='sort(in-scope-prefixes($r/o/a/*))'/>").replace("copy-namespaces='no'", "")), " a q w xml");
 }
 
 #[test]

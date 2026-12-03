@@ -27,24 +27,24 @@ impl Transformer {
     /// simplified stylesheet without a global context item runs its template.
     pub(super) fn initial_call(&self, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let s = &self.stylesheet;
-        let none = Arc::new(Vec::new());
+        let (normal, tunnel) = (&self.initial_params, Arc::new(self.initial_tunnel_params.clone()));
         match &self.initial {
             Initial::Template(name) => {
                 let t = s.named(name).ok_or_else(|| XPathError::new("XTDE0040", format!("the stylesheet has no template named {}", name.local)))?;
-                self.invoke(&s.templates[t], &[], none, ctx, out)
+                self.invoke(&s.templates[t], normal, tunnel, ctx, out)
             }
             Initial::Default => {
                 let initial = QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: "initial-template".into() };
                 if let Some(t) = s.named(&initial) {
-                    return self.invoke(&s.templates[t], &[], none, ctx, out);
+                    return self.invoke(&s.templates[t], normal, tunnel, ctx, out);
                 }
                 if let (Some(t), None) = (s.simplified, &self.global_context_item) {
-                    return self.invoke(&s.templates[t], &[], none, ctx, out);
+                    return self.invoke(&s.templates[t], normal, tunnel, ctx, out);
                 }
                 let Some(item) = self.global_context_item.clone() else {
                     return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no global context item to apply them to"));
                 };
-                self.apply(vec![item], s.default_mode, &[], &none, ctx, out)
+                self.apply(vec![item], s.default_mode, normal, &tunnel, ctx, out)
             }
             Initial::Mode { name, select } => {
                 let mode = match name {
@@ -62,7 +62,7 @@ impl Transformer {
                     (None, Some(item)) => vec![item.clone()],
                     (None, None) => return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no initial match selection")),
                 };
-                self.apply(items, mode, &[], &none, ctx, out)
+                self.apply(items, mode, normal, &tunnel, ctx, out)
             }
             Initial::Function { name, args } => {
                 let f = s

@@ -102,6 +102,8 @@ const INSTRUCTIONS_TO_COME: &[&str] = &[
 pub(super) struct Local {
     pub(super) name: QNameValue,
     pub(super) slot: usize,
+    /// Whether an expression compiled so far refers to it.
+    pub(super) used: bool,
 }
 
 pub(super) struct Compiler {
@@ -942,11 +944,19 @@ impl Compiler {
             return Err(XPathError::new("KXLM0004", format!("the stylesheet's sequence constructors nest deeper than the limit of {MAX_NESTING}")));
         }
         self.depth += 1;
+        let mark = self.scope.len();
         let result = self.body_nodes(parent, nodes);
         self.depth -= 1;
         // Compiled all the same, so that its static errors are reported; an empty one stays empty (what a static
         // rule says of content is said of it).
-        let body = result?;
+        let mut body = result?;
+        // The variables it binds that no expression referred to are left out: a variable that is not referenced
+        // need not be evaluated, and its value could only raise an error (section 9.11: whether it is, is
+        // implementation-dependent).
+        let unused: Vec<usize> = self.scope.get(mark..).unwrap_or_default().iter().filter(|l| !l.used).map(|l| l.slot).collect();
+        if !unused.is_empty() {
+            body.retain(|i| !matches!(i, Instr::Variable { slot, .. } if unused.contains(slot)));
+        }
         Ok(match self.backwards(parent) {
             Some(fail) if !body.is_empty() => vec![fail],
             _ => body,
@@ -1091,7 +1101,7 @@ impl Compiler {
         let value = self.value(e)?;
         let slot = self.frame_size;
         self.frame_size += 1;
-        self.scope.push(Local { name, slot });
+        self.scope.push(Local { name, slot, used: false });
         Ok(Instr::Variable { slot, value })
     }
 
@@ -1365,12 +1375,19 @@ impl Compiler {
     pub(super) fn xpath(&mut self, e: u32, text: &str) -> Result<Expr, XPathError> {
         let mut sc = self.static_context(e)?;
         let mut vars = Vec::new();
+        let base = sc.variables.len();
         for local in self.scope.iter().rev() {
             sc.variables.push(local.name.clone());
             vars.push(VarRef::Local(local.slot));
         }
         vars.extend(self.global_variables(&mut sc));
         let xpath = compile_xpath(text, &sc)?;
+        let locals = self.scope.len();
+        for &u in xpath.used_externals() {
+            if (base..base + locals).contains(&u) {
+                self.scope[locals - 1 - (u - base)].used = true;
+            }
+        }
         Ok(Expr { xpath, vars })
     }
 

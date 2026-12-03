@@ -18,7 +18,7 @@ use kx::xpath::resources::Resources;
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::xslt::{CompileOptions, Initial, Message, Transformer, XSLT_NAMESPACE, compile};
 
-use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, collations, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, serialize_result, trim};
+use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, collations, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, same_xml_but_whitespace, serialize_result, trim};
 use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, local_name, print};
 
 /// How long one case may run.
@@ -300,6 +300,8 @@ struct Outcome {
     principal: Sequence,
     serialized: Option<Result<String, XPathError>>,
     messages: Vec<Message>,
+    /// output/@result-var: the variable an assert has the raw result in.
+    result_var: String,
 }
 
 impl Outcome {
@@ -316,6 +318,11 @@ struct Test {
     initial: Initial,
     /// An initial mode's select: evaluated with the source as its context item when the case runs.
     mode_select: Option<NodeRef>,
+    /// output/@result-var.
+    result_var: String,
+    /// The params of initial-template or initial-mode: the non-tunnel ones and the tunnel ones.
+    initial_params: Vec<(QNameValue, Sequence)>,
+    initial_tunnel_params: Vec<(QNameValue, Sequence)>,
     /// output tree="no": the raw result, not a tree.
     tree: Option<bool>,
     serialize: bool,
@@ -323,8 +330,19 @@ struct Test {
     failed: String,
 }
 
+/// The param children of initial-template or initial-mode: tunnel="yes" ones are tunnel parameters.
+fn read_initial_params(t: &mut Test, element: &NodeRef) {
+    for p in child_elements(element).into_iter().filter(|p| local_name(p) == "param") {
+        match param_value(&p, None) {
+            Ok(v) if trim(&attribute(&p, "tunnel")) == "yes" => t.initial_tunnel_params.push((param_name(&p), v)),
+            Ok(v) => t.initial_params.push((param_name(&p), v)),
+            Err(e) => t.failed = format!("initial param: {} {}", e.code, e.message),
+        }
+    }
+}
+
 fn read_test(test: &NodeRef, folder: &Path) -> Test {
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, tree: None, serialize: false, unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -343,6 +361,7 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
                     QNameValue { prefix: "xsl".into(), uri: XSLT_NAMESPACE.into(), local: "initial-template".into() }
                 };
                 t.initial = Initial::Template(name);
+                read_initial_params(&mut t, &child);
             }
             "initial-mode" => {
                 let name = match trim(&attribute(&child, "name")) {
@@ -351,6 +370,7 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
                 };
                 t.initial = Initial::Mode { name, select: None };
                 t.mode_select = has_attribute(&child, "select").then(|| child.clone());
+                read_initial_params(&mut t, &child);
             }
             "initial-function" => {
                 let mut args = Vec::new();
@@ -364,6 +384,7 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
             }
             "output" => {
                 t.serialize = trim(&attribute(&child, "serialize")) == "yes";
+                t.result_var = attribute(&child, "result-var");
                 if has_attribute(&child, "tree") {
                     t.tree = Some(trim(&attribute(&child, "tree")) != "no");
                 }
@@ -389,6 +410,8 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     transformer.global_context_item = env.context.clone();
     transformer.params = env.params.iter().chain(&test.params).cloned().collect();
     transformer.initial = test.initial.clone();
+    transformer.initial_params = test.initial_params.clone();
+    transformer.initial_tunnel_params = test.initial_tunnel_params.clone();
     if let Some(tree) = test.tree {
         transformer.build_tree = tree;
     }
@@ -405,7 +428,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     match transformer.run(&mut dc) {
         Ok(results) => {
             let serialized = Some(transformer.serialize(&results, &mut dc));
-            Outcome { error: None, principal: results.principal, serialized, messages: results.messages }
+            Outcome { error: None, principal: results.principal, serialized, messages: results.messages, result_var: test.result_var.clone() }
         }
         Err(e) => fail(e),
     }
@@ -431,6 +454,12 @@ struct Judge<'a> {
 }
 
 impl Judge<'_> {
+    /// The raw result as the variable output/@result-var names, if it names one.
+    fn result_variable(&self) -> Vec<(&str, Sequence)> {
+        let name = trim(&self.outcome.result_var);
+        if name.is_empty() { Vec::new() } else { vec![(name, self.outcome.principal.clone())] }
+    }
+
     fn note(&mut self, expected: &str) -> Tri {
         if self.why.len() < 400 {
             if !self.why.is_empty() {
@@ -527,7 +556,7 @@ impl Judge<'_> {
         let text = assertion.string_value();
         let what = format!("{tag} {}", trim(&text));
         match tag {
-            "assert" => match self.evaluate(assertion, &text, &r, &[]).and_then(|v| effective_boolean_value(&v)) {
+            "assert" => match self.evaluate(assertion, &text, &r, &self.result_variable()).and_then(|v| effective_boolean_value(&v)) {
                 Ok(true) => Tri::True,
                 Ok(false) => self.note(&what),
                 Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
@@ -608,8 +637,13 @@ impl Judge<'_> {
         }
         // A document type declaration is compared apart (its whitespace collapsed), the rest as XML.
         let ((actual_doctype, actual_rest), (expected_doctype, expected_rest)) = (split_doctype(&actual), split_doctype(&expected));
-        if actual_doctype == expected_doctype && same_xml(actual_rest, expected_rest, is_true_attribute(assertion, "ignore-prefixes")) {
+        let ignore_prefixes = is_true_attribute(assertion, "ignore-prefixes");
+        if actual_doctype == expected_doctype && same_xml(actual_rest, expected_rest, ignore_prefixes) {
             return Tri::True;
+        }
+        // Canonical XML keeps whitespace text, so this stays a failure; it is told apart for the ledger.
+        if actual_doctype == expected_doctype && same_xml_but_whitespace(actual_rest, expected_rest, ignore_prefixes) {
+            return self.note(&format!("[only whitespace text differs] {what}"));
         }
         self.note(what)
     }
@@ -885,6 +919,8 @@ mod tests {
         write(&format!("{root}/tests/t/coded.xsl"), &initial("<xsl:message terminate='yes' error-code='Q{{urn:e}}E1'/>"));
         let xhtml = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output method='xhtml' html-version='5'/><xsl:template name='xsl:initial-template'><html xmlns='http://www.w3.org/1999/xhtml'><body/></html></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/xhtml.xsl"), &xhtml);
+        let params = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='t'><xsl:param name='a'/><xsl:param name='b' tunnel='yes'/><out><xsl:value-of select='$a, $b'/></out></xsl:template><xsl:template match='.'><xsl:param name='a'/><out><xsl:value-of select='. + $a'/></out></xsl:template></xsl:stylesheet>");
+        write(&format!("{root}/tests/t/params.xsl"), &params);
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
@@ -914,6 +950,13 @@ mod tests {
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
             case("source-select", "name.xsl", "<environment><source role='.' select='/r/a'><content><![CDATA[<r><a/></r>]]></content></source></environment>", "<assert-xml><![CDATA[<out>a</out>]]></assert-xml>"),
             format!("<test-case name='static'><test><stylesheet file='static.xsl'/><param name='p' static='yes' select=\"'s'\"/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result><assert-xml><![CDATA[<out>s</out>]]></assert-xml></result></test-case>"),
+            // The params of initial-template and initial-mode go to the template called (initial-template-002).
+            "<test-case name='initial-params'><test><stylesheet file='params.xsl'/><initial-template name='t'><param name='a' select='1'/><param name='b' tunnel='yes' select='2'/></initial-template></test><result><assert-xml><![CDATA[<out>1 2</out>]]></assert-xml></result></test-case>".to_owned(),
+            "<test-case name='initial-mode-params'><test><stylesheet file='params.xsl'/><initial-mode select='5'><param name='a' select='1'/></initial-mode></test><result><assert-xml><![CDATA[<out>6</out>]]></assert-xml></result></test-case>".to_owned(),
+            // output/@result-var: the raw result as a variable of the assert (initial-template-004).
+            "<test-case name='result-var'><test><stylesheet file='params.xsl'/><initial-mode select='5'><param name='a' select='1'/></initial-mode><output tree='no' result-var='result'/></test><result><assert>count($result) = 1 and $result/self::out = '6'</assert></result></test-case>".to_owned(),
+            // assert-xml compares whitespace text too; a failure that is only that says so.
+            case("xml-whitespace", "xhtml.xsl", "", "<assert-xml><![CDATA[<html xmlns=\"http://www.w3.org/1999/xhtml\">\n  <body/>\n</html>]]></assert-xml>"),
             "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
         ];
         write(
@@ -924,10 +967,12 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static", "doctype"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
+        assert!(!verdict("wrong").contains("whitespace"), "{}", verdict("wrong"));
+        assert!(verdict("xml-whitespace").starts_with("fail ") && verdict("xml-whitespace").contains("expected [only whitespace text differs] assert-xml"), "{}", verdict("xml-whitespace"));
         assert!(verdict("doctype-other").starts_with("fail"), "{}", verdict("doctype-other"));
         assert!(verdict("string-exact").starts_with("fail"), "{}", verdict("string-exact"));
         assert!(verdict("wrong-error").starts_with("wrongError"), "{}", verdict("wrong-error"));

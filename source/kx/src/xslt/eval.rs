@@ -71,6 +71,10 @@ pub struct Transformer {
     /// The stylesheet parameters' values.
     pub params: Vec<(QNameValue, Sequence)>,
     pub initial: Initial,
+    /// The parameters the initial template, or the template rules of the initial mode, are called with (sections
+    /// 2.3.3, 2.3.4): the non-tunnel ones and the tunnel ones.
+    pub initial_params: Vec<(QNameValue, Sequence)>,
+    pub initial_tunnel_params: Vec<(QNameValue, Sequence)>,
     /// The raw result made a tree (a document node), as build-tree="yes" does; false: the raw result itself. The
     /// stylesheet's unnamed output definition sets it; the host may change it (section 2.3.6).
     pub build_tree: bool,
@@ -95,7 +99,7 @@ pub(super) struct Ctx<'a> {
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
         let build_tree = stylesheet.build_tree;
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, build_tree }
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree }
     }
 
     /// Runs the transformation in dc.

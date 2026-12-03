@@ -424,7 +424,7 @@ impl Compiler {
         }
         let slot = self.frame_size;
         self.frame_size += 1;
-        self.scope.push(Local { name: name.clone(), slot });
+        self.scope.push(Local { name: name.clone(), slot, used: false });
         Ok(Param { name, slot, value, required, tunnel })
     }
 
@@ -611,7 +611,7 @@ impl Compiler {
                     });
                     let slot = self.frame_size;
                     self.frame_size += 1;
-                    self.scope.push(Local { name: pname.clone(), slot });
+                    self.scope.push(Local { name: pname.clone(), slot, used: false });
                     names.push(pname);
                     rest = i + 1;
                 }
