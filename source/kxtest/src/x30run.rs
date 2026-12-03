@@ -410,6 +410,11 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     transformer.global_context_item = env.context.clone();
     transformer.params = env.params.iter().chain(&test.params).cloned().collect();
     transformer.initial = test.initial.clone();
+    // No initial-template, -mode or -function: with a source, templates are applied to it (function-lookup-008),
+    // though the stylesheet has xsl:initial-template; without one, Initial::Default calls that template.
+    if matches!(test.initial, Initial::Default) && env.context.is_some() {
+        transformer.initial = Initial::Mode { name: None, select: None };
+    }
     transformer.initial_params = test.initial_params.clone();
     transformer.initial_tunnel_params = test.initial_tunnel_params.clone();
     if let Some(tree) = test.tree {
@@ -921,6 +926,7 @@ mod tests {
         write(&format!("{root}/tests/t/xhtml.xsl"), &xhtml);
         let params = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='t'><xsl:param name='a'/><xsl:param name='b' tunnel='yes'/><out><xsl:value-of select='$a, $b'/></out></xsl:template><xsl:template match='.'><xsl:param name='a'/><out><xsl:value-of select='. + $a'/></out></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/params.xsl"), &params);
+        write(&format!("{root}/tests/t/both.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'><out>t</out></xsl:template><xsl:template match='/'><out>m</out></xsl:template></xsl:stylesheet>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
@@ -957,6 +963,10 @@ mod tests {
             "<test-case name='result-var'><test><stylesheet file='params.xsl'/><initial-mode select='5'><param name='a' select='1'/></initial-mode><output tree='no' result-var='result'/></test><result><assert>count($result) = 1 and $result/self::out = '6'</assert></result></test-case>".to_owned(),
             // assert-xml compares whitespace text too; a failure that is only that says so.
             case("xml-whitespace", "xhtml.xsl", "", "<assert-xml><![CDATA[<html xmlns=\"http://www.w3.org/1999/xhtml\">\n  <body/>\n</html>]]></assert-xml>"),
+            // Without initial-template, -mode or -function, a source is processed by applying templates to it, though
+            // the stylesheet has xsl:initial-template (function-lookup-008); without a source, that template is called.
+            "<test-case name='source-apply'><environment ref='two-a'/><test><stylesheet file='both.xsl'/></test><result><assert-xml><![CDATA[<out>m</out>]]></assert-xml></result></test-case>".to_owned(),
+            "<test-case name='no-source-call'><test><stylesheet file='both.xsl'/></test><result><assert-xml><![CDATA[<out>t</out>]]></assert-xml></result></test-case>".to_owned(),
             "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
         ];
         write(
@@ -967,7 +977,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));

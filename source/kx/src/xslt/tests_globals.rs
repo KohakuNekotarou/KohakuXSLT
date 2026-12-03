@@ -106,6 +106,10 @@ fn initial_mode_and_function() {
     assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { name: Some(name("zz")), select: None }), "XTDE0045");
     assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Function { name: f("add"), args: vec![vec![integer(1)], vec![integer(2)]] }), "3");
     assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Function { name: f("nothing"), args: Vec::new() }), "XTDE0041");
+    // Section 2.3.5: an argument is converted by the function conversion rules, as in a function call - their type
+    // error (xslt30-test initial-function-102b).
+    let s12 = vec![Item::Atomic(Atomic::string("s12".to_owned()))];
+    assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Function { name: f("add"), args: vec![s12.clone(), vec![integer(2)]] }), "XPTY0004");
     // Without a tree, the raw result: the integer itself.
     assert_eq!(
         run_xsl_configured(&s, None, |t| {

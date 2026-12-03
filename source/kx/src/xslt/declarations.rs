@@ -696,7 +696,7 @@ impl Compiler {
             }
         }
         let body = self.body_of(e, &nodes[rest..])?;
-        Ok(Template { name, params, body, as_type, context_use, context_as, frame_size: self.frame_size })
+        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size })
     }
 
     /// xsl:context-item (section 10.1.4): use (required, optional, absent; a template rule's only required, XTSE0020)

@@ -13,6 +13,8 @@ use crate::xpath::sequence_types::SeqTypeC;
 /// A compiled stylesheet.
 pub struct Stylesheet {
     pub(crate) templates: Vec<Template>,
+    /// The named templates: each name with its template of the highest import precedence.
+    pub(crate) template_names: Vec<(QNameValue, usize)>,
     /// The template a simplified stylesheet (a literal result element as the stylesheet) makes.
     pub(crate) simplified: Option<usize>,
     /// The unnamed output definition (XSLT's defaults where xsl:output says nothing).
@@ -61,12 +63,11 @@ pub(crate) struct AttributeSetPart {
 impl Stylesheet {
     /// The index of the named template of that expanded name.
     pub(crate) fn named(&self, name: &QNameValue) -> Option<usize> {
-        self.templates.iter().position(|t| t.name.as_ref().is_some_and(|n| n.uri == name.uri && n.local == name.local))
+        self.template_names.iter().find(|(n, _)| n.uri == name.uri && n.local == name.local).map(|&(_, t)| t)
     }
 }
 
 pub(crate) struct Template {
-    pub name: Option<QNameValue>,
     pub params: Vec<Param>,
     pub body: Body,
     /// The declared type of the result (as).

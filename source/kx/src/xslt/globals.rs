@@ -71,9 +71,10 @@ impl Transformer {
                     .position(|f| same_name(&f.name, name) && f.params.len() == args.len())
                     .ok_or_else(|| XPathError::new("XTDE0041", format!("the stylesheet has no function {}#{}", name.local, args.len())))?;
                 let mut converted = Vec::with_capacity(args.len());
+                // The function conversion rules, as for a function call (section 2.3.5): their errors as they are.
                 for (value, ty) in args.iter().zip(&s.functions[f].params) {
                     converted.push(match ty {
-                        Some(t) => coerce_argument(value.clone(), t).map_err(|e| retyped(e, "XTTE0590"))?,
+                        Some(t) => coerce_argument(value.clone(), t)?,
                         None => value.clone(),
                     });
                 }

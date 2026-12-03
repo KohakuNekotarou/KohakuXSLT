@@ -231,6 +231,16 @@ fn inherit_namespaces() {
 }
 
 #[test]
+fn xml_id_attributes() {
+    // Sections 11.1.2, 11.3: a constructed xml:id attribute - of a literal result element or by xsl:attribute - has
+    // its value space-normalized and is an ID (xslt30-test key-077).
+    let t = "<xsl:variable name='t'><a xml:id=' x '/><b><xsl:attribute name='xml:id'> z  </xsl:attribute></b><c id='n'/></xsl:variable>";
+    assert_eq!(run(&format!("{t}<xsl:value-of select=\"name(id('x', $t)), name(id('z', $t)), count(id('n', $t)), '[' || $t/a/@xml:id || ']'\"/>")), "a b 0 [x]");
+    // A copy of one is too.
+    assert_eq!(run(&format!("{t}<xsl:variable name='u'><xsl:copy-of select='$t/b'/></xsl:variable><xsl:value-of select=\"name(id('z', $u))\"/>")), "b");
+}
+
+#[test]
 fn namespace_errors() {
     // Section 5.7.1: XTDE0440 for a default namespace node on an element in no namespace; sections 11.2, 11.3, 11.7:
     // the xmlns namespace is no element's, attribute's or namespace node's (XTDE0835, XTDE0865, XTDE0905); a name

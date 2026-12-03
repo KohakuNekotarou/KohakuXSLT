@@ -34,6 +34,9 @@ fn import_precedence() {
     let e = sheet("<xsl:template name='t'>e</xsl:template>");
     let a2 = sheet(&format!("<xsl:import href='b.xsl'/><xsl:import href='c.xsl'/>{MAIN}<xsl:call-template name='t'/></xsl:template>"));
     assert_eq!(run_modules(&a2, &[("b.xsl", &b), ("c.xsl", &c), ("d.xsl", &d), ("e.xsl", &e)], None, false), "c");
+    // The initial template too is the one of the highest precedence (xslt30-test higher-order-functions-003).
+    let a3 = sheet("<xsl:template name='xsl:initial-template'>a</xsl:template>");
+    assert_eq!(run_modules(&sheet(&format!("<xsl:import href='a.xsl'/>{MAIN}m</xsl:template>")), &[("a.xsl", &a3)], None, false), "m");
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::core::error::XPathError;
 use crate::serialize::emit_subtree;
 use crate::tree::{Document, NodeKind, NodeRef, TreeBuilder};
 use crate::xdm::item::Item;
-use crate::xml::{Name, NamespaceDecl, Receiver, XML_NAMESPACE};
+use crate::xml::{ATTR_IS_ID, Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
 type R = Result<(), XPathError>;
 
@@ -61,6 +61,10 @@ pub(crate) struct TreeOut {
     inherits: Vec<bool>,
     last_atomic: bool,
     error: Option<XPathError>,
+}
+
+fn is_xml_id(n: &OutName) -> bool {
+    n.uri == XML_NAMESPACE && n.local == "id"
 }
 
 fn name_of(n: &OutName) -> Name<'_> {
@@ -167,7 +171,7 @@ impl TreeOut {
         let declared: Vec<NamespaceDecl> = making.iter().map(|(p, u)| NamespaceDecl { prefix: p.clone(), uri: u.clone() }).collect();
         self.builder.start_element(name_of(&name), &declared);
         for (an, v) in &attributes {
-            self.builder.attribute(name_of(an), v, 0);
+            self.builder.attribute(name_of(an), v, if is_xml_id(an) { ATTR_IS_ID } else { 0 });
         }
         self.builder.end_start_tag();
         self.scopes.push(self.bindings.len());
@@ -257,7 +261,9 @@ impl Out for TreeOut {
             return Err(misplaced(top, &format!("the attribute {}", name.local)));
         };
         p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
-        p.attributes.push((name.clone(), value.to_owned()));
+        // An xml:id attribute is space-normalized (sections 11.1.2, 11.3); it is an ID (flush).
+        let value = if is_xml_id(name) { value.split([' ', '\t', '\n', '\r']).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ") } else { value.to_owned() };
+        p.attributes.push((name.clone(), value));
         Ok(())
     }
 

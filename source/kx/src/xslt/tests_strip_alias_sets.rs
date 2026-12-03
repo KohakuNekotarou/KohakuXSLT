@@ -173,3 +173,16 @@ fn attribute_sets() {
     let through_a_template = "<xsl:attribute-set name='s'><xsl:attribute name='a'><xsl:call-template name='t'/></xsl:attribute></xsl:attribute-set><xsl:template name='t'><e xsl:use-attribute-sets='s'/></xsl:template>";
     assert_eq!(attributes_of(through_a_template, "<e xsl:use-attribute-sets='s'/>", None), "XTDE0640");
 }
+
+#[test]
+fn stylesheet_whitespace_stripped_regardless_of_xml_space() {
+    // Section 4.3: whitespace text in xsl:attribute-set, xsl:choose ... and before xsl:param, xsl:sort,
+    // xsl:context-item or xsl:on-completion goes, whatever xml:space says (xslt30-test whitespace-006).
+    let run = |body: &str| run_xsl(&sheet(body), None);
+    assert_eq!(run("<xsl:attribute-set name='s' xml:space='preserve'>\t &#xD; <xsl:attribute name='c'>r</xsl:attribute> </xsl:attribute-set><xsl:template name='xsl:initial-template'><i xsl:use-attribute-sets='s'/></xsl:template>"), "<i c=\"r\"/>");
+    assert_eq!(run("<xsl:template name='xsl:initial-template'><o><xsl:choose xml:space='preserve'> <xsl:when test='true()'>x</xsl:when> </xsl:choose></o></xsl:template>"), "<o>x</o>");
+    assert_eq!(run("<xsl:template name='xsl:initial-template' xml:space='preserve'> <xsl:param name='p' select='1'/><o><xsl:value-of select='$p'/></o></xsl:template>"), "<o>1</o>");
+    assert_eq!(run("<xsl:template name='xsl:initial-template' xml:space='preserve'> <xsl:context-item use='absent'/><o/></xsl:template>"), "<o/>");
+    // Elsewhere xml:space="preserve" keeps it.
+    assert_eq!(run("<xsl:template name='xsl:initial-template'><o xml:space='preserve'> <xsl:if test='true()'> </xsl:if></o></xsl:template>"), "<o xml:space=\"preserve\">  </o>");
+}

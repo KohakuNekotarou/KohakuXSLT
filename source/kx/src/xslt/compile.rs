@@ -47,6 +47,12 @@ const DECLARATIONS_TO_COME: &[&str] = &[
 
 /// Section D's XSLT elements that must be empty: only comments, processing instructions and whitespace that is
 /// stripped (XTSE0260).
+/// The XSLT elements whose whitespace text children go whatever xml:space says (section 4.3).
+const WHITESPACE_PARENTS: &[&str] = &[
+    "accumulator", "analyze-string", "apply-imports", "apply-templates", "attribute-set", "call-template", "character-map", "choose", "evaluate", "fork",
+    "merge", "merge-source", "mode", "next-iteration", "next-match", "override", "package", "stylesheet", "transform", "use-package",
+];
+
 const EMPTY_ELEMENTS: &[&str] = &[
     "accept", "context-item", "copy-of", "decimal-format", "expose", "global-context-item", "import", "include", "mode", "namespace-alias", "number", "output",
     "output-character", "preserve-space", "strip-space",
@@ -281,10 +287,11 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         return Err(static_error("XTSE0150", "a literal result element used as the stylesheet needs an xsl:version attribute"));
     }
     let body = vec![c.literal_element(root)?];
-    let template = Template { name: None, params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size };
+    let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size };
     let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0, precedence: 0, low: 0 }];
     Ok(Arc::new(Stylesheet {
         templates: vec![template],
+        template_names: Vec::new(),
         simplified: Some(0),
         output: xslt_output_defaults(),
         output_method_given: false,
@@ -531,6 +538,7 @@ impl Compiler {
         let rules = std::mem::take(&mut self.rules).into_iter().map(|(r, _)| r).collect();
         Ok(Stylesheet {
             templates,
+            template_names: self.template_names.clone(),
             simplified: None,
             output,
             output_method_given,
@@ -869,7 +877,7 @@ impl Compiler {
         self.scope.clear();
         self.frame_size = 0;
         let body = vec![self.literal_element(root)?];
-        let template = Template { name: None, params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size };
+        let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size };
         let rule = Rule { patterns: vec![Pattern::Root], priority: -0.5, template: index, precedence: self.precedence, low: self.level_low };
         self.rules.push((rule, RuleModes::Some(vec![0])));
         Ok(template)
@@ -963,6 +971,15 @@ impl Compiler {
         })
     }
 
+    /// Whether whitespace text in parent, after the node before (if any) and ending with last, goes whatever
+    /// xml:space says (section 4.3): its parent is one of WHITESPACE_PARENTS, it comes right before an xsl:param,
+    /// xsl:sort, xsl:context-item or xsl:on-completion, or right after an xsl:catch.
+    fn stripped_regardless(&self, parent: u32, before: Option<u32>, last: u32) -> bool {
+        let xslt = |n: u32, locals: &[&str]| self.doc.kind_of(n) == NodeKind::Element && matches!(self.name(n), (XSLT_NAMESPACE, local) if locals.contains(&local));
+        let next = self.doc.next_sibling_of(last);
+        xslt(parent, WHITESPACE_PARENTS) || (next != crate::tree::Document::NONE && xslt(next, &["param", "sort", "context-item", "on-completion"])) || before.is_some_and(|b| xslt(b, &["catch"]))
+    }
+
     fn body_nodes(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
         let mut out = Vec::new();
         let mut i = 0;
@@ -973,6 +990,7 @@ impl Compiler {
                 // Comments and processing instructions are removed and the text nodes around them merged, then a
                 // whitespace text node is stripped (section 4.3).
                 NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction => {
+                    let start = i - 1;
                     let mut text = String::new();
                     let mut run = child;
                     loop {
@@ -987,7 +1005,7 @@ impl Compiler {
                             _ => break,
                         }
                     }
-                    if text.is_empty() || (text.chars().all(xmlchars::is_whitespace) && !self.preserves_space(parent)) {
+                    if text.is_empty() || (text.chars().all(xmlchars::is_whitespace) && (!self.preserves_space(parent) || self.stripped_regardless(parent, start.checked_sub(1).map(|k| nodes[k]), run))) {
                         continue;
                     }
                     out.push(self.text_instruction(parent, &text)?);
