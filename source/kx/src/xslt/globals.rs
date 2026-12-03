@@ -179,7 +179,8 @@ impl Transformer {
 }
 
 /// The key of a deterministic call's arguments (section 10.3.4: "the same" arguments): each argument's length, then
-/// its nodes by identity and its atomic values by type and value; None when one holds a function item, map or array
+/// its nodes by identity and its atomic values by type and value (a QName by its expanded name); None when one holds a
+/// function item, map or array
 /// (such a call is not kept).
 fn call_key(args: &[Sequence]) -> Option<Vec<String>> {
     let mut key = Vec::with_capacity(args.len() * 2);
@@ -191,7 +192,11 @@ fn call_key(args: &[Sequence]) -> Option<Vec<String>> {
                     let (a, b, c) = crate::xpath::expr_path::node_key(n);
                     format!("n{a}:{b}:{c}")
                 }
-                Item::Atomic(a) => format!("a{:?}:{}", a.ty(), crate::xdm::item::string_value(item).ok()?),
+                // A QName (and a NOTATION) by its namespace and local name: its string value has the prefix only.
+                Item::Atomic(a) => match a.as_qname() {
+                    Some(q) => format!("q{:?}:{{{}}}{}", a.ty(), q.uri, q.local),
+                    None => format!("a{:?}:{}", a.ty(), crate::xdm::item::string_value(item).ok()?),
+                },
                 _ => return None,
             });
         }

@@ -303,6 +303,8 @@ fn deterministic_functions() {
     assert_eq!(t("maybe"), "6");
     // Nodes by identity: two equal elements are two arguments.
     assert_eq!(named(&format!("<xsl:function name='f:e' new-each-time='no'><xsl:param name='n'/><e/></xsl:function>{MAIN}<xsl:variable name='a'><a/></xsl:variable><xsl:variable name='b'><a/></xsl:variable><xsl:value-of select='count((f:e($a), f:e($b), f:e($a)) | ())'/></xsl:template>")), "2");
+    // QNames by their namespace too: one prefix bound to two URIs is two arguments.
+    assert_eq!(named(&format!("<xsl:function name='f:e' new-each-time='no'><xsl:param name='n'/><e/></xsl:function>{MAIN}<xsl:value-of select=\"count((f:e(QName('urn:a', 'p:x')), f:e(QName('urn:b', 'p:x'))) | ())\"/></xsl:template>")), "2");
     // An argument with a function item is not kept.
     assert_eq!(named(&format!("<xsl:function name='f:e' new-each-time='no'><xsl:param name='n'/><e/></xsl:function>{MAIN}<xsl:value-of select='count((f:e(true#0), f:e(true#0)) | ())'/></xsl:template>")), "2");
 }
