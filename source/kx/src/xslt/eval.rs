@@ -304,7 +304,7 @@ impl Transformer {
 
     /// An attribute value template's value: each expression's value as simple content, joined by spaces (sections
     /// 5.6, 5.7.2).
-    fn avt(&self, avt: &Avt, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
+    pub(super) fn avt(&self, avt: &Avt, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
         let mut out = String::new();
         for part in &avt.0 {
             match part {
@@ -594,8 +594,11 @@ impl Transformer {
                         self.body(body, ctx, out)?;
                     }
                 }
-                Instr::ForEach { select, body } => {
-                    let items = self.eval(select, ctx)?;
+                Instr::ForEach { select, sort, body } => {
+                    let mut items = self.eval(select, ctx)?;
+                    if !sort.is_empty() {
+                        items = self.sort_items(items, sort, ctx)?;
+                    }
                     let size = items.len();
                     // The focus changes: there is no current template rule inside (section 6.8).
                     let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
@@ -634,11 +637,14 @@ impl Transformer {
                     ctx.rule = rule;
                     result?;
                 }
-                Instr::ApplyTemplates { select, implicit, mode, params } => {
+                Instr::ApplyTemplates { select, implicit, mode, params, sort } => {
                     if *implicit && !matches!(ctx.item, Some(Item::Node(_))) {
                         return Err(XPathError::new("XTTE0510", "xsl:apply-templates without select needs a node as the context item"));
                     }
-                    let items = self.eval(select, ctx)?;
+                    let mut items = self.eval(select, ctx)?;
+                    if !sort.is_empty() {
+                        items = self.sort_items(items, sort, ctx)?;
+                    }
                     let mode = match mode {
                         ModeRef::Current => ctx.mode,
                         ModeRef::Mode(m) => *m,
@@ -730,6 +736,19 @@ impl Transformer {
                     out.namespace(&prefix, &uri)?;
                 }
                 Instr::Block(body) => self.body(body, ctx, out)?,
+                Instr::PerformSort { select, sort, body } => {
+                    let items = match select {
+                        Some(select) => self.eval(select, ctx)?,
+                        None => {
+                            let mut items = SequenceOut::default();
+                            self.body(body, ctx, &mut items)?;
+                            items.items
+                        }
+                    };
+                    for item in self.sort_items(items, sort, ctx)? {
+                        out.item(&item)?;
+                    }
+                }
                 Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
                 Instr::Fail { code, message } => return Err(XPathError::new(*code, message.clone())),
                 Instr::Document(body) => {

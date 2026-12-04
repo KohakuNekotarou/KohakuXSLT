@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use super::patterns::Pattern;
+use super::sort::SortKey;
 use crate::serialize::SerializationParams;
 use crate::xdm::item::QNameValue;
 use crate::xml::NamespaceDecl;
@@ -187,7 +188,7 @@ pub(crate) enum Instr {
     Element { name: OutName, namespaces: Vec<NamespaceDecl>, attributes: Vec<(OutName, Avt)>, sets: Vec<usize>, inherit: bool, body: Body },
     If { test: Expr, body: Body },
     Choose { whens: Vec<(Expr, Body)>, otherwise: Option<Body> },
-    ForEach { select: Expr, body: Body },
+    ForEach { select: Expr, sort: Vec<SortKey>, body: Body },
     /// xsl:variable: its value goes to a slot of the frame.
     Variable { slot: usize, value: Value },
     CopyOf { select: Expr, copy_namespaces: bool },
@@ -201,7 +202,9 @@ pub(crate) enum Instr {
     Document(Body),
     Message { value: Content, terminate: Option<Avt>, error_code: Option<Avt>, bindings: Vec<(String, String)> },
     /// implicit: no select attribute (child::node()).
-    ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam> },
+    ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam>, sort: Vec<SortKey> },
+    /// xsl:perform-sort (section 13.2): select's items, or the content's, sorted.
+    PerformSort { select: Option<Expr>, sort: Vec<SortKey>, body: Body },
     CallTemplate { template: usize, params: Vec<WithParam> },
     NextMatch { params: Vec<WithParam> },
     ApplyImports { params: Vec<WithParam> },

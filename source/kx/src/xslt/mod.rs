@@ -13,6 +13,7 @@ mod modules;
 mod out;
 mod output;
 mod patterns;
+mod sort;
 mod static_eval;
 mod strip;
 mod templates;
@@ -30,6 +31,8 @@ mod tests_modules;
 mod tests_modes;
 #[cfg(test)]
 mod tests_strip_alias_sets;
+#[cfg(test)]
+mod tests_sort;
 #[cfg(test)]
 mod tests_static;
 #[cfg(test)]

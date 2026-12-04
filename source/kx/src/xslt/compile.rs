@@ -91,7 +91,7 @@ const DECLARATIONS: &[&str] = &[
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
     "accept", "accumulator-rule", "catch", "example-element", "matching-substring", "merge-action", "merge-key", "merge-source", "non-matching-substring",
-    "on-completion", "output-character", "override", "package", "sort",
+    "on-completion", "output-character", "override", "package",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
@@ -102,7 +102,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
     "analyze-string", "array", "assert", "break", "evaluate", "fork", "for-each-group", "iterate", "map", "map-entry", "merge",
-    "next-iteration", "number", "on-empty", "on-non-empty", "perform-sort", "result-document", "source-document", "try", "where-populated",
+    "next-iteration", "number", "on-empty", "on-non-empty", "result-document", "source-document", "try", "where-populated",
 ];
 
 pub(super) struct Local {
@@ -941,6 +941,14 @@ impl Compiler {
         result
     }
 
+    /// The sequence constructor of nodes, children of parent, its variables in scope to its end only.
+    pub(super) fn body_of_nodes(&mut self, parent: u32, nodes: &[u32]) -> Result<Body, XPathError> {
+        let mark = self.scope.len();
+        let result = self.body_of(parent, nodes);
+        self.scope.truncate(mark);
+        result
+    }
+
     pub(super) fn body_in_scope(&mut self, parent: u32) -> Result<Body, XPathError> {
         let nodes = self.children(parent);
         self.body_of(parent, &nodes)
@@ -1185,11 +1193,30 @@ impl Compiler {
             }
             "for-each" => {
                 let select = self.required_xpath(e, "select")?;
-                let first = self.children(e).into_iter().find(|&c| self.doc.kind_of(c) == NodeKind::Element);
-                if first.is_some_and(|c| self.name(c) == (XSLT_NAMESPACE, "sort")) {
-                    return Err(not_yet("xsl:sort"));
+                let (sorts, rest) = self.leading_sorts(e);
+                let sort = self.sort_keys(&sorts)?;
+                Instr::ForEach { select, sort, body: self.body_of_nodes(e, &rest)? }
+            }
+            "perform-sort" => {
+                // Section 13.2: xsl:sort+, then the sequence constructor - with select, only xsl:fallback
+                // (XTSE1040).
+                let select = self.optional_xpath(e, "select")?;
+                let (sorts, rest) = self.leading_sorts(e);
+                if sorts.is_empty() {
+                    return Err(static_error("XTSE0010", "xsl:perform-sort needs at least one xsl:sort, before its other content"));
                 }
-                Instr::ForEach { select, body: self.body(e)? }
+                let sort = self.sort_keys(&sorts)?;
+                if select.is_some()
+                    && rest.iter().any(|&c| match self.doc.kind_of(c) {
+                        NodeKind::Element => self.name(c) != (XSLT_NAMESPACE, "fallback"),
+                        NodeKind::Text => !self.doc.text_of(c).chars().all(xmlchars::is_whitespace),
+                        _ => false,
+                    })
+                {
+                    return Err(static_error("XTSE1040", "xsl:perform-sort with a select attribute has content other than xsl:sort and xsl:fallback"));
+                }
+                let body = if select.is_some() { Vec::new() } else { self.body_of_nodes(e, &rest)? };
+                Instr::PerformSort { select, sort, body }
             }
             "variable" => self.variable(e)?,
             "copy-of" => {
@@ -1260,7 +1287,10 @@ impl Compiler {
                         ModeRef::Mode(self.mode_index(name))
                     }
                 };
-                Instr::ApplyTemplates { select, implicit, mode, params: self.with_params(e)? }
+                let params = self.with_params(e)?;
+                let sorts: Vec<u32> = self.children(e).into_iter().filter(|&c| self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "sort")).collect();
+                let sort = self.sort_keys(&sorts)?;
+                Instr::ApplyTemplates { select, implicit, mode, params, sort }
             }
             "call-template" => {
                 let Some(name) = self.owned(e, "name") else {

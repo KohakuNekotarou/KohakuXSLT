@@ -448,7 +448,8 @@ impl Compiler {
                         let value = self.value(child)?;
                         params.push(WithParam { name, tunnel, value });
                     }
-                    (XSLT_NAMESPACE, "sort") if sorts => return Err(not_yet("xsl:sort")),
+                    // Compiled as the sort key specification (super::sort).
+                    (XSLT_NAMESPACE, "sort") if sorts => {}
                     (XSLT_NAMESPACE, "fallback") => {}
                     (_, local) => return Err(static_error("XTSE0010", format!("{local} cannot be a child of xsl:{}", self.name(e).1))),
                 },

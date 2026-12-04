@@ -77,7 +77,16 @@ fn run_xsl_with(xsl: &str, source: Option<&str>, seen: impl FnOnce(&super::Resul
     run_full(xsl, source, &CompileOptions::default(), |_| {}, seen, false)
 }
 
+/// run_xsl with the dynamic context set up by setup first (its collations, its resources).
+pub(crate) fn run_xsl_dc(xsl: &str, source: Option<&str>, setup: impl FnOnce(&mut DynamicContext)) -> String {
+    run_full_in(xsl, source, &CompileOptions::default(), |_| {}, |_| {}, false, setup)
+}
+
 fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool) -> String {
+    run_full_in(xsl, source, options, configure, seen, serialized, |_| {})
+}
+
+fn run_full_in(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool, setup: impl FnOnce(&mut DynamicContext)) -> String {
     let doc = match parse_document(xsl.as_bytes(), &ParseOptions::default()) {
         Ok(d) => d,
         Err(e) => return format!("XML: {}", e.describe()),
@@ -93,6 +102,7 @@ fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure
     }
     configure(&mut transformer);
     let mut dc = DynamicContext::default();
+    setup(&mut dc);
     match transformer.run(&mut dc) {
         Ok(results) if serialized => transformer.serialize(&results, &mut dc).unwrap_or_else(|e| code_of(&e)),
         Ok(results) => {

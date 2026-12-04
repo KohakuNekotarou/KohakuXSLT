@@ -197,11 +197,17 @@ pub(crate) fn sort_key(value: &[Item], key: Option<&Item>, dc: &mut DynamicConte
         .collect()
 }
 
-/// The positions 0..keys.len() in the order of their keys by deep-less-than, stable: a merge sort of our own,
-/// whose comparisons may fail (the first error is the result) and need not be a total order (NaN against an empty
-/// key is less both ways; such items come out in some order, the sort does not stop). Strings under collation.
+/// The positions 0..keys.len() in the order of their keys by deep-less-than, stable (stable_order). Strings under
+/// collation.
 pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext, collation: &Collation) -> Result<Vec<usize>, XPathError> {
-    let n = keys.len();
+    let tz = dc.implicit_timezone;
+    stable_order(keys.len(), dc, |a, b| deep_less_than(&keys[a], &keys[b], tz, collation))
+}
+
+/// The positions 0..n in the order less(a, b) gives, stable: a merge sort of our own, whose comparisons may fail
+/// (the first error is the result) and need not be a total order (NaN against an empty key is less both ways; such
+/// items come out in some order, the sort does not stop). XSLT's sorts use it too.
+pub(crate) fn stable_order(n: usize, dc: &mut DynamicContext, mut less: impl FnMut(usize, usize) -> Result<bool, XPathError>) -> Result<Vec<usize>, XPathError> {
     let mut order: Vec<usize> = (0..n).collect();
     let mut merged = vec![0usize; n];
     let mut width = 1;
@@ -214,7 +220,7 @@ pub(crate) fn sorted_positions(keys: &[Vec<Atomic>], dc: &mut DynamicContext, co
             while i < middle && j < end {
                 dc.tick()?;
                 // The right one goes first only if it is less: equal keys keep their order.
-                if deep_less_than(&keys[order[j]], &keys[order[i]], dc.implicit_timezone, collation)? {
+                if less(order[j], order[i])? {
                     merged[k] = order[j];
                     j += 1;
                 } else {
