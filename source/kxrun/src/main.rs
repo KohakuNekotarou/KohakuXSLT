@@ -4,7 +4,7 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt <xsl> [<xml>] [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] <xsl> [<xml>] [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
 //!                                 Q{uri}local or local) and prints the result
@@ -32,7 +32,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
     ExitCode::from(2)
 }
 
@@ -115,9 +115,9 @@ fn xslt_arguments<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, Params, Para
     pairs.is_empty().then_some((xml, params, static_params))
 }
 
-fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params) -> ExitCode {
+fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, assertions: bool) -> ExitCode {
     let (stylesheet, xml_path) = (stylesheet.to_owned(), xml_path.map(str::to_owned));
-    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params, static_params)) {
+    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params, static_params, assertions)) {
         Ok(code) => code,
         Err(e) => {
             print(&e);
@@ -127,8 +127,8 @@ fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params:
 }
 
 /// Compiles the stylesheet, runs it with the document at xml_path as the global context item, and prints the
-/// principal result serialized.
-fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params) -> ExitCode {
+/// principal result serialized; with assertions, xsl:assert is evaluated.
+fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, assertions: bool) -> ExitCode {
     let host = host();
     let result = (|| -> Result<String, String> {
         let doc = kx::api::read_document(stylesheet, &host)?;
@@ -137,6 +137,7 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_pa
         let compiled = kx::xslt::compile(&doc, &options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;
+        transformer.assertions = assertions;
         if let Some(path) = xml_path {
             let source = kx::api::read_document(path, &host)?;
             transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
@@ -198,8 +199,12 @@ fn main() -> ExitCode {
         ["wf", target] => well_formed(target),
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
+        ["xslt", "--assertions", stylesheet, rest @ ..] => match xslt_arguments(rest) {
+            Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params, true),
+            None => usage(),
+        },
         ["xslt", stylesheet, rest @ ..] => match xslt_arguments(rest) {
-            Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params),
+            Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params, false),
             None => usage(),
         },
         _ => usage(),

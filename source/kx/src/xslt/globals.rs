@@ -135,7 +135,11 @@ impl Transformer {
         if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
-        let result = self.outside(ctx, |s, ctx| s.global_value(decl, ctx));
+        // Section 8.3: an error here is not caught by an xsl:try around the reference.
+        let result = self.outside(ctx, |s, ctx| s.global_value(decl, ctx)).map_err(|mut e| {
+            e.from_global = true;
+            e
+        });
         (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.frame, ctx.tunnel) = saved;
         ctx.state.end_global(g, result.as_ref().ok().cloned());
         result

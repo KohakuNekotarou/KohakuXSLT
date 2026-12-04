@@ -158,6 +158,19 @@ impl XsltState {
         lock(&self.dynamic).pop();
     }
 
+    /// How deep the stacks instructions push and pop are now: current()'s, Dynamic's, the attribute sets being
+    /// evaluated (for restore_depths).
+    pub(crate) fn depths(&self) -> [usize; 3] {
+        [lock(&self.current).len(), lock(&self.dynamic).len(), lock(&self.attribute_sets).len()]
+    }
+
+    /// The stacks cut back to depths, after an error caught (section 8.3).
+    pub(crate) fn restore_depths(&self, [current, dynamic, sets]: [usize; 3]) {
+        lock(&self.current).truncate(current);
+        lock(&self.dynamic).truncate(dynamic);
+        lock(&self.attribute_sets).truncate(sets);
+    }
+
     /// The XSLT parts of the dynamic context now: all absent outside the instructions that set them.
     pub(crate) fn dynamic(&self) -> Dynamic {
         lock(&self.dynamic).last().cloned().unwrap_or_default()

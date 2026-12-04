@@ -422,10 +422,10 @@ fn context_argument(call: &CallContext<'_>, ty: &SeqTypeC) -> R {
 // --- Errors ---
 
 fn raise_error(a: &Args) -> XPathError {
-    let (mut local, mut uri) = ("FOER0000".to_owned(), String::new());
+    let (mut local, mut uri) = ("FOER0000".to_owned(), None);
     if let Some(q) = a.first().and_then(|arg| optional_atomic(arg)).and_then(Atomic::as_qname) {
         local.clone_from(&q.local);
-        uri = if q.uri == ERR_NAMESPACE { String::new() } else { q.uri.clone() };
+        uri = (q.uri != ERR_NAMESPACE).then(|| q.uri.clone());
     }
     let message = match a.get(1) {
         Some(m) => optional_atomic(m).and_then(Atomic::as_str).unwrap_or_default().to_owned(),
@@ -433,6 +433,8 @@ fn raise_error(a: &Args) -> XPathError {
     };
     let mut e = XPathError::new(local, message);
     e.code_namespace = uri;
+    // What xsl:catch sees as err:value, and whether err:description has a value (XSLT 3.0 section 8.3).
+    e.detail = Some(crate::core::error::ErrorDetail::new(a.get(2).cloned().unwrap_or_default(), a.len() >= 2));
     e
 }
 

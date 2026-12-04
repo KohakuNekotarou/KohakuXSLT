@@ -28,12 +28,25 @@ const CASE_TIME_LIMIT_MS: u32 = 5_000;
 const ERR_IN_BRACES: &str = "Q{http://www.w3.org/2005/xqt-errors}";
 
 /// An error's code as the catalog writes it: the local name for the standard errors, Q{uri}local for one in a
-/// namespace of its own.
+/// namespace of its own (Q{}local in none).
 fn code_of(e: &XPathError) -> String {
-    if e.code_namespace.is_empty() || ERR_IN_BRACES.strip_prefix("Q{").and_then(|s| s.strip_suffix('}')) == Some(e.code_namespace.as_str()) {
-        e.code.clone()
-    } else {
-        format!("Q{{{}}}{}", e.code_namespace, e.code)
+    match e.code_namespace.as_deref() {
+        Some(uri) if format!("Q{{{uri}}}") != ERR_IN_BRACES => format!("Q{{{uri}}}{}", e.code),
+        _ => e.code.clone(),
+    }
+}
+
+/// The code an error element expects, written as code_of writes one: a prefixed code with the prefix the element's
+/// namespaces give it (assert-006).
+fn expected_code(assertion: &NodeRef, code: &str) -> String {
+    let code = code.strip_prefix(ERR_IN_BRACES).unwrap_or(code);
+    let Some((prefix, local)) = code.split_once(':').filter(|_| !code.starts_with("Q{")) else {
+        return code.to_owned();
+    };
+    match namespaces_of(assertion).into_iter().find(|(p, _)| p == prefix) {
+        Some((_, uri)) if format!("Q{{{uri}}}") == ERR_IN_BRACES => local.to_owned(),
+        Some((_, uri)) => format!("Q{{{uri}}}{local}"),
+        None => code.to_owned(),
     }
 }
 
@@ -105,6 +118,9 @@ fn unsatisfied(dependencies: &[(String, String, bool)]) -> Option<String> {
                 return Some(format!("spec {value}"));
             }
             continue;
+        }
+        if kind == "enable_assertions" {
+            continue; // either way: the case runs with assertions as it asks (Test::assertions)
         }
         if has(kind, value) != *wanted {
             return Some(format!("dependency {kind}={value}{}", if *wanted { "" } else { " (absent)" }));
@@ -326,6 +342,8 @@ struct Test {
     /// output tree="no": the raw result, not a tree.
     tree: Option<bool>,
     serialize: bool,
+    /// The enable_assertions dependency: xsl:assert is evaluated.
+    assertions: bool,
     unusable: String,
     failed: String,
 }
@@ -342,7 +360,7 @@ fn read_initial_params(t: &mut Test, element: &NodeRef) {
 }
 
 fn read_test(test: &NodeRef, folder: &Path) -> Test {
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -415,6 +433,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     if matches!(test.initial, Initial::Default) && env.context.is_some() {
         transformer.initial = Initial::Mode { name: None, select: None };
     }
+    transformer.assertions = test.assertions;
     transformer.initial_params = test.initial_params.clone();
     transformer.initial_tunnel_params = test.initial_tunnel_params.clone();
     if let Some(tree) = test.tree {
@@ -522,7 +541,7 @@ impl Judge<'_> {
             "error" => {
                 let code = trim(&attribute(assertion, "code")).to_owned();
                 match &self.outcome.error {
-                    Some(e) if !is_own_error(&e.code) && (code == "*" || code_of(e) == code.strip_prefix(ERR_IN_BRACES).unwrap_or(&code)) => Tri::True,
+                    Some(e) if !is_own_error(&e.code) && (code == "*" || code_of(e) == expected_code(assertion, &code)) => Tri::True,
                     Some(_) => self.note(&format!("the error {code}")),
                     None => self.note(&format!("an error {code}")),
                 }
@@ -796,7 +815,9 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
                     verdict = Some(Verdict::new("fail", env.failed.clone()));
                 }
             }
-            let t = test.as_ref().map(|t| read_test(t, &set_folder));
+            // The case's enable_assertions over its set's.
+            let assertions = dependencies.iter().rev().find(|(kind, ..)| kind == "enable_assertions").is_some_and(|(.., wanted)| *wanted);
+            let t = test.as_ref().map(|t| Test { assertions, ..read_test(t, &set_folder) });
             let stylesheet = t.as_ref().and_then(|t| t.stylesheet.clone()).or_else(|| env.stylesheet.clone());
             if verdict.is_none() {
                 verdict = match (&t, &stylesheet) {
@@ -939,6 +960,8 @@ mod tests {
             case("string-exact", "spaced.xsl", "", "<assert-string-value normalize-space='false'>s</assert-string-value>"),
             // An error code in a namespace of its own is compared as Q{uri}local.
             case("coded", "coded.xsl", "", "<error code='Q{urn:e}E1'/>"),
+            // A prefixed code: the prefix is the error element's (assert-006).
+            case("coded-prefixed", "coded.xsl", "", "<error xmlns:e='urn:e' code='e:E1'/>"),
             case("assert", "one.xsl", "", "<assert>/out = '1'</assert>"),
             case("string", "one.xsl", "", "<assert-string-value>1</assert-string-value>"),
             case("wrong", "one.xsl", "", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
@@ -977,7 +1000,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));

@@ -1,6 +1,9 @@
 //! The errors the library reports. Nothing panics on bad input: every failure is one of these, returned.
 
 use std::fmt;
+use std::sync::Arc;
+
+use crate::xdm::item::Item;
 
 /// A document that is not well-formed XML, or that the parser refuses to read. `code`: "XML-WF" (well-formedness),
 /// "XML-NS" (namespaces), "XML-ENC" (encoding), "XML-LIMIT" (a limit was reached), "XML-IO" (an external entity or
@@ -42,16 +45,55 @@ pub struct Place {
     pub column: u32,
 }
 
+/// What an error carries besides its code and message: a value (fn:error's third argument, the document of a
+/// terminating xsl:message or a failed xsl:assert), and whether a description was given (fn:error called with fewer
+/// than two arguments has none). Two errors' details are equal when they are the same detail.
+#[derive(Clone)]
+pub struct ErrorDetail(pub Arc<(Vec<Item>, bool)>);
+
+impl ErrorDetail {
+    pub fn new(value: Vec<Item>, described: bool) -> Self {
+        Self(Arc::new((value, described)))
+    }
+
+    pub fn value(&self) -> &[Item] {
+        &self.0.0
+    }
+
+    pub fn described(&self) -> bool {
+        self.0.1
+    }
+}
+
+impl PartialEq for ErrorDetail {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ErrorDetail {}
+
+impl fmt::Debug for ErrorDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ErrorDetail({} items, described: {})", self.0.0.len(), self.0.1)
+    }
+}
+
 /// An error in an XPath expression, found reading it or evaluating it. `code`: the error's name in the
 /// specifications ("XPST0003", "FOAR0001", ...) or the library's own ("KXNI0001": not built yet; "KXLM0001" ...:
-/// a limit); `code_namespace`: "" for the standard error namespace (fn:error can raise others).
+/// a limit); `code_namespace`: None for the standard error namespace, else the code's own ("" for no namespace:
+/// fn:error, xsl:message and xsl:assert can raise such codes); `detail`: what fn:error, xsl:message or xsl:assert
+/// gave besides (None for other errors); `from_global`: raised in evaluating a global variable or stylesheet
+/// parameter, which no xsl:try around a reference to it catches (XSLT 3.0 section 8.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XPathError {
     pub code: String,
-    pub code_namespace: String,
+    pub code_namespace: Option<String>,
     pub message: String,
     pub line: u32,
     pub column: u32,
+    pub detail: Option<ErrorDetail>,
+    pub from_global: bool,
 }
 
 impl XPathError {
@@ -62,7 +104,7 @@ impl XPathError {
 
     /// An error at `at`.
     pub fn at(code: impl Into<String>, message: impl Into<String>, at: Place) -> Self {
-        Self { code: code.into(), code_namespace: String::new(), message: message.into(), line: at.line, column: at.column }
+        Self { code: code.into(), code_namespace: None, message: message.into(), line: at.line, column: at.column, detail: None, from_global: false }
     }
 
     /// This error, given the place `at` if it has none.

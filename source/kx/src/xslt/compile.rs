@@ -80,7 +80,7 @@ const ELEMENT_CONTENT: &[(&str, &[&str])] = &[
 
 /// The XSLT elements that are a part of certain elements only (XTSE0010 elsewhere).
 const PART_PARENTS: &[(&str, &[&str])] =
-    &[("matching-substring", &["analyze-string"]), ("non-matching-substring", &["analyze-string"]), ("on-completion", &["iterate"])];
+    &[("catch", &["try"]), ("matching-substring", &["analyze-string"]), ("non-matching-substring", &["analyze-string"]), ("on-completion", &["iterate"])];
 
 /// The declarations whose name may not be in a reserved namespace (section 3.7.1, XTSE0080; xsl:function's is checked
 /// with its other rules).
@@ -94,7 +94,7 @@ const DECLARATIONS: &[&str] = &[
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "accumulator-rule", "catch", "example-element", "output-character", "override", "package",
+    "accept", "accumulator-rule", "example-element", "output-character", "override", "package",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
@@ -104,8 +104,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "array", "assert", "evaluate", "fork", "map", "map-entry", "on-empty", "on-non-empty", "result-document", "source-document", "try",
-    "where-populated",
+    "array", "evaluate", "fork", "result-document", "source-document",
 ];
 
 pub(super) struct Local {
@@ -1002,12 +1001,16 @@ impl Compiler {
         // Compiled all the same, so that its static errors are reported; an empty one stays empty (what a static
         // rule says of content is said of it).
         let mut body = result?;
+        let conditional = super::conditional::is_conditional(&body)?;
         // The variables it binds that no expression referred to are left out: a variable that is not referenced
         // need not be evaluated, and its value could only raise an error (section 9.11: whether it is, is
         // implementation-dependent).
         let unused: Vec<usize> = self.scope.get(mark..).unwrap_or_default().iter().filter(|l| !l.used).map(|l| l.slot).collect();
         if !unused.is_empty() {
             body.retain(|i| !matches!(i, Instr::Variable { slot, .. } if unused.contains(slot)));
+        }
+        if conditional {
+            body = vec![Instr::Conditional(body)];
         }
         Ok(match self.backwards(parent) {
             Some(fail) if !body.is_empty() => vec![fail],
@@ -1346,6 +1349,9 @@ impl Compiler {
             "merge" => self.merge(e)?,
             "number" => self.number(e)?,
             "analyze-string" | "iterate" | "next-iteration" | "break" => self.loop_instruction(e, &local)?,
+            "try" | "assert" => self.guarded_instruction(e, &local)?,
+            "on-empty" | "on-non-empty" | "where-populated" => self.conditional_instruction(e, &local)?,
+            "map" | "map-entry" => self.map_instruction(e, &local)?,
             "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fallback" => return Ok(None),

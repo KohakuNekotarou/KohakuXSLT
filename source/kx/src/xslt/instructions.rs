@@ -218,6 +218,19 @@ pub(crate) enum Instr {
     Break(Box<super::iterate::Ending>),
     /// xsl:merge (section 15).
     Merge(Box<super::group::Merge>),
+    /// xsl:try (section 8.3).
+    Try(Box<super::try_catch::TryC>),
+    /// xsl:assert (section 23.2).
+    Assert(Box<super::try_catch::AssertC>),
+    /// A sequence constructor with xsl:on-empty or xsl:on-non-empty (section 8.4), which it evaluates itself.
+    Conditional(Body),
+    OnEmpty(Box<super::iterate::Ending>),
+    OnNonEmpty(Box<super::iterate::Ending>),
+    /// xsl:where-populated (section 8.4.1).
+    WherePopulated(Body),
+    /// xsl:map (section 21.3): the maps of its content merged.
+    Map(Body),
+    MapEntry(Box<super::maps::MapEntryC>),
     /// xsl:perform-sort (section 13.2): select's items, or the content's, sorted.
     PerformSort { select: Option<Expr>, sort: Vec<SortKey>, body: Body },
     CallTemplate { template: usize, params: Vec<WithParam> },

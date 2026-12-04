@@ -115,7 +115,10 @@ fn run_full_in(xsl: &str, source: Option<&str>, options: &CompileOptions, config
 
 /// An error's code: the local name for the standard errors, Q{uri}local for one in a namespace of its own.
 fn code_of(e: &crate::core::error::XPathError) -> String {
-    if e.code_namespace.is_empty() || e.code_namespace == crate::xpath::context::ERR_NAMESPACE { e.code.clone() } else { format!("Q{{{}}}{}", e.code_namespace, e.code) }
+    match e.code_namespace.as_deref() {
+        Some(uri) if uri != crate::xpath::context::ERR_NAMESPACE => format!("Q{{{uri}}}{}", e.code),
+        _ => e.code.clone(),
+    }
 }
 
 fn describe(results: &super::Results) -> String {

@@ -5,6 +5,7 @@
 mod analyze;
 mod attribute_table;
 mod compile;
+mod conditional;
 mod declarations;
 pub(crate) mod eval;
 mod functions;
@@ -13,15 +14,18 @@ mod group;
 mod instructions;
 mod iterate;
 mod keys;
+mod maps;
 mod modules;
 mod number;
 mod out;
 mod output;
 mod patterns;
+mod record;
 mod sort;
 mod static_eval;
 mod strip;
 mod templates;
+mod try_catch;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
@@ -38,6 +42,8 @@ mod tests_keys;
 mod tests_number;
 #[cfg(test)]
 mod tests_regex_iterate;
+#[cfg(test)]
+mod tests_try_conditional;
 #[cfg(test)]
 mod tests_modules;
 #[cfg(test)]

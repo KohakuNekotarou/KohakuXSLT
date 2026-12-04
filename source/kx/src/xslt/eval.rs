@@ -78,6 +78,8 @@ pub struct Transformer {
     /// The raw result made a tree (a document node), as build-tree="yes" does; false: the raw result itself. The
     /// stylesheet's unnamed output definition sets it; the host may change it (section 2.3.6).
     pub build_tree: bool,
+    /// Whether xsl:assert instructions are evaluated (section 23.2: disabled by default).
+    pub assertions: bool,
 }
 
 /// The state of the instruction being evaluated: its focus and the frame of its template's local variables.
@@ -101,7 +103,7 @@ pub(super) struct Ctx<'a> {
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
         let build_tree = stylesheet.build_tree;
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree }
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false }
     }
 
     /// Runs the transformation in dc.
@@ -499,8 +501,22 @@ impl Transformer {
     /// would, then the sequence constructor's result (section 5.7.1); with terminate, the transformation ends with
     /// error-code (XTMM9000 by default, and for a value that is no EQName).
     fn message(&self, value: &Content, terminate: &Option<Avt>, error_code: &Option<Avt>, bindings: &[(String, String)], ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
-        // Section 23.1: a dynamic error in evaluating select or the content does not fail the transformation; the
-        // message is then one that tells of it. What this processor does not implement, and its limits, still stop it.
+        let content = self.message_content(value, ctx)?;
+        let stop = match terminate {
+            None => false,
+            Some(t) => match self.avt(t, ctx)?.trim() {
+                "yes" | "true" | "1" => true,
+                "no" | "false" | "0" => false,
+                other => return Err(XPathError::new("XTDE0030", format!("terminate=\"{other}\" is not yes or no"))),
+            },
+        };
+        self.send_message(content, stop, error_code, bindings, "XTMM9000", ctx)
+    }
+
+    /// The content of the message xsl:message or xsl:assert writes: a new document (section 23.1). A dynamic error in
+    /// evaluating select or the content does not fail the transformation; the message then tells of it. What this
+    /// processor does not implement, and its limits, still stop it.
+    pub(super) fn message_content(&self, value: &Content, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
         let document = match self.message_document(value, ctx) {
             Ok(document) => document,
             Err(e) if !e.code.starts_with("KX") => {
@@ -510,29 +526,30 @@ impl Transformer {
             }
             Err(e) => return Err(e),
         };
-        let content = vec![Item::Node(NodeRef::root(&document))];
-        let stop = match terminate {
-            None => false,
-            Some(t) => match self.avt(t, ctx)?.trim() {
-                "yes" | "true" | "1" => true,
-                "no" | "false" | "0" => false,
-                other => return Err(XPathError::new("XTDE0030", format!("terminate=\"{other}\" is not yes or no"))),
-            },
-        };
+        Ok(vec![Item::Node(NodeRef::root(&document))])
+    }
+
+    /// The message written; with stop, the error that ends the transformation: error-code's (default_code by
+    /// default, and for a value that is no EQName), with the message's document as its value (err:value, section
+    /// 8.3).
+    pub(super) fn send_message(&self, content: Sequence, stop: bool, error_code: &Option<Avt>, bindings: &[(String, String)], default_code: &str, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
         let text = content.iter().map(string_value).collect::<Result<Vec<_>, _>>()?.join(" ");
-        ctx.state.add_message(Message { content, terminate: stop });
+        ctx.state.add_message(Message { content: content.clone(), terminate: stop });
         if !stop {
             return Ok(());
         }
         let (code, namespace) = match error_code {
-            None => ("XTMM9000".to_owned(), ERR_NAMESPACE.to_owned()),
-            Some(c) => match Self::computed_name(&self.avt(c, ctx)?, None, bindings, false, ["XTMM9000"; 3]) {
-                Ok(name) => (name.local, name.uri),
-                Err(_) => ("XTMM9000".to_owned(), ERR_NAMESPACE.to_owned()),
+            None => (default_code.to_owned(), None),
+            // An EQName: unprefixed, in no namespace.
+            Some(c) => match Self::computed_name(&self.avt(c, ctx)?, None, bindings, false, [default_code; 3]) {
+                Ok(name) => (name.local, (name.uri != ERR_NAMESPACE).then_some(name.uri)),
+                Err(_) => (default_code.to_owned(), None),
             },
         };
-        let mut e = XPathError::new(code, format!("xsl:message terminated the transformation: {text}"));
+        let what = if default_code == "XTMM9001" { "an xsl:assert failed" } else { "xsl:message terminated the transformation" };
+        let mut e = XPathError::new(code, format!("{what}: {text}"));
         e.code_namespace = namespace;
+        e.detail = Some(crate::core::error::ErrorDetail::new(content, true));
         Err(e)
     }
 
@@ -794,6 +811,14 @@ impl Transformer {
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
             }
             Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
+            Instr::Try(t) => self.try_instruction(t, ctx, out)?,
+            Instr::Assert(a) => self.assert(a, ctx)?,
+            Instr::Conditional(body) => self.conditional(body, ctx, out)?,
+            // Only in an Instr::Conditional, which evaluates them itself.
+            Instr::OnEmpty(ending) | Instr::OnNonEmpty(ending) => self.ending(ending, ctx, out)?,
+            Instr::WherePopulated(body) => self.where_populated(body, ctx, out)?,
+            Instr::Map(body) => self.xsl_map(body, ctx, out)?,
+            Instr::MapEntry(m) => self.xsl_map_entry(m, ctx, out)?,
             Instr::Text(_)
             | Instr::TextTemplate(_)
             | Instr::Sequence(_)
