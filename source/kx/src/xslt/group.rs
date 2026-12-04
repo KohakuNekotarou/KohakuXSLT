@@ -49,6 +49,10 @@ pub(crate) struct Dynamic {
     pub(crate) group: Option<Arc<GroupFrame>>,
     pub(crate) merge: Option<Arc<MergeFrame>>,
     pub(crate) captures: Option<Arc<[String]>>,
+    /// The current output URI (section 25.3; None: absent).
+    pub(crate) output: Option<Arc<str>>,
+    /// Whether instructions are evaluated in final output state (section 25.2; false: temporary output state).
+    pub(crate) final_output: bool,
 }
 
 /// A grouping key's bucket (section 14.1): keys equal under the rules of deep-equal (fn:distinct-values' equality,
@@ -313,10 +317,20 @@ impl Transformer {
     /// variable's value, a pattern (sections 14.2, 15.6, 17.2).
     pub(super) fn outside<T>(&self, ctx: &mut Ctx<'_>, work: impl FnOnce(&Self, &mut Ctx<'_>) -> Result<T, XPathError>) -> Result<T, XPathError> {
         let d = ctx.state.dynamic();
-        if d.group.is_none() && d.merge.is_none() && d.captures.is_none() {
+        if d.group.is_none() && d.merge.is_none() && d.captures.is_none() && d.output.is_none() && !d.final_output {
             return work(self, ctx);
         }
         self.with_dynamic(Dynamic::default(), ctx, work)
+    }
+
+    /// Runs work in temporary output state (section 25.2), the current output URI kept (section 25.3.1): the content
+    /// of a variable, a parameter, a sort key or a merge key.
+    pub(super) fn temporary<T>(&self, ctx: &mut Ctx<'_>, work: impl FnOnce(&Self, &mut Ctx<'_>) -> Result<T, XPathError>) -> Result<T, XPathError> {
+        let d = ctx.state.dynamic();
+        if !d.final_output {
+            return work(self, ctx);
+        }
+        self.with_dynamic(Dynamic { final_output: false, ..d }, ctx, work)
     }
 
     /// Runs work for each item of population as the context item (at its position, the population's size as the
@@ -498,6 +512,7 @@ impl Transformer {
                 for uri in &uris {
                     let text = string_value(uri)?;
                     let absolute = if crate::core::uri::is_absolute(&text) || source.base_uri.is_empty() { text.clone() } else { crate::core::uri::resolve_reference(&text, &source.base_uri).unwrap_or(text) };
+                    ctx.dc.check_readable(&absolute)?;
                     let doc = ctx.dc.document(&absolute, &source.base_uri).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
                     documents.push(Item::Node(NodeRef::root(&doc)));
                 }

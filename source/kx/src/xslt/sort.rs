@@ -320,11 +320,12 @@ impl Transformer {
             ctx.dc.tick()?;
             let value = match &key.select {
                 Some(select) => self.eval(select, ctx)?,
-                None => {
+                // The content is evaluated in temporary output state (section 25.2).
+                None => self.temporary(ctx, |s, ctx| {
                     let mut items = SequenceOut::default();
-                    self.body(&key.body, ctx, &mut items)?;
-                    items.items
-                }
+                    s.body(&key.body, ctx, &mut items)?;
+                    Ok(items.items)
+                })?,
             };
             let mut atoms = Sequence::new();
             for item in &value {

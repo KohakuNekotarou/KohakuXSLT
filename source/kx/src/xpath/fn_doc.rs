@@ -59,6 +59,9 @@ fn text_resource(call: &mut CallContext<'_>, href: &str) -> Result<Arc<TextResou
         return Err(unread(format!("{absolute}: a URI with a fragment identifier (#) is not read")));
     }
     let base = call.site.base_uri.clone();
+    if let Some((code, message)) = call.dynamic.unreadable(&absolute) {
+        return Err(TextError { code, message: message.to_owned() });
+    }
     call.dynamic.text_resource(&absolute, &base).map_err(|why| unread(format!("cannot read {absolute}: {why}")))
 }
 
@@ -139,6 +142,7 @@ fn document(call: &mut CallContext<'_>, uri: &str) -> Result<Arc<Document>, XPat
         return Err(XPathError::new("FODC0002", format!("{absolute}: a fragment identifier (#) is not read")));
     }
     let base = call.site.base_uri.clone();
+    call.dynamic.check_readable(&absolute)?;
     call.dynamic.document(&absolute, &base).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))
 }
 

@@ -196,7 +196,9 @@ impl Transformer {
             return Err(error);
         };
         (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.tunnel, ctx.breaking) = saved;
-        ctx.state.restore_depths(depths);
+        for uri in ctx.state.restore_depths(depths) {
+            ctx.dc.allow_reading(&uri);
+        }
         Self::bind_error(t, error, ctx);
         self.ending(&catch.value, ctx, out)
     }

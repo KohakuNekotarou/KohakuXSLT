@@ -172,6 +172,9 @@ pub struct DynamicContext {
     evaluations: u32,
     /// Calls of function items under way, one inside another.
     call_depth: u32,
+    /// Calls of function items (call_function) under way: a host language's function may answer otherwise inside
+    /// them (XSLT's current output URI is absent).
+    item_calls: u32,
     /// The seed fn:random-number-generator takes when it is given none, chosen once an evaluation.
     implicit_seed: Option<u64>,
     /// The current dateTime, read from the clock once an evaluation.
@@ -193,6 +196,9 @@ pub struct DynamicContext {
     pub collations: Arc<Collations>,
     /// The collations named so far, by absolute URI: a few, emptied when full.
     named_collations: HashMap<String, Arc<Collation>>,
+    /// The resources a host language has written, by absolute URI, with the error reading one is: its code (XSLT's
+    /// XTDE1500) and message.
+    unreadable: HashMap<String, (&'static str, String)>,
     /// What a host language keeps for its own functions to reach (XSLT's transformation: current(), the global
     /// variables, the stylesheet functions' bodies).
     pub extension: Option<Arc<dyn Any + Send + Sync>>,
@@ -309,6 +315,48 @@ impl DynamicContext {
         self.call_depth = self.call_depth.saturating_sub(1);
     }
 
+    pub(crate) fn enter_item_call(&mut self) {
+        self.item_calls += 1;
+    }
+
+    pub(crate) fn leave_item_call(&mut self) {
+        self.item_calls = self.item_calls.saturating_sub(1);
+    }
+
+    /// Whether a call of a function item (a dynamic function call, a higher-order function's call) is under way.
+    pub fn in_function_item_call(&self) -> bool {
+        self.item_calls > 0
+    }
+
+    /// Whether the document or text resource at absolute_uri has been read in this context.
+    pub fn has_read(&self, absolute_uri: &str) -> bool {
+        self.loaded_documents.get(absolute_uri).is_some_and(Result::is_ok) || self.loaded_texts.get(absolute_uri).is_some_and(Result::is_ok)
+    }
+
+    /// Reading the resource at absolute_uri is the error code with message from now on (until allow_reading): the
+    /// functions that read ask unreadable or check_readable first.
+    pub fn forbid_reading(&mut self, absolute_uri: String, code: &'static str, message: String) {
+        self.unreadable.insert(absolute_uri, (code, message));
+    }
+
+    /// Takes back what forbid_reading said of absolute_uri.
+    pub fn allow_reading(&mut self, absolute_uri: &str) {
+        self.unreadable.remove(absolute_uri);
+    }
+
+    /// The error code and message reading the resource at absolute_uri is, if forbid_reading made it one.
+    pub fn unreadable(&self, absolute_uri: &str) -> Option<(&'static str, &str)> {
+        self.unreadable.get(absolute_uri).map(|(code, message)| (*code, message.as_str()))
+    }
+
+    /// unreadable as an error.
+    pub fn check_readable(&self, absolute_uri: &str) -> Result<(), XPathError> {
+        match self.unreadable(absolute_uri) {
+            Some((code, message)) => Err(XPathError::new(code, message)),
+            None => Ok(()),
+        }
+    }
+
     /// The current dateTime (F&O 3.1 section 15.3): the clock read once for the whole evaluation (its execution scope),
     /// to the millisecond, in the implicit timezone and with it as its timezone.
     pub(crate) fn current_date_time(&mut self) -> DateTimeValue {
@@ -419,6 +467,7 @@ impl DynamicContext {
         if self.evaluations == 0 {
             self.ticks = 0;
             self.call_depth = 0;
+            self.item_calls = 0;
             self.implicit_seed = None;
             self.current = None;
             self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));
@@ -432,6 +481,7 @@ impl DynamicContext {
     pub fn begin_outer(&mut self) -> Result<(), XPathError> {
         let saved = self.begin_evaluation(0)?;
         self.slots = saved;
+        self.unreadable.clear();
         Ok(())
     }
 

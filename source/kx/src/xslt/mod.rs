@@ -22,6 +22,7 @@ mod out;
 mod output;
 mod patterns;
 mod record;
+mod result_document;
 mod sort;
 mod static_eval;
 mod strip;
@@ -48,6 +49,8 @@ mod tests_parentless;
 #[cfg(test)]
 mod tests_regex_iterate;
 #[cfg(test)]
+mod tests_result_document;
+#[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]
 mod tests_modules;
@@ -63,7 +66,7 @@ mod tests_static;
 mod tests_templates;
 
 pub use compile::{CompileOptions, compile};
-pub use eval::{Initial, Message, Results, Transformer};
+pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};
 pub use instructions::Stylesheet;
 
 /// The XSLT namespace.

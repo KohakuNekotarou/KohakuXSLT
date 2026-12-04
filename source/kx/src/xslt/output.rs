@@ -3,6 +3,7 @@
 //! xsl:output does not have, XTSE1560 for declarations of one definition that disagree.
 
 use super::compile::{Compiler, static_error, xslt_output_defaults};
+use super::eval::OutputFormat;
 use crate::core::error::XPathError;
 use crate::serialize::SerializationParams;
 use crate::serialize::params::PARAMETER_NAMES;
@@ -41,7 +42,7 @@ impl Compiler {
     /// suppress-indentation take the names of all of them. The unnamed definition is read into params (method_given:
     /// whether it gives a method); a named one waits for xsl:result-document. Some(the unnamed definition's
     /// build-tree) when it gives one.
-    pub(super) fn output_definitions(&mut self, decls: &[OutputDecl], params: &mut SerializationParams, method_given: &mut bool) -> Result<Option<bool>, XPathError> {
+    pub(super) fn output_definitions(&mut self, decls: &[OutputDecl], params: &mut SerializationParams, method_given: &mut bool, named: &mut Vec<(QNameValue, OutputFormat)>) -> Result<Option<bool>, XPathError> {
         let mut build_tree = None;
         let mut definitions: Vec<(Option<QNameValue>, Vec<&OutputDecl>)> = Vec::new();
         for d in decls {
@@ -78,12 +79,12 @@ impl Compiler {
                 let which = name.as_ref().map_or_else(|| "the unnamed output definition".to_owned(), |n| format!("the output definition {}", n.local));
                 return Err(static_error("XTSE1560", format!("two xsl:output declarations of {which} give {} different values", c.0)));
             }
-            if name.is_some() {
-                continue;
-            }
+            // A named definition is read into a format of its own, for xsl:result-document (section 25.1).
+            let (mut own, mut own_method_given, mut own_build_tree) = (xslt_output_defaults(), false, None);
+            let (params, method_given) = if name.is_some() { (&mut own, &mut own_method_given) } else { (&mut *params, &mut *method_given) };
             for (attribute, d, value, _) in &chosen {
                 if *attribute == "build-tree" {
-                    build_tree = Some(compared(value) == "yes");
+                    own_build_tree = Some(compared(value) == "yes");
                 }
                 self.enter(d.module);
                 read_output(&self.doc, d.element, &[((*attribute).to_owned(), (*value).to_owned())], params, method_given)?;
@@ -108,6 +109,13 @@ impl Compiler {
                     params.suppress_indentation.append(&mut one.suppress_indentation);
                 }
             }
+            match name {
+                None => build_tree = own_build_tree,
+                Some(n) => {
+                    let build_tree = own_build_tree.unwrap_or(!matches!(own.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
+                    named.push((n.clone(), OutputFormat { params: own, method_given: own_method_given, build_tree }));
+                }
+            }
         }
         Ok(build_tree)
     }
@@ -120,21 +128,28 @@ impl Compiler {
         let base = self.element_base_uri(e);
         let href = href.trim();
         let uri = if crate::core::uri::is_absolute(href) || base.is_empty() { href.to_owned() } else { crate::core::uri::resolve_reference(href, &base).unwrap_or_else(|| href.to_owned()) };
-        let resources = &self.static_dc.resources;
-        let doc = match resources.load_document(&uri, &base) {
-            Ok(doc) => doc,
-            Err(why) if resources.load_text(&uri, &base).is_ok() => return Err(XPathError::new("SEPM0017", format!("the parameter document {uri} is not well-formed: {why}"))),
-            Err(_) => return Ok(Vec::new()),
-        };
-        let (cdata, suppress) = (std::mem::take(&mut params.cdata_section_elements), std::mem::take(&mut params.suppress_indentation));
-        let given = params
-            .apply_element(&crate::tree::NodeRef::document_element(&doc))
-            .map_err(|err| if err.code.starts_with("SE") { err } else { XPathError::new("SEPM0017", format!("{uri} is no parameter document: {}", err.message)) })?;
-        params.cdata_section_elements.splice(0..0, cdata);
-        params.suppress_indentation.splice(0..0, suppress);
-        *method_given |= given.iter().any(|g| g == "method");
-        Ok(given)
+        read_parameter_document(&self.static_dc.resources, &uri, &base, params, method_given)
     }
+}
+
+/// The output:serialization-parameters document at uri (base: the static base URI the resolver is told) read over
+/// params (section 26, Serialization 3.1 section 3.1), its cdata-section-elements and suppress-indentation joining
+/// those of params; the names of the parameters it gives. A document that cannot be found is ignored; one that is
+/// ill-formed or no parameter document is SEPM0017.
+pub(crate) fn read_parameter_document(resources: &crate::xpath::resources::Resources, uri: &str, base: &str, params: &mut SerializationParams, method_given: &mut bool) -> Result<Vec<String>, XPathError> {
+    let doc = match resources.load_document(uri, base) {
+        Ok(doc) => doc,
+        Err(why) if resources.load_text(uri, base).is_ok() => return Err(XPathError::new("SEPM0017", format!("the parameter document {uri} is not well-formed: {why}"))),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let (cdata, suppress) = (std::mem::take(&mut params.cdata_section_elements), std::mem::take(&mut params.suppress_indentation));
+    let given = params
+        .apply_element(&crate::tree::NodeRef::document_element(&doc))
+        .map_err(|err| if err.code.starts_with("SE") { err } else { XPathError::new("SEPM0017", format!("{uri} is no parameter document: {}", err.message)) })?;
+    params.cdata_section_elements.splice(0..0, cdata);
+    params.suppress_indentation.splice(0..0, suppress);
+    *method_given |= given.iter().any(|g| g == "method");
+    Ok(given)
 }
 
 /// Reads the attributes in no namespace of the xsl:output element e (as its shadow attributes make them) into params

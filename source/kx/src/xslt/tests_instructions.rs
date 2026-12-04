@@ -151,9 +151,9 @@ fn xslt_functions_of_instructions_to_come() {
     assert_eq!(run("<xsl:sequence select=\"accumulator-after('a')\"/>"), "XTDE3340");
     assert_eq!(run("<xsl:value-of select='string-length(regex-group(1))'/>"), "0");
     assert_eq!(run("<xsl:sequence select=\"document('a.xml')\"/>"), "XTDE1162");
-    for call in ["current-output-uri()", "stream-available('a.xml')"] {
-        assert_eq!(run(&format!("<xsl:sequence select=\"{call}\"/>")), "KXNI0001", "{call}");
-    }
+    // With no base output URI, the current output URI is absent (section 25.3.1).
+    assert_eq!(run("<xsl:value-of select='count(current-output-uri())'/>"), "0");
+    assert_eq!(run("<xsl:sequence select=\"stream-available('a.xml')\"/>"), "KXNI0001");
 }
 
 #[test]

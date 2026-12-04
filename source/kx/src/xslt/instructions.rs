@@ -22,6 +22,8 @@ pub struct Stylesheet {
     pub(crate) output: SerializationParams,
     /// Whether xsl:output gave the method (else it follows the result's first element, section 26.1).
     pub(crate) output_method_given: bool,
+    /// The named output definitions (section 26), for xsl:result-document's format.
+    pub(crate) named_outputs: Vec<(QNameValue, super::eval::OutputFormat)>,
     /// Whether html in the XHTML namespace as the result's first element makes the default method xhtml: not when
     /// the principal stylesheet module's outermost element has the version 1.0 (section 26.1).
     pub(crate) xhtml_by_default: bool,
@@ -203,6 +205,8 @@ pub(crate) enum Instr {
     Namespace { name: Avt, value: Content },
     Document(Body),
     Message { value: Content, terminate: Option<Avt>, error_code: Option<Avt>, bindings: Vec<(String, String)> },
+    /// xsl:result-document (section 25.1).
+    ResultDocument(Box<super::result_document::ResultDocumentC>),
     /// implicit: no select attribute (child::node()).
     ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam>, sort: Vec<SortKey> },
     /// xsl:for-each-group (section 14).

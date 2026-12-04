@@ -41,6 +41,16 @@ pub(crate) struct XsltState {
     /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
     /// and the key of its arguments (globals::call_key).
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
+    outputs: Mutex<Outputs>,
+}
+
+/// The final result trees xsl:result-document made.
+#[derive(Default)]
+struct Outputs {
+    /// In the order they were made, each with whether it is the principal result.
+    list: Vec<(super::eval::SecondaryResult, bool)>,
+    /// Their URIs (XTDE1490).
+    uris: HashSet<String>,
 }
 
 /// A node's identity (expr_path::node_key).
@@ -71,6 +81,7 @@ impl XsltState {
             selections: Mutex::default(),
             attribute_sets: Mutex::default(),
             results: Mutex::default(),
+            outputs: Mutex::default(),
         }
     }
 
@@ -159,16 +170,42 @@ impl XsltState {
     }
 
     /// How deep the stacks instructions push and pop are now: current()'s, Dynamic's, the attribute sets being
-    /// evaluated (for restore_depths).
-    pub(crate) fn depths(&self) -> [usize; 3] {
-        [lock(&self.current).len(), lock(&self.dynamic).len(), lock(&self.attribute_sets).len()]
+    /// evaluated, the final result trees made (for restore_depths).
+    pub(crate) fn depths(&self) -> [usize; 4] {
+        [lock(&self.current).len(), lock(&self.dynamic).len(), lock(&self.attribute_sets).len(), lock(&self.outputs).list.len()]
     }
 
-    /// The stacks cut back to depths, after an error caught (section 8.3).
-    pub(crate) fn restore_depths(&self, [current, dynamic, sets]: [usize; 3]) {
+    /// The stacks cut back to depths, after an error caught (section 8.3): the final result trees made since are
+    /// discarded, and their URIs given back.
+    pub(crate) fn restore_depths(&self, [current, dynamic, sets, outputs]: [usize; 4]) -> Vec<String> {
         lock(&self.current).truncate(current);
         lock(&self.dynamic).truncate(dynamic);
         lock(&self.attribute_sets).truncate(sets);
+        let mut made = lock(&self.outputs);
+        let from = outputs.min(made.list.len());
+        let discarded: Vec<String> = made.list.drain(from..).map(|(r, _)| r.uri).collect();
+        for uri in &discarded {
+            made.uris.remove(uri);
+        }
+        discarded
+    }
+
+    /// A final result tree xsl:result-document made (principal: the one for the base output URI); XTDE1490 for a URI
+    /// written before.
+    pub(crate) fn add_output(&self, result: super::eval::SecondaryResult, principal: bool) -> Result<(), XPathError> {
+        let mut made = lock(&self.outputs);
+        if !made.uris.insert(result.uri.clone()) {
+            return Err(XPathError::new("XTDE1490", format!("two final result trees are written to {}", result.uri)));
+        }
+        made.list.push((result, principal));
+        Ok(())
+    }
+
+    /// The final result trees made, in the order they were made.
+    pub(crate) fn take_outputs(&self) -> Vec<(super::eval::SecondaryResult, bool)> {
+        let mut made = lock(&self.outputs);
+        made.uris.clear();
+        std::mem::take(&mut made.list)
     }
 
     /// The XSLT parts of the dynamic context now: all absent outside the instructions that set them.
@@ -310,6 +347,7 @@ fn document_function(call: &mut crate::xpath::functions::CallContext<'_>, args: 
             let base = base.as_deref().filter(|b| !b.is_empty()).ok_or_else(unresolved)?;
             crate::core::uri::resolve_reference(reference, base).ok_or_else(unresolved)?
         };
+        call.dynamic.check_readable(&absolute)?;
         let doc = call.dynamic.document(&absolute, &call.site.base_uri).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
         match fragment {
             None => nodes.push(Item::Node(crate::tree::NodeRef::root(&doc))),
@@ -572,7 +610,20 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
         }),
     );
     add("snapshot", &["item()*"], "item()*", Box::new(|call, args| super::copying::snapshot(call, &args[0])));
-    add("current-output-uri", &[], "xs:anyURI?", to_come("current-output-uri"));
+    // Section 25.3.1: absent in stylesheet functions, dynamic function calls, global variables and patterns
+    // (Dynamic::output), and without a base output URI.
+    add(
+        "current-output-uri",
+        &[],
+        "xs:anyURI?",
+        Box::new(|call, _| {
+            if call.dynamic.in_function_item_call() {
+                return Ok(Sequence::new());
+            }
+            let uri = state(call.dynamic).and_then(|s| s.dynamic().output);
+            Ok(uri.map(|u| vec![Item::Atomic(crate::xdm::item::Atomic::from_string(&*u, crate::xdm::types::Type::AnyUri))]).unwrap_or_default())
+        }),
+    );
     add("stream-available", &["xs:string?"], "xs:boolean", to_come("stream-available"));
 }
 

@@ -186,7 +186,9 @@ pub fn call_function(function: &Item, args: Vec<Sequence>, dc: &mut DynamicConte
         return Err(arity_error(signature.arity(), args.len()));
     }
     dc.enter_call()?;
+    dc.enter_item_call();
     let result = call_checked(function, args, dc);
+    dc.leave_item_call();
     dc.leave_call();
     result
 }

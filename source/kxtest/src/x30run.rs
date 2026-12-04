@@ -318,6 +318,17 @@ struct Outcome {
     messages: Vec<Message>,
     /// output/@result-var: the variable an assert has the raw result in.
     result_var: String,
+    /// The base output URI the case ran with, against which assert-result-document's uri is resolved.
+    base_output_uri: String,
+    /// The secondary results: each URI, raw result and serialization.
+    secondary: Vec<Secondary>,
+}
+
+/// A secondary result of a case, for assert-result-document.
+struct Secondary {
+    uri: String,
+    items: Sequence,
+    serialized: Result<String, XPathError>,
 }
 
 impl Outcome {
@@ -344,6 +355,9 @@ struct Test {
     serialize: bool,
     /// The enable_assertions dependency: xsl:assert is evaluated.
     assertions: bool,
+    /// The base output URI: output/@file against the test set's folder ("#absent": none), results/<case>.out there
+    /// when output gives no file.
+    base_output_uri: String,
     unusable: String,
     failed: String,
 }
@@ -359,8 +373,9 @@ fn read_initial_params(t: &mut Test, element: &NodeRef) {
     }
 }
 
-fn read_test(test: &NodeRef, folder: &Path) -> Test {
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, unusable: String::new(), failed: String::new() };
+fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
+    let base_output_uri = file_uri(&folder.join("results").join(format!("{case_name}.out")));
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, base_output_uri, unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -406,6 +421,10 @@ fn read_test(test: &NodeRef, folder: &Path) -> Test {
                 if has_attribute(&child, "tree") {
                     t.tree = Some(trim(&attribute(&child, "tree")) != "no");
                 }
+                if has_attribute(&child, "file") {
+                    let file = attribute(&child, "file");
+                    t.base_output_uri = if trim(&file) == "#absent" { String::new() } else { file_uri(&folder.join(trim(&file))) };
+                }
             }
             "package" => t.unusable = "packages".into(),
             _ => {}
@@ -434,6 +453,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         transformer.initial = Initial::Mode { name: None, select: None };
     }
     transformer.assertions = test.assertions;
+    transformer.base_output_uri = test.base_output_uri.clone();
     transformer.initial_params = test.initial_params.clone();
     transformer.initial_tunnel_params = test.initial_tunnel_params.clone();
     if let Some(tree) = test.tree {
@@ -452,7 +472,8 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     match transformer.run(&mut dc) {
         Ok(results) => {
             let serialized = Some(transformer.serialize(&results, &mut dc));
-            Outcome { error: None, principal: results.principal, serialized, messages: results.messages, result_var: test.result_var.clone() }
+            let secondary = results.secondary.iter().map(|s| Secondary { uri: s.uri.clone(), items: s.items.clone(), serialized: transformer.serialize_secondary(s, &mut dc) }).collect();
+            Outcome { error: None, principal: results.principal, serialized, messages: results.messages, result_var: test.result_var.clone(), base_output_uri: test.base_output_uri.clone(), secondary }
         }
         Err(e) => fail(e),
     }
@@ -546,11 +567,22 @@ impl Judge<'_> {
                     None => self.note(&format!("an error {code}")),
                 }
             }
+            // The secondary result at uri (against the base output URI), judged by the assertion inside.
             "assert-result-document" => {
-                if self.why.is_empty() {
-                    self.why = "assert-result-document (M3d)".into();
+                let href = trim(&attribute(assertion, "uri")).to_owned();
+                let base = &self.outcome.base_output_uri;
+                let uri = if base.is_empty() || kx::core::uri::is_absolute(&href) { href.clone() } else { kx::core::uri::resolve_reference(&href, base).unwrap_or(href) };
+                let Some(s) = self.outcome.secondary.iter().find(|s| s.uri == uri) else {
+                    return self.note(&format!("a result document {uri}"));
+                };
+                let inner = child_elements(assertion);
+                let Some(inner) = inner.first() else { return Tri::Unknown };
+                let sub = Outcome { principal: s.items.clone(), serialized: Some(s.serialized.clone()), ..Outcome::default() };
+                let mut judge = Judge { folder: self.folder, outcome: &sub, why: String::new() };
+                match judge.check(inner) {
+                    Tri::False => self.note(&format!("the result document {uri}: {}", judge.why)),
+                    t => t,
                 }
-                Tri::Unknown
             }
             "assert-warning" => self.note("a warning"),
             "assert-message" => {
@@ -817,7 +849,7 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
             }
             // The case's enable_assertions over its set's.
             let assertions = dependencies.iter().rev().find(|(kind, ..)| kind == "enable_assertions").is_some_and(|(.., wanted)| *wanted);
-            let t = test.as_ref().map(|t| Test { assertions, ..read_test(t, &set_folder) });
+            let t = test.as_ref().map(|t| Test { assertions, ..read_test(t, &set_folder, &case_name) });
             let stylesheet = t.as_ref().and_then(|t| t.stylesheet.clone()).or_else(|| env.stylesheet.clone());
             if verdict.is_none() {
                 verdict = match (&t, &stylesheet) {
@@ -948,6 +980,9 @@ mod tests {
         let params = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='t'><xsl:param name='a'/><xsl:param name='b' tunnel='yes'/><out><xsl:value-of select='$a, $b'/></out></xsl:template><xsl:template match='.'><xsl:param name='a'/><out><xsl:value-of select='. + $a'/></out></xsl:template></xsl:stylesheet>");
         write(&format!("{root}/tests/t/params.xsl"), &params);
         write(&format!("{root}/tests/t/both.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'><out>t</out></xsl:template><xsl:template match='/'><out>m</out></xsl:template></xsl:stylesheet>"));
+        write(&format!("{root}/tests/t/rd.xsl"), &initial("<out>p</out><xsl:result-document href='r/sec.xml' method='text'>s</xsl:result-document>"));
+        write(&format!("{root}/tests/t/cou.xsl"), &initial("<out><xsl:value-of select='empty(current-output-uri())'/></out>"));
+        write(&format!("{root}/tests/t/cou2.xsl"), &initial("<out><xsl:value-of select='current-output-uri()'/></out>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
@@ -990,6 +1025,13 @@ mod tests {
             // the stylesheet has xsl:initial-template (function-lookup-008); without a source, that template is called.
             "<test-case name='source-apply'><environment ref='two-a'/><test><stylesheet file='both.xsl'/></test><result><assert-xml><![CDATA[<out>m</out>]]></assert-xml></result></test-case>".to_owned(),
             "<test-case name='no-source-call'><test><stylesheet file='both.xsl'/></test><result><assert-xml><![CDATA[<out>t</out>]]></assert-xml></result></test-case>".to_owned(),
+            // assert-result-document: the secondary result whose URI is uri resolved against the base output URI
+            // (results/<case>.out in the test set's folder when output/@file does not give one).
+            case("result-doc", "rd.xsl", "", "<all-of><assert-xml><![CDATA[<out>p</out>]]></assert-xml><assert-result-document uri='r/sec.xml'><all-of><assert-serialization>s</assert-serialization><assert>ends-with(base-uri(/), '/tests/t/results/r/sec.xml')</assert></all-of></assert-result-document></all-of>"),
+            case("result-doc-missing", "rd.xsl", "", "<assert-result-document uri='r/other.xml'><assert>true()</assert></assert-result-document>"),
+            // output/@file: the base output URI, against the test set's folder; #absent for none (current-output-uri-013).
+            format!("<test-case name='output-absent'><test><stylesheet file='cou.xsl'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/><output file='#absent'/></test><result><assert-xml><![CDATA[<out>true</out>]]></assert-xml></result></test-case>"),
+            format!("<test-case name='output-file'><test><stylesheet file='cou2.xsl'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/><output file='results/x.xml'/></test><result><assert>ends-with(/out, '/tests/t/results/x.xml')</assert></result></test-case>"),
             "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
         ];
         write(
@@ -1000,13 +1042,14 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
         assert!(!verdict("wrong").contains("whitespace"), "{}", verdict("wrong"));
         assert!(verdict("xml-whitespace").starts_with("fail ") && verdict("xml-whitespace").contains("expected [only whitespace text differs] assert-xml"), "{}", verdict("xml-whitespace"));
         assert!(verdict("doctype-other").starts_with("fail"), "{}", verdict("doctype-other"));
+        assert!(verdict("result-doc-missing").starts_with("fail") && verdict("result-doc-missing").contains("r/other.xml"), "{}", verdict("result-doc-missing"));
         assert!(verdict("string-exact").starts_with("fail"), "{}", verdict("string-exact"));
         assert!(verdict("wrong-error").starts_with("wrongError"), "{}", verdict("wrong-error"));
         assert!(verdict("streaming").starts_with("n/a"), "{}", verdict("streaming"));

@@ -104,7 +104,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "array", "evaluate", "result-document", "source-document",
+    "array", "evaluate", "source-document",
 ];
 
 pub(super) struct Local {
@@ -307,6 +307,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         templates: vec![template],
         template_names: Vec::new(),
         simplified: Some(0),
+        named_outputs: Vec::new(),
         output: xslt_output_defaults(),
         output_method_given: false,
         xhtml_by_default: !version_one(c.xsl_attribute(root, "version")),
@@ -543,7 +544,8 @@ impl Compiler {
                 _ => {}
             }
         }
-        let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
+        let mut named_outputs = Vec::new();
+        let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given, &mut named_outputs)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
         self.enter(0);
         for (t, passed) in &self.calls {
             let params = &templates[*t].params;
@@ -563,6 +565,7 @@ impl Compiler {
             templates,
             template_names: self.template_names.clone(),
             simplified: None,
+            named_outputs,
             output,
             output_method_given,
             xhtml_by_default,
@@ -1355,6 +1358,7 @@ impl Compiler {
             "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fork" => self.fork(e)?,
+            "result-document" => self.result_document(e)?,
             "fallback" => return Ok(None),
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
             // With forwards compatible behavior, an element that is no instruction does its fallback (section 3.10).

@@ -11,7 +11,7 @@ use super::out::{Out, SequenceOut, TreeOut};
 use super::strip::{Stripped, strip};
 use super::templates::Candidates;
 use crate::core::error::XPathError;
-use crate::serialize::{Method, serialize};
+use crate::serialize::{Method, SerializationParams, serialize};
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::core::xmlchars;
 use crate::xml::XMLNS_NAMESPACE;
@@ -55,10 +55,33 @@ pub struct Message {
     pub terminate: bool,
 }
 
-/// What a transformation gave.
+/// How a result is delivered (sections 2.3.6, 26): its serialization parameters, whether the method was given (else
+/// it follows the result's first element), whether the raw result is made a tree.
+#[derive(Clone, Debug)]
+pub struct OutputFormat {
+    pub params: SerializationParams,
+    pub method_given: bool,
+    pub build_tree: bool,
+}
+
+/// A secondary result (section 25.1): its absolute URI (relative when there is no base output URI), its items (a
+/// final result tree's document node when build-tree), its format.
+#[derive(Clone, Debug)]
+pub struct SecondaryResult {
+    pub uri: String,
+    pub items: Sequence,
+    pub format: OutputFormat,
+}
+
+/// What a transformation gave. The processor writes none of it anywhere: the caller does.
 pub struct Results {
     /// The principal result: a document node (build-tree).
     pub principal: Sequence,
+    /// The format of the principal result when an xsl:result-document made it (for the base output URI); None: the
+    /// unnamed output definition's.
+    pub principal_format: Option<OutputFormat>,
+    /// The secondary results, in the order they were made.
+    pub secondary: Vec<SecondaryResult>,
     pub messages: Vec<Message>,
 }
 
@@ -80,6 +103,9 @@ pub struct Transformer {
     pub build_tree: bool,
     /// Whether xsl:assert instructions are evaluated (section 23.2: disabled by default).
     pub assertions: bool,
+    /// The base output URI (section 2.3.6): the principal result's URI, against which xsl:result-document's href is
+    /// resolved; "" for none.
+    pub base_output_uri: String,
 }
 
 /// The state of the instruction being evaluated: its focus and the frame of its template's local variables.
@@ -103,7 +129,7 @@ pub(super) struct Ctx<'a> {
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
         let build_tree = stylesheet.build_tree;
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false }
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new() }
     }
 
     /// Runs the transformation in dc.
@@ -121,7 +147,29 @@ impl Transformer {
         dc.set_document_filter(saved_filter);
         dc.extension = saved;
         dc.end_outer();
-        result.map(|principal| Results { principal, messages: state.take_messages() })
+        let outputs = state.take_outputs();
+        result.and_then(|principal| Self::results(principal, outputs, state.take_messages()))
+    }
+
+    /// The results: the secondary results, and the principal result - the result document for the base output URI
+    /// when there is one and the raw principal result is empty (XTDE1490 when it is not: an initial final result tree
+    /// was made implicitly, section 25.2).
+    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>, messages: Vec<Message>) -> Result<Results, XPathError> {
+        let mut secondary = Vec::new();
+        let mut instead = None;
+        for (result, is_principal) in outputs {
+            if is_principal {
+                instead = Some(result);
+            } else {
+                secondary.push(result);
+            }
+        }
+        let empty = principal.iter().all(|i| matches!(i, Item::Node(n) if n.kind() == NodeKind::Document && n.doc.first_child_of(n.index) == Document::NONE));
+        match instead {
+            None => Ok(Results { principal, principal_format: None, secondary, messages }),
+            Some(r) if empty => Ok(Results { principal: r.items, principal_format: Some(r.format), secondary, messages }),
+            Some(r) => Err(XPathError::new("XTDE1490", format!("the principal result and a result document are both written to {}", r.uri))),
+        }
     }
 
     /// The principal result serialized by the unnamed output definition (when it gives no method: html for html in no
@@ -130,9 +178,21 @@ impl Transformer {
     /// one and the encoding is a Unicode one, which the encoding stage writes as the byte order mark (Serialization
     /// 3.1 section 3; another encoding has none, and the parameter is ignored).
     pub fn serialize(&self, results: &Results, dc: &mut DynamicContext) -> Result<String, XPathError> {
-        let mut params = self.stylesheet.output.clone();
-        if !self.stylesheet.output_method_given
-            && let [Item::Node(root)] = results.principal.as_slice()
+        match &results.principal_format {
+            Some(format) => self.serialize_items(&results.principal, format, dc),
+            None => self.serialize_items(&results.principal, &self.stylesheet.unnamed_format(), dc),
+        }
+    }
+
+    /// A secondary result serialized by its format, as serialize serializes the principal result.
+    pub fn serialize_secondary(&self, s: &SecondaryResult, dc: &mut DynamicContext) -> Result<String, XPathError> {
+        self.serialize_items(&s.items, &s.format, dc)
+    }
+
+    fn serialize_items(&self, items: &[Item], format: &OutputFormat, dc: &mut DynamicContext) -> Result<String, XPathError> {
+        let mut params = format.params.clone();
+        if !format.method_given
+            && let [Item::Node(root)] = items
             && root.kind() == NodeKind::Document
         {
             let doc = &root.doc;
@@ -153,7 +213,7 @@ impl Transformer {
                 }
             }
         }
-        let out = serialize(&results.principal, &params, &mut || dc.tick())?;
+        let out = serialize(items, &params, &mut || dc.tick())?;
         if params.byte_order_mark && matches!(crate::serialize::encoding::Encoding::from_name(&params.encoding)?, crate::serialize::encoding::Encoding::Unicode) {
             return Ok(format!("\u{feff}{out}"));
         }
@@ -217,34 +277,9 @@ impl Transformer {
         if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
-        // With an item-separator the tree is made by sequence normalization from the raw result (section 2.3.6.1);
-        // without one, the same tree is built as the result comes.
-        if self.build_tree
-            && let Some(separator) = s.output.item_separator.as_deref()
-        {
-            let mut items = SequenceOut::default();
-            self.initial_call(&mut ctx, &mut items)?;
-            let normal = crate::serialize::normalize::normalize(&items.items, Some(separator), &mut || ctx.dc.tick())?;
-            let mut tree = TreeOut::document(&s.base_uri);
-            for n in &normal {
-                match n {
-                    crate::serialize::normalize::Normal::Text(t) => tree.text(t)?,
-                    crate::serialize::normalize::Normal::Node(node) => tree.copy(node, true)?,
-                }
-            }
-            return Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))]);
-        }
-        let mut tree = self.build_tree.then(|| TreeOut::final_result(&s.base_uri));
-        let mut items = SequenceOut::default();
-        let out: &mut dyn Out = match tree.as_mut() {
-            Some(t) => t,
-            None => &mut items,
-        };
-        self.initial_call(&mut ctx, out)?;
-        match tree {
-            Some(t) => Ok(vec![Item::Node(NodeRef::root(&t.finish()?))]),
-            None => Ok(items.items),
-        }
+        // The principal result's tree has the base output URI as its base URI (section 2.3.6.1).
+        let base = if self.base_output_uri.is_empty() { s.base_uri.as_str() } else { self.base_output_uri.as_str() };
+        self.final_result(base, self.build_tree, s.output.item_separator.as_deref(), &mut ctx, |t, ctx, out| t.initial_in_output_state(ctx, out))
     }
 
     /// The value of expr in ctx: its external variables given the values of the XSLT variables they are.
@@ -339,16 +374,17 @@ impl Transformer {
         let v = match (&value.select, &value.as_type) {
             (Some(select), _) => self.eval(select, ctx)?,
             (None, None) if value.body.is_empty() => vec![Item::Atomic(crate::xdm::item::Atomic::string(""))],
-            (None, None) => {
+            // The content is evaluated in temporary output state (section 25.2).
+            (None, None) => self.temporary(ctx, |s, ctx| {
                 let mut tree = TreeOut::document(&value.base_uri);
-                self.body(&value.body, ctx, &mut tree)?;
-                vec![Item::Node(NodeRef::root(&tree.finish()?))]
-            }
-            (None, Some(_)) => {
+                s.body(&value.body, ctx, &mut tree)?;
+                Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))])
+            })?,
+            (None, Some(_)) => self.temporary(ctx, |s, ctx| {
                 let mut items = SequenceOut::default();
-                self.body(&value.body, ctx, &mut items)?;
-                items.items
-            }
+                s.body(&value.body, ctx, &mut items)?;
+                Ok(items.items)
+            })?,
         };
         match &value.as_type {
             Some(t) => coerce_argument(v, t).map_err(|e| retyped(e, code)),
@@ -811,6 +847,7 @@ impl Transformer {
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
             }
             Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
+            Instr::ResultDocument(rd) => self.result_document(rd, ctx)?,
             Instr::Try(t) => self.try_instruction(t, ctx, out)?,
             Instr::Assert(a) => self.assert(a, ctx)?,
             Instr::Conditional(body) => self.conditional(body, ctx, out)?,
