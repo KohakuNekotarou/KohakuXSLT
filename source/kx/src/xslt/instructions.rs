@@ -207,6 +207,7 @@ pub(crate) enum Instr {
     ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam>, sort: Vec<SortKey> },
     /// xsl:for-each-group (section 14).
     ForEachGroup(Box<super::group::ForEachGroup>),
+    Number(Box<super::number::NumberC>),
     /// xsl:merge (section 15).
     Merge(Box<super::group::Merge>),
     /// xsl:perform-sort (section 13.2): select's items, or the content's, sorted.

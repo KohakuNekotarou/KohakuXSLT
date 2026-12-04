@@ -12,6 +12,7 @@ mod group;
 mod instructions;
 mod keys;
 mod modules;
+mod number;
 mod out;
 mod output;
 mod patterns;
@@ -31,6 +32,8 @@ mod tests_group_merge;
 mod tests_instructions;
 #[cfg(test)]
 mod tests_keys;
+#[cfg(test)]
+mod tests_number;
 #[cfg(test)]
 mod tests_modules;
 #[cfg(test)]

@@ -92,7 +92,7 @@ fn valid(attribute: &str, value: &str, bindings: &[(String, String)]) -> bool {
 }
 
 /// The text of a value template that has no expressions.
-fn fixed(avt: &Avt) -> Option<String> {
+pub(super) fn fixed(avt: &Avt) -> Option<String> {
     let mut out = String::new();
     for part in &avt.0 {
         match part {

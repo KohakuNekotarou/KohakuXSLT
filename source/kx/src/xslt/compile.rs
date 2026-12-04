@@ -41,7 +41,7 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "character-map", "decimal-format", "expose", "import-schema",
+    "accumulator", "character-map", "expose", "import-schema",
     "use-package",
 ];
 
@@ -85,7 +85,7 @@ const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
     "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
-    "namespace-alias", "attribute-set", "key",
+    "namespace-alias", "attribute-set", "key", "decimal-format",
 ];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
@@ -102,7 +102,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
     "analyze-string", "array", "assert", "break", "evaluate", "fork", "iterate", "map", "map-entry",
-    "next-iteration", "number", "on-empty", "on-non-empty", "result-document", "source-document", "try", "where-populated",
+    "next-iteration", "on-empty", "on-non-empty", "result-document", "source-document", "try", "where-populated",
 ];
 
 pub(super) struct Local {
@@ -137,7 +137,12 @@ pub(super) struct Compiler {
     pub(super) set_names: Vec<QNameValue>,
     pub(super) set_parts: Vec<Vec<(u32, super::instructions::AttributeSetPart)>>,
     /// The xsl:key declarations read: each one's name, composite, collation and pattern and key specifier.
-    pub(super) key_parts: Vec<(QNameValue, bool, String, super::keys::KeyPart)>,    pub(super) rules: Vec<(Rule, RuleModes)>,
+    pub(super) key_parts: Vec<(QNameValue, bool, String, super::keys::KeyPart)>,
+    /// The statically known decimal formats the xsl:decimal-format declarations make (None: there are none).
+    pub(super) decimal_formats: Option<Arc<crate::xpath::context::DecimalFormats>>,
+    /// The xsl:number instructions compiled so far.
+    pub(super) numbers: usize,
+    pub(super) rules: Vec<(Rule, RuleModes)>,
     /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
     pub(super) calls: Vec<(usize, Vec<QNameValue>)>,
     /// The global variables and parameters, in declaration order (known before any expression is compiled).
@@ -238,6 +243,8 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         set_names: Vec::new(),
         set_parts: Vec::new(),
         key_parts: Vec::new(),
+        decimal_formats: None,
+        numbers: 0,
         rules: Vec::new(),
         calls: Vec::new(),
         globals: Vec::new(),
@@ -432,6 +439,7 @@ impl Compiler {
         let mut global_context_modules = HashSet::new();
         let mut named: Vec<(QNameValue, usize, u32)> = Vec::new();
         let mut aliases = Vec::new();
+        let mut decimal_formats = Vec::new();
         let mut index = 0;
         for d in decls {
             self.enter(d.module);
@@ -451,7 +459,10 @@ impl Compiler {
                     index += 1;
                 }
                 // Known before any literal result element is compiled.
-                "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),                "attribute-set" => {
+                "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),
+                // Known before any expression is compiled.
+                "decimal-format" => decimal_formats.push((d.module, d.element, d.precedence)),
+                "attribute-set" => {
                     let name = self.required_name(d.element)?;
                     if !self.set_names.iter().any(|n| same_name(n, &name)) {
                         self.set_names.push(name);
@@ -461,7 +472,11 @@ impl Compiler {
             }
         }
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
-        self.aliases = alias_winners(aliases)?;        self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
+        self.aliases = alias_winners(aliases)?;
+        if !decimal_formats.is_empty() {
+            self.decimal_formats = Some(Arc::new(self.decimal_format_declarations(&decimal_formats)?));
+        }
+        self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
         self.declare_globals_and_functions(decls)?;
         self.enter(0);
         let default_mode = self.default_mode(root)?;
@@ -511,6 +526,7 @@ impl Compiler {
                             "namespace-alias" => {}
                             "attribute-set" => self.attribute_set_declaration(child)?,
                             "key" => self.key_declaration(child)?,
+                            "decimal-format" => {}
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }
@@ -1311,6 +1327,7 @@ impl Compiler {
             "apply-imports" => Instr::ApplyImports { params: self.with_params(e)? },
             "for-each-group" => self.for_each_group(e)?,
             "merge" => self.merge(e)?,
+            "number" => self.number(e)?,
             "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fallback" => return Ok(None),
@@ -1414,6 +1431,7 @@ impl Compiler {
         sc.default_element_namespace = self.inherited(e, "xpath-default-namespace").unwrap_or("").trim().to_owned();
         sc.base_uri = self.element_base_uri(e);
         sc.functions = Some(self.library.clone());
+        sc.decimal_formats.clone_from(&self.decimal_formats);
         if let Some(list) = self.inherited(e, "default-collation") {
             let known = list.split(xmlchars::is_whitespace).find(|u| *u == CODEPOINT || *u == HTML_ASCII_CASE_INSENSITIVE || u.starts_with(UCA));
             match known {
@@ -1436,8 +1454,14 @@ impl Compiler {
     /// as well as the global ones. A selection pattern that refers to a local variable is evaluated with each item,
     /// the variable's value not being the same for every evaluation.
     pub(super) fn pattern(&mut self, e: u32, text: &str) -> Result<Vec<Pattern>, XPathError> {
+        Ok(self.pattern_seeing(e, text)?.0)
+    }
+
+    /// Compiler::pattern, and whether the pattern refers to a local variable.
+    pub(super) fn pattern_seeing(&mut self, e: u32, text: &str) -> Result<(Vec<Pattern>, bool), XPathError> {
         let (sc, vars, base) = self.expression_context(e)?;
         let mut patterns = Vec::new();
+        let mut any_local = false;
         for (mut pattern, _) in compile_pattern(text, &sc, &vars)? {
             let mut sees_local = false;
             for expr in pattern.exprs() {
@@ -1446,9 +1470,10 @@ impl Compiler {
             if sees_local {
                 pattern.evaluate_per_item();
             }
+            any_local |= sees_local;
             patterns.push(pattern);
         }
-        Ok(patterns)
+        Ok((patterns, any_local))
     }
 
     /// The static context of an expression written at e and its external variables: the local variables in scope,

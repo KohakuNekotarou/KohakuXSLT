@@ -53,10 +53,10 @@ static FULLWIDTH_CAPITAL: Alphabet = Alphabet { runs: &[(0xFF21, 0xFF3A)] };
 
 static CIRCLED: SymbolTable = SymbolTable { zero: Some('\u{24EA}'), runs: &[(1, 0x2460, 20), (21, 0x3251, 15), (36, 0x32B1, 15)] };
 static PARENTHESIZED: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x2474, 20)] };
-static FULL_STOP: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x2488, 20)] };
+static FULL_STOP: SymbolTable = SymbolTable { zero: Some('\u{1F100}'), runs: &[(1, 0x2488, 20)] };
 static NEGATIVE_CIRCLED: SymbolTable = SymbolTable { zero: Some('\u{24FF}'), runs: &[(1, 0x2776, 10), (11, 0x24EB, 10)] };
-static SANS_SERIF_CIRCLED: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x2780, 10)] };
-static SANS_SERIF_NEGATIVE_CIRCLED: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x278A, 10)] };
+static SANS_SERIF_CIRCLED: SymbolTable = SymbolTable { zero: Some('\u{1F10B}'), runs: &[(1, 0x2780, 10)] };
+static SANS_SERIF_NEGATIVE_CIRCLED: SymbolTable = SymbolTable { zero: Some('\u{1F10C}'), runs: &[(1, 0x278A, 10)] };
 static DOUBLE_CIRCLED: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x24F5, 10)] };
 static PARENTHESIZED_IDEOGRAPH: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x3220, 10)] };
 static CIRCLED_IDEOGRAPH: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x3280, 10)] };

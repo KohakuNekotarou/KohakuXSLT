@@ -738,6 +738,7 @@ impl Transformer {
                 Instr::Block(body) => self.body(body, ctx, out)?,
                 Instr::ForEachGroup(g) => self.for_each_group(g, ctx, out)?,
                 Instr::Merge(m) => self.merge(m, ctx, out)?,
+                Instr::Number(n) => self.number(n, ctx, out)?,
                 Instr::PerformSort { select, sort, body } => {
                     let items = match select {
                         Some(select) => self.eval(select, ctx)?,

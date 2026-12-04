@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use super::eval::{Message, Transformer};
 use super::group::Dynamic;
 use super::keys::KeyIndex;
+use super::number::{NumberTable, NumberTableKey};
 use crate::core::error::XPathError;
 use crate::xdm::item::{Item, Sequence};
 use crate::xpath::context::FN_NAMESPACE;
@@ -34,7 +35,10 @@ pub(crate) struct XsltState {
     attribute_sets: Mutex<Vec<usize>>,
     /// The XSLT parts of the dynamic context instructions set for what they contain (Dynamic), innermost last.
     dynamic: Mutex<Vec<Dynamic>>,
-    key_indexes: Mutex<KeyIndexes>,    /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
+    key_indexes: Mutex<KeyIndexes>,
+    /// The tables of numbers xsl:number made (super::number).
+    number_tables: Mutex<HashMap<NumberTableKey, NumberTable>>,
+    /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
     /// and the key of its arguments (globals::call_key).
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
 }
@@ -60,6 +64,7 @@ impl XsltState {
             transformer,
             dynamic: Mutex::new(Vec::new()),
             key_indexes: Mutex::new(HashMap::new()),
+            number_tables: Mutex::new(HashMap::new()),
             current: Mutex::default(),
             globals: Mutex::new(globals),
             messages: Mutex::default(),
@@ -170,6 +175,15 @@ impl XsltState {
                 Ok(None)
             }
         }
+    }
+
+    /// The table of numbers key names, if it is made.
+    pub(crate) fn number_table(&self, key: &NumberTableKey) -> Option<NumberTable> {
+        lock(&self.number_tables).get(key).cloned()
+    }
+
+    pub(crate) fn keep_number_table(&self, key: NumberTableKey, table: NumberTable) {
+        lock(&self.number_tables).insert(key, table);
     }
 
     /// The key index begin_key began is made (None: it failed).

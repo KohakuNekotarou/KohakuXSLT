@@ -70,7 +70,7 @@ fn errors_name_their_codes() {
     assert_eq!(run_xsl(&initial("<xsl:value-of select='1 +'/>"), None), "XPST0003");
     assert_eq!(run_xsl(&initial("<xsl:value-of select='$nothing'/>"), None), "XPST0008");
     assert_eq!(run_xsl(&initial("<xsl:value-of select='1 div 0'/>"), None), "FOAR0001");
-    assert_eq!(run_xsl(&initial("<xsl:number/>"), None), "KXNI0001");
+    assert_eq!(run_xsl(&initial("<xsl:number/>"), None), "XTTE0990");
 }
 
 #[test]
