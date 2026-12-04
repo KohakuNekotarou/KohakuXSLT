@@ -2,6 +2,7 @@
 //! evaluated against an Out (out), their XPath expressions in XSLT's static and dynamic contexts. Independent of the
 //! host: what a transformation may read comes from its DynamicContext.
 
+mod analyze;
 mod attribute_table;
 mod compile;
 mod declarations;
@@ -10,6 +11,7 @@ mod functions;
 mod globals;
 mod group;
 mod instructions;
+mod iterate;
 mod keys;
 mod modules;
 mod number;
@@ -34,6 +36,8 @@ mod tests_instructions;
 mod tests_keys;
 #[cfg(test)]
 mod tests_number;
+#[cfg(test)]
+mod tests_regex_iterate;
 #[cfg(test)]
 mod tests_modules;
 #[cfg(test)]

@@ -17,7 +17,7 @@ pub(crate) fn call_function(index: usize, call: &mut crate::xpath::functions::Ca
         return Err(XPathError::new("XTDE0041", "a stylesheet function is called outside a transformation of its stylesheet"));
     };
     let transformer = &state.transformer;
-    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone() };
+    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
     transformer.call_function_in(index, args.iter_mut().map(std::mem::take).collect(), &mut ctx)
 }
 

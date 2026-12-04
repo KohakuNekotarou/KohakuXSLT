@@ -208,6 +208,14 @@ pub(crate) enum Instr {
     /// xsl:for-each-group (section 14).
     ForEachGroup(Box<super::group::ForEachGroup>),
     Number(Box<super::number::NumberC>),
+    /// xsl:analyze-string (section 17.1).
+    AnalyzeString(Box<super::analyze::AnalyzeC>),
+    /// xsl:iterate (section 7.2).
+    Iterate(Box<super::iterate::IterateC>),
+    /// xsl:next-iteration: the parameters it sets.
+    NextIteration(Vec<super::iterate::NextParam>),
+    /// xsl:break: its value.
+    Break(Box<super::iterate::Ending>),
     /// xsl:merge (section 15).
     Merge(Box<super::group::Merge>),
     /// xsl:perform-sort (section 13.2): select's items, or the content's, sorted.

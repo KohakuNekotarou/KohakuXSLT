@@ -236,7 +236,7 @@ fn key_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut 
         })
         .collect();
     let tz = call.dynamic.implicit_timezone;
-    let mut ctx = super::eval::Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone() };
+    let mut ctx = super::eval::Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
     let index = transformer.key_index(k, &root, &mut ctx)?;
     let mut nodes = index.lookup(&values, tz)?;
     if args.len() == 3 && top != root {
@@ -519,8 +519,23 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", Box::new(key_function));
     add("accumulator-before", &["xs:string"], "item()*", error("XTDE3340", "accumulator-before() names no xsl:accumulator declaration"));
     add("accumulator-after", &["xs:string"], "item()*", error("XTDE3340", "accumulator-after() names no xsl:accumulator declaration"));
-    // No current captured substrings: the zero-length string (section 17.2).
-    add("regex-group", &["xs:integer"], "xs:string", Box::new(|_, _| Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(""))])));
+    // The current captured substrings (section 17.2): "" for a number that has none.
+    add(
+        "regex-group",
+        &["xs:integer"],
+        "xs:string",
+        Box::new(|call, args| {
+            let n = match args[0].first() {
+                Some(Item::Atomic(a)) => a.as_integer().and_then(|n| n.to_i128()).and_then(|n| usize::try_from(n).ok()),
+                _ => None,
+            };
+            let captured = match (dynamic_of(call).captures, n) {
+                (Some(captures), Some(n)) => captures.get(n).cloned().unwrap_or_default(),
+                _ => String::new(),
+            };
+            Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(captured))])
+        }),
+    );
     add("document", &["item()*"], "node()*", Box::new(document_function));
     add("document", &["item()*", "node()"], "node()*", Box::new(document_function));
     add("copy-of", &[], "item()*", to_come("copy-of"));

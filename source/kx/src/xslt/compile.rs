@@ -78,6 +78,10 @@ const ELEMENT_CONTENT: &[(&str, &[&str])] = &[
     ("use-package", &["accept", "override"]),
 ];
 
+/// The XSLT elements that are a part of certain elements only (XTSE0010 elsewhere).
+const PART_PARENTS: &[(&str, &[&str])] =
+    &[("matching-substring", &["analyze-string"]), ("non-matching-substring", &["analyze-string"]), ("on-completion", &["iterate"])];
+
 /// The declarations whose name may not be in a reserved namespace (section 3.7.1, XTSE0080; xsl:function's is checked
 /// with its other rules).
 const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute-set", "variable", "param", "output", "key", "decimal-format", "accumulator", "character-map"];
@@ -90,8 +94,7 @@ const DECLARATIONS: &[&str] = &[
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "accumulator-rule", "catch", "example-element", "matching-substring", "non-matching-substring",
-    "on-completion", "output-character", "override", "package",
+    "accept", "accumulator-rule", "catch", "example-element", "output-character", "override", "package",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
@@ -101,8 +104,8 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "analyze-string", "array", "assert", "break", "evaluate", "fork", "iterate", "map", "map-entry",
-    "next-iteration", "on-empty", "on-non-empty", "result-document", "source-document", "try", "where-populated",
+    "array", "assert", "evaluate", "fork", "map", "map-entry", "on-empty", "on-non-empty", "result-document", "source-document", "try",
+    "where-populated",
 ];
 
 pub(super) struct Local {
@@ -142,6 +145,8 @@ pub(super) struct Compiler {
     pub(super) decimal_formats: Option<Arc<crate::xpath::context::DecimalFormats>>,
     /// The xsl:number instructions compiled so far.
     pub(super) numbers: usize,
+    /// The parameters of each xsl:iterate the body being compiled is in, innermost last (xsl:next-iteration).
+    pub(super) iterations: Vec<Vec<super::iterate::IterationParam>>,
     pub(super) rules: Vec<(Rule, RuleModes)>,
     /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
     pub(super) calls: Vec<(usize, Vec<QNameValue>)>,
@@ -245,6 +250,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         key_parts: Vec::new(),
         decimal_formats: None,
         numbers: 0,
+        iterations: Vec::new(),
         rules: Vec::new(),
         calls: Vec::new(),
         globals: Vec::new(),
@@ -674,9 +680,20 @@ impl Compiler {
 
     /// The content of the XSLT element e where section D gives it no sequence constructor: none (EMPTY_ELEMENTS,
     /// XTSE0260 for an element or text that is not stripped whitespace), or only the elements ELEMENT_CONTENT names
-    /// (XTSE0010 for another element or text).
+    /// (XTSE0010 for another element or text); and its parent, for a part of certain elements (PART_PARENTS, XTSE0010).
     fn check_content(&self, e: u32) -> Result<(), XPathError> {
         let local = self.name(e).1;
+        if let Some((_, parents)) = PART_PARENTS.iter().find(|(name, _)| *name == local) {
+            let p = self.doc.parent_of(e);
+            let fits = p != crate::tree::Document::NONE
+                && self.doc.kind_of(p) == NodeKind::Element
+                && self.name(p).0 == XSLT_NAMESPACE
+                && parents.contains(&self.name(p).1);
+            if !fits {
+                let names: Vec<String> = parents.iter().map(|a| format!("xsl:{a}")).collect();
+                return Err(static_error("XTSE0010", format!("xsl:{local} is a child of {} only", names.join(", "))));
+            }
+        }
         let blank = |c: u32| self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
         if EMPTY_ELEMENTS.contains(&local) {
             let preserved = self.preserves_space(e);
@@ -1328,6 +1345,7 @@ impl Compiler {
             "for-each-group" => self.for_each_group(e)?,
             "merge" => self.merge(e)?,
             "number" => self.number(e)?,
+            "analyze-string" | "iterate" | "next-iteration" | "break" => self.loop_instruction(e, &local)?,
             "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fallback" => return Ok(None),

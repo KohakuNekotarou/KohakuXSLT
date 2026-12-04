@@ -94,6 +94,8 @@ pub(super) struct Ctx<'a> {
     /// The tunnel parameters in effect (section 10.1.3).
     pub(super) tunnel: Arc<Params>,
     pub(super) state: Arc<XsltState>,
+    /// Whether an xsl:break has ended the iteration of the innermost xsl:iterate (section 7.2).
+    pub(super) breaking: bool,
 }
 
 impl Transformer {
@@ -209,7 +211,7 @@ impl Transformer {
     fn start(&self, dc: &mut DynamicContext, state: Arc<XsltState>) -> Result<Sequence, XPathError> {
         self.check_required_parameters()?;
         let s = &self.stylesheet;
-        let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state };
+        let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state, breaking: false };
         if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
@@ -619,24 +621,6 @@ impl Transformer {
                     let v = self.value(value, ctx, "XTTE0570")?;
                     ctx.frame[*slot] = v;
                 }
-                Instr::CopyOf { select, copy_namespaces } => {
-                    for item in self.eval(select, ctx)? {
-                        match &item {
-                            Item::Node(n) => out.copy(n, *copy_namespaces)?,
-                            _ => out.item(&item)?,
-                        }
-                    }
-                }
-                Instr::Copy { select, copy_namespaces, inherit, sets, body } => {
-                    // With select, the focus changes: there is no current template rule inside (section 6.8).
-                    let rule = ctx.rule;
-                    if select.is_some() {
-                        ctx.rule = None;
-                    }
-                    let result = self.copy(select, [*copy_namespaces, *inherit], sets, body, ctx, out);
-                    ctx.rule = rule;
-                    result?;
-                }
                 Instr::ApplyTemplates { select, implicit, mode, params, sort } => {
                     if *implicit && !matches!(ctx.item, Some(Item::Node(_))) {
                         return Err(XPathError::new("XTTE0510", "xsl:apply-templates without select needs a node as the context item"));
@@ -656,110 +640,7 @@ impl Transformer {
                     let (normal, tunnel) = self.passed(params, ctx)?;
                     self.invoke(&self.stylesheet.templates[*template], &normal, tunnel, ctx, out)?;
                 }
-                Instr::NextMatch { params } => {
-                    let Some((mode, place)) = ctx.rule else {
-                        return Err(XPathError::new("XTDE0560", "xsl:next-match is evaluated where there is no current template rule"));
-                    };
-                    let (normal, tunnel) = self.passed(params, ctx)?;
-                    self.apply_one(mode, Candidates::From(place + 1), &normal, &tunnel, ctx, out)?;
-                }
-                Instr::ApplyImports { params } => {
-                    let Some((mode, place)) = ctx.rule else {
-                        return Err(XPathError::new("XTDE0560", "xsl:apply-imports is evaluated where there is no current template rule"));
-                    };
-                    // The rules of the levels the current rule's level imports (section 6.8).
-                    let s = &self.stylesheet;
-                    let rule = &s.rules[s.modes[mode].rules[place]];
-                    let (normal, tunnel) = self.passed(params, ctx)?;
-                    self.apply_one(mode, Candidates::Imported(rule.low..rule.precedence), &normal, &tunnel, ctx, out)?;
-                }
-                Instr::ComputedElement { name, namespace, bindings, sets, inherit, body } => {
-                    let lexical = self.avt(name, ctx)?;
-                    let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;
-                    let name = Self::computed_name(&lexical, namespace, bindings, true, ["XTDE0820", "XTDE0830", "XTDE0835"])?;
-                    out.start_element(&name, &[])?;
-                    if !inherit {
-                        out.no_inherit();
-                    }
-                    self.use_attribute_sets(sets, ctx, out)?;
-                    self.body(body, ctx, out)?;
-                    out.end_element()?;
-                }
-                Instr::ComputedAttribute { name, namespace, bindings, value } => {
-                    let lexical = self.avt(name, ctx)?;
-                    let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;
-                    if namespace.is_none() && lexical.trim() == "xmlns" {
-                        return Err(XPathError::new("XTDE0855", "an attribute cannot be named xmlns"));
-                    }
-                    let name = Self::computed_name(&lexical, namespace, bindings, false, ["XTDE0850", "XTDE0860", "XTDE0865"])?;
-                    let text = self.content(value, ctx)?;
-                    out.attribute(&name, &text)?;
-                }
-                Instr::Comment(value) => {
-                    let text = self.content(value, ctx)?;
-                    // A space after each '-' that another '-' follows or that ends the comment (section 11.6).
-                    let chars: Vec<char> = text.chars().collect();
-                    let mut fixed = String::with_capacity(text.len());
-                    for (i, c) in chars.iter().enumerate() {
-                        fixed.push(*c);
-                        if *c == '-' && chars.get(i + 1).is_none_or(|n| *n == '-') {
-                            fixed.push(' ');
-                        }
-                    }
-                    out.comment(&fixed)?;
-                }
-                Instr::ProcessingInstruction { name, value } => {
-                    let target = self.avt(name, ctx)?.trim_matches(xmlchars::is_whitespace).to_owned();
-                    if !xmlchars::is_ncname(&target) || target.eq_ignore_ascii_case("xml") {
-                        return Err(XPathError::new("XTDE0890", format!("\"{target}\" cannot name a processing instruction")));
-                    }
-                    let text = self.content(value, ctx)?;
-                    let data = text.trim_start_matches(xmlchars::is_whitespace).replace("?>", "? >");
-                    out.processing_instruction(&target, &data)?;
-                }
-                Instr::Namespace { name, value } => {
-                    let prefix = self.avt(name, ctx)?.trim_matches(xmlchars::is_whitespace).to_owned();
-                    let uri = self.content(value, ctx)?;
-                    if !(prefix.is_empty() || xmlchars::is_ncname(&prefix)) || prefix == "xmlns" {
-                        return Err(XPathError::new("XTDE0920", format!("\"{prefix}\" cannot be a namespace prefix")));
-                    }
-                    if uri.is_empty() {
-                        return Err(XPathError::new("XTDE0930", "a namespace node needs a URI"));
-                    }
-                    if (prefix == "xml") != (uri == crate::xml::XML_NAMESPACE) {
-                        return Err(XPathError::new("XTDE0925", "the prefix xml and the XML namespace go only together"));
-                    }
-                    // Any string is an xs:anyURI (XSD 1.1, the types of this processor); the xmlns namespace is none.
-                    if uri == XMLNS_NAMESPACE {
-                        return Err(XPathError::new("XTDE0905", "a namespace node cannot bind the xmlns namespace"));
-                    }
-                    out.namespace(&prefix, &uri)?;
-                }
                 Instr::Block(body) => self.body(body, ctx, out)?,
-                Instr::ForEachGroup(g) => self.for_each_group(g, ctx, out)?,
-                Instr::Merge(m) => self.merge(m, ctx, out)?,
-                Instr::Number(n) => self.number(n, ctx, out)?,
-                Instr::PerformSort { select, sort, body } => {
-                    let items = match select {
-                        Some(select) => self.eval(select, ctx)?,
-                        None => {
-                            let mut items = SequenceOut::default();
-                            self.body(body, ctx, &mut items)?;
-                            items.items
-                        }
-                    };
-                    for item in self.sort_items(items, sort, ctx)? {
-                        out.item(&item)?;
-                    }
-                }
-                Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
-                Instr::Fail { code, message } => return Err(XPathError::new(*code, message.clone())),
-                Instr::Document(body) => {
-                    let mut tree = TreeOut::document(&self.stylesheet.base_uri);
-                    self.body(body, ctx, &mut tree)?;
-                    out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
-                }
-                Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
                 Instr::Element { name, namespaces, attributes, sets, inherit, body } => {
                     out.start_element(name, namespaces)?;
                     if !inherit {
@@ -773,7 +654,158 @@ impl Transformer {
                     self.body(body, ctx, out)?;
                     out.end_element()?;
                 }
+                // The others in a function of their own: their locals would make this frame, which the stylesheet's
+                // nesting takes once for each level, larger.
+                other => self.other_instruction(other, ctx, out)?,
             }
+        }
+        Ok(())
+    }
+
+    /// The instructions Transformer::body passes on, kept out of its stack frame (the ones it runs itself go back to
+    /// it).
+    fn other_instruction(&self, instruction: &Instr, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        match instruction {
+            Instr::CopyOf { select, copy_namespaces } => {
+                for item in self.eval(select, ctx)? {
+                    match &item {
+                        Item::Node(n) => out.copy(n, *copy_namespaces)?,
+                        _ => out.item(&item)?,
+                    }
+                }
+            }
+            Instr::Copy { select, copy_namespaces, inherit, sets, body } => {
+                // With select, the focus changes: there is no current template rule inside (section 6.8).
+                let rule = ctx.rule;
+                if select.is_some() {
+                    ctx.rule = None;
+                }
+                let result = self.copy(select, [*copy_namespaces, *inherit], sets, body, ctx, out);
+                ctx.rule = rule;
+                result?;
+            }
+            Instr::NextMatch { params } => {
+                let Some((mode, place)) = ctx.rule else {
+                    return Err(XPathError::new("XTDE0560", "xsl:next-match is evaluated where there is no current template rule"));
+                };
+                let (normal, tunnel) = self.passed(params, ctx)?;
+                self.apply_one(mode, Candidates::From(place + 1), &normal, &tunnel, ctx, out)?;
+            }
+            Instr::ApplyImports { params } => {
+                let Some((mode, place)) = ctx.rule else {
+                    return Err(XPathError::new("XTDE0560", "xsl:apply-imports is evaluated where there is no current template rule"));
+                };
+                // The rules of the levels the current rule's level imports (section 6.8).
+                let s = &self.stylesheet;
+                let rule = &s.rules[s.modes[mode].rules[place]];
+                let (normal, tunnel) = self.passed(params, ctx)?;
+                self.apply_one(mode, Candidates::Imported(rule.low..rule.precedence), &normal, &tunnel, ctx, out)?;
+            }
+            Instr::ComputedElement { name, namespace, bindings, sets, inherit, body } => {
+                let lexical = self.avt(name, ctx)?;
+                let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;
+                let name = Self::computed_name(&lexical, namespace, bindings, true, ["XTDE0820", "XTDE0830", "XTDE0835"])?;
+                out.start_element(&name, &[])?;
+                if !inherit {
+                    out.no_inherit();
+                }
+                self.use_attribute_sets(sets, ctx, out)?;
+                self.body(body, ctx, out)?;
+                out.end_element()?;
+            }
+            Instr::ComputedAttribute { name, namespace, bindings, value } => {
+                let lexical = self.avt(name, ctx)?;
+                let namespace = namespace.as_ref().map(|n| self.avt(n, ctx)).transpose()?;
+                if namespace.is_none() && lexical.trim() == "xmlns" {
+                    return Err(XPathError::new("XTDE0855", "an attribute cannot be named xmlns"));
+                }
+                let name = Self::computed_name(&lexical, namespace, bindings, false, ["XTDE0850", "XTDE0860", "XTDE0865"])?;
+                let text = self.content(value, ctx)?;
+                out.attribute(&name, &text)?;
+            }
+            Instr::Comment(value) => {
+                let text = self.content(value, ctx)?;
+                // A space after each '-' that another '-' follows or that ends the comment (section 11.6).
+                let chars: Vec<char> = text.chars().collect();
+                let mut fixed = String::with_capacity(text.len());
+                for (i, c) in chars.iter().enumerate() {
+                    fixed.push(*c);
+                    if *c == '-' && chars.get(i + 1).is_none_or(|n| *n == '-') {
+                        fixed.push(' ');
+                    }
+                }
+                out.comment(&fixed)?;
+            }
+            Instr::ProcessingInstruction { name, value } => {
+                let target = self.avt(name, ctx)?.trim_matches(xmlchars::is_whitespace).to_owned();
+                if !xmlchars::is_ncname(&target) || target.eq_ignore_ascii_case("xml") {
+                    return Err(XPathError::new("XTDE0890", format!("\"{target}\" cannot name a processing instruction")));
+                }
+                let text = self.content(value, ctx)?;
+                let data = text.trim_start_matches(xmlchars::is_whitespace).replace("?>", "? >");
+                out.processing_instruction(&target, &data)?;
+            }
+            Instr::Namespace { name, value } => {
+                let prefix = self.avt(name, ctx)?.trim_matches(xmlchars::is_whitespace).to_owned();
+                let uri = self.content(value, ctx)?;
+                if !(prefix.is_empty() || xmlchars::is_ncname(&prefix)) || prefix == "xmlns" {
+                    return Err(XPathError::new("XTDE0920", format!("\"{prefix}\" cannot be a namespace prefix")));
+                }
+                if uri.is_empty() {
+                    return Err(XPathError::new("XTDE0930", "a namespace node needs a URI"));
+                }
+                if (prefix == "xml") != (uri == crate::xml::XML_NAMESPACE) {
+                    return Err(XPathError::new("XTDE0925", "the prefix xml and the XML namespace go only together"));
+                }
+                // Any string is an xs:anyURI (XSD 1.1, the types of this processor); the xmlns namespace is none.
+                if uri == XMLNS_NAMESPACE {
+                    return Err(XPathError::new("XTDE0905", "a namespace node cannot bind the xmlns namespace"));
+                }
+                out.namespace(&prefix, &uri)?;
+            }
+            Instr::ForEachGroup(g) => self.for_each_group(g, ctx, out)?,
+            Instr::Merge(m) => self.merge(m, ctx, out)?,
+            Instr::Number(n) => self.number(n, ctx, out)?,
+            Instr::AnalyzeString(a) => self.analyze_string(a, ctx, out)?,
+            Instr::Iterate(it) => self.iterate(it, ctx, out)?,
+            Instr::NextIteration(params) => self.next_iteration(params, ctx)?,
+            Instr::Break(ending) => {
+                self.ending(ending, ctx, out)?;
+                ctx.breaking = true;
+            }
+            Instr::PerformSort { select, sort, body } => {
+                let items = match select {
+                    Some(select) => self.eval(select, ctx)?,
+                    None => {
+                        let mut items = SequenceOut::default();
+                        self.body(body, ctx, &mut items)?;
+                        items.items
+                    }
+                };
+                for item in self.sort_items(items, sort, ctx)? {
+                    out.item(&item)?;
+                }
+            }
+            Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
+            Instr::Fail { code, message } => return Err(XPathError::new(*code, message.clone())),
+            Instr::Document(body) => {
+                let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+                self.body(body, ctx, &mut tree)?;
+                out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
+            }
+            Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
+            Instr::Text(_)
+            | Instr::TextTemplate(_)
+            | Instr::Sequence(_)
+            | Instr::ValueOf(_)
+            | Instr::If { .. }
+            | Instr::Choose { .. }
+            | Instr::ForEach { .. }
+            | Instr::Variable { .. }
+            | Instr::ApplyTemplates { .. }
+            | Instr::CallTemplate { .. }
+            | Instr::Block(_)
+            | Instr::Element { .. } => self.body(std::slice::from_ref(instruction), ctx, out)?,
         }
         Ok(())
     }
