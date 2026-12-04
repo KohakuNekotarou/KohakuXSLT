@@ -24,6 +24,11 @@ pub enum Axis {
     /// it): the context node itself when it is a parentless element, text, comment or processing instruction, else
     /// nothing. Its principal node kind is element.
     Top,
+    /// The "top" half of attribute-or-top (section 5.5.3): the context node itself when it is an attribute without a
+    /// parent, else nothing. Its principal node kind is attribute.
+    AttributeTop,
+    /// The "top" half of namespace-or-top: the context node itself when it is a namespace node without a parent.
+    NamespaceTop,
 }
 
 enum Mode {
@@ -69,6 +74,19 @@ pub fn iterate_axis(origin: &NodeRef, axis: Axis) -> AxisIter {
     let mut it = AxisIter { doc: doc.clone(), mode: Mode::Empty, pending_self: None, cursor: 0, end: 0, depth: 0, next_ancestor: 0, back: 0 };
     let tree = origin.is_tree_node();
     let kind = origin.kind();
+    if !tree && origin.index == Document::NONE {
+        // An attribute or namespace node without a parent: its tree holds nothing else.
+        let alone = match axis {
+            Axis::SelfAxis | Axis::DescendantOrSelf | Axis::AncestorOrSelf => true,
+            Axis::AttributeTop => kind == NodeKind::Attribute,
+            Axis::NamespaceTop => kind == NodeKind::Namespace,
+            _ => false,
+        };
+        if alone {
+            it.mode = Mode::Single(origin.clone());
+        }
+        return it;
+    }
     match axis {
         Axis::SelfAxis => it.mode = Mode::Single(origin.clone()),
         Axis::Parent => {
@@ -148,6 +166,8 @@ pub fn iterate_axis(origin: &NodeRef, axis: Axis) -> AxisIter {
                 it.end = it.cursor + doc.attribute_count_of(origin.index);
             }
         }
+        // Only a node without a parent is on these, and it was dealt with above.
+        Axis::AttributeTop | Axis::NamespaceTop => {}
         Axis::Namespace => {
             if tree && kind == NodeKind::Element {
                 let list: Vec<NodeRef> = in_scope_bindings(&doc, origin.index)

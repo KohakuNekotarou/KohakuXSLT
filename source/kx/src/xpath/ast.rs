@@ -348,6 +348,8 @@ fn axis_name(axis: Axis) -> &'static str {
         Axis::Namespace => "namespace",
         Axis::SelfAxis => "self",
         Axis::Top => "top",
+        Axis::AttributeTop => "attribute-top",
+        Axis::NamespaceTop => "namespace-top",
     }
 }
 

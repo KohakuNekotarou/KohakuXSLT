@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::document::{AttributeEntry, Document, NamespaceBinding, NodeKind, NodeName, TreeNode};
+use super::document::{AttributeEntry, Document, NamespaceBinding, NodeKind, NodeName, PrefixCode, TreeNode};
 use crate::core::error::XmlError;
 use crate::xml::{Name, NamespaceDecl, ParseOptions, Receiver, parse_xml_bytes};
 
@@ -85,6 +85,21 @@ impl TreeBuilder {
     pub(crate) fn zero_length_text(&mut self) {
         self.flush_text();
         self.add_node(NodeKind::Text, NodeName::default(), "");
+    }
+
+    /// An attribute without a parent element (XSLT 3.0 section 11.3): the document holds it and no tree node.
+    pub(crate) fn parentless_attribute(&mut self, name: Name<'_>, value: &str, flags: u8) {
+        let name = self.intern(name);
+        let (value_start, value_length) = self.store(value);
+        self.doc.attributes.push(AttributeEntry { name, element: Document::NONE, value_start, value_length, flags });
+    }
+
+    /// A namespace node without a parent element (section 11.7): the document holds its binding and no tree node.
+    /// The prefix's code.
+    pub(crate) fn parentless_namespace(&mut self, prefix: &str, uri: &str) -> PrefixCode {
+        let binding = NamespaceBinding { prefix: self.doc.names.allocate_prefix(prefix), uri: self.doc.names.allocate_uri(uri) };
+        self.doc.namespaces.push(binding);
+        binding.prefix
     }
 
     fn flush_text(&mut self) {

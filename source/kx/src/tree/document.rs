@@ -313,7 +313,8 @@ impl Document {
 }
 
 /// A node of a Document. slot -1 is the tree node at index; slot >= 0 is the attribute with that index (index is
-/// then its element); slot <= -2 is the namespace node of element index whose prefix code is -2 - slot.
+/// then its element); slot <= -2 is the namespace node of element index whose prefix code is -2 - slot. An attribute
+/// or namespace node whose index is Document::NONE has no parent: its document holds it alone, and no tree node.
 #[derive(Clone, Debug)]
 pub struct NodeRef {
     pub doc: Arc<Document>,
@@ -437,7 +438,7 @@ impl NodeRef {
 
     pub fn parent(&self) -> Option<NodeRef> {
         if self.slot != -1 {
-            return Some(Self::node(&self.doc, self.index));
+            return (self.index != Document::NONE).then(|| Self::node(&self.doc, self.index));
         }
         let parent = self.doc.parent_of(self.index);
         (parent != Document::NONE).then(|| Self::node(&self.doc, parent))
@@ -448,6 +449,10 @@ impl NodeRef {
 fn namespace_uri_in_scope(doc: &Document, element: u32, prefix: PrefixCode) -> &str {
     if prefix == NameTable::XML_PREFIX {
         return XML_NAMESPACE;
+    }
+    if element == Document::NONE {
+        // A namespace node without a parent: its document holds its binding alone.
+        return doc.namespaces.iter().find(|b| b.prefix == prefix).map_or("", |b| doc.names.uri_text(b.uri));
     }
     let mut e = element;
     while e != Document::NONE {

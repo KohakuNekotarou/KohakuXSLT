@@ -14,8 +14,12 @@ use crate::core::error::{Place, XPathError};
 use crate::tree::{Axis, Document, Fingerprint, NodeKind, NodeRef, compare_order, iterate_axis};
 use crate::xdm::item::{Atomic, Item, Sequence};
 
-/// The root of the tree node is in (for an attribute or namespace node, its element's).
+/// The root of the tree node is in (for an attribute or namespace node, its element's; one without a parent is its
+/// own root).
 pub fn root_of(node: &NodeRef) -> NodeRef {
+    if node.index == Document::NONE {
+        return node.clone();
+    }
     let doc = &node.doc;
     let mut i = node.index;
     loop {
@@ -308,8 +312,8 @@ pub fn make_root(at: Place) -> ExprPtr {
 /// A step along axis: test (resolved for the axis's principal node kind) and the predicates in order.
 pub fn make_axis_step(axis: Axis, test: NodeTestC, predicates: Vec<ExprPtr>, at: Place) -> ExprPtr {
     let principal = match axis {
-        Axis::Attribute => NodeKind::Attribute,
-        Axis::Namespace => NodeKind::Namespace,
+        Axis::Attribute | Axis::AttributeTop => NodeKind::Attribute,
+        Axis::Namespace | Axis::NamespaceTop => NodeKind::Namespace,
         _ => NodeKind::Element,
     };
     placed(at, AxisStep { axis, test, principal, predicates })

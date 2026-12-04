@@ -103,9 +103,9 @@ fn check_selection(ast: &Ast, text: &str) -> Result<(), XPathError> {
 }
 
 /// Makes the first step of each relative path in a (a selection pattern) match a parentless node as well (section
-/// 5.5.3): a step on the child axis becomes child-or-top, and document-node() with no axis written is a self step.
-/// (attribute-or-top and namespace-or-top are the attribute and namespace axes: this tree has no parentless attribute
-/// or namespace node.) Whether one of those steps names an element.
+/// 5.5.3): a step on the child axis becomes child-or-top, one on the attribute or namespace axis attribute-or-top or
+/// namespace-or-top, and document-node() with no axis written is a self step. Whether one of those steps names an
+/// element.
 fn adjust_relative_paths(ast: &mut Ast) -> bool {
     let mut names_element = false;
     let mut pending = vec![ast];
@@ -135,7 +135,8 @@ fn adjust_relative_paths(ast: &mut Ast) -> bool {
     names_element
 }
 
-/// The step child::T[P] made child-or-top::T[P] as top::T[P] | child::T[P]: the context node when it is parentless,
+/// The step child::T[P] made child-or-top::T[P] as top::T[P] | child::T[P] (attribute::T[P] and namespace::T[P] the
+/// same way, with attribute-top and namespace-top): the context node when it is parentless,
 /// or its children, its predicates applied to each on its own. The section defines child-or-top to select a parentless
 /// node instead of its children, which would leave the children of a parentless element unmatched by the pattern T
 /// that its example says matches every T, and count a parentless T and its children together in T[1]; the section's
@@ -143,18 +144,22 @@ fn adjust_relative_paths(ast: &mut Ast) -> bool {
 fn adjust_first_step(step: &mut Ast) -> bool {
     let kind = step.test.as_ref().map(|t| t.kind);
     let names_element = kind == Some(NodeTestKind::Name) && !matches!(step.axis, Axis::Attribute | Axis::Namespace);
-    match step.axis {
-        Axis::Child if kind == Some(NodeTestKind::Document) && !step.explicit_axis => step.axis = Axis::SelfAxis,
-        Axis::Child => {
-            let mut top = copy_ast(step);
-            top.axis = Axis::Top;
-            let (line, column) = (step.line, step.column);
-            let child = std::mem::replace(step, Ast::new(AstKind::Union));
-            step.children = vec![Box::new(top), Box::new(child)];
-            (step.line, step.column) = (line, column);
+    let top_axis = match step.axis {
+        Axis::Child if kind == Some(NodeTestKind::Document) && !step.explicit_axis => {
+            step.axis = Axis::SelfAxis;
+            return names_element;
         }
-        _ => {}
-    }
+        Axis::Child => Axis::Top,
+        Axis::Attribute => Axis::AttributeTop,
+        Axis::Namespace => Axis::NamespaceTop,
+        _ => return names_element,
+    };
+    let mut top = copy_ast(step);
+    top.axis = top_axis;
+    let (line, column) = (step.line, step.column);
+    let original = std::mem::replace(step, Ast::new(AstKind::Union));
+    step.children = vec![Box::new(top), Box::new(original)];
+    (step.line, step.column) = (line, column);
     names_element
 }
 

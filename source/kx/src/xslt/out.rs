@@ -70,6 +70,11 @@ fn is_xml_id(n: &OutName) -> bool {
     n.uri == XML_NAMESPACE && n.local == "id"
 }
 
+/// An xml:id attribute's value space-normalized (sections 11.1.2, 11.3).
+fn id_value(value: &str) -> String {
+    value.split([' ', '\t', '\n', '\r']).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 fn name_of(n: &OutName) -> Name<'_> {
     Name { prefix: &n.prefix, uri: &n.uri, local: &n.local }
 }
@@ -90,6 +95,25 @@ impl TreeOut {
     /// A tree whose root is the first node written (an element, a text node ...), without a parent.
     pub(crate) fn parentless() -> Self {
         Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false }
+    }
+
+    /// An attribute node without a parent (section 11.3): a document of its own that holds no tree node. A name in a
+    /// namespace is given a prefix when it has none.
+    pub(crate) fn parentless_attribute(name: &OutName, value: &str) -> Result<NodeRef, XPathError> {
+        let mut builder = TreeBuilder::default();
+        let prefix = if name.prefix.is_empty() && !name.uri.is_empty() { "ns0" } else { name.prefix.as_str() };
+        let (value, flags) = if is_xml_id(name) { (id_value(value), ATTR_IS_ID) } else { (value.to_owned(), 0) };
+        builder.parentless_attribute(Name { prefix, uri: &name.uri, local: &name.local }, &value, flags);
+        let doc = builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))?;
+        Ok(NodeRef::attribute(&doc, 0))
+    }
+
+    /// A namespace node without a parent (section 11.7): a document of its own that holds no tree node.
+    pub(crate) fn parentless_namespace(prefix: &str, uri: &str) -> Result<NodeRef, XPathError> {
+        let mut builder = TreeBuilder::default();
+        let code = builder.parentless_namespace(prefix, uri);
+        let doc = builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))?;
+        Ok(NodeRef { doc, index: Document::NONE, slot: -2 - code as i32 })
     }
 
     /// The tree built.
@@ -273,7 +297,7 @@ impl Out for TreeOut {
         };
         p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
         // An xml:id attribute is space-normalized (sections 11.1.2, 11.3); it is an ID (flush).
-        let value = if is_xml_id(name) { value.split([' ', '\t', '\n', '\r']).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ") } else { value.to_owned() };
+        let value = if is_xml_id(name) { id_value(value) } else { value.to_owned() };
         p.attributes.push((name.clone(), value));
         Ok(())
     }
@@ -421,7 +445,10 @@ impl Out for SequenceOut {
     fn attribute(&mut self, name: &OutName, value: &str) -> R {
         match self.tree.as_mut() {
             Some(t) => t.attribute(name, value),
-            None => Err(XPathError::new("KXNI0001", "an attribute node without an element is not implemented yet")),
+            None => {
+                self.items.push(Item::Node(TreeOut::parentless_attribute(name, value)?));
+                Ok(())
+            }
         }
     }
 
@@ -468,7 +495,10 @@ impl Out for SequenceOut {
     fn namespace(&mut self, prefix: &str, uri: &str) -> R {
         match self.tree.as_mut() {
             Some(t) => t.namespace(prefix, uri),
-            None => Err(XPathError::new("KXNI0001", "a namespace node without an element is not implemented yet")),
+            None => {
+                self.items.push(Item::Node(TreeOut::parentless_namespace(prefix, uri)?));
+                Ok(())
+            }
         }
     }
 
@@ -493,7 +523,15 @@ impl Out for SequenceOut {
             return t.copy(node, copy_namespaces);
         }
         match node.kind() {
-            NodeKind::Attribute | NodeKind::Namespace => Err(XPathError::new("KXNI0001", "a copy of an attribute or namespace node without an element is not implemented yet")),
+            NodeKind::Attribute => {
+                let name = OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() };
+                self.items.push(Item::Node(TreeOut::parentless_attribute(&name, &node.string_value())?));
+                Ok(())
+            }
+            NodeKind::Namespace => {
+                self.items.push(Item::Node(TreeOut::parentless_namespace(node.local_name(), &node.string_value())?));
+                Ok(())
+            }
             NodeKind::Document => {
                 let mut tree = TreeOut::document(node.doc.base_uri());
                 tree.copy_into(node, copy_namespaces)?;
