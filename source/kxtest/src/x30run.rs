@@ -19,7 +19,7 @@ use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::xslt::{CompileOptions, Initial, Message, Transformer, XSLT_NAMESPACE, compile};
 
 use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, collations, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, same_xml_but_whitespace, serialize_result, trim};
-use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, local_name, print};
+use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, load_source, local_name, print};
 
 /// How long one case may run.
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
@@ -246,7 +246,7 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                     let path = folder.join(attribute(&child, "file"));
                     match last {
                         Some((p, d)) if *p == path => Ok(d.clone()),
-                        _ => load(&path.to_string_lossy()).inspect(|d| *last = Some((path.clone(), d.clone()))),
+                        _ => load_source(&path.to_string_lossy()).inspect(|d| *last = Some((path.clone(), d.clone()))),
                     }
                 } else if let Some(content) = child_elements(&child).into_iter().find(|c| local_name(c) == "content") {
                     let base = file_uri(&folder.join("_content.xml"));

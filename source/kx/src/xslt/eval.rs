@@ -234,7 +234,7 @@ impl Transformer {
             }
             return Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))]);
         }
-        let mut tree = self.build_tree.then(|| TreeOut::document(&s.base_uri));
+        let mut tree = self.build_tree.then(|| TreeOut::final_result(&s.base_uri));
         let mut items = SequenceOut::default();
         let out: &mut dyn Out = match tree.as_mut() {
             Some(t) => t,

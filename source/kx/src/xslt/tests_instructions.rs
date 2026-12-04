@@ -201,6 +201,16 @@ fn attributes_in_a_document_node() {
 }
 
 #[test]
+fn function_items_in_the_final_result() {
+    // Section 2.3.6: the final result tree is made by sequence normalization, where a function item at the top is
+    // SENR0001 (xslt30-test output-0710); within an element, or in a temporary tree, it is XTDE0450 (section 5.7.1).
+    assert_eq!(run("<xsl:sequence select='map{1:2}'/>"), "SENR0001");
+    assert_eq!(run("<xsl:sequence select='1, abs#1'/>"), "SENR0001");
+    assert_eq!(run("<o><xsl:sequence select='map{1:2}'/></o>"), "XTDE0450");
+    assert_eq!(run("<xsl:variable name='v'><xsl:sequence select='map{1:2}'/></xsl:variable><xsl:sequence select='$v'/>"), "XTDE0450");
+}
+
+#[test]
 fn inherit_namespaces() {
     // Sections 11.1.2, 11.2, 11.9.1: inherit-namespaces="no" keeps an element's namespace nodes from its children; a
     // default namespace is undeclared for them, a prefix too (XML 1.0 serialization cannot write that).
@@ -220,6 +230,10 @@ fn inherit_namespaces() {
     assert_eq!(prefixes("o/*/e", "<o xmlns:q='urn:q'><xsl:element name='d' namespace='urn:x' inherit-namespaces='no'><xsl:element name='e'/></xsl:element></o>"), "q xml");
     assert_eq!(prefixes("o/d/e", "<o xmlns:q='urn:q'><d xmlns:q='urn:q2' xsl:inherit-namespaces='no'><xsl:element name='e'/></d></o>"), "q xml");
     assert_eq!(run("<o xmlns:q='urn:q'><d xmlns:q='urn:q2' xsl:inherit-namespaces='no'><xsl:element name='e'/></d></o>"), "<o xmlns:q=\"urn:q\"><d xmlns:q=\"urn:q2\"><e xmlns:q=\"urn:q\"/></d></o>");
+    // Nor does an element that does not pass its own on pass on what it was given: below a run of such elements, a
+    // child has what the nearest element that passes its own on has (xslt30-test copy-0613).
+    assert_eq!(prefixes("o/*/*/f", "<o xmlns:q='urn:q'><xsl:element name='p:d' namespace='urn:d' inherit-namespaces='no'><xsl:element name='p:e' namespace='urn:d' inherit-namespaces='no'><xsl:element name='f'/></xsl:element></xsl:element></o>"), "q xml");
+    assert_eq!(prefixes("*/*/f", "<xsl:element name='p:d' namespace='urn:d' inherit-namespaces='no'><xsl:element name='p:e' namespace='urn:d' inherit-namespaces='no'><xsl:element name='f'/></xsl:element></xsl:element>"), "xml");
     let copy = "<xsl:variable name='s'><a xmlns:p='urn:p'/></xsl:variable><xsl:for-each select='$s/a'><xsl:copy inherit-namespaces='no'><c/></xsl:copy></xsl:for-each>";
     assert_eq!(prefixes("a/c", copy), "xml");
     assert_eq!(run("<d xmlns:p='urn:p' xsl:inherit-namespaces='no'><xsl:element name='e'/></d>"), "<d xmlns:p=\"urn:p\"><e/></d>");

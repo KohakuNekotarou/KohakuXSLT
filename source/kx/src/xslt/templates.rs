@@ -37,6 +37,12 @@ fn attributes(node: &NodeRef) -> Sequence {
     iterate_axis(node, Axis::Attribute).map(Item::Node).collect()
 }
 
+/// Whether an error evaluating a pattern ends the transformation rather than being a non-match (section 5.5.4): a
+/// circularity's (section 9.11), a limit's.
+fn reported_from_patterns(e: &XPathError) -> bool {
+    e.code.starts_with("KXLM") || (e.code == "XTDE0640" && e.code_namespace.is_none())
+}
+
 /// Patterns matched in a transformation: their expressions evaluated in its context, the nodes of a selection
 /// pattern remembered for each tree in its XsltState.
 struct RuleMatching<'r, 'a> {
@@ -64,9 +70,9 @@ impl Matching for RuleMatching<'_, '_> {
                 Ok(found)
             }
             // The expression does not depend on the item: its error is the same for every node of the tree, which
-            // then matches nothing (a limit's error ends the transformation).
+            // then matches nothing (a circularity's or a limit's error ends the transformation).
             Err(error) => {
-                if !error.code.starts_with("KXLM") {
+                if !reported_from_patterns(&error) {
                     state.remember_selection(key, Arc::new(HashSet::new()));
                 }
                 Err(error)
@@ -234,14 +240,15 @@ impl Transformer {
     }
 
     /// Whether item matches one of patterns (a pattern's alternatives). An error evaluating a pattern is a non-match
-    /// (section 5.5.4), but a limit's (KXLM) ends the transformation.
+    /// (section 5.5.4), but a circularity is reported (XTDE0640, which overrides that rule) and a limit's (KXLM) ends
+    /// the transformation.
     pub(super) fn patterns_match(&self, patterns: &[Pattern], item: &Item, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
         for pattern in patterns {
             let matched = pattern.matches(item, &mut RuleMatching { transformer: self, ctx });
             match matched {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
-                Err(e) if e.code.starts_with("KXLM") => return Err(e),
+                Err(e) if reported_from_patterns(&e) => return Err(e),
                 Err(_) => {}
             }
         }

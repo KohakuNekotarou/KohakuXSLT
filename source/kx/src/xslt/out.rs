@@ -61,6 +61,9 @@ pub(crate) struct TreeOut {
     inherits: Vec<bool>,
     last_atomic: bool,
     error: Option<XPathError>,
+    /// A final result tree (section 2.3.6): made by sequence normalization, where a function item at the top is
+    /// SENR0001 rather than XTDE0450.
+    final_result: bool,
 }
 
 fn is_xml_id(n: &OutName) -> bool {
@@ -76,12 +79,17 @@ impl TreeOut {
     pub(crate) fn document(base_uri: &str) -> Self {
         let mut builder = TreeBuilder::default();
         builder.start_document(base_uri);
-        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None }
+        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false }
+    }
+
+    /// The final result tree under a document node (section 2.3.6).
+    pub(crate) fn final_result(base_uri: &str) -> Self {
+        Self { final_result: true, ..Self::document(base_uri) }
     }
 
     /// A tree whose root is the first node written (an element, a text node ...), without a parent.
     pub(crate) fn parentless() -> Self {
-        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None }
+        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false }
     }
 
     /// The tree built.
@@ -115,18 +123,21 @@ impl TreeOut {
     fn flush(&mut self) -> R {
         let Some(p) = self.pending.take() else { return Ok(()) };
         let mut making: Vec<(String, String)> = Vec::new();
-        // The child of an element that does not pass on the namespace nodes made for it (inherit-namespaces="no",
-        // sections 11.1.2, 11.2.3, 11.9.1) has none of them: each binding that element made is undone - undeclared,
-        // or the binding of an outer element, which passes its own on, restored. This element's own come over them.
+        // The child of an element that does not pass on its namespace nodes (inherit-namespaces="no", sections
+        // 11.1.2, 11.2.3, 11.9.1) has none of them: it has what the nearest enclosing element that passes its own on
+        // has (an element that does not passes on nothing it was given either). Each binding that element made is
+        // undone - undeclared, or that nearer element's restored; the elements between made theirs undone the same
+        // way, so their own are the only ones to undo. This element's own come over them.
         let mut restored: Vec<String> = Vec::new();
         if self.inherits.last() == Some(&false)
             && let Some(&begin) = self.scopes.last()
         {
-            let (outer, own) = self.bindings.split_at(begin);
-            for (prefix, uri) in own {
+            let passing = self.inherits.iter().rposition(|&i| i).map_or(0, |j| self.scopes.get(j + 1).copied().unwrap_or(begin));
+            let passed = &self.bindings[..passing];
+            for (prefix, uri) in &self.bindings[begin..] {
                 if !uri.is_empty() {
-                    let outer_uri = outer.iter().rev().find(|(q, _)| q == prefix).map_or("", |(_, u)| u.as_str());
-                    making.push((prefix.clone(), outer_uri.to_owned()));
+                    let passed_uri = passed.iter().rev().find(|(q, _)| q == prefix).map_or("", |(_, u)| u.as_str());
+                    making.push((prefix.clone(), passed_uri.to_owned()));
                     restored.push(prefix.clone());
                 }
             }
@@ -368,6 +379,9 @@ impl Out for TreeOut {
                     }
                 }
                 Ok(())
+            }
+            Item::Map(_) | Item::Function(_) if self.final_result && self.scopes.is_empty() && self.pending.is_none() => {
+                Err(XPathError::new("SENR0001", "a function item cannot be serialized: it is in the principal result"))
             }
             Item::Map(_) | Item::Function(_) => Err(XPathError::new("XTDE0450", "a function item cannot be part of a tree")),
         }

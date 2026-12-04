@@ -32,6 +32,15 @@ pub fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
     parse_document(&bytes, &options(path, host)).map_err(|e| e.describe())
 }
 
+/// The document in an XML file as a transformation's source: read_document's, with the file's file: URI as its base
+/// URI, so that relative URIs resolved against it (fn:doc, fn:document) name the files beside it. Errors name the
+/// file by that URI.
+pub fn read_source_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
+    let bytes = read_file(path)?;
+    let uri = crate::host::file_uri_of(std::path::Path::new(path));
+    parse_document(&bytes, &options(&uri, host)).map_err(|e| e.describe())
+}
+
 /// Reads an XML file (any encoding the parser knows) and writes it back out as UTF-8 XML. Paths are UTF-8. The
 /// error: "<path>:<line>:<column>: <message>" when the input is not well-formed, otherwise what went wrong.
 pub fn copy_xml_file(in_path: &str, out_path: &str, host: &Host) -> Result<(), String> {
@@ -92,6 +101,17 @@ mod tests {
         );
         let error = copy_xml(b"<a>", "mem.xml", &windows()).unwrap_err();
         assert!(error.contains("mem.xml:1:4: "), "{error}");
+    }
+
+    #[test]
+    fn api_source_document_has_a_file_uri() {
+        // A transformation's source: relative URIs resolved against its base name the files beside it.
+        let folder = scratch("source");
+        let input = format!("{folder}\\src a.xml");
+        write_file(&input, b"<a/>").unwrap();
+        let doc = read_source_document(&input, &windows()).unwrap();
+        assert_eq!(doc.base_uri(), crate::host::file_uri_of(std::path::Path::new(&input)));
+        assert!(doc.base_uri().starts_with("file:///") && !doc.base_uri().contains('\\'), "{}", doc.base_uri());
     }
 
     #[test]

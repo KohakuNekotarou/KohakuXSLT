@@ -129,12 +129,18 @@ impl Compiler {
     }
 }
 
-/// The nodes of the tree under root in document order, each element's attributes right after it (namespace nodes left
-/// out).
-fn tree_nodes(root: &NodeRef) -> impl Iterator<Item = NodeRef> {
-    iterate_axis(root, Axis::DescendantOrSelf).flat_map(|n| {
-        let attributes: Vec<NodeRef> = if n.kind() == NodeKind::Element { iterate_axis(&n, Axis::Attribute).collect() } else { Vec::new() };
-        std::iter::once(n).chain(attributes)
+/// The nodes of the tree under root in document order, each element's namespace nodes (when namespaces says so: only
+/// a key whose pattern can match one walks them) and attributes right after it.
+fn tree_nodes(root: &NodeRef, namespaces: bool) -> impl Iterator<Item = NodeRef> {
+    iterate_axis(root, Axis::DescendantOrSelf).flat_map(move |n| {
+        let mut after: Vec<NodeRef> = Vec::new();
+        if n.kind() == NodeKind::Element {
+            if namespaces {
+                after.extend(iterate_axis(&n, Axis::Namespace));
+            }
+            after.extend(iterate_axis(&n, Axis::Attribute));
+        }
+        std::iter::once(n).chain(after)
     })
 }
 
@@ -162,8 +168,9 @@ impl Transformer {
         let mut nodes = Vec::new();
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::take(&mut ctx.frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
         ctx.mode = self.stylesheet.default_mode;
+        let namespaces = key.parts.iter().flat_map(|p| &p.patterns).any(Pattern::may_match_namespace);
         let result = self.outside(ctx, |s, ctx| {
-            for node in tree_nodes(root) {
+            for node in tree_nodes(root, namespaces) {
                 ctx.dc.tick()?;
                 let item = Item::Node(node.clone());
                 let mut matched = false;

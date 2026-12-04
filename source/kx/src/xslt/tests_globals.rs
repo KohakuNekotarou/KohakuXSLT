@@ -197,7 +197,7 @@ fn result_tree_construction() {
     assert_eq!(s("<xsl:output method='text' item-separator='~'/>", "<xsl:sequence select='1 to 3'/>"), "1~2~3");
     assert_eq!(s("<xsl:output method='text'/>", "<xsl:sequence select='1 to 3'/>"), "1 2 3");
     assert_eq!(s("<xsl:output method='json'/>", "<xsl:sequence select=\"map{'a': 1}\"/>"), "{\"a\":1}");
-    assert_eq!(s("<xsl:output method='json' build-tree='yes'/>", "<xsl:sequence select=\"map{'a': 1}\"/>"), "XTDE0450");
+    assert_eq!(s("<xsl:output method='json' build-tree='yes'/>", "<xsl:sequence select=\"map{'a': 1}\"/>"), "SENR0001");
     assert_eq!(s("<xsl:output build-tree='maybe'/>", "<out/>"), "XTSE0020");
 }
 

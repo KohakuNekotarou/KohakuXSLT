@@ -526,6 +526,16 @@ impl Pattern {
         }
     }
 
+    /// Whether it can match a namespace node: a path whose last step is on the namespace axis, or a pattern that
+    /// can match any item (a predicate pattern, a selection pattern).
+    pub(crate) fn may_match_namespace(&self) -> bool {
+        match self {
+            Pattern::Root => false,
+            Pattern::Path(p) => p.steps.last().is_some_and(|s| s.principal == NodeKind::Namespace && !s.document_self),
+            Pattern::Predicate(_) | Pattern::Selection(_) => true,
+        }
+    }
+
     /// Whether the first step of a relative path in it names an element (section 6.6.3, typed="strict").
     pub(crate) fn names_element_first(&self) -> bool {
         match self {

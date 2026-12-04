@@ -53,6 +53,29 @@ fn keys_in_patterns() {
 }
 
 #[test]
+fn keys_on_namespace_nodes() {
+    // Section 20.2.1: a key's pattern can match namespace nodes - each element's own, inherited ones among them
+    // (xslt30-test key-087); they are in document order after their element.
+    let doc = "<r><a xmlns:x='urn:x'><b xmlns:y='urn:y'/></a><c/></r>";
+    let run = |key: &str, select: &str| run_xsl(&sheet(&format!("{key}<xsl:template match='/'><xsl:value-of select=\"{select}\"/></xsl:template>")), Some(doc));
+    assert_eq!(run("<xsl:key name='ns' match='namespace-node()' use='name()'/>", "key('ns', 'x')/name(..)"), "a b");
+    assert_eq!(run("<xsl:key name='ns' match='namespace-node()' use='string()'/>", "key('ns', 'urn:y')/name(..), count(key('ns', 'urn:x'))"), "b 2");
+    assert_eq!(run("<xsl:key name='ns' match='namespace::y' use='name(..)'/>", "count(key('ns', 'b')), count(key('ns', 'a'))"), "1 0");
+    // A pattern that cannot match a namespace node: none in the index.
+    assert_eq!(run("<xsl:key name='e' match='*' use='name()'/>", "count(key('e', 'x'))"), "0");
+}
+
+#[test]
+fn circularity_in_a_key_pattern_is_reported() {
+    // Section 5.5.4: an error evaluating a pattern is a non-match, but a circularity is reported (section 9.11,
+    // XTDE0640; xslt30-test error-0640a, error-0640e-2).
+    assert_eq!(keyed("<xsl:key name='k' match=\"key('k', '1')\" use='@n'/>", "count(key('k', '1'))"), "XTDE0640");
+    assert_eq!(keyed("<xsl:key name='k' match='p[@n = $v]' use='@n'/><xsl:variable name='v' select=\"key('k', '1')/@n\"/>", "count(key('k', '1'))"), "XTDE0640");
+    // Another error in a pattern is still a non-match.
+    assert_eq!(keyed("<xsl:key name='k' match=\"p[@n = (1 div 0)]\" use='@n'/>", "count(key('k', '1'))"), "0");
+}
+
+#[test]
 fn key_errors() {
     // Section 20.2.1: use and content, or neither (XTSE1205); a collation this processor does not know (XTSE1210);
     // the declarations of one key with different collations (XTSE1220) or composite (XTSE1222).

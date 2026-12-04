@@ -16,6 +16,11 @@ pub fn load(path: &str) -> Result<Arc<Document>, String> {
     kx::api::read_document(path, &host())
 }
 
+/// The document at path as a transformation's source: its base URI the file's file: URI.
+pub fn load_source(path: &str) -> Result<Arc<Document>, String> {
+    kx::api::read_source_document(path, &host())
+}
+
 pub fn local_name(n: &NodeRef) -> &str {
     n.local_name()
 }

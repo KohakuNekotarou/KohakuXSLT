@@ -139,7 +139,7 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_pa
         transformer.params = params;
         transformer.assertions = assertions;
         if let Some(path) = xml_path {
-            let source = kx::api::read_document(path, &host)?;
+            let source = kx::api::read_source_document(path, &host)?;
             transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
         }
         let mut dc = DynamicContext::default();
