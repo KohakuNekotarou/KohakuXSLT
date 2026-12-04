@@ -44,9 +44,8 @@ pub(crate) struct PathPattern {
 /// matches are the ones that selects.
 pub(crate) struct Selection {
     expr: Expr,
-    /// It calls current(), so it is evaluated with each item as its focus; else once for each tree. (That holds as the
-    /// patterns of template rules see global variables only: one that sees a local variable is to be evaluated with
-    /// each item too.)
+    /// It calls current(), or refers to a local variable (Compiler::pattern), so it is evaluated with each item as its
+    /// focus; else once for each tree.
     per_item: bool,
     names_element_first: bool,
 }
@@ -510,6 +509,23 @@ impl Pattern {
             (Pattern::Selection(s), Item::Node(n)) if s.per_item => Ok(selects(&m.evaluate(&s.expr, item, item)?, n)),
             (Pattern::Selection(s), Item::Node(n)) => m.selected(&s.expr, &root_of(n), n),
             _ => Ok(false),
+        }
+    }
+
+    /// The expressions in it: its steps' predicates, a predicate pattern's, a selection pattern's equivalent expression.
+    pub(crate) fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Pattern::Root => Vec::new(),
+            Pattern::Predicate(e) => vec![e],
+            Pattern::Path(p) => p.steps.iter().flat_map(|s| s.filter.iter().chain(&s.self_filter)).collect(),
+            Pattern::Selection(s) => vec![&s.expr],
+        }
+    }
+
+    /// Has a selection pattern evaluated with each item as its focus, rather than once for each tree.
+    pub(crate) fn evaluate_per_item(&mut self) {
+        if let Pattern::Selection(s) = self {
+            s.per_item = true;
         }
     }
 

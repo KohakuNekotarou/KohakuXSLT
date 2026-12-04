@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::eval::{Message, Transformer};
+use super::group::Dynamic;
 use crate::core::error::XPathError;
 use crate::xdm::item::{Item, Sequence};
 use crate::xpath::context::FN_NAMESPACE;
@@ -30,6 +31,8 @@ pub(crate) struct XsltState {
     selections: Mutex<Selections>,
     /// The attribute sets being evaluated (section 9.11).
     attribute_sets: Mutex<Vec<usize>>,
+    /// The XSLT parts of the dynamic context instructions set for what they contain (Dynamic), innermost last.
+    dynamic: Mutex<Vec<Dynamic>>,
     /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
     /// and the key of its arguments (globals::call_key).
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
@@ -51,6 +54,7 @@ impl XsltState {
         let globals = transformer.stylesheet.globals.iter().map(|_| GlobalSlot::Unevaluated).collect();
         Self {
             transformer,
+            dynamic: Mutex::new(Vec::new()),
             current: Mutex::default(),
             globals: Mutex::new(globals),
             messages: Mutex::default(),
@@ -133,6 +137,31 @@ impl XsltState {
     fn current(&self) -> Option<Item> {
         lock(&self.current).last().cloned().flatten()
     }
+
+    /// An instruction sets the XSLT parts of the dynamic context for what it contains, until pop_dynamic.
+    pub(crate) fn push_dynamic(&self, d: Dynamic) {
+        lock(&self.dynamic).push(d);
+    }
+
+    /// What push_dynamic set is over.
+    pub(crate) fn pop_dynamic(&self) {
+        lock(&self.dynamic).pop();
+    }
+
+    /// The XSLT parts of the dynamic context now: all absent outside the instructions that set them.
+    pub(crate) fn dynamic(&self) -> Dynamic {
+        lock(&self.dynamic).last().cloned().unwrap_or_default()
+    }
+}
+
+/// The XSLT parts of the dynamic context a call of an XSLT function sees: none by a dynamic function call (an
+/// invocation construct, sections 14.2, 15.6), nor outside a transformation.
+fn dynamic_of(call: &crate::xpath::functions::CallContext<'_>) -> Dynamic {
+    if call.dynamic_call { Dynamic::default() } else { state(call.dynamic).map(XsltState::dynamic).unwrap_or_default() }
+}
+
+fn no_merge_group() -> XPathError {
+    XPathError::new("XTDE3480", "current-merge-group() is called where there is no current merge group")
 }
 
 fn state(dc: &crate::xpath::DynamicContext) -> Option<&XsltState> {
@@ -266,9 +295,10 @@ fn add_static_functions(lib: &mut FunctionLibrary) {
     ));
 }
 
-/// The functions of section G.2 whose instructions and declarations are still to come. With no xsl:for-each-group,
-/// xsl:merge, xsl:analyze-string, xsl:key or xsl:accumulator to compile, what those would set up is absent - the
-/// errors and value the specification gives then; the others are not implemented yet (KXNI0001).
+/// The functions of section G.2 that read what instructions set (the current group, the current merge group), and
+/// those whose instructions and declarations are still to come. With no xsl:analyze-string, xsl:key or
+/// xsl:accumulator to compile, what those would set up is absent - the errors and value the specification gives
+/// then; the others are not implemented yet (KXNI0001).
 fn add_functions_to_come(lib: &mut FunctionLibrary) {
     let mut add = |local: &str, params: &[&str], result: &str, implementation: crate::xpath::functions::FunctionImpl| {
         lib.add(FunctionDef {
@@ -284,11 +314,50 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     let to_come = |name: &'static str| -> crate::xpath::functions::FunctionImpl {
         Box::new(move |_, _| Err(XPathError::new("KXNI0001", format!("fn:{name} is not implemented yet"))))
     };
-    add("current-group", &[], "item()*", error("XTDE1061", "current-group() is called where there is no current group"));
-    add("current-grouping-key", &[], "xs:anyAtomicType*", error("XTDE1071", "current-grouping-key() is called where there is no current grouping key"));
-    add("current-merge-group", &[], "item()*", error("XTDE3480", "current-merge-group() is called where there is no current merge group"));
-    add("current-merge-group", &["xs:string"], "item()*", error("XTDE3480", "current-merge-group() is called where there is no current merge group"));
-    add("current-merge-key", &[], "xs:anyAtomicType*", error("XTDE3510", "current-merge-key() is called where there is no current merge key"));
+    // Sections 14.2, 15.6.
+    add(
+        "current-group",
+        &[],
+        "item()*",
+        Box::new(|call, _| match dynamic_of(call).group {
+            Some(g) => Ok(g.items.clone()),
+            None => Err(XPathError::new("XTDE1061", "current-group() is called where there is no current group")),
+        }),
+    );
+    add(
+        "current-grouping-key",
+        &[],
+        "xs:anyAtomicType*",
+        Box::new(|call, _| dynamic_of(call).group.and_then(|g| g.key.clone()).ok_or_else(|| XPathError::new("XTDE1071", "current-grouping-key() is called where there is no current grouping key"))),
+    );
+    add(
+        "current-merge-group",
+        &[],
+        "item()*",
+        Box::new(|call, _| match dynamic_of(call).merge {
+            Some(m) => Ok(m.items.concat()),
+            None => Err(no_merge_group()),
+        }),
+    );
+    add(
+        "current-merge-group",
+        &["xs:string"],
+        "item()*",
+        Box::new(|call, args| {
+            let m = dynamic_of(call).merge.ok_or_else(no_merge_group)?;
+            let name = crate::xdm::item::string_value(&args[0][0])?;
+            match m.names.iter().position(|n| n.as_deref() == Some(name.as_str())) {
+                Some(i) => Ok(m.items[i].clone()),
+                None => Err(XPathError::new("XTDE3490", format!("no xsl:merge-source of the xsl:merge is named \"{name}\""))),
+            }
+        }),
+    );
+    add(
+        "current-merge-key",
+        &[],
+        "xs:anyAtomicType*",
+        Box::new(|call, _| dynamic_of(call).merge.map(|m| m.key.clone()).ok_or_else(|| XPathError::new("XTDE3510", "current-merge-key() is called where there is no current merge key"))),
+    );
     add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", error("XTDE1260", "key() names no xsl:key declaration"));
     add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", error("XTDE1260", "key() names no xsl:key declaration"));
     add("accumulator-before", &["xs:string"], "item()*", error("XTDE3340", "accumulator-before() names no xsl:accumulator declaration"));

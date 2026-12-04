@@ -281,7 +281,7 @@ impl Compiler {
 
     /// use-accumulators (section 18.2.2): #all, or the names of declared accumulators, each once (XTSE3300). This
     /// processor has no accumulators yet: a name is XTSE3300, or KXNI0001 when the stylesheet declares one.
-    fn use_accumulators(&self, list: &str) -> Result<String, XPathError> {
+    pub(super) fn use_accumulators(&self, list: &str) -> Result<String, XPathError> {
         let tokens: Vec<&str> = list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).collect();
         match tokens.as_slice() {
             [] => Ok(String::new()),

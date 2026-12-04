@@ -424,7 +424,7 @@ impl Transformer {
             if !ctx.state.enter_attribute_set(set) {
                 return Err(XPathError::new("XTDE0640", "an attribute set is used in the course of its own evaluation"));
             }
-            let result = self.attribute_set(set, ctx, out);
+            let result = self.invoking(ctx, |s, ctx| s.attribute_set(set, ctx, out));
             ctx.state.leave_attribute_set(set);
             result?;
         }
@@ -736,6 +736,8 @@ impl Transformer {
                     out.namespace(&prefix, &uri)?;
                 }
                 Instr::Block(body) => self.body(body, ctx, out)?,
+                Instr::ForEachGroup(g) => self.for_each_group(g, ctx, out)?,
+                Instr::Merge(m) => self.merge(m, ctx, out)?,
                 Instr::PerformSort { select, sort, body } => {
                     let items = match select {
                         Some(select) => self.eval(select, ctx)?,

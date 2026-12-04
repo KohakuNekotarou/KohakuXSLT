@@ -113,7 +113,7 @@ impl Transformer {
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.frame, frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
         ctx.mode = self.stylesheet.default_mode;
         let mut items = SequenceOut::default();
-        let result = self.body(&f.body, ctx, &mut items).and_then(|()| match &f.as_type {
+        let result = self.outside(ctx, |s, ctx| s.body(&f.body, ctx, &mut items)).and_then(|()| match &f.as_type {
             Some(t) => coerce_argument(std::mem::take(&mut items.items), t).map_err(|e| retyped(e, "XTTE0780")),
             None => Ok(std::mem::take(&mut items.items)),
         });
@@ -135,7 +135,7 @@ impl Transformer {
         if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
-        let result = self.global_value(decl, ctx);
+        let result = self.outside(ctx, |s, ctx| s.global_value(decl, ctx));
         (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.frame, ctx.tunnel) = saved;
         ctx.state.end_global(g, result.as_ref().ok().cloned());
         result

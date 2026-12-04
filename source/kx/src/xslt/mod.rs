@@ -8,6 +8,7 @@ mod declarations;
 pub(crate) mod eval;
 mod functions;
 mod globals;
+mod group;
 mod instructions;
 mod modules;
 mod out;
@@ -23,6 +24,8 @@ mod test_helpers;
 mod tests_compile;
 #[cfg(test)]
 mod tests_globals;
+#[cfg(test)]
+mod tests_group_merge;
 #[cfg(test)]
 mod tests_instructions;
 #[cfg(test)]

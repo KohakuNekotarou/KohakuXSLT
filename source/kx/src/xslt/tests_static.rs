@@ -146,8 +146,8 @@ fn static_functions() {
     let static_uses = "<a xsl:use-when=\"function-available('f:x', 1)\"/><b xsl:use-when=\"function-available('current')\"/><c xsl:use-when=\"function-available('concat', 3)\"/><d xsl:use-when=\"function-available('system-property', 1)\"/>";
     assert_eq!(run_xsl(&initial(decls, &format!("<out>{static_uses}</out>")), None), "<out><c/><d/></out>");
     // element-available: XSLT elements this processor implements; type-available: the built-in types.
-    let elements = "element-available('xsl:for-each'), element-available('xsl:template'), element-available('xsl:merge'), element-available('xsl:nope'), element-available('for-each')";
-    assert_eq!(run_xsl(&initial("", &format!("<out><xsl:value-of select=\"{elements}\"/></out>")), None), "<out>true true false false false</out>");
+    let elements = "element-available('xsl:for-each'), element-available('xsl:template'), element-available('xsl:merge'), element-available('xsl:evaluate'), element-available('xsl:nope'), element-available('for-each')";
+    assert_eq!(run_xsl(&initial("", &format!("<out><xsl:value-of select=\"{elements}\"/></out>")), None), "<out>true true true false false false</out>");
     let types = "type-available('xs:date'), type-available('xs:NMTOKENS'), type-available('xs:anyType'), type-available('xs:nope'), type-available('f:x')";
     assert_eq!(run_xsl(&initial("", &format!("<out><xsl:value-of select=\"{types}\"/></out>")), None), "<out>true true true false false</out>");
     assert_eq!(run_xsl(&initial("", "<out xsl:use-when=\"element-available('xsl:for-each') and type-available('xs:date')\"/>"), None), "<out/>");

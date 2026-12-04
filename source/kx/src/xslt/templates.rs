@@ -8,7 +8,7 @@ use super::eval::{Ctx, Params, Transformer, retyped, same_name};
 use super::instructions::{ContextUse, Expr, OnNoMatch, Rule, Template, WithParam};
 use super::out::{Out, SequenceOut};
 use super::functions::NodeKey;
-use super::patterns::Matching;
+use super::patterns::{Matching, Pattern};
 use crate::xpath::expr_path::node_key;
 use crate::core::error::XPathError;
 use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
@@ -46,7 +46,7 @@ struct RuleMatching<'r, 'a> {
 
 impl Matching for RuleMatching<'_, '_> {
     fn evaluate(&mut self, e: &Expr, item: &Item, current: &Item) -> Result<Sequence, XPathError> {
-        self.transformer.with_focus(item.clone(), self.ctx, |s, ctx| s.eval_with_current(e, ctx, Some(current.clone())))
+        self.transformer.outside(self.ctx, |s, ctx| s.with_focus(item.clone(), ctx, |s, ctx| s.eval_with_current(e, ctx, Some(current.clone()))))
     }
 
     fn selected(&mut self, e: &Expr, root: &NodeRef, node: &NodeRef) -> Result<bool, XPathError> {
@@ -100,7 +100,7 @@ impl Transformer {
         ctx.dc.enter_call()?;
         let frame = std::mem::replace(&mut ctx.frame, vec![Sequence::new(); template.frame_size]);
         let tunnel = std::mem::replace(&mut ctx.tunnel, tunnel);
-        let result = ctx.dc.tick().and_then(|()| self.invoke_in_frame(template, normal, ctx, out));
+        let result = ctx.dc.tick().and_then(|()| self.invoking(ctx, |s, ctx| s.invoke_in_frame(template, normal, ctx, out)));
         ctx.frame = frame;
         ctx.tunnel = tunnel;
         ctx.dc.leave_call();
@@ -228,10 +228,15 @@ impl Transformer {
         result
     }
 
-    /// Whether item matches one of the rule's patterns. An error evaluating a pattern is a non-match (section 5.5.4),
-    /// but a limit's (KXLM) ends the transformation.
+    /// Whether item matches one of the rule's patterns.
     pub(super) fn rule_matches(&self, rule: &Rule, item: &Item, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
-        for pattern in &rule.patterns {
+        self.patterns_match(&rule.patterns, item, ctx)
+    }
+
+    /// Whether item matches one of patterns (a pattern's alternatives). An error evaluating a pattern is a non-match
+    /// (section 5.5.4), but a limit's (KXLM) ends the transformation.
+    pub(super) fn patterns_match(&self, patterns: &[Pattern], item: &Item, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
+        for pattern in patterns {
             let matched = pattern.matches(item, &mut RuleMatching { transformer: self, ctx });
             match matched {
                 Ok(true) => return Ok(true),

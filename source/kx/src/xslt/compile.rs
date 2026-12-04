@@ -12,7 +12,7 @@ use super::attribute_table::ATTRIBUTES;
 use super::declarations::{RuleModes, alias_winners};
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, Value, VarRef};
 use super::output::OutputDecl;
-use super::patterns::Pattern;
+use super::patterns::{Pattern, compile_pattern};
 use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
@@ -90,7 +90,7 @@ const DECLARATIONS: &[&str] = &[
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "accumulator-rule", "catch", "example-element", "matching-substring", "merge-action", "merge-key", "merge-source", "non-matching-substring",
+    "accept", "accumulator-rule", "catch", "example-element", "matching-substring", "non-matching-substring",
     "on-completion", "output-character", "override", "package",
 ];
 
@@ -101,7 +101,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "analyze-string", "array", "assert", "break", "evaluate", "fork", "for-each-group", "iterate", "map", "map-entry", "merge",
+    "analyze-string", "array", "assert", "break", "evaluate", "fork", "iterate", "map", "map-entry",
     "next-iteration", "number", "on-empty", "on-non-empty", "result-document", "source-document", "try", "where-populated",
 ];
 
@@ -1306,6 +1306,8 @@ impl Compiler {
             }
             "next-match" => Instr::NextMatch { params: self.with_params(e)? },
             "apply-imports" => Instr::ApplyImports { params: self.with_params(e)? },
+            "for-each-group" => self.for_each_group(e)?,
+            "merge" => self.merge(e)?,
             "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fallback" => return Ok(None),
@@ -1421,6 +1423,34 @@ impl Compiler {
 
     /// The XPath expression text written at e, compiled in e's static context with the variables in scope.
     pub(super) fn xpath(&mut self, e: u32, text: &str) -> Result<Expr, XPathError> {
+        let (sc, vars, base) = self.expression_context(e)?;
+        let xpath = compile_xpath(text, &sc)?;
+        self.mark_used(base, xpath.used_externals());
+        Ok(Expr { xpath, vars })
+    }
+
+    /// A pattern written at e that is no template rule's (xsl:for-each-group's): it sees the local variables in scope
+    /// as well as the global ones. A selection pattern that refers to a local variable is evaluated with each item,
+    /// the variable's value not being the same for every evaluation.
+    pub(super) fn pattern(&mut self, e: u32, text: &str) -> Result<Vec<Pattern>, XPathError> {
+        let (sc, vars, base) = self.expression_context(e)?;
+        let mut patterns = Vec::new();
+        for (mut pattern, _) in compile_pattern(text, &sc, &vars)? {
+            let mut sees_local = false;
+            for expr in pattern.exprs() {
+                sees_local |= self.mark_used(base, expr.xpath.used_externals());
+            }
+            if sees_local {
+                pattern.evaluate_per_item();
+            }
+            patterns.push(pattern);
+        }
+        Ok(patterns)
+    }
+
+    /// The static context of an expression written at e and its external variables: the local variables in scope,
+    /// innermost first, then the global ones (their indexes from the one returned).
+    fn expression_context(&mut self, e: u32) -> Result<(StaticContext, Vec<VarRef>, usize), XPathError> {
         let mut sc = self.static_context(e)?;
         let mut vars = Vec::new();
         let base = sc.variables.len();
@@ -1429,14 +1459,21 @@ impl Compiler {
             vars.push(VarRef::Local(local.slot));
         }
         vars.extend(self.global_variables(&mut sc));
-        let xpath = compile_xpath(text, &sc)?;
+        Ok((sc, vars, base))
+    }
+
+    /// Marks the local variables among the external variables used (indexes from base) as referred to: whether there
+    /// is one.
+    fn mark_used(&mut self, base: usize, used: &[usize]) -> bool {
         let locals = self.scope.len();
-        for &u in xpath.used_externals() {
+        let mut any = false;
+        for &u in used {
             if (base..base + locals).contains(&u) {
                 self.scope[locals - 1 - (u - base)].used = true;
+                any = true;
             }
         }
-        Ok(Expr { xpath, vars })
+        any
     }
 
     /// An attribute value template written at e (section 5.6): {expr} parts and fixed parts, {{ and }} for braces

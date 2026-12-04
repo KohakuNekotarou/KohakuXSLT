@@ -89,7 +89,7 @@ fn subsequence(a: &mut Args) -> R {
 /// rounding to a float), strings, URIs and untyped values by their text, date/time values by their primitive type and
 /// their instant in the implicit timezone, durations by their months and seconds whatever their type.
 #[derive(Debug, PartialEq, Eq, Hash)]
-enum DistinctKey {
+pub(crate) enum DistinctKey {
     Text(String),
     Boolean(bool),
     NaN,
@@ -104,7 +104,7 @@ enum DistinctKey {
     Collated(Vec<u8>),
 }
 
-fn distinct_key(a: &Atomic, implicit_timezone: i16, collation: &Collation) -> Result<DistinctKey, XPathError> {
+pub(crate) fn distinct_key(a: &Atomic, implicit_timezone: i16, collation: &Collation) -> Result<DistinctKey, XPathError> {
     if let Some(v) = a.as_date_time() {
         let instant = v.instant(implicit_timezone);
         return Ok(DistinctKey::DateTime(a.ty().primitive(), instant.seconds, instant.fraction.to_string()));

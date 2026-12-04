@@ -203,6 +203,10 @@ pub(crate) enum Instr {
     Message { value: Content, terminate: Option<Avt>, error_code: Option<Avt>, bindings: Vec<(String, String)> },
     /// implicit: no select attribute (child::node()).
     ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam>, sort: Vec<SortKey> },
+    /// xsl:for-each-group (section 14).
+    ForEachGroup(Box<super::group::ForEachGroup>),
+    /// xsl:merge (section 15).
+    Merge(Box<super::group::Merge>),
     /// xsl:perform-sort (section 13.2): select's items, or the content's, sorted.
     PerformSort { select: Option<Expr>, sort: Vec<SortKey>, body: Body },
     CallTemplate { template: usize, params: Vec<WithParam> },

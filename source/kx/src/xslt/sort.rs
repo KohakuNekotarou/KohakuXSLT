@@ -129,6 +129,12 @@ impl Compiler {
     /// A sort key specification (section 13.1): the xsl:sort elements sorts, in order. XTSE1015 for select with
     /// content, XTSE1017 for stable past the first; XTSE0020 for an attribute's fixed value it does not take.
     pub(super) fn sort_keys(&mut self, sorts: &[u32]) -> Result<Vec<SortKey>, XPathError> {
+        self.key_specification(sorts, "XTSE1015")
+    }
+
+    /// The xsl:sort or xsl:merge-key elements (section 15.5: the rules of xsl:sort, without stable) as sort key
+    /// components; with_content the error for one with a select attribute and content (XTSE1015, XTSE3200).
+    pub(super) fn key_specification(&mut self, sorts: &[u32], with_content: &'static str) -> Result<Vec<SortKey>, XPathError> {
         let mut keys = Vec::with_capacity(sorts.len());
         for (i, &s) in sorts.iter().enumerate() {
             if i > 0 && self.attribute(s, "stable").is_some() {
@@ -137,7 +143,7 @@ impl Compiler {
             let select = self.optional_xpath(s, "select")?;
             let body = self.body(s)?;
             if select.is_some() && !body.is_empty() {
-                return Err(static_error("XTSE1015", "xsl:sort has both a select attribute and content"));
+                return Err(static_error(with_content, format!("xsl:{} has both a select attribute and content", self.name(s).1)));
             }
             let select = match select {
                 None if body.is_empty() => Some(self.xpath(s, ".")?),
@@ -150,7 +156,7 @@ impl Compiler {
                 if let Some(text) = avt.as_ref().and_then(fixed)
                     && !valid(attribute, text.trim_matches(xmlchars::is_whitespace), &bindings)
                 {
-                    return Err(static_error("XTSE0020", format!("{attribute}=\"{text}\" is not a value xsl:sort takes")));
+                    return Err(static_error("XTSE0020", format!("{attribute}=\"{text}\" is not a value xsl:{} takes", self.name(s).1)));
                 }
                 avts.push(avt);
             }
@@ -281,10 +287,7 @@ impl Transformer {
             let lang = value(&key.lang, "lang", ctx)?.unwrap_or_default();
             let case_order = value(&key.case_order, "case-order", ctx)?;
             let uri = match &key.collation {
-                Some(avt) => {
-                    let text = self.avt(avt, ctx)?.trim_matches(xmlchars::is_whitespace).to_owned();
-                    if crate::core::uri::is_absolute(&text) || key.base_uri.is_empty() { text } else { crate::core::uri::resolve_reference(&text, &key.base_uri).unwrap_or(text) }
-                }
+                Some(avt) => self.collation_uri(avt, &key.base_uri, ctx)?,
                 None if !lang.is_empty() || case_order.is_some() => {
                     let mut parameters = Vec::new();
                     if !lang.is_empty() {
@@ -301,6 +304,12 @@ impl Transformer {
             orders.push(KeyOrder { descending, collation, data_type });
         }
         Ok(orders)
+    }
+
+    /// The URI of the collation a collation attribute's value template gives, made absolute against base_uri.
+    pub(super) fn collation_uri(&self, avt: &Avt, base_uri: &str, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
+        let text = self.avt(avt, ctx)?.trim_matches(xmlchars::is_whitespace).to_owned();
+        Ok(if crate::core::uri::is_absolute(&text) || base_uri.is_empty() { text } else { crate::core::uri::resolve_reference(&text, base_uri).unwrap_or(text) })
     }
 
     /// The sort key values of the context item (section 13.1.1): each component's select (or content) atomized,
