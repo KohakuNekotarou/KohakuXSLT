@@ -104,7 +104,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "array", "evaluate", "fork", "result-document", "source-document",
+    "array", "evaluate", "result-document", "source-document",
 ];
 
 pub(super) struct Local {
@@ -1354,6 +1354,7 @@ impl Compiler {
             "map" | "map-entry" => self.map_instruction(e, &local)?,
             "include" => return Err(static_error("XTSE0170", "xsl:include is a top-level element")),
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
+            "fork" => self.fork(e)?,
             "fallback" => return Ok(None),
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
             // With forwards compatible behavior, an element that is no instruction does its fallback (section 3.10).
@@ -1363,6 +1364,31 @@ impl Compiler {
             },
             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not an instruction"))),
         }))
+    }
+
+    /// xsl:fork (section 16.1): xsl:sequence instructions or a single xsl:for-each-group, with xsl:fallback anywhere
+    /// (XTSE0010 otherwise); its value is that of its content evaluated as a sequence constructor, the xsl:fallback
+    /// children ignored.
+    fn fork(&mut self, e: u32) -> Result<Instr, XPathError> {
+        let content = || static_error("XTSE0010", "xsl:fork holds xsl:sequence instructions or a single xsl:for-each-group, and xsl:fallback");
+        let (mut sequences, mut groupings) = (0, 0);
+        for c in self.children(e) {
+            match self.doc.kind_of(c) {
+                NodeKind::Element => match self.name(c) {
+                    (XSLT_NAMESPACE, "fallback") => {}
+                    (XSLT_NAMESPACE, "sequence") => sequences += 1,
+                    (XSLT_NAMESPACE, "for-each-group") => groupings += 1,
+                    _ => return Err(content()),
+                },
+                NodeKind::Text if self.doc.text_of(c).chars().all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r')) => {}
+                NodeKind::Comment | NodeKind::ProcessingInstruction => {}
+                _ => return Err(content()),
+            }
+        }
+        if groupings > 1 || (groupings == 1 && sequences > 0) {
+            return Err(content());
+        }
+        Ok(Instr::Block(self.body(e)?))
     }
 
     /// A literal result element (section 11.1): its name, the namespace nodes it copies (those in scope but the

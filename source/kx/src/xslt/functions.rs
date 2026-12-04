@@ -551,10 +551,27 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     );
     add("document", &["item()*"], "node()*", Box::new(document_function));
     add("document", &["item()*", "node()"], "node()*", Box::new(document_function));
-    add("copy-of", &[], "item()*", to_come("copy-of"));
-    add("copy-of", &["item()*"], "item()*", to_come("copy-of"));
-    add("snapshot", &[], "item()*", to_come("snapshot"));
-    add("snapshot", &["item()*"], "item()*", to_come("snapshot"));
+    // Sections 18.3, 18.4: the forms without an argument take the context item.
+    add(
+        "copy-of",
+        &[],
+        "item()",
+        Box::new(|call, _| {
+            let item = call.focus.context_item()?.clone();
+            super::copying::copy_of(call, &[item])
+        }),
+    );
+    add("copy-of", &["item()*"], "item()*", Box::new(|call, args| super::copying::copy_of(call, &args[0])));
+    add(
+        "snapshot",
+        &[],
+        "item()",
+        Box::new(|call, _| {
+            let item = call.focus.context_item()?.clone();
+            super::copying::snapshot(call, &[item])
+        }),
+    );
+    add("snapshot", &["item()*"], "item()*", Box::new(|call, args| super::copying::snapshot(call, &args[0])));
     add("current-output-uri", &[], "xs:anyURI?", to_come("current-output-uri"));
     add("stream-available", &["xs:string?"], "xs:boolean", to_come("stream-available"));
 }

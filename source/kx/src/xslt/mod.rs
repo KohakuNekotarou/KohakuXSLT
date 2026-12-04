@@ -6,6 +6,7 @@ mod analyze;
 mod attribute_table;
 mod compile;
 mod conditional;
+mod copying;
 mod declarations;
 pub(crate) mod eval;
 mod functions;
@@ -40,6 +41,8 @@ mod tests_instructions;
 mod tests_keys;
 #[cfg(test)]
 mod tests_number;
+#[cfg(test)]
+mod tests_copying;
 #[cfg(test)]
 mod tests_parentless;
 #[cfg(test)]

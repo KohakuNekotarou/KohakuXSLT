@@ -151,7 +151,7 @@ fn xslt_functions_of_instructions_to_come() {
     assert_eq!(run("<xsl:sequence select=\"accumulator-after('a')\"/>"), "XTDE3340");
     assert_eq!(run("<xsl:value-of select='string-length(regex-group(1))'/>"), "0");
     assert_eq!(run("<xsl:sequence select=\"document('a.xml')\"/>"), "XTDE1162");
-    for call in ["copy-of(1)", "snapshot(1)", "current-output-uri()", "stream-available('a.xml')"] {
+    for call in ["current-output-uri()", "stream-available('a.xml')"] {
         assert_eq!(run(&format!("<xsl:sequence select=\"{call}\"/>")), "KXNI0001", "{call}");
     }
 }

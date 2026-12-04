@@ -102,6 +102,11 @@ impl TreeBuilder {
         binding.prefix
     }
 
+    /// The base URI of a tree built without a document node (its root's, the start of its nodes').
+    pub(crate) fn set_base_uri(&mut self, base_uri: &str) {
+        self.doc.base_uri = base_uri.to_owned();
+    }
+
     fn flush_text(&mut self) {
         if self.pending_text.is_empty() {
             return;

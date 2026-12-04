@@ -97,6 +97,13 @@ impl TreeOut {
         Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false }
     }
 
+    /// A tree like parentless's, its base URI base_uri.
+    pub(crate) fn parentless_with_base(base_uri: &str) -> Self {
+        let mut tree = Self::parentless();
+        tree.builder.set_base_uri(base_uri);
+        tree
+    }
+
     /// An attribute node without a parent (section 11.3): a document of its own that holds no tree node. A name in a
     /// namespace is given a prefix when it has none.
     pub(crate) fn parentless_attribute(name: &OutName, value: &str) -> Result<NodeRef, XPathError> {
@@ -216,7 +223,7 @@ impl TreeOut {
     }
 
     /// Copies node (a subtree, a document's children) into the tree.
-    fn copy_into(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
+    pub(super) fn copy_into(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
         let mut adapter = Copier { out: self, error: None, copy_namespaces };
         emit_subtree(&node.doc, node.index, &mut adapter);
         match adapter.error {
