@@ -41,7 +41,7 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "character-map", "decimal-format", "expose", "import-schema", "key",
+    "accumulator", "character-map", "decimal-format", "expose", "import-schema",
     "use-package",
 ];
 
@@ -85,7 +85,7 @@ const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
     "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
-    "namespace-alias", "attribute-set",
+    "namespace-alias", "attribute-set", "key",
 ];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
@@ -136,7 +136,8 @@ pub(super) struct Compiler {
     /// precedences, in declaration order.
     pub(super) set_names: Vec<QNameValue>,
     pub(super) set_parts: Vec<Vec<(u32, super::instructions::AttributeSetPart)>>,
-    pub(super) rules: Vec<(Rule, RuleModes)>,
+    /// The xsl:key declarations read: each one's name, composite, collation and pattern and key specifier.
+    pub(super) key_parts: Vec<(QNameValue, bool, String, super::keys::KeyPart)>,    pub(super) rules: Vec<(Rule, RuleModes)>,
     /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
     pub(super) calls: Vec<(usize, Vec<QNameValue>)>,
     /// The global variables and parameters, in declaration order (known before any expression is compiled).
@@ -236,6 +237,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         aliases: Vec::new(),
         set_names: Vec::new(),
         set_parts: Vec::new(),
+        key_parts: Vec::new(),
         rules: Vec::new(),
         calls: Vec::new(),
         globals: Vec::new(),
@@ -307,6 +309,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         global_context: (ContextUse::Optional, None),
         space: Arc::default(),
         attribute_sets: Vec::new(),
+        keys: Vec::new(),
     }))
 }
 
@@ -448,8 +451,7 @@ impl Compiler {
                     index += 1;
                 }
                 // Known before any literal result element is compiled.
-                "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),
-                "attribute-set" => {
+                "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),                "attribute-set" => {
                     let name = self.required_name(d.element)?;
                     if !self.set_names.iter().any(|n| same_name(n, &name)) {
                         self.set_names.push(name);
@@ -459,8 +461,7 @@ impl Compiler {
             }
         }
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
-        self.aliases = alias_winners(aliases)?;
-        self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
+        self.aliases = alias_winners(aliases)?;        self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
         self.declare_globals_and_functions(decls)?;
         self.enter(0);
         let default_mode = self.default_mode(root)?;
@@ -509,6 +510,7 @@ impl Compiler {
                             "strip-space" | "preserve-space" => self.space_declaration(child, local == "strip-space")?,
                             "namespace-alias" => {}
                             "attribute-set" => self.attribute_set_declaration(child)?,
+                            "key" => self.key_declaration(child)?,
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }
@@ -554,6 +556,7 @@ impl Compiler {
             global_context: global_context.unwrap_or((ContextUse::Optional, None)),
             space: Arc::new(super::strip::SpaceRules { rules: self.space_rules()? }),
             attribute_sets: self.attribute_sets(),
+            keys: self.keys()?,
         })
     }
 

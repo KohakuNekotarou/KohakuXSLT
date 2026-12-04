@@ -183,12 +183,13 @@ fn patterns_through_their_equivalent_expression() {
     assert_eq!(one("", "(document-node())[1]", "<doc/>"), "<M n=\"\"/>");
     assert_eq!(one("", "child::document-node()", "<doc/>"), "");
     assert_eq!(one("", "(child::document-node())[1]", "<doc/>"), "");
-    // Not patterns (XTSE0340); key() comes with xsl:key.
+    // Not patterns (XTSE0340).
     // A predicate pattern is a whole pattern, not an alternative of a union nor in parentheses.
     for bad in ["count(b)", "b/..", "following-sibling::b", "root(.)", "doc(concat('a', 'b'))", "f:g()", "'b'", "b/.", "b | .[true()]", ".[true()] | .", "(.[true()])"] {
         assert_eq!(one("", bad, two_b), "XTSE0340", "{bad}");
     }
-    assert_eq!(one("", "key('k', 'v')", two_b), "KXNI0001");
+    // key() naming no key: its error (XTDE1260) makes the pattern match nothing.
+    assert_eq!(one("", "key('k', 'v')", two_b), "");
 }
 
 #[test]

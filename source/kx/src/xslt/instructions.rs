@@ -45,6 +45,8 @@ pub struct Stylesheet {
     pub(crate) space: Arc<super::strip::SpaceRules>,
     /// The attribute sets (section 10.2), as [xsl:]use-attribute-sets refers to them.
     pub(crate) attribute_sets: Vec<AttributeSet>,
+    /// The keys (section 20.2), as fn:key names them.
+    pub(crate) keys: Vec<super::keys::KeyDef>,
 }
 
 /// An attribute set (section 10.2): the xsl:attribute-set declarations of its name, the lower import precedence

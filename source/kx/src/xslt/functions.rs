@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::eval::{Message, Transformer};
 use super::group::Dynamic;
+use super::keys::KeyIndex;
 use crate::core::error::XPathError;
 use crate::xdm::item::{Item, Sequence};
 use crate::xpath::context::FN_NAMESPACE;
@@ -33,13 +34,16 @@ pub(crate) struct XsltState {
     attribute_sets: Mutex<Vec<usize>>,
     /// The XSLT parts of the dynamic context instructions set for what they contain (Dynamic), innermost last.
     dynamic: Mutex<Vec<Dynamic>>,
-    /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
+    key_indexes: Mutex<KeyIndexes>,    /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
     /// and the key of its arguments (globals::call_key).
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
 }
 
 /// A node's identity (expr_path::node_key).
 pub(crate) type NodeKey = (u64, u32, i32);
+
+/// The key indexes made, by key and the root of the tree (None: being made).
+type KeyIndexes = HashMap<(usize, NodeKey), Option<Arc<KeyIndex>>>;
 
 /// The nodes a selection pattern's equivalent expression selects in a tree (patterns::Matching::selected): by the
 /// expression (its address in the stylesheet) and the root of the tree.
@@ -55,6 +59,7 @@ impl XsltState {
         Self {
             transformer,
             dynamic: Mutex::new(Vec::new()),
+            key_indexes: Mutex::new(HashMap::new()),
             current: Mutex::default(),
             globals: Mutex::new(globals),
             messages: Mutex::default(),
@@ -152,6 +157,144 @@ impl XsltState {
     pub(crate) fn dynamic(&self) -> Dynamic {
         lock(&self.dynamic).last().cloned().unwrap_or_default()
     }
+
+    /// The key index id names, if it is made (None: it is to be made now, until end_key); XTDE0640 while it is being
+    /// made.
+    pub(crate) fn begin_key(&self, id: (usize, NodeKey)) -> Result<Option<Arc<KeyIndex>>, XPathError> {
+        let mut indexes = lock(&self.key_indexes);
+        match indexes.get(&id) {
+            Some(Some(index)) => Ok(Some(index.clone())),
+            Some(None) => Err(XPathError::new("XTDE0640", "a key's index is needed in the course of making it (a circularity)")),
+            None => {
+                indexes.insert(id, None);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The key index begin_key began is made (None: it failed).
+    pub(crate) fn end_key(&self, id: (usize, NodeKey), index: Option<Arc<KeyIndex>>) {
+        let mut indexes = lock(&self.key_indexes);
+        match index {
+            Some(index) => {
+                indexes.insert(id, Some(index));
+            }
+            None => {
+                indexes.remove(&id);
+            }
+        }
+    }
+}
+
+/// fn:key (section 20.2.2): the key the first argument names (XTDE1260), in the tree of the context node or of the
+/// third argument - whose root is a document node (XTDE1270) - the nodes with the values asked for; with the third
+/// argument, those in its subtree.
+fn key_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let Some(state) = call.dynamic.extension.clone().and_then(|e| e.downcast::<XsltState>().ok()) else {
+        return Err(XPathError::new("XTDE1260", "key() is called outside a transformation"));
+    };
+    let transformer = &state.transformer;
+    let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1260", "")?;
+    let Some(k) = transformer.stylesheet.keys.iter().position(|d| d.name.uri == uri && d.name.local == local) else {
+        return Err(XPathError::new("XTDE1260", format!("no xsl:key declaration is named {local}")));
+    };
+    let top = match args.get(2).map(|a| a.first()) {
+        Some(Some(Item::Node(n))) => n.clone(),
+        Some(_) => return Err(XPathError::new("XTDE1270", "the third argument of key() is no node")),
+        None => match call.focus.item {
+            Some(Item::Node(n)) => n.clone(),
+            _ => return Err(XPathError::new("XTDE1270", "key() is called with two arguments where there is no context node")),
+        },
+    };
+    let mut root = top.clone();
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    if root.kind() != crate::tree::NodeKind::Document {
+        return Err(XPathError::new("XTDE1270", "key() searches a tree whose root is no document node"));
+    }
+    let values: Vec<crate::xdm::item::Atomic> = args[1]
+        .iter()
+        .filter_map(|i| match i {
+            Item::Atomic(a) if a.ty() == crate::xdm::types::Type::UntypedAtomic => Some(crate::xdm::item::Atomic::string(a.canonical())),
+            Item::Atomic(a) => Some(a.clone()),
+            _ => None,
+        })
+        .collect();
+    let tz = call.dynamic.implicit_timezone;
+    let mut ctx = super::eval::Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone() };
+    let index = transformer.key_index(k, &root, &mut ctx)?;
+    let mut nodes = index.lookup(&values, tz)?;
+    if args.len() == 3 && top != root {
+        nodes.retain(|n| {
+            let mut x = Some(n.clone());
+            while let Some(y) = x {
+                if y == top {
+                    return true;
+                }
+                x = y.parent();
+            }
+            false
+        });
+    }
+    Ok(nodes.into_iter().map(Item::Node).collect())
+}
+
+/// fn:document (section 20.1): each string resolved against the second argument's base URI, else the static base URI;
+/// each node's value against the second argument's, else its own; XTDE1162 without one, XPTY0004 for another kind of
+/// value. A fragment identifier selects the element of that ID (XTDE1160 for another kind). The nodes in document
+/// order, each once.
+fn document_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    use crate::xdm::types::Type;
+    let given_base = match args.get(1).and_then(|a| a.first()) {
+        Some(Item::Node(n)) => Some(crate::xpath::fn_doc::base_uri_of(call, n)?),
+        _ => None,
+    };
+    let static_base = (!call.site.base_uri.is_empty()).then(|| call.site.base_uri.clone());
+    let mut references: Vec<(String, Option<String>)> = Vec::new();
+    for item in &args[0] {
+        let (atoms, own_base) = match item {
+            Item::Node(n) => {
+                let mut atoms = Sequence::new();
+                crate::xdm::item::atomize(item, &mut atoms)?;
+                (atoms, crate::xpath::fn_doc::base_uri_of(call, n)?)
+            }
+            other => (vec![other.clone()], static_base.clone()),
+        };
+        let base = given_base.clone().unwrap_or(own_base);
+        for atom in atoms {
+            match &atom {
+                Item::Atomic(a) if [Type::String, Type::AnyUri, Type::UntypedAtomic].iter().any(|t| a.ty().is_subtype_of(*t)) => references.push((a.canonical(), base.clone())),
+                _ => return Err(XPathError::new("XPTY0004", "document() takes strings, URIs and untyped values, and nodes whose values are those")),
+            }
+        }
+    }
+    let mut nodes = Sequence::new();
+    for (text, base) in references {
+        call.dynamic.tick()?;
+        let (reference, fragment) = match text.split_once('#') {
+            Some((r, f)) => (r, Some(f)),
+            None => (text.as_str(), None),
+        };
+        let absolute = if crate::core::uri::is_absolute(reference) {
+            reference.to_owned()
+        } else {
+            let unresolved = || XPathError::new("XTDE1162", format!("\"{text}\" is relative, and there is no base URI to resolve it against"));
+            let base = base.as_deref().filter(|b| !b.is_empty()).ok_or_else(unresolved)?;
+            crate::core::uri::resolve_reference(reference, base).ok_or_else(unresolved)?
+        };
+        let doc = call.dynamic.document(&absolute, &call.site.base_uri).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
+        match fragment {
+            None => nodes.push(Item::Node(crate::tree::NodeRef::root(&doc))),
+            Some(id) if crate::core::xmlchars::is_ncname(id) => {
+                if let Some(e) = doc.id_index().element_with_id(id) {
+                    nodes.push(Item::Node(crate::tree::NodeRef::node(&doc, e)));
+                }
+            }
+            Some(f) => return Err(XPathError::new("XTDE1160", format!("#{f} is not a fragment identifier this processor reads (it reads an ID)"))),
+        }
+    }
+    Ok(crate::xpath::expr_path::into_document_order(nodes))
 }
 
 /// The XSLT parts of the dynamic context a call of an XSLT function sees: none by a dynamic function call (an
@@ -295,10 +438,10 @@ fn add_static_functions(lib: &mut FunctionLibrary) {
     ));
 }
 
-/// The functions of section G.2 that read what instructions set (the current group, the current merge group), and
-/// those whose instructions and declarations are still to come. With no xsl:analyze-string, xsl:key or
-/// xsl:accumulator to compile, what those would set up is absent - the errors and value the specification gives
-/// then; the others are not implemented yet (KXNI0001).
+/// The functions of section G.2 that read what instructions and declarations set up (the current group, the current
+/// merge group, the keys), fn:document, and those whose instructions and declarations are still to come. With no
+/// xsl:analyze-string or xsl:accumulator to compile, what those would set up is absent - the errors and value the
+/// specification gives then; the others are not implemented yet (KXNI0001).
 fn add_functions_to_come(lib: &mut FunctionLibrary) {
     let mut add = |local: &str, params: &[&str], result: &str, implementation: crate::xpath::functions::FunctionImpl| {
         lib.add(FunctionDef {
@@ -358,14 +501,14 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
         "xs:anyAtomicType*",
         Box::new(|call, _| dynamic_of(call).merge.map(|m| m.key.clone()).ok_or_else(|| XPathError::new("XTDE3510", "current-merge-key() is called where there is no current merge key"))),
     );
-    add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", error("XTDE1260", "key() names no xsl:key declaration"));
-    add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", error("XTDE1260", "key() names no xsl:key declaration"));
+    add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", Box::new(key_function));
+    add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", Box::new(key_function));
     add("accumulator-before", &["xs:string"], "item()*", error("XTDE3340", "accumulator-before() names no xsl:accumulator declaration"));
     add("accumulator-after", &["xs:string"], "item()*", error("XTDE3340", "accumulator-after() names no xsl:accumulator declaration"));
     // No current captured substrings: the zero-length string (section 17.2).
     add("regex-group", &["xs:integer"], "xs:string", Box::new(|_, _| Ok(vec![Item::Atomic(crate::xdm::item::Atomic::string(""))])));
-    add("document", &["item()*"], "node()*", to_come("document"));
-    add("document", &["item()*", "node()"], "node()*", to_come("document"));
+    add("document", &["item()*"], "node()*", Box::new(document_function));
+    add("document", &["item()*", "node()"], "node()*", Box::new(document_function));
     add("copy-of", &[], "item()*", to_come("copy-of"));
     add("copy-of", &["item()*"], "item()*", to_come("copy-of"));
     add("snapshot", &[], "item()*", to_come("snapshot"));

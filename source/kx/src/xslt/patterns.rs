@@ -79,7 +79,7 @@ const PATTERN_FUNCTIONS: &[&str] = &["doc", "id", "element-with-id", "key", "roo
 /// Checks that a (an alternative of a pattern, its parentheses gone as the parser drops them) is a selection pattern
 /// of section 5.5.2's grammar (XTSE0340): unions, intersections and differences of paths, whose steps are steps on
 /// the forward axes of PATTERN_AXES or parenthesized patterns, a path beginning with '/', a variable or a call of
-/// PATTERN_FUNCTIONS whose arguments are variables and literals. key() comes with xsl:key (KXNI0001). (A variable
+/// PATTERN_FUNCTIONS whose arguments are variables and literals. (A variable
 /// or call later in a path is let through: written in parentheses it is a pattern, and the parser keeps no trace of
 /// them.)
 fn check_selection(ast: &Ast, text: &str) -> Result<(), XPathError> {
@@ -90,9 +90,6 @@ fn check_selection(ast: &Ast, text: &str) -> Result<(), XPathError> {
             AstKind::Root | AstKind::VarRef => {}
             AstKind::Step if PATTERN_AXES.contains(&a.axis) => {}
             AstKind::FunctionCall if is_fn(&a.name) && PATTERN_FUNCTIONS.contains(&a.name.local.as_str()) => {
-                if a.name.local == "key" {
-                    return Err(XPathError::new("KXNI0001", format!("the pattern \"{text}\" (key() comes with xsl:key) is not implemented yet")));
-                }
                 let literal = |c: &Ast| matches!(c.kind, AstKind::VarRef | AstKind::String | AstKind::Integer | AstKind::Decimal | AstKind::Double);
                 if !a.children.iter().all(|c| literal(c)) || (a.name.local == "root" && !a.children.is_empty()) {
                     return Err(not_a_pattern(text));

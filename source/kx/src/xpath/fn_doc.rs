@@ -160,7 +160,7 @@ fn with_xml_base(value: &str, parent: Option<String>) -> String {
 /// dm:base-uri (XDM 3.1 section 5.2): a namespace node has none; an attribute, a text node, a comment and a
 /// processing instruction have their parent's; an element has its xml:base attribute resolved against its parent's
 /// base URI, or its parent's; the document node has the URI it was read from, when it has one.
-fn base_uri_of(call: &mut CallContext<'_>, node: &NodeRef) -> Result<Option<String>, XPathError> {
+pub(crate) fn base_uri_of(call: &mut CallContext<'_>, node: &NodeRef) -> Result<Option<String>, XPathError> {
     if node.kind() == NodeKind::Namespace {
         return Ok(None);
     }

@@ -60,6 +60,23 @@ pub(crate) fn group_bucket(a: &Atomic, implicit_timezone: i16, collation: &Colla
     distinct_key(a, implicit_timezone, collation)
 }
 
+/// value atomized, xs:untypedAtomic values cast to xs:string: the values of grouping keys (section 14.1) and key
+/// values (section 20.2).
+pub(super) fn atomized_keys(value: &[Item]) -> Result<Vec<Atomic>, XPathError> {
+    let mut atoms = Sequence::new();
+    for item in value {
+        atomize(item, &mut atoms)?;
+    }
+    Ok(atoms
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Atomic(a) if a.ty() == Type::UntypedAtomic => Some(Atomic::string(a.canonical())),
+            Item::Atomic(a) => Some(a),
+            _ => None,
+        })
+        .collect())
+}
+
 /// Whether two grouping keys (single values, or composite ones) are equal: deep-equal (NaN equal to NaN, values
 /// eq cannot compare not equal).
 fn same_key(a: &[Atomic], b: &[Atomic], implicit_timezone: i16, collation: &Collation) -> bool {
@@ -365,19 +382,7 @@ impl Transformer {
     /// The grouping keys of the context item (section 14.1): expr's value atomized, xs:untypedAtomic values cast to
     /// xs:string.
     fn grouping_keys(&self, expr: &Expr, ctx: &mut Ctx<'_>) -> Result<Vec<Atomic>, XPathError> {
-        let value = self.eval(expr, ctx)?;
-        let mut atoms = Sequence::new();
-        for item in &value {
-            atomize(item, &mut atoms)?;
-        }
-        Ok(atoms
-            .into_iter()
-            .filter_map(|i| match i {
-                Item::Atomic(a) if a.ty() == Type::UntypedAtomic => Some(Atomic::string(a.canonical())),
-                Item::Atomic(a) => Some(a),
-                _ => None,
-            })
-            .collect())
+        atomized_keys(&self.eval(expr, ctx)?)
     }
 
     /// group-by: each item appended to the group of each of its keys (distinct keys, or with composite the one key

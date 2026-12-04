@@ -10,6 +10,7 @@ mod functions;
 mod globals;
 mod group;
 mod instructions;
+mod keys;
 mod modules;
 mod out;
 mod output;
@@ -28,6 +29,8 @@ mod tests_globals;
 mod tests_group_merge;
 #[cfg(test)]
 mod tests_instructions;
+#[cfg(test)]
+mod tests_keys;
 #[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
