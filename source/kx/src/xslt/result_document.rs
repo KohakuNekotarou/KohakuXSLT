@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use super::compile::{Compiler, xslt_output_defaults};
+use super::compile::{Compiler, static_error, xslt_output_defaults};
 use super::eval::{Ctx, Initial, OutputFormat, SecondaryResult, Transformer};
 use super::group::Dynamic;
-use super::instructions::{Avt, Body, Instr, Stylesheet};
+use super::instructions::{Avt, AvtPart, Body, Instr, Stylesheet};
 use super::out::{Out, SequenceOut, TreeOut};
 use super::output::{read_output, read_parameter_document};
 use crate::core::error::XPathError;
@@ -50,12 +50,41 @@ impl Compiler {
         let mut parameters = Vec::new();
         for name in PARAMETERS {
             if let Some(avt) = self.optional_avt(e, name)? {
+                if let Some(value) = fixed(&avt) {
+                    self.check_fixed_parameter(e, name, &value)?;
+                }
                 parameters.push((*name, avt));
             }
         }
         let body = self.body(e)?;
         Ok(Instr::ResultDocument(Box::new(ResultDocumentC { format, href, parameters, bindings: self.bindings(e), doc: self.doc.clone(), element: e, base_uri: self.element_base_uri(e), body })))
     }
+}
+
+impl Compiler {
+    /// A serialization attribute written without curly brackets, checked as the stylesheet is compiled (section 2.12):
+    /// XTSE0020 for a value it does not take, XTSE1570 for a method.
+    fn check_fixed_parameter(&self, e: u32, name: &str, value: &str) -> Result<(), XPathError> {
+        match name {
+            "parameter-document" | "item-separator" => Ok(()),
+            "build-tree" => yes_no(value).map(|_| ()).ok_or_else(|| static_error("XTSE0020", format!("build-tree=\"{value}\" is not yes or no"))),
+            _ => {
+                let parameter = if name == "output-version" { "version" } else { name };
+                read_output(&self.doc, e, &[(parameter.to_owned(), value.to_owned())], &mut xslt_output_defaults(), &mut false)
+            }
+        }
+    }
+}
+
+/// The value of an attribute value template with no expression in it.
+fn fixed(avt: &Avt) -> Option<String> {
+    avt.0
+        .iter()
+        .map(|part| match part {
+            AvtPart::Text(text) => Some(text.as_str()),
+            AvtPart::Expr(_) => None,
+        })
+        .collect()
 }
 
 impl Stylesheet {

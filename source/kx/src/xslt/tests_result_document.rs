@@ -207,6 +207,12 @@ fn attributes_override_the_output_definition() {
     let top = "<xsl:output omit-xml-declaration='yes'/><xsl:output name='x' omit-xml-declaration='yes' cdata-section-elements='a' doctype-system='s.dtd'/><xsl:output name='s' method='text' item-separator='|'/>";
     assert_eq!(serialized(&sheet(top, "<xsl:result-document href='a.txt' format='x' method=\"{'text'}\"><x>1</x><y>2</y></xsl:result-document>")), "\n[file:///out/a.txt] 12");
     assert_eq!(serialized(&sheet(top, "<xsl:result-document href='a.xml' indent=\"{'maybe'}\"/>")), "XTDE0030");
+    // A value written without curly brackets is checked when the stylesheet is compiled (section 2.12), though the
+    // instruction is never evaluated: XTSE0020, XTSE1570 for method.
+    for literal in ["standalone='TRUE'", "indent='maybe'", "build-tree='perhaps'", "html-version='five'", "cdata-section-elements='1a'"] {
+        assert_eq!(serialized(&sheet(top, &format!("<xsl:if test='false()'><xsl:result-document href='a.xml' {literal}/></xsl:if>"))), "XTSE0020", "{literal}");
+    }
+    assert_eq!(serialized(&sheet(top, "<xsl:if test='false()'><xsl:result-document href='a.xml' method='nonsense'/></xsl:if>")), "XTSE1570");
     // cdata-section-elements: the names of both; doctype-system="": absent.
     let merged = "<xsl:result-document href='a.xml' format='x' cdata-section-elements='b' doctype-system=''><r><a>1</a><b>2</b></r></xsl:result-document>";
     assert_eq!(serialized(&sheet(top, merged)), "\n[file:///out/a.xml] <r><a><![CDATA[1]]></a><b><![CDATA[2]]></b></r>");

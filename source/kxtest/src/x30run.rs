@@ -561,7 +561,12 @@ impl Judge<'_> {
             },
             "error" => {
                 let code = trim(&attribute(assertion, "code")).to_owned();
-                match &self.outcome.error {
+                // A serialization error counts when the transformation itself succeeded.
+                let serialization = match (&self.outcome.error, &self.outcome.serialized) {
+                    (None, Some(Err(e))) => Some(e),
+                    _ => None,
+                };
+                match self.outcome.error.as_ref().or(serialization) {
                     Some(e) if !is_own_error(&e.code) && (code == "*" || code_of(e) == expected_code(assertion, &code)) => Tri::True,
                     Some(_) => self.note(&format!("the error {code}")),
                     None => self.note(&format!("an error {code}")),
@@ -981,6 +986,7 @@ mod tests {
         write(&format!("{root}/tests/t/params.xsl"), &params);
         write(&format!("{root}/tests/t/both.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'><out>t</out></xsl:template><xsl:template match='/'><out>m</out></xsl:template></xsl:stylesheet>"));
         write(&format!("{root}/tests/t/rd.xsl"), &initial("<out>p</out><xsl:result-document href='r/sec.xml' method='text'>s</xsl:result-document>"));
+        write(&format!("{root}/tests/t/json2.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output method='json'/><xsl:template name='xsl:initial-template'><xsl:sequence select='1, 2'/></xsl:template></xsl:stylesheet>"));
         write(&format!("{root}/tests/t/cou.xsl"), &initial("<out><xsl:value-of select='empty(current-output-uri())'/></out>"));
         write(&format!("{root}/tests/t/cou2.xsl"), &initial("<out><xsl:value-of select='current-output-uri()'/></out>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
@@ -1028,6 +1034,8 @@ mod tests {
             // assert-result-document: the secondary result whose URI is uri resolved against the base output URI
             // (results/<case>.out in the test set's folder when output/@file does not give one).
             case("result-doc", "rd.xsl", "", "<all-of><assert-xml><![CDATA[<out>p</out>]]></assert-xml><assert-result-document uri='r/sec.xml'><all-of><assert-serialization>s</assert-serialization><assert>ends-with(base-uri(/), '/tests/t/results/r/sec.xml')</assert></all-of></assert-result-document></all-of>"),
+            // An error expected: a serialization error counts when the transformation itself succeeded.
+            case("serialization-error", "json2.xsl", "", "<error code='SERE0023'/>"),
             case("result-doc-missing", "rd.xsl", "", "<assert-result-document uri='r/other.xml'><assert>true()</assert></assert-result-document>"),
             // output/@file: the base output URI, against the test set's folder; #absent for none (current-output-uri-013).
             format!("<test-case name='output-absent'><test><stylesheet file='cou.xsl'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/><output file='#absent'/></test><result><assert-xml><![CDATA[<out>true</out>]]></assert-xml></result></test-case>"),
@@ -1042,7 +1050,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
