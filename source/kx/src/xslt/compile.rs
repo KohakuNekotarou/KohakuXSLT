@@ -41,7 +41,7 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "character-map", "expose", "import-schema",
+    "accumulator", "expose", "import-schema",
     "use-package",
 ];
 
@@ -89,12 +89,12 @@ const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
     "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
-    "namespace-alias", "attribute-set", "key", "decimal-format",
+    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map",
 ];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "accumulator-rule", "example-element", "output-character", "override", "package",
+    "accept", "accumulator-rule", "example-element", "override", "package",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
@@ -142,6 +142,8 @@ pub(super) struct Compiler {
     pub(super) key_parts: Vec<(QNameValue, bool, String, super::keys::KeyPart)>,
     /// The statically known decimal formats the xsl:decimal-format declarations make (None: there are none).
     pub(super) decimal_formats: Option<Arc<crate::xpath::context::DecimalFormats>>,
+    /// The character maps, expanded (section 26.1): known before any output definition or instruction is read.
+    pub(super) character_maps: super::character_maps::CharacterMaps,
     /// The xsl:number instructions compiled so far.
     pub(super) numbers: usize,
     /// The parameters of each xsl:iterate the body being compiled is in, innermost last (xsl:next-iteration).
@@ -248,6 +250,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         set_parts: Vec::new(),
         key_parts: Vec::new(),
         decimal_formats: None,
+        character_maps: HashMap::new(),
         numbers: 0,
         iterations: Vec::new(),
         rules: Vec::new(),
@@ -446,6 +449,7 @@ impl Compiler {
         let mut named: Vec<(QNameValue, usize, u32)> = Vec::new();
         let mut aliases = Vec::new();
         let mut decimal_formats = Vec::new();
+        let mut character_maps = Vec::new();
         let mut index = 0;
         for d in decls {
             self.enter(d.module);
@@ -468,6 +472,7 @@ impl Compiler {
                 "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),
                 // Known before any expression is compiled.
                 "decimal-format" => decimal_formats.push((d.module, d.element, d.precedence)),
+                "character-map" => character_maps.push(*d),
                 "attribute-set" => {
                     let name = self.required_name(d.element)?;
                     if !self.set_names.iter().any(|n| same_name(n, &name)) {
@@ -482,6 +487,7 @@ impl Compiler {
         if !decimal_formats.is_empty() {
             self.decimal_formats = Some(Arc::new(self.decimal_format_declarations(&decimal_formats)?));
         }
+        self.character_maps = self.character_maps_of(&character_maps)?;
         self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
         self.declare_globals_and_functions(decls)?;
         self.enter(0);
@@ -532,7 +538,8 @@ impl Compiler {
                             "namespace-alias" => {}
                             "attribute-set" => self.attribute_set_declaration(child)?,
                             "key" => self.key_declaration(child)?,
-                            "decimal-format" => {}
+                            // Read before the declarations, with the names (Compiler::character_maps_of).
+                            "decimal-format" | "character-map" => {}
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }

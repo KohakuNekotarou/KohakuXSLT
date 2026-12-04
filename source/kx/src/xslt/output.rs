@@ -100,15 +100,26 @@ impl Compiler {
             if params.method == crate::serialize::params::Method::Html && gives("version") && !gives("html-version") {
                 params.html_version = None;
             }
-            for d in members {
+            // The declarations' character maps in order of increasing import precedence (declaration order within
+            // one), a later mapping winning; a parameter document's over them all.
+            let from_document = std::mem::take(&mut params.use_character_maps);
+            let mut gathered = members.clone();
+            gathered.sort_by_key(|d| d.precedence);
+            for d in gathered {
                 for (attribute, value) in d.attributes.iter().filter(|(a, _)| GATHERED.contains(&a.as_str())) {
                     self.enter(d.module);
+                    if attribute == "use-character-maps" {
+                        let mappings = self.used_character_maps(d.element, value)?;
+                        params.use_character_maps.extend(mappings);
+                        continue;
+                    }
                     let mut one = xslt_output_defaults();
                     read_output(&self.doc, d.element, &[(attribute.clone(), value.clone())], &mut one, &mut false)?;
                     params.cdata_section_elements.append(&mut one.cdata_section_elements);
                     params.suppress_indentation.append(&mut one.suppress_indentation);
                 }
             }
+            params.use_character_maps.extend(from_document);
             match name {
                 None => build_tree = own_build_tree,
                 Some(n) => {
@@ -173,7 +184,8 @@ pub(crate) fn read_output(doc: &Document, e: u32, attributes: &[(String, String)
             "doctype-system" if value.is_empty() => params.doctype_system = None,
             "doctype-public" if value.is_empty() => params.doctype_public = None,
             s if STANDARD.contains(&s) => {}
-            "use-character-maps" => return Err(XPathError::new("KXNI0001", "xsl:output use-character-maps is not implemented yet")),
+            // Read by Compiler::output_definitions, which knows the character maps.
+            "use-character-maps" => {}
             n if PARAMETER_NAMES.contains(&n) => {
                 params.set_lexical(doc, e, n, value).map_err(|err| if err.code == "SEPM0017" { XPathError::new(if n == "method" { "XTSE1570" } else { "XTSE0020" }, err.message) } else { err })?;
                 if n == "method" {

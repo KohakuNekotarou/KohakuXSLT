@@ -3,6 +3,7 @@
 //! host: what a transformation may read comes from its DynamicContext.
 
 mod analyze;
+mod character_maps;
 mod attribute_table;
 mod compile;
 mod conditional;
@@ -30,6 +31,8 @@ mod templates;
 mod try_catch;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod tests_character_maps;
 #[cfg(test)]
 mod tests_compile;
 #[cfg(test)]

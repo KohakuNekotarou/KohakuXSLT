@@ -29,6 +29,8 @@ pub(crate) struct ResultDocumentC {
     href: Option<Avt>,
     /// The serialization attributes it has: each name and value template.
     parameters: Vec<(&'static str, Avt)>,
+    /// The mappings of the character maps its use-character-maps names, after the output definition's.
+    character_maps: Vec<(char, String)>,
     /// The namespaces in scope, for the EQName format gives.
     bindings: Vec<(String, String)>,
     /// Its stylesheet module and element, for the EQNames of the parameters' values (read_output).
@@ -42,9 +44,10 @@ pub(crate) struct ResultDocumentC {
 impl Compiler {
     /// xsl:result-document (section 25.1); format is looked up when it is evaluated (XTDE1460 then, not before).
     pub(super) fn result_document(&mut self, e: u32) -> Result<Instr, XPathError> {
-        if self.attribute(e, "use-character-maps").is_some() {
-            return Err(XPathError::new("KXNI0001", "xsl:result-document use-character-maps is not implemented yet"));
-        }
+        let character_maps = match self.attribute(e, "use-character-maps") {
+            Some(value) => self.used_character_maps(e, value)?,
+            None => Vec::new(),
+        };
         let format = self.optional_avt(e, "format")?;
         let href = self.optional_avt(e, "href")?;
         let mut parameters = Vec::new();
@@ -57,7 +60,7 @@ impl Compiler {
             }
         }
         let body = self.body(e)?;
-        Ok(Instr::ResultDocument(Box::new(ResultDocumentC { format, href, parameters, bindings: self.bindings(e), doc: self.doc.clone(), element: e, base_uri: self.element_base_uri(e), body })))
+        Ok(Instr::ResultDocument(Box::new(ResultDocumentC { format, href, parameters, character_maps, bindings: self.bindings(e), doc: self.doc.clone(), element: e, base_uri: self.element_base_uri(e), body })))
     }
 }
 
@@ -240,6 +243,7 @@ impl Transformer {
         if format.params.method == Method::Html && version && !html_version {
             format.params.html_version = None;
         }
+        format.params.use_character_maps.extend(rd.character_maps.iter().cloned());
         if let Some(href) = parameter_document {
             let uri = resolved(href.trim_matches(xmlchars::is_whitespace).to_owned(), &rd.base_uri);
             let resources = ctx.dc.resources.clone();
