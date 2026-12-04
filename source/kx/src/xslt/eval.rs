@@ -184,6 +184,12 @@ impl Transformer {
         }
     }
 
+    /// The unnamed output definition's format: the principal result's unless an xsl:result-document made it
+    /// (Results::principal_format).
+    pub fn output_format(&self) -> OutputFormat {
+        self.stylesheet.unnamed_format()
+    }
+
     /// A secondary result serialized by its format, as serialize serializes the principal result.
     pub fn serialize_secondary(&self, s: &SecondaryResult, dc: &mut DynamicContext) -> Result<String, XPathError> {
         self.serialize_items(&s.items, &s.format, dc)

@@ -4,14 +4,16 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt [--assertions] <xsl> [<xml>] [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] [--out <file>] <xsl> [<xml>] [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
-//!                                 Q{uri}local or local) and prints the result
+//!                                 Q{uri}local or local) and prints the result; with --out, writes the principal
+//!                                 result to file and the secondary results to the files their URIs name under
+//!                                 its folder, and prints the paths written
 #![forbid(unsafe_code)]
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -27,12 +29,17 @@ fn print(line: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
+/// A line on the standard error: what is said beside the result.
+fn note(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 fn host() -> Host {
     Host { decoder: Some(Arc::new(|name: &str, bytes: &[u8]| kx_win::decode_code_page(name, bytes))) }
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
     ExitCode::from(2)
 }
 
@@ -115,9 +122,18 @@ fn xslt_arguments<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, Params, Para
     pairs.is_empty().then_some((xml, params, static_params))
 }
 
-fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, assertions: bool) -> ExitCode {
+/// kxrun xslt's options before the stylesheet.
+#[derive(Default)]
+struct XsltOptions {
+    /// --assertions: xsl:assert is evaluated.
+    assertions: bool,
+    /// --out: the file the principal result is written to, its folder the one secondary results are written under.
+    out: Option<PathBuf>,
+}
+
+fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, options: XsltOptions) -> ExitCode {
     let (stylesheet, xml_path) = (stylesheet.to_owned(), xml_path.map(str::to_owned));
-    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params, static_params, assertions)) {
+    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params, static_params, &options)) {
         Ok(code) => code,
         Err(e) => {
             print(&e);
@@ -126,18 +142,42 @@ fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params:
     }
 }
 
-/// Compiles the stylesheet, runs it with the document at xml_path as the global context item, and prints the
-/// principal result serialized; with assertions, xsl:assert is evaluated.
-fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, assertions: bool) -> ExitCode {
+/// Where the secondary result at uri is written: the file its file: URI names, which must be under the folder of
+/// out_file (the principal result's file) - a path out of that folder, on another drive or machine, a device, or a
+/// name with ':' (an alternate data stream) is refused, with why.
+fn secondary_path(out_file: &Path, uri: &str) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(out_file).map_err(|e| format!("{}: {e}", out_file.display()))?;
+    let folder = kx::host::lexically_normal(absolute.parent().unwrap_or(&absolute));
+    let path = kx::host::lexically_normal(&kx::host::file_uri_path(uri)?);
+    let Some(rest) = path.strip_prefix(&folder).ok().filter(|rest| rest.components().next().is_some()) else {
+        return Err(format!("{uri} is not written: it is not under {}, the principal result's folder", folder.display()));
+    };
+    if rest.to_string_lossy().contains(':') {
+        return Err(format!("{uri} is not written: a name with ':' would be an alternate data stream"));
+    }
+    kx::host::may_read_entity_file(&path.to_string_lossy(), &folder.to_string_lossy()).map_err(|why| format!("{uri} is not written: {why}"))?;
+    Ok(path)
+}
+
+/// Compiles the stylesheet and runs it with the document at xml_path as the global context item; with assertions,
+/// xsl:assert is evaluated. Without out, prints the principal result serialized, and on the standard error the URIs
+/// of the secondary results, which are not written; with out, writes the principal result to it and each secondary
+/// result to secondary_path, and prints the paths - every result serialized and placed before any is written, so
+/// that one that cannot be leaves nothing written.
+fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, options: &XsltOptions) -> ExitCode {
     let host = host();
-    let result = (|| -> Result<String, String> {
+    let encode = |name: &str, text: &str| kx::serialize::encoding::encode(name, text).map_err(|e| e.describe());
+    let result = (|| -> Result<Vec<String>, String> {
         let doc = kx::api::read_document(stylesheet, &host)?;
         let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
-        let options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params };
-        let compiled = kx::xslt::compile(&doc, &options).map_err(|e| e.describe())?;
+        let compile_options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params };
+        let compiled = kx::xslt::compile(&doc, &compile_options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;
-        transformer.assertions = assertions;
+        transformer.assertions = options.assertions;
+        if let Some(out) = &options.out {
+            transformer.base_output_uri = file_uri(out);
+        }
         if let Some(path) = xml_path {
             let source = kx::api::read_source_document(path, &host)?;
             transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
@@ -148,11 +188,39 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_pa
         dc.implicit_timezone = kx_win::local_timezone_minutes();
         dc.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
         let results = transformer.run(&mut dc).map_err(|e| e.describe())?;
-        transformer.serialize(&results, &mut dc).map_err(|e| e.describe())
+        let principal = transformer.serialize(&results, &mut dc).map_err(|e| e.describe())?;
+        let Some(out) = &options.out else {
+            for s in &results.secondary {
+                note(&format!("not written (no --out): {}", s.uri));
+            }
+            return Ok(vec![principal]);
+        };
+        let format = results.principal_format.clone().unwrap_or_else(|| transformer.output_format());
+        let out_path = kx::host::lexically_normal(&std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?);
+        let mut files = vec![(out_path, encode(&format.params.encoding, &principal)?)];
+        for s in &results.secondary {
+            let path = secondary_path(out, &s.uri)?;
+            let text = transformer.serialize_secondary(s, &mut dc).map_err(|e| e.describe())?;
+            files.push((path, encode(&s.format.params.encoding, &text)?));
+        }
+        // Two URIs can name one file: Windows does not tell case apart.
+        let mut seen = std::collections::HashSet::new();
+        if let Some((path, _)) = files.iter().find(|(path, _)| !seen.insert(path.to_string_lossy().to_lowercase())) {
+            return Err(format!("two results would be written to {}", path.display()));
+        }
+        for (path, bytes) in &files {
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| format!("cannot make the folder {}: {e}", folder.display()))?;
+            }
+            kx::host::write_file(&path.to_string_lossy(), bytes)?;
+        }
+        Ok(files.iter().map(|(path, _)| path.display().to_string()).collect())
     })();
     match result {
-        Ok(text) => {
-            print(&text);
+        Ok(lines) => {
+            for line in &lines {
+                print(line);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -199,14 +267,51 @@ fn main() -> ExitCode {
         ["wf", target] => well_formed(target),
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
-        ["xslt", "--assertions", stylesheet, rest @ ..] => match xslt_arguments(rest) {
-            Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params, true),
-            None => usage(),
-        },
-        ["xslt", stylesheet, rest @ ..] => match xslt_arguments(rest) {
-            Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params, false),
-            None => usage(),
-        },
+        ["xslt", rest @ ..] => {
+            let (mut options, mut rest) = (XsltOptions::default(), rest);
+            loop {
+                match rest {
+                    ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
+                    ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
+                    _ => break,
+                }
+            }
+            match rest {
+                [stylesheet, more @ ..] => match xslt_arguments(more) {
+                    Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params, options),
+                    None => usage(),
+                },
+                [] => usage(),
+            }
+        }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_results_are_written_only_under_the_principal_results_folder() {
+        let out = Path::new("C:/w/out/main.xml");
+        assert_eq!(secondary_path(out, "file:///C:/w/out/a.xml"), Ok(PathBuf::from("C:/w/out/a.xml")));
+        assert_eq!(secondary_path(out, "file:///C:/w/out/sub/b%20c.xml"), Ok(PathBuf::from("C:/w/out/sub/b c.xml")));
+        for uri in [
+            "file:///C:/w/a.xml",
+            "file:///C:/w/out/../a.xml",
+            "file:///C:/w/out/%2E%2E/a.xml",
+            "file:///C:/w/out/x%5C..%5C..%5Ca.xml",
+            "file:///C:/w/outside/a.xml",
+            "file:///D:/w/out/a.xml",
+            "file://server/share/w/out/a.xml",
+            "http://e.x/w/out/a.xml",
+            "file:///C:/w/out/nul.xml",
+            "file:///C:/w/out/a.xml:s",
+            "file:///C:/w/out/",
+            "a.xml",
+        ] {
+            assert!(secondary_path(out, uri).is_err(), "{uri}");
+        }
     }
 }

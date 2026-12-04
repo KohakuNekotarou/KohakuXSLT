@@ -77,6 +77,15 @@ fn file_uri_to_path(uri: &str) -> String {
     prefix + &percent_decode(rest)
 }
 
+/// The path a file: URI names; why not for any other URI, or a relative reference.
+pub fn file_uri_path(uri: &str) -> Result<PathBuf, String> {
+    match scheme_of(uri).as_str() {
+        "file" => Ok(PathBuf::from(file_uri_to_path(uri))),
+        "" => Err(format!("{uri} is not an absolute URI")),
+        scheme => Err(format!("{uri}: only file: URIs name files, not {scheme}: URIs")),
+    }
+}
+
 /// A path or a file: URI as a filesystem path; why not for any other URI.
 fn as_path(reference: &str) -> Result<PathBuf, String> {
     match scheme_of(reference).as_str() {
@@ -136,7 +145,7 @@ pub fn may_read_entity_file(target: &str, base: &str) -> Result<(), String> {
 }
 
 /// The path with "." dropped and "a/.." folded, its separators made backslashes.
-fn lexically_normal(path: &Path) -> PathBuf {
+pub fn lexically_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

@@ -33,3 +33,25 @@ impl Encoding {
         }
     }
 }
+
+/// text in the encoding of that name (case-insensitive): UTF-8 as it is; UTF-16 and UTF-32 big-endian unless the name
+/// says LE; ISO-8859-1 and US-ASCII a byte a character - the serializer has written the characters they do not
+/// represent as character references, and one left (where a reference is not allowed) is SERE0008. SESU0007 for an
+/// encoding this serializer does not support.
+pub fn encode(name: &str, text: &str) -> Result<Vec<u8>, XPathError> {
+    let encoding = Encoding::from_name(name)?;
+    Ok(match (encoding, name.to_ascii_lowercase().as_str()) {
+        (Encoding::Unicode, "utf-16" | "utf16" | "utf-16be") => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        (Encoding::Unicode, "utf-16le") => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        (Encoding::Unicode, "utf-32" | "utf32" | "utf-32be") => text.chars().flat_map(|c| u32::from(c).to_be_bytes()).collect(),
+        (Encoding::Unicode, "utf-32le") => text.chars().flat_map(|c| u32::from(c).to_le_bytes()).collect(),
+        (Encoding::Unicode, _) => text.as_bytes().to_vec(),
+        (single, _) => text
+            .chars()
+            .map(|c| match u8::try_from(u32::from(c)) {
+                Ok(byte) if single.represents(c) => Ok(byte),
+                _ => Err(XPathError::new("SERE0008", format!("the character U+{:04X} cannot be written in {name}", u32::from(c)))),
+            })
+            .collect::<Result<_, _>>()?,
+    })
+}

@@ -44,3 +44,19 @@ fn serialize_100k_deep() {
     let xml = "<a>".repeat(depth) + "x" + &"</a>".repeat(depth);
     assert!(serialized(&xml, true) == xml);
 }
+
+#[test]
+fn encodings_give_their_bytes() {
+    use super::encoding::encode;
+    assert_eq!(encode("UTF-16LE", "a").unwrap(), [0x61, 0]);
+    assert_eq!(encode("utf-16", "a").unwrap(), [0, 0x61]);
+    assert_eq!(encode("UTF-16BE", "\u{1F600}").unwrap(), [0xD8, 0x3D, 0xDE, 0x00]);
+    assert_eq!(encode("UTF-32LE", "a").unwrap(), [0x61, 0, 0, 0]);
+    assert_eq!(encode("UTF-32", "a").unwrap(), [0, 0, 0, 0x61]);
+    assert_eq!(encode("UTF-8", "\u{E9}").unwrap(), [0xC3, 0xA9]);
+    assert_eq!(encode("ISO-8859-1", "\u{E9}").unwrap(), [0xE9]);
+    assert_eq!(encode("US-ASCII", "a").unwrap(), [0x61]);
+    assert_eq!(encode("US-ASCII", "\u{E9}").unwrap_err().code, "SERE0008");
+    assert_eq!(encode("ISO-8859-1", "\u{100}").unwrap_err().code, "SERE0008");
+    assert_eq!(encode("x-unknown", "a").unwrap_err().code, "SESU0007");
+}
