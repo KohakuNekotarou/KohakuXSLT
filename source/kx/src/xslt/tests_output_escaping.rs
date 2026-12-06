@@ -97,3 +97,27 @@ fn the_tree_holds_plain_characters() {
     assert_eq!(marked.len(), 1);
     assert_eq!(&n.doc.text[marked[0].0 as usize..marked[0].1 as usize], "<");
 }
+
+#[test]
+fn a_typed_template_keeps_the_mark() {
+    // A template's as attribute leaves its body in its caller's output state (section 25.2).
+    let text = format!("<xsl:template name='t' as='text()'>{LT}</xsl:template>");
+    assert_eq!(serialized("", &text, "<r><xsl:call-template name='t'/></r>"), "<r><</r>");
+    assert_eq!(serialized("", &text, "<xsl:call-template name='t'/>"), "<");
+    let element = format!("<xsl:template name='t' as='element()'><e>{LT}</e></xsl:template>");
+    assert_eq!(serialized("", &element, "<r><xsl:call-template name='t'/></r>"), "<r><e><</e></r>");
+    // Called while a variable is evaluated, it is in temporary output state.
+    assert_eq!(serialized("", &text, "<xsl:variable name='v'><v><xsl:call-template name='t'/></v></xsl:variable><r><xsl:copy-of select='$v'/></r>"), "<r><v>&lt;</v></r>");
+}
+
+#[test]
+fn sorted_items_keep_the_mark() {
+    assert_eq!(serialized("", "", &format!("<r><xsl:perform-sort><xsl:sort select='.'/>{LT}</xsl:perform-sort></r>")), "<r><</r>");
+}
+
+#[test]
+fn a_result_made_from_its_items_keeps_the_mark() {
+    // By sequence normalization with an item separator, and serialized without a tree (section 2.3.6).
+    assert_eq!(serialized("item-separator='|'", "", &format!("<xsl:sequence select='1'/>{LT}")), "1|<");
+    assert_eq!(serialized("build-tree='no'", "", LT), "<");
+}

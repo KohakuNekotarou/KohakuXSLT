@@ -264,7 +264,7 @@ impl<'a> MarkupWriter<'a> {
 
     /// The characters of a text node or an attribute value - with mapped, the character maps applied and the other
     /// characters normalized (section 4, rules c and d) - escaped as the method requires. Without mapped (a
-    /// namespace URI, an escaped URI, the added meta element), the characters only escaped.
+    /// namespace URI, an escaped URI), the characters only escaped.
     fn write_escaped(&mut self, text: &str, attribute: bool, mapped: bool) {
         if !mapped || (self.maps.is_empty() && self.normalization.is_none()) {
             self.escape(text, attribute);
@@ -528,8 +528,11 @@ impl<'a> MarkupWriter<'a> {
         if self.may_indent() {
             self.newline(self.open.len());
         }
-        self.out.push_str(&format!("<{meta} http-equiv=\"Content-Type\" content=\""));
-        self.write_escaped(&content, true, false);
+        // Added before character expansion (section 4), its attribute values are mapped as the tree's are.
+        self.out.push_str(&format!("<{meta} http-equiv=\""));
+        self.write_escaped("Content-Type", true, true);
+        self.out.push_str("\" content=\"");
+        self.write_escaped(&content, true, true);
         self.out.push_str(if self.method == Method::Html { "\">" } else { "\" />" });
         self.last = Last::EndTag;
         self.last_inline = false;

@@ -66,6 +66,8 @@ fn html_elements_and_attributes() {
         (&s("html", "<p>&#xE9;</p>", "'encoding': 'US-ASCII'"), &string("<p>&#233;</p>")),
         (&s("html", "<a href=\"a b&#xE9;.html\">x</a>", ""), &string("<a href=\"a b%C3%A9.html\">x</a>")),
         (&s("html", "<a href=\"a b&#xE9;.html\">x</a>", "'escape-uri-attributes': false()"), &string("<a href=\"a b\u{E9}.html\">x</a>")),
+        // input's value is no URI: HTML 4.01 declares it CDATA, and appendix D is of the attributes declared %URI.
+        (&s("html", "<input type=\"text\" value=\"a b&#xE9;\"/>", ""), &string("<input type=\"text\" value=\"a b\u{E9}\">")),
         // URI escaping normalizes to NFC first (Serialization 3.1 section 4, rule a) - M2g Task 2.
         (&s("html", "<a href=\"e&#x301;.html\">x</a>", ""), &string("<a href=\"%C3%A9.html\">x</a>")),
         (&s("html", "<p><x:a xmlns:x=\"urn:x\">1 &lt; 2</x:a><x:b xmlns:x=\"urn:x\"/></p>", ""), &string("<p><x:a xmlns:x=\"urn:x\">1 &lt; 2</x:a><x:b xmlns:x=\"urn:x\"/></p>")),

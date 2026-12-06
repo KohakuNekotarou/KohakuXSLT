@@ -853,7 +853,7 @@ impl Transformer {
                 let items = match select {
                     Some(select) => self.eval(select, ctx)?,
                     None => {
-                        let mut items = SequenceOut::default();
+                        let mut items = SequenceOut::marking(out.keeps_marks());
                         self.body(body, ctx, &mut items)?;
                         items.items
                     }

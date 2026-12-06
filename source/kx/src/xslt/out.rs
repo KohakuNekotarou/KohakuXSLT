@@ -34,6 +34,11 @@ pub(crate) trait Out {
     fn text_unescaped(&mut self, text: &str) -> R {
         self.text(text)
     }
+    /// Whether text whose output escaping is disabled keeps its mark here: only where final output state writes
+    /// (section 26.2).
+    fn keeps_marks(&self) -> bool {
+        false
+    }
     fn comment(&mut self, text: &str) -> R;
     fn processing_instruction(&mut self, target: &str, data: &str) -> R;
     /// A namespace node for the element being built.
@@ -68,6 +73,9 @@ pub(crate) struct TreeOut {
     /// A final result tree (section 2.3.6): made by sequence normalization, where a function item at the top is
     /// SENR0001 rather than XTDE0450.
     final_result: bool,
+    /// Whether text_unescaped marks its text (section 26.2): in a final result tree, and in the trees of a raw result
+    /// that final output state writes.
+    marks: bool,
 }
 
 fn is_xml_id(n: &OutName) -> bool {
@@ -88,17 +96,17 @@ impl TreeOut {
     pub(crate) fn document(base_uri: &str) -> Self {
         let mut builder = TreeBuilder::default();
         builder.start_document(base_uri);
-        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false }
+        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false }
     }
 
     /// The final result tree under a document node (section 2.3.6).
     pub(crate) fn final_result(base_uri: &str) -> Self {
-        Self { final_result: true, ..Self::document(base_uri) }
+        Self { final_result: true, marks: true, ..Self::document(base_uri) }
     }
 
     /// A tree whose root is the first node written (an element, a text node ...), without a parent.
     pub(crate) fn parentless() -> Self {
-        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false }
+        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false }
     }
 
     /// A tree like parentless's, its base URI base_uri.
@@ -283,6 +291,10 @@ impl Receiver for Copier<'_> {
         let r = self.out.text(text);
         self.keep(r);
     }
+    fn characters_unescaped(&mut self, text: &str) {
+        let r = self.out.text_unescaped(text);
+        self.keep(r);
+    }
     fn comment(&mut self, text: &str) {
         let r = self.out.comment(text);
         self.keep(r);
@@ -337,7 +349,7 @@ impl Out for TreeOut {
     }
 
     fn text_unescaped(&mut self, text: &str) -> R {
-        if !self.final_result {
+        if !self.marks {
             return self.text(text);
         }
         self.last_atomic = false;
@@ -347,6 +359,10 @@ impl Out for TreeOut {
         self.flush()?;
         self.builder.characters_unescaped(text);
         Ok(())
+    }
+
+    fn keeps_marks(&self) -> bool {
+        self.marks
     }
 
     fn comment(&mut self, text: &str) -> R {
@@ -442,12 +458,19 @@ pub(crate) struct SequenceOut {
     pub(crate) items: Vec<Item>,
     tree: Option<TreeOut>,
     depth: usize,
+    /// Whether its text keeps the mark of disabled output escaping (final output state, section 26.2).
+    marks: bool,
 }
 
 impl SequenceOut {
+    /// The items of a sequence constructor, its text keeping the mark of disabled output escaping when marks.
+    pub(crate) fn marking(marks: bool) -> Self {
+        Self { marks, ..Self::default() }
+    }
+
     /// A node of its own: one text, comment or processing instruction.
     fn lone(&mut self, write: impl FnOnce(&mut TreeOut) -> R) -> R {
-        let mut tree = TreeOut::parentless();
+        let mut tree = TreeOut { marks: self.marks, ..TreeOut::parentless() };
         write(&mut tree)?;
         let doc = tree.finish()?;
         if doc.node_count() > 0 {
@@ -460,7 +483,7 @@ impl SequenceOut {
 impl Out for SequenceOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         if self.depth == 0 {
-            self.tree = Some(TreeOut::parentless());
+            self.tree = Some(TreeOut { marks: self.marks, ..TreeOut::parentless() });
         }
         self.depth += 1;
         self.tree.as_mut().map_or(Ok(()), |t| t.start_element(name, namespaces))
@@ -500,6 +523,18 @@ impl Out for SequenceOut {
             }),
             None => self.lone(|t| t.text(text)),
         }
+    }
+
+    fn text_unescaped(&mut self, text: &str) -> R {
+        match self.tree.as_mut() {
+            Some(t) => t.text_unescaped(text),
+            None if self.marks && !text.is_empty() => self.lone(|t| t.text_unescaped(text)),
+            None => self.text(text),
+        }
+    }
+
+    fn keeps_marks(&self) -> bool {
+        self.marks
     }
 
     fn comment(&mut self, text: &str) -> R {

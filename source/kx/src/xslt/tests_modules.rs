@@ -128,3 +128,18 @@ fn output_parameter_document() {
     assert_eq!(run("<xsl:output parameter-document='none.xml' omit-xml-declaration='yes'/>", "<test>a</test>"), "<test>a</test>");
     assert_eq!(run("<xsl:output parameter-document='wrong.xml'/>", "<test>a</test>"), "SEPM0017");
 }
+
+#[test]
+fn a_higher_precedence_settles_two_of_one_name() {
+    // Two of one name at one import precedence are no error when another of that name has a higher one (XTSE0630,
+    // XTSE0660, XTSE0770).
+    let g = sheet("<xsl:variable name='g' select='1'/><xsl:variable name='g' select='2'/>");
+    let t = sheet("<xsl:template name='t'>1</xsl:template><xsl:template name='t'>2</xsl:template>");
+    let f = sheet("<xsl:function name='f:f'>1</xsl:function><xsl:function name='f:f'>2</xsl:function>");
+    let main = sheet(&format!("<xsl:import href='g.xsl'/><xsl:import href='t.xsl'/><xsl:import href='f.xsl'/><xsl:variable name='g' select=\"'m'\"/><xsl:template name='t'>m</xsl:template><xsl:function name='f:f'>m</xsl:function>{MAIN}<xsl:value-of select='$g, f:f()'/><xsl:call-template name='t'/></xsl:template>"));
+    assert_eq!(run_modules(&main, &[("g.xsl", &g), ("t.xsl", &t), ("f.xsl", &f)], None, false), "m mm");
+    // Without it they are.
+    for (module, code) in [(&g, "XTSE0630"), (&t, "XTSE0660"), (&f, "XTSE0770")] {
+        assert_eq!(run_modules(&sheet(&format!("<xsl:import href='m.xsl'/>{MAIN}</xsl:template>")), &[("m.xsl", module.as_str())], None, false), code);
+    }
+}

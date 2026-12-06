@@ -123,6 +123,9 @@ fn declarations() {
     let module = sheet("<xsl:accumulator name='c' initial-value='5'><xsl:accumulator-rule match='item' select='$value'/></xsl:accumulator>");
     let main = sheet(&format!("<xsl:import href='m.xsl'/>{COUNT}<xsl:template name='xsl:initial-template'><xsl:value-of select=\"accumulator-before('c')\"/></xsl:template>"));
     assert_eq!(run_modules(&main, &[("m.xsl", &module)], Some(DOC), false), "0");
+    // Two at the module's precedence are no error with one of the name at a higher one (accumulator-027).
+    let twice = sheet("<xsl:accumulator name='c' initial-value='5'><xsl:accumulator-rule match='item' select='$value'/></xsl:accumulator><xsl:accumulator name='c' initial-value='6'><xsl:accumulator-rule match='item' select='$value'/></xsl:accumulator>");
+    assert_eq!(run_modules(&main, &[("m.xsl", &twice)], Some(DOC), false), "0");
     // What a declaration has (section 18.2.1).
     let rule = "<xsl:accumulator-rule match='item' select='1'/>";
     assert_eq!(valued("<xsl:accumulator name='n' initial-value='0'/>", "1"), "XTSE0010");

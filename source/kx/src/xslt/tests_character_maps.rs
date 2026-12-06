@@ -86,3 +86,12 @@ fn a_result_document_adds_its_maps_after_the_output_definitions() {
 fn character_maps_are_available() {
     assert_eq!(run_xsl(&sheet("", "<xsl:value-of select=\"element-available('xsl:character-map')\"/>"), None), "true");
 }
+
+#[test]
+fn the_added_meta_element_is_mapped_too() {
+    // include-content-type adds the meta element before character expansion (Serialization 3.1 section 4).
+    let map = "<xsl:character-map name='m'><xsl:output-character character='c' string='[C]'/><xsl:output-character character='x' string='[X]'/></xsl:character-map>";
+    let mapped = "content=\"te[X]t/html; [C]harset=UTF-8\"";
+    assert!(with_maps("method='html' use-character-maps='m'", map, "<html><head/></html>").contains(mapped));
+    assert!(with_maps("method='xhtml' use-character-maps='m'", map, "<html xmlns='http://www.w3.org/1999/xhtml'><head/></html>").contains(mapped));
+}

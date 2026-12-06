@@ -201,18 +201,23 @@ pub(super) fn not_yet(what: &str) -> XPathError {
 }
 
 /// Of named things (name, index, import precedence), the one of each name with the highest precedence, by name
-/// and index; two of one name at that precedence are the error code (message: what is named twice).
+/// and index; two of one name at that precedence are the error code (message: what is named twice) - two at a lower
+/// one are not (XTSE0630, XTSE0660, XTSE0770, XTSE3350).
 pub(super) fn winners(named: &[(QNameValue, usize, u32)], code: &str, message: &str) -> Result<Vec<(QNameValue, usize)>, XPathError> {
-    let mut out: Vec<(QNameValue, usize, u32)> = Vec::new();
+    // Each name's best so far, and whether another has its precedence.
+    let mut out: Vec<(QNameValue, usize, u32, bool)> = Vec::new();
     for (name, index, precedence) in named {
-        match out.iter_mut().find(|(n, _, _)| same_name(n, name)) {
-            Some(best) if best.2 == *precedence => return Err(static_error(code, format!("{message} {}", name.local))),
-            Some(best) if best.2 < *precedence => *best = (name.clone(), *index, *precedence),
+        match out.iter_mut().find(|(n, ..)| same_name(n, name)) {
+            Some(best) if best.2 == *precedence => best.3 = true,
+            Some(best) if best.2 < *precedence => *best = (name.clone(), *index, *precedence, false),
             Some(_) => {}
-            None => out.push((name.clone(), *index, *precedence)),
+            None => out.push((name.clone(), *index, *precedence, false)),
         }
     }
-    Ok(out.into_iter().map(|(n, i, _)| (n, i)).collect())
+    if let Some((name, ..)) = out.iter().find(|w| w.3) {
+        return Err(static_error(code, format!("{message} {}", name.local)));
+    }
+    Ok(out.into_iter().map(|(n, i, ..)| (n, i)).collect())
 }
 
 /// Whether text (trimmed) is an xs:decimal: digits with an optional sign and point.

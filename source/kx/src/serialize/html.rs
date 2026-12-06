@@ -90,8 +90,9 @@ pub const HTML4_BOOLEAN: [(&str, &[&str]); 13] = [
     ("selected", &["option"]),
 ];
 
-/// The URI attributes (appendix D) and their elements.
-pub const URI_ATTRIBUTES: [(&str, &[&str]); 20] = [
+/// The URI attributes (appendix D) and their elements - not input's value, which HTML 4.01 declares CDATA where the
+/// appendix lists the attributes declared %URI or %UriList.
+pub const URI_ATTRIBUTES: [(&str, &[&str]); 19] = [
     ("action", &["form"]),
     ("archive", &["object"]),
     ("background", &["body"]),
@@ -111,7 +112,6 @@ pub const URI_ATTRIBUTES: [(&str, &[&str]); 20] = [
     ("profile", &["head"]),
     ("src", &["audio", "embed", "frame", "iframe", "img", "input", "script", "source", "track", "video"]),
     ("usemap", &["img", "input", "object"]),
-    ("value", &["input"]),
 ];
 
 fn lower(name: &str) -> String {
