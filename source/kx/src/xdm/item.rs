@@ -218,6 +218,25 @@ pub enum Item {
 
 pub type Sequence = Vec<Item>;
 
+/// The bytes one item takes in a sequence.
+pub const ITEM_BYTES: u64 = std::mem::size_of::<Item>() as u64;
+
+/// The bytes a sequence made holds, roughly: each item, and the characters of each string value (a string, an
+/// untypedAtomic, an anyURI ...); a node, map, array or function only its item - what it holds was counted when it
+/// was made.
+pub fn sequence_bytes(items: &[Item]) -> u64 {
+    items
+        .iter()
+        .map(|item| {
+            ITEM_BYTES
+                + match item {
+                    Item::Atomic(a) => a.as_str().map_or(0, |s| s.len() as u64),
+                    _ => 0,
+                }
+        })
+        .sum()
+}
+
 /// XPath 3.1 section 2.4.3; FORG0006 for a sequence that has none.
 pub fn effective_boolean_value(sequence: &[Item]) -> Result<bool, XPathError> {
     let a = match sequence.first() {

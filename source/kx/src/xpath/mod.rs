@@ -102,6 +102,8 @@ mod tests_fn_uri;
 #[cfg(test)]
 mod tests_lexer;
 #[cfg(test)]
+mod tests_made_bytes;
+#[cfg(test)]
 mod tests_parser_expr;
 #[cfg(test)]
 mod tests_parser_path;

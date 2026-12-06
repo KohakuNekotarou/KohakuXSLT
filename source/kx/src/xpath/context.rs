@@ -106,6 +106,9 @@ pub struct Limits {
     /// The most calls of function items that may be under way at once, one inside another (KXLM0004 beyond it).
     /// Each level takes stack: the thread an evaluation runs on needs room for this many.
     pub max_call_depth: u32,
+    /// The most bytes one evaluation may make - its sequences, maps, arrays and strings, roughly - counted from the
+    /// start of its execution scope (KXLM0003 beyond it); 0 counts nothing.
+    pub max_bytes: u64,
     /// The most frames a regular expression's search may hold to come back to (KXLM0005 beyond it): a few tens
     /// of bytes each. A repetition of one character holds one; a repetition of a group, a few an iteration.
     pub max_regex_states: usize,
@@ -113,7 +116,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000, max_regex_states: 2_000_000 }
+        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000, max_regex_states: 2_000_000, max_bytes: 0 }
     }
 }
 
@@ -152,6 +155,11 @@ pub type TraceSink = Box<dyn FnMut(&str) + Send>;
 /// Steps of work between looks at the clock and the cancel flag.
 const TICKS_PER_CHECK: u32 = 1024;
 
+/// The KXLM0003 error: what an evaluation would make passes Limits::max_bytes.
+pub(crate) fn bytes_limit_error(max_bytes: u64) -> XPathError {
+    XPathError::new("KXLM0003", format!("the evaluation would make more than the limit of {max_bytes} bytes"))
+}
+
 #[derive(Default)]
 pub struct DynamicContext {
     /// The initial context item, at position 1 of 1; without it the context item is absent.
@@ -167,6 +175,8 @@ pub struct DynamicContext {
     /// The local variables (for, let, some and every bind them), one evaluation's.
     slots: Vec<Sequence>,
     ticks: u32,
+    /// The bytes the evaluation has made so far (Limits::max_bytes).
+    made: AtomicU64,
     deadline: Option<Instant>,
     /// Evaluations under way (one may start another).
     evaluations: u32,
@@ -429,6 +439,30 @@ impl DynamicContext {
         Ok(collation)
     }
 
+    /// Counts bytes the evaluation makes: KXLM0003, counting nothing, when they would take it past
+    /// Limits::max_bytes (0: nothing is counted).
+    pub fn charge(&self, bytes: u64) -> Result<(), XPathError> {
+        if self.limits.max_bytes == 0 {
+            return Ok(());
+        }
+        let made = self.made.load(Ordering::Relaxed);
+        if bytes > self.limits.max_bytes.saturating_sub(made) {
+            return Err(bytes_limit_error(self.limits.max_bytes));
+        }
+        self.made.store(made + bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The bytes the evaluation has made so far, as charge counted them.
+    pub fn bytes_made(&self) -> u64 {
+        self.made.load(Ordering::Relaxed)
+    }
+
+    /// How many more bytes the evaluation may make (u64::MAX when it counts none).
+    pub(crate) fn bytes_left(&self) -> u64 {
+        if self.limits.max_bytes == 0 { u64::MAX } else { self.limits.max_bytes.saturating_sub(self.bytes_made()) }
+    }
+
     /// KXLM0001 when a sequence of length items would be too long.
     pub fn check_length(&self, length: usize) -> Result<(), XPathError> {
         if length > self.limits.max_sequence_length {
@@ -466,6 +500,7 @@ impl DynamicContext {
         }
         if self.evaluations == 0 {
             self.ticks = 0;
+            *self.made.get_mut() = 0;
             self.call_depth = 0;
             self.item_calls = 0;
             self.implicit_seed = None;

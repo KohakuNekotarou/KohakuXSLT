@@ -23,6 +23,8 @@ use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, lo
 
 /// How long one case may run.
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
+/// The most bytes one test case's transformation may make (KXLM0003 beyond it).
+const CASE_MAX_BYTES: u64 = 1 << 30;
 
 /// The standard errors' namespace in braces, as the catalog may write it before a code.
 const ERR_IN_BRACES: &str = "Q{http://www.w3.org/2005/xqt-errors}";
@@ -470,6 +472,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     dc.resources = env.resources.clone();
     dc.collations = collations();
     dc.limits.time_limit_ms = CASE_TIME_LIMIT_MS;
+    dc.limits.max_bytes = CASE_MAX_BYTES;
     match transformer.run(&mut dc) {
         Ok(results) => {
             let serialized = Some(transformer.serialize(&results, &mut dc));

@@ -268,13 +268,15 @@ struct Concat(Vec<ExprPtr>);
 
 impl Expr for Concat {
     fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
-        let mut out = String::new();
+        let mut parts = Vec::with_capacity(self.0.len());
         for operand in &self.0 {
             if let Some(a) = atomize_optional(operand.evaluate(dc, focus)?, "an operand of '||'")? {
-                out += &a.canonical();
+                parts.push(a.canonical());
             }
         }
-        Ok(vec![Item::Atomic(Atomic::string(out))])
+        // Its length counted before it is made (KXLM0003).
+        dc.charge(parts.iter().map(|p| p.len() as u64).sum())?;
+        Ok(vec![Item::Atomic(Atomic::string(parts.concat()))])
     }
 }
 

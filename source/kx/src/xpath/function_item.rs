@@ -15,7 +15,7 @@ use super::sequence_types::{ItemTypeC, ItemTypeCKind, SeqTypeC, coerce_argument,
 use super::subtype::subtype;
 use crate::core::error::XPathError;
 use crate::xdm::function::FunctionValue;
-use crate::xdm::item::{Item, QNameValue, Sequence, dismantle};
+use crate::xdm::item::{Item, QNameValue, Sequence, dismantle, sequence_bytes};
 use crate::xdm::types::Type;
 
 /// The parameter types and the result type of a function. A variadic function's repeated parameter is kept once,
@@ -221,8 +221,13 @@ fn call_checked(function: &Item, mut args: Vec<Sequence>, dc: &mut DynamicContex
             match &item.kind {
                 FunctionKind::Builtin { def, site, focus } => {
                     let focus = focus.as_ref().map_or(Focus::ABSENT, |f| Focus::of(&f.item, f.position, f.size));
-                    let mut call = CallContext { dynamic: dc, focus, site, dynamic_call: true };
-                    (def.implementation)(&mut call, &mut args)
+                    let result = {
+                        let mut call = CallContext { dynamic: dc, focus, site, dynamic_call: true };
+                        (def.implementation)(&mut call, &mut args)?
+                    };
+                    // What a function makes is counted (KXLM0003).
+                    dc.charge(sequence_bytes(&result))?;
+                    Ok(result)
                 }
                 FunctionKind::Inline { body, captured } => {
                     let mut frame = vec![Sequence::new(); body.slot_count as usize];

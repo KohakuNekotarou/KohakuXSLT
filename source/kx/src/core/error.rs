@@ -81,7 +81,8 @@ impl fmt::Debug for ErrorDetail {
 
 /// An error in an XPath expression, found reading it or evaluating it. `code`: the error's name in the
 /// specifications ("XPST0003", "FOAR0001", ...) or the library's own ("KXNI0001": not built yet; "KXLM0001" ...:
-/// a limit); `code_namespace`: None for the standard error namespace, else the code's own ("" for no namespace:
+/// a limit - KXLM0003 the bytes an evaluation makes; "KXIE0001", "KXIE0002": the host's evaluation itself failed,
+/// a panic or a thread it could not start); `code_namespace`: None for the standard error namespace, else the code's own ("" for no namespace:
 /// fn:error, xsl:message and xsl:assert can raise such codes); `detail`: what fn:error, xsl:message or xsl:assert
 /// gave besides (None for other errors); `from_global`: raised in evaluating a global variable or stylesheet
 /// parameter, which no xsl:try around a reference to it catches (XSLT 3.0 section 8.3).

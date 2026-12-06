@@ -44,13 +44,15 @@ pub struct Qt3RunOptions {
     pub test_case: String,
     pub time_limit_ms: u32,
     pub max_sequence_length: usize,
+    /// The most bytes one test case's evaluation may make (KXLM0003 beyond it).
+    pub max_bytes: u64,
     /// No summary on stdout.
     pub quiet: bool,
 }
 
 impl Default for Qt3RunOptions {
     fn default() -> Self {
-        Self { prefix: String::new(), set: String::new(), test_case: String::new(), time_limit_ms: 5000, max_sequence_length: 2_000_000, quiet: false }
+        Self { prefix: String::new(), set: String::new(), test_case: String::new(), time_limit_ms: 5000, max_sequence_length: 2_000_000, max_bytes: 1 << 30, quiet: false }
     }
 }
 
@@ -247,6 +249,7 @@ fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: O
     }
     dc.limits.time_limit_ms = options.time_limit_ms;
     dc.limits.max_sequence_length = options.max_sequence_length;
+    dc.limits.max_bytes = options.max_bytes;
     let compiled = compile_xpath(text, &sc)?;
     evaluate(&compiled, &mut dc)
 }

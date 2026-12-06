@@ -11,7 +11,7 @@ use super::functions::{CallContext, FunctionLibrary, atomic_of, boolean_value, d
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::core::error::XPathError;
 use crate::xdm::array::ArrayItem;
-use crate::xdm::item::{Atomic, Item, Sequence};
+use crate::xdm::item::{Atomic, ITEM_BYTES, Item, Sequence};
 use crate::xdm::map::{MapItem, same_key};
 use crate::xdm::types::Type;
 
@@ -90,6 +90,7 @@ fn merge(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, 
                     }
                     Duplicates::Combine => {
                         call.dynamic.check_length(earlier.len() + value.len())?;
+                        call.dynamic.charge((earlier.len() + value.len()) as u64 * ITEM_BYTES)?;
                         let both = earlier.iter().chain(value).cloned().collect();
                         merged.insert(key.clone(), both);
                     }
@@ -102,6 +103,8 @@ fn merge(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, 
             call.dynamic.tick()?;
         }
     }
+    // A new map's entries are counted (KXLM0003).
+    call.dynamic.charge(merged.size() as u64 * ITEM_BYTES)?;
     Ok(map_value(merged))
 }
 
@@ -173,6 +176,8 @@ fn put(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XP
     let mut map = MapItem::clone(map_of(&args[0])?);
     map.insert(key, value);
     call.dynamic.check_length(map.size())?;
+    // A new map's entries are counted (KXLM0003).
+    call.dynamic.charge(map.size() as u64 * ITEM_BYTES)?;
     Ok(map_value(map))
 }
 

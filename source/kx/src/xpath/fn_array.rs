@@ -12,7 +12,7 @@ use super::functions::{CallContext, FunctionLibrary, atomic_of, define, integer_
 use crate::core::error::XPathError;
 use crate::core::integer::Integer;
 use crate::xdm::array::ArrayItem;
-use crate::xdm::item::{Item, Sequence};
+use crate::xdm::item::{ITEM_BYTES, Item, Sequence};
 use crate::xdm::types::Type;
 
 /// The array of an argument of type array(*) (the conversion made it exactly one).
@@ -70,6 +70,8 @@ fn put(_: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPath
 fn append(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
     let array = array_of(&args[0])?;
     call.dynamic.check_length(array.size() + 1)?;
+    // A new array's members are counted (KXLM0003).
+    call.dynamic.charge((array.size() + 1) as u64 * ITEM_BYTES)?;
     let mut members = Vec::with_capacity(array.size() + 1);
     members.extend_from_slice(array.members());
     members.push(Arc::new(std::mem::take(&mut args[1])));
@@ -123,6 +125,7 @@ fn insert_before(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Se
     let array = array_of(&args[0])?;
     let i = index_of(integer_arg(&args[1])?, array.size() + 1)?;
     call.dynamic.check_length(array.size() + 1)?;
+    call.dynamic.charge((array.size() + 1) as u64 * ITEM_BYTES)?;
     let mut members = array.members().to_vec();
     members.insert(i, Arc::new(std::mem::take(&mut args[2])));
     Ok(shared_value(members))
@@ -156,6 +159,7 @@ fn join(call: &mut CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, X
             return Err(XPathError::new("XPTY0004", "array:join was given an item that is not an array"));
         };
         call.dynamic.check_length(members.len() + array.size())?;
+        call.dynamic.charge(array.size() as u64 * ITEM_BYTES)?;
         members.extend_from_slice(array.members());
     }
     Ok(shared_value(members))

@@ -100,28 +100,26 @@ fn contains_token(call: &mut CallContext<'_>, a: &Args) -> R {
 
 // --- Functions on string values ---
 
-fn concat(a: &Args) -> Sequence {
-    let mut out = String::new();
-    for arg in a {
-        if let Some(v) = optional_atomic(arg) {
-            out += &v.canonical();
-        }
-    }
-    string(out)
+/// fn:concat: its length counted before it is made (KXLM0003).
+fn concat(call: &mut CallContext<'_>, a: &Args) -> R {
+    let parts: Vec<String> = a.iter().filter_map(|arg| optional_atomic(arg)).map(Atomic::canonical).collect();
+    call.dynamic.charge(parts.iter().map(|p| p.len() as u64).sum())?;
+    Ok(string(parts.concat()))
 }
 
-fn string_join(a: &Args) -> Sequence {
+/// fn:string-join: its length - the separators' too - counted before it is made (KXLM0003).
+fn string_join(call: &mut CallContext<'_>, a: &Args) -> R {
     let separator = if a.len() > 1 { text(&a[1]) } else { "" };
-    let mut out = String::new();
-    for (i, item) in a[0].iter().enumerate() {
-        if i > 0 {
-            out += separator;
-        }
-        if let Item::Atomic(v) = item {
-            out += &v.canonical();
-        }
-    }
-    string(out)
+    let parts: Vec<String> = a[0]
+        .iter()
+        .map(|item| match item {
+            Item::Atomic(v) => v.canonical(),
+            _ => String::new(),
+        })
+        .collect();
+    let separators = (parts.len().saturating_sub(1) as u64).saturating_mul(separator.len() as u64);
+    call.dynamic.charge(parts.iter().map(|p| p.len() as u64).sum::<u64>().saturating_add(separators))?;
+    Ok(string(parts.join(separator)))
 }
 
 /// The characters at positions p (from 1) with round($start) <= p < round($start) + round($length), compared as
@@ -234,9 +232,9 @@ pub fn register_string_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "collation-key", &["xs:string", "xs:string"], |call, a| collation_key(call, a));
     define(lib, fn_, "contains-token", &["xs:string*", "xs:string"], |call, a| contains_token(call, a));
     define(lib, fn_, "contains-token", &["xs:string*", "xs:string", "xs:string"], |call, a| contains_token(call, a));
-    define_with(lib, fn_, "concat", &["xs:anyAtomicType?", "xs:anyAtomicType?"], true, |_, a| Ok(concat(a)));
-    define(lib, fn_, "string-join", &["xs:anyAtomicType*"], |_, a| Ok(string_join(a)));
-    define(lib, fn_, "string-join", &["xs:anyAtomicType*", "xs:string"], |_, a| Ok(string_join(a)));
+    define_with(lib, fn_, "concat", &["xs:anyAtomicType?", "xs:anyAtomicType?"], true, |call, a| concat(call, a));
+    define(lib, fn_, "string-join", &["xs:anyAtomicType*"], |call, a| string_join(call, a));
+    define(lib, fn_, "string-join", &["xs:anyAtomicType*", "xs:string"], |call, a| string_join(call, a));
     define(lib, fn_, "substring", &["xs:string?", "xs:double"], |_, a| Ok(substring(a)));
     define(lib, fn_, "substring", &["xs:string?", "xs:double", "xs:double"], |_, a| Ok(substring(a)));
     define(lib, fn_, "string-length", &[], |call, _| Ok(string_length(&context_string(call)?)));

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::context::{DynamicContext, FN_NAMESPACE};
+use super::context::{DynamicContext, FN_NAMESPACE, bytes_limit_error};
 use super::functions::{CallContext, FunctionLibrary, boolean_value, define, optional_atomic, string_of};
 use crate::core::error::XPathError;
 use crate::regex::{Budget, Match, Regex};
@@ -150,9 +150,21 @@ fn replace(call: &mut CallContext<'_>, a: &Args) -> R {
     let regex = call.dynamic.regex(pattern, flags)?;
     let pieces = replacement_pieces(text(&a[2]), regex.group_count(), flags.contains('q'))?;
     let regex = non_empty_regex(call.dynamic, pattern, flags)?;
+    // Each match's output counted before it is added (KXLM0003): a replacement can be longer than what it replaces.
+    let (room, max_bytes) = (call.dynamic.bytes_left(), call.dynamic.limits.max_bytes);
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     each_match(call.dynamic, &regex, input, |m| {
+        let replacement: usize = pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(t) => t.len(),
+                Piece::Group(g) => m.group(*g).map_or(0, |(s, e)| e - s),
+            })
+            .sum();
+        if (out.len() + (m.start - copied) + replacement) as u64 > room {
+            return Err(bytes_limit_error(max_bytes));
+        }
         out.push_str(&input[copied..m.start]);
         for piece in &pieces {
             match piece {
@@ -164,6 +176,7 @@ fn replace(call: &mut CallContext<'_>, a: &Args) -> R {
         Ok(())
     })?;
     out.push_str(&input[copied..]);
+    call.dynamic.charge(out.len() as u64)?;
     Ok(string_of(out, Type::String))
 }
 

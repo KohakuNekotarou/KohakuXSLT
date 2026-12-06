@@ -13,7 +13,7 @@ use super::function_item::partial_application;
 use super::functions::{CallContext, CallSite, FunctionDef};
 use super::sequence_types::coerce_argument;
 use crate::core::error::{Place, XPathError};
-use crate::xdm::item::{QNameValue, Sequence};
+use crate::xdm::item::{QNameValue, Sequence, sequence_bytes};
 
 /// def called with values, each converted to its parameter's type.
 fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
@@ -21,8 +21,13 @@ fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mu
         let ty = def.parameter(i).ok_or_else(|| XPathError::new("XPTY0004", "a function was given an argument it has no parameter for"))?;
         *value = coerce_argument(std::mem::take(value), ty)?;
     }
-    let mut call = CallContext { dynamic: dc, focus, site, dynamic_call: false };
-    (def.implementation)(&mut call, &mut values)
+    let result = {
+        let mut call = CallContext { dynamic: dc, focus, site, dynamic_call: false };
+        (def.implementation)(&mut call, &mut values)?
+    };
+    // What a function makes is counted (KXLM0003).
+    dc.charge(sequence_bytes(&result))?;
+    Ok(result)
 }
 
 struct FunctionCall {
