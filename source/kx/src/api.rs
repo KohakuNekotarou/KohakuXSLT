@@ -34,10 +34,11 @@ pub fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
 
 /// The document in an XML file as a transformation's source: read_document's, with the file's file: URI as its base
 /// URI, so that relative URIs resolved against it (fn:doc, fn:document) name the files beside it. Errors name the
-/// file by that URI.
+/// file by that URI. A relative path is taken from the current folder (file_uri_of takes an absolute one).
 pub fn read_source_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
     let bytes = read_file(path)?;
-    let uri = crate::host::file_uri_of(std::path::Path::new(path));
+    let path = std::path::Path::new(path);
+    let uri = crate::host::file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     parse_document(&bytes, &options(&uri, host)).map_err(|e| e.describe())
 }
 
@@ -112,6 +113,31 @@ mod tests {
         let doc = read_source_document(&input, &windows()).unwrap();
         assert_eq!(doc.base_uri(), crate::host::file_uri_of(std::path::Path::new(&input)));
         assert!(doc.base_uri().starts_with("file:///") && !doc.base_uri().contains('\\'), "{}", doc.base_uri());
+    }
+
+    #[test]
+    fn api_source_document_from_a_relative_path() {
+        // A relative path names the file from the current folder: its base URI is the absolute path's, so that
+        // fn:doc reads the files beside it - not a root-relative file:///<the relative path>.
+        let folder = scratch("relative");
+        let input = format!("{folder}\\src.xml");
+        write_file(&input, b"<a/>").unwrap();
+        let here = std::env::current_dir().unwrap();
+        let (Some(here_prefix), Some(there_prefix)) = (here.components().next(), std::path::Path::new(&input).components().next()) else {
+            return;
+        };
+        if here_prefix != there_prefix {
+            return; // the temporary folder on another drive: no relative path reaches it
+        }
+        let mut relative = std::path::PathBuf::new();
+        for _ in here.components().skip(2) {
+            relative.push("..");
+        }
+        for part in std::path::Path::new(&input).components().skip(2) {
+            relative.push(part);
+        }
+        let doc = read_source_document(&relative.to_string_lossy(), &windows()).unwrap();
+        assert_eq!(doc.base_uri(), crate::host::file_uri_of(std::path::Path::new(&input)));
     }
 
     #[test]
