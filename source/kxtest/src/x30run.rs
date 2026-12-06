@@ -683,7 +683,8 @@ impl Judge<'_> {
         let mut expected = assertion.string_value();
         if has_attribute(assertion, "file") {
             match read_file(&self.folder.join(attribute(assertion, "file")).to_string_lossy()) {
-                Ok(bytes) => expected = String::from_utf8_lossy(&bytes).into_owned(),
+                // A file's line ends are the checkout's (CRLF on Windows); a parsed result's are LF.
+                Ok(bytes) => expected = String::from_utf8_lossy(&bytes).replace("\r\n", "\n"),
                 Err(e) => return self.note(&format!("{what} (file not read: {e})")),
             }
         }
@@ -739,6 +740,11 @@ fn expects_error(node: &NodeRef) -> bool {
     local_name(node) == "error" || child_elements(node).iter().any(expects_error)
 }
 
+/// Whether the assertion, or one in it, is of the serialization.
+fn is_about_serialization(node: &NodeRef) -> bool {
+    matches!(local_name(node), "assert-serialization" | "serialization-matches") || child_elements(node).iter().any(is_about_serialization)
+}
+
 fn judge_case(outcome: &Outcome, assertion: &NodeRef, folder: &Path) -> Verdict {
     let mut judge = Judge { folder, outcome, why: String::new() };
     let t = judge.check(assertion);
@@ -754,7 +760,11 @@ fn judge_case(outcome: &Outcome, assertion: &NodeRef, folder: &Path) -> Verdict 
         }
         return Verdict::new("fail", outcome.error_text());
     }
-    let got = serialize_result(&outcome.principal).unwrap_or_else(|| "(not serializable)".into());
+    // A serialization assertion is shown the serialization; any other the raw result written as XML.
+    let got = match &outcome.serialized {
+        Some(Ok(s)) if is_about_serialization(assertion) => format!("(serialized) {s}"),
+        _ => serialize_result(&outcome.principal).unwrap_or_else(|| "(not serializable)".into()),
+    };
     Verdict::new("fail", format!("got {}; expected {}", &got[..got.floor_char_boundary(120)], judge.why))
 }
 
@@ -991,6 +1001,8 @@ mod tests {
         write(&format!("{root}/tests/t/cou.xsl"), &initial("<out><xsl:value-of select='empty(current-output-uri())'/></out>"));
         write(&format!("{root}/tests/t/cou2.xsl"), &initial("<out><xsl:value-of select='current-output-uri()'/></out>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
+        write(&format!("{root}/tests/t/text.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output method='text'/><xsl:template name='xsl:initial-template'><xsl:text>a&amp;&#10;b&#10;</xsl:text></xsl:template></xsl:stylesheet>"));
+        write(&format!("{root}/tests/t/crlf.out"), "a&\r\nb\r\n");
         let case = |name: &str, stylesheet: &str, extra: &str, result: &str| {
             format!("<test-case name='{name}'>{extra}<test><stylesheet file='{stylesheet}'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/></test><result>{result}</result></test-case>")
         };
@@ -1041,6 +1053,10 @@ mod tests {
             // output/@file: the base output URI, against the test set's folder; #absent for none (current-output-uri-013).
             format!("<test-case name='output-absent'><test><stylesheet file='cou.xsl'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/><output file='#absent'/></test><result><assert-xml><![CDATA[<out>true</out>]]></assert-xml></result></test-case>"),
             format!("<test-case name='output-file'><test><stylesheet file='cou2.xsl'/><initial-template name='xsl:initial-template' xmlns:xsl='{XSL}'/><output file='results/x.xml'/></test><result><assert>ends-with(/out, '/tests/t/results/x.xml')</assert></result></test-case>"),
+            // A file's line ends are the checkout's: CRLF is no difference from LF (output-0303).
+            case("file-crlf", "text.xsl", "", "<assert-serialization method='text' file='crlf.out'/>"),
+            // A serialization assertion that fails shows the serialization, not the raw result written as XML.
+            case("got-serialized", "text.xsl", "", "<assert-serialization>x</assert-serialization>"),
             "<test-case name='old'><dependencies><spec value='XSLT20'/></dependencies><test><stylesheet file='one.xsl'/></test><result><assert>true()</assert></result></test-case>".to_owned(),
         ];
         write(
@@ -1051,7 +1067,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error"] {
+        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
@@ -1064,5 +1080,6 @@ mod tests {
         assert!(verdict("streaming").starts_with("n/a"), "{}", verdict("streaming"));
         assert!(verdict("xsd10").starts_with("n/a"), "{}", verdict("xsd10"));
         assert_eq!(verdict("old"), "(none)"); // not a case of XSLT 3.0
+        assert!(verdict("got-serialized").starts_with("fail got (serialized) a&"), "{}", verdict("got-serialized"));
     }
 }
