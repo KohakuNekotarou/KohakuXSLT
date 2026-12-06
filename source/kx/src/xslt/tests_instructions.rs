@@ -153,7 +153,7 @@ fn xslt_functions_of_instructions_to_come() {
     assert_eq!(run("<xsl:sequence select=\"document('a.xml')\"/>"), "XTDE1162");
     // With no base output URI, the current output URI is absent (section 25.3.1).
     assert_eq!(run("<xsl:value-of select='count(current-output-uri())'/>"), "0");
-    assert_eq!(run("<xsl:sequence select=\"stream-available('a.xml')\"/>"), "KXNI0001");
+    assert_eq!(run("<xsl:sequence select=\"stream-available('a.xml')\"/>"), "false");
 }
 
 #[test]

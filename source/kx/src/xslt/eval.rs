@@ -871,6 +871,7 @@ impl Transformer {
             }
             Instr::Message { value, terminate, error_code, bindings } => self.message(value, terminate, error_code, bindings, ctx)?,
             Instr::ResultDocument(rd) => self.result_document(rd, ctx)?,
+            Instr::SourceDocument(sd) => self.source_document(sd, ctx, out)?,
             Instr::Try(t) => self.try_instruction(t, ctx, out)?,
             Instr::Assert(a) => self.assert(a, ctx)?,
             Instr::Conditional(body) => self.conditional(body, ctx, out)?,

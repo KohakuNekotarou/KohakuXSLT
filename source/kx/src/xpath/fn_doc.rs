@@ -227,6 +227,18 @@ fn no_collection(uri: &str) -> XPathError {
     XPathError::new("FODC0002", if uri.is_empty() { "there is no default collection".to_owned() } else { format!("there is no collection {uri}") })
 }
 
+/// fn:doc-available (14.6.2): whether fn:doc would return a document; false for whatever it would raise.
+pub(crate) fn doc_available(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let Some(uri) = text(&a[0]) else {
+        return Ok(boolean_value(false));
+    };
+    match document(call, uri) {
+        Ok(_) => Ok(boolean_value(true)),
+        Err(e) if matches!(e.code.as_str(), "FODC0002" | "FODC0005") => Ok(boolean_value(false)),
+        Err(e) => Err(e),
+    }
+}
+
 /// fn:collection: the items the host made the collection.
 fn collection(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
     let uri = collection_uri(call, a)?;
@@ -247,17 +259,7 @@ fn uri_collection(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPat
 pub fn register_doc_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
     define(lib, fn_, "doc", &["xs:string?"], |call, a| doc(call, a));
-    // 14.6.2: whether fn:doc would return a document; false for whatever it would raise.
-    define(lib, fn_, "doc-available", &["xs:string?"], |call, a| {
-        let Some(uri) = text(&a[0]) else {
-            return Ok(boolean_value(false));
-        };
-        match document(call, uri) {
-            Ok(_) => Ok(boolean_value(true)),
-            Err(e) if matches!(e.code.as_str(), "FODC0002" | "FODC0005") => Ok(boolean_value(false)),
-            Err(e) => Err(e),
-        }
-    });
+    define(lib, fn_, "doc-available", &["xs:string?"], |call, a| doc_available(call, a));
     define(lib, fn_, "document-uri", &[], |call, _| Ok(document_uri_value(Some(&context_node(call, "fn:document-uri")?))));
     define(lib, fn_, "document-uri", &["node()?"], |_, a| Ok(document_uri_value(node_of(&a[0]))));
     define(lib, fn_, "base-uri", &[], |call, _| {

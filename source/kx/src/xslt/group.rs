@@ -126,6 +126,9 @@ pub(crate) struct MergeSource {
     sort_before_merge: bool,
     keys: Vec<SortKey>,
     base_uri: String,
+    /// for-each-source: the accumulators use-accumulators makes applicable to the documents, and streamable.
+    accumulators: super::accumulators::Applicable,
+    streamable: bool,
 }
 
 /// An xsl:merge instruction (section 15.2).
@@ -232,11 +235,10 @@ impl Compiler {
         if (item && (source || accumulators || streamable)) || (accumulators && !source) {
             return Err(static_error("XTSE3195", "xsl:merge-source has for-each-item with for-each-source, use-accumulators or streamable, or use-accumulators without for-each-source"));
         }
-        if let Some(list) = self.owned(s, "use-accumulators") {
-            self.use_accumulators(s, &list)?;
-        }
-        // streamable="yes" is taken and the input read whole (the processor does not stream).
-        self.yes_no(s, "streamable", false)?;
+        let accumulators = self.applicable(s)?;
+        // streamable="yes" is taken and the input read whole (the processor does not stream), with the accumulators a
+        // streamed one has (Transformer::read_source).
+        let streamable = self.yes_no(s, "streamable", false)?;
         let sort_before_merge = self.yes_no(s, "sort-before-merge", false)?;
         let anchors = match (self.optional_xpath(s, "for-each-item")?, self.optional_xpath(s, "for-each-source")?) {
             (Some(items), _) => Anchors::Items(items),
@@ -258,7 +260,7 @@ impl Compiler {
             return Err(wrong_content(CONTENT));
         }
         let keys = self.key_specification(&key_elements, "XTSE3200")?;
-        Ok(MergeSource { name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s) })
+        Ok(MergeSource { name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable })
     }
 }
 
@@ -506,14 +508,14 @@ impl Transformer {
             Anchors::None => return Ok(vec![self.eval(&source.select, ctx)?]),
             Anchors::Items(items) => self.eval(items, ctx)?,
             Anchors::Sources(uris) => {
-                // The URIs as xs:string* by the function conversion rules; each document read as fn:doc reads it.
+                // The URIs as xs:string* by the function conversion rules; each document read as fn:doc reads it,
+                // with the accumulators use-accumulators names (read_source).
                 let uris = coerce_argument(self.eval(uris, ctx)?, &signature_type("xs:string*"))?;
                 let mut documents = Vec::with_capacity(uris.len());
                 for uri in &uris {
                     let text = string_value(uri)?;
                     let absolute = if crate::core::uri::is_absolute(&text) || source.base_uri.is_empty() { text.clone() } else { crate::core::uri::resolve_reference(&text, &source.base_uri).unwrap_or(text) };
-                    ctx.dc.check_readable(&absolute)?;
-                    let doc = ctx.dc.document(&absolute, &source.base_uri).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
+                    let doc = self.read_source(ctx, &absolute, &source.base_uri, &source.accumulators, source.streamable)?;
                     documents.push(Item::Node(NodeRef::root(&doc)));
                 }
                 documents

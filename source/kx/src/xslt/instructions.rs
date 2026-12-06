@@ -215,6 +215,8 @@ pub(crate) enum Instr {
     Message { value: Content, terminate: Option<Avt>, error_code: Option<Avt>, bindings: Vec<(String, String)> },
     /// xsl:result-document (section 25.1).
     ResultDocument(Box<super::result_document::ResultDocumentC>),
+    /// xsl:source-document (section 18.1).
+    SourceDocument(Box<super::source_document::SourceDocumentC>),
     /// implicit: no select attribute (child::node()).
     ApplyTemplates { select: Expr, implicit: bool, mode: ModeRef, params: Vec<WithParam>, sort: Vec<SortKey> },
     /// xsl:for-each-group (section 14).

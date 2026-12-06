@@ -25,6 +25,7 @@ mod output;
 mod patterns;
 mod record;
 mod result_document;
+mod source_document;
 mod sort;
 mod static_eval;
 mod strip;
@@ -58,6 +59,8 @@ mod tests_parentless;
 mod tests_regex_iterate;
 #[cfg(test)]
 mod tests_result_document;
+#[cfg(test)]
+mod tests_source_document;
 #[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]

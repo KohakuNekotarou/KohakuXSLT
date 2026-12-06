@@ -3,7 +3,8 @@
 //! filled as values are asked for: the traversal of section 18.2.4 is advanced one event at a time, without recursion,
 //! as far as the value asked for, so a value asked for while its own traversal is under way and not yet there is a
 //! cycle (XTDE3400). The nodes of a copy made by fn:copy-of, fn:snapshot or xsl:copy-of copy-accumulators="yes" have
-//! the values of the nodes they were copied from (section 18.2.10).
+//! the values of the nodes they were copied from (section 18.2.10). A document xsl:source-document or xsl:merge-source
+//! reads with other accumulators applicable than fn:doc's is a tree of its own (Transformer::read_source).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,6 +32,8 @@ pub(crate) struct Accumulator {
     /// as: the type the values are converted to (none: item()*).
     pub as_type: Option<SeqTypeC>,
     pub rules: Vec<AccumulatorRule>,
+    /// streamable="yes": applicable to a streamed document (section 18.2.2).
+    pub streamable: bool,
 }
 
 /// An xsl:accumulator-rule: its match pattern and phase, and select or its content, which see $value in slot 0 of a
@@ -48,7 +51,7 @@ pub(crate) struct AccumulatorRule {
 }
 
 /// The accumulators applicable to a tree (section 18.2.2): all, or those of these indexes in Stylesheet::accumulators.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Applicable {
     All,
     Only(Vec<usize>),
@@ -81,11 +84,11 @@ impl Applicable {
 
 impl Compiler {
     /// An xsl:accumulator declaration (section 18.2.1): its name, initial-value (XTSE0010 without), as, streamable
-    /// (yes or no; this processor streams no document), and one or more xsl:accumulator-rule children (XTSE0010 for
+    /// (yes or no: whether it is applicable to a document read for streaming, which this processor reads whole), and one or more xsl:accumulator-rule children (XTSE0010 for
     /// none; check_content has made sure there is nothing else).
     pub(super) fn accumulator_declaration(&mut self, e: u32) -> Result<Accumulator, XPathError> {
         let name = self.required_name(e)?;
-        self.yes_no(e, "streamable", false)?;
+        let streamable = self.yes_no(e, "streamable", false)?;
         self.scope.clear();
         self.frame_size = 0;
         let initial = self.required_xpath(e, "initial-value")?;
@@ -103,7 +106,7 @@ impl Compiler {
         if rules.is_empty() {
             return Err(static_error("XTSE0010", format!("xsl:accumulator {} has no xsl:accumulator-rule", name.local)));
         }
-        Ok(Accumulator { name, initial, initial_frame, as_type, rules })
+        Ok(Accumulator { name, initial, initial_frame, as_type, rules, streamable })
     }
 
     /// An xsl:accumulator-rule: match (XTSE0010 without; $value is not in scope there), phase start or end
@@ -157,6 +160,13 @@ impl Compiler {
         found.sort_unstable();
         Ok(found.iter().map(usize::to_string).collect::<Vec<_>>().join(" "))
     }
+
+    /// The accumulators use-accumulators at e makes applicable to the documents xsl:source-document or
+    /// xsl:merge-source reads (section 18.2.2): none without it.
+    pub(super) fn applicable(&self, e: u32) -> Result<Applicable, XPathError> {
+        let value = self.owned(e, "use-accumulators").map(|list| self.use_accumulators(e, &list)).transpose()?;
+        Ok(Applicable::of(value.as_deref()))
+    }
 }
 
 /// What a transformation knows of accumulators.
@@ -164,6 +174,9 @@ impl Compiler {
 pub(crate) struct AccumulatorState {
     /// By document number: the accumulators applicable to the trees of a document where not all are.
     applicable: HashMap<u64, Applicable>,
+    /// By the number of the document fn:doc gives and the accumulators applicable: the tree of its own
+    /// xsl:source-document and xsl:merge-source read for them (Transformer::read_source).
+    read: HashMap<(u64, Applicable), Arc<Document>>,
     /// By document number: what a copy's nodes are copies of.
     copies: HashMap<u64, Copied>,
     /// By accumulator and document number.
@@ -232,6 +245,44 @@ pub(super) fn set_applicable(state: &XsltState, items: &[Item], applicable: &App
         if let Item::Node(n) = item {
             known.applicable.insert(n.doc.document_number(), applicable.clone());
         }
+    }
+}
+
+impl Transformer {
+    /// The document at absolute that xsl:source-document or xsl:merge-source reads (section 18.2.2): as fn:doc reads
+    /// it (XTDE1500 for one written, FODC0002 for none), the accumulators use-accumulators gave applicable - streamed,
+    /// only those declared streamable, as on a streamed document. Where those are the ones applicable to the document
+    /// fn:doc gives, it is that document; else a tree of its own, the same one each time for the same document and
+    /// accumulators, so that what is applicable to one tree does not change for the other.
+    pub(super) fn read_source(&self, ctx: &mut Ctx<'_>, absolute: &str, base: &str, applicable: &Applicable, streamed: bool) -> Result<Arc<Document>, XPathError> {
+        ctx.dc.check_readable(absolute)?;
+        let doc = ctx.dc.document(absolute, base).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
+        let declared = &self.stylesheet.accumulators;
+        if declared.is_empty() {
+            return Ok(doc);
+        }
+        let keep = |a: &usize| !streamed || declared.get(*a).is_some_and(|d| d.streamable);
+        let wanted = match applicable {
+            Applicable::All if !streamed => Applicable::All,
+            Applicable::All => Applicable::Only((0..declared.len()).filter(keep).collect()),
+            Applicable::Only(list) => Applicable::Only(list.iter().copied().filter(keep).collect()),
+        };
+        let wanted = match wanted {
+            Applicable::Only(list) if list.len() == declared.len() => Applicable::All,
+            w => w,
+        };
+        let mut known = ctx.state.accumulators();
+        if *known.applicable.get(&doc.document_number()).unwrap_or(&Applicable::All) == wanted {
+            return Ok(doc);
+        }
+        let key = (doc.document_number(), wanted);
+        if let Some(tree) = known.read.get(&key) {
+            return Ok(tree.clone());
+        }
+        let tree = Arc::new(doc.without(&vec![true; doc.node_count()]).0);
+        known.applicable.insert(tree.document_number(), key.1.clone());
+        known.read.insert(key, tree.clone());
+        Ok(tree)
     }
 }
 

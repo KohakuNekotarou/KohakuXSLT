@@ -526,9 +526,6 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
             implementation,
         });
     };
-    let to_come = |name: &'static str| -> crate::xpath::functions::FunctionImpl {
-        Box::new(move |_, _| Err(XPathError::new("KXNI0001", format!("fn:{name} is not implemented yet"))))
-    };
     // Sections 14.2, 15.6.
     add(
         "current-group",
@@ -632,7 +629,9 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
             Ok(uri.map(|u| vec![Item::Atomic(crate::xdm::item::Atomic::from_string(&*u, crate::xdm::types::Type::AnyUri))]).unwrap_or_default())
         }),
     );
-    add("stream-available", &["xs:string?"], "xs:boolean", to_come("stream-available"));
+    // Section 18.1.3: whether xsl:source-document streamable="yes" can read the document - which this processor
+    // reads whole, so whenever fn:doc can.
+    add("stream-available", &["xs:string?"], "xs:boolean", Box::new(|call, args| crate::xpath::fn_doc::doc_available(call, args)));
 }
 
 /// The library of the stylesheet's expressions: the static library, current(), and the functions to come.

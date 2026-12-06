@@ -104,7 +104,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "array", "evaluate", "source-document",
+    "array", "evaluate",
 ];
 
 pub(super) struct Local {
@@ -1385,6 +1385,7 @@ impl Compiler {
             "import" => return Err(static_error("XTSE0190", "xsl:import is a top-level element")),
             "fork" => self.fork(e)?,
             "result-document" => self.result_document(e)?,
+            "source-document" => self.source_document(e)?,
             "fallback" => return Ok(None),
             i if INSTRUCTIONS_TO_COME.contains(&i) => return Err(not_yet(&format!("xsl:{i}"))),
             // With forwards compatible behavior, an element that is no instruction does its fallback (section 3.10).
