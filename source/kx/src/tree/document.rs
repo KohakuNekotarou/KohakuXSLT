@@ -176,6 +176,9 @@ pub struct Document {
     pub(crate) namespaces: Vec<NamespaceBinding>,
     /// The characters of every text, comment and processing-instruction node and attribute value.
     pub(crate) text: String,
+    /// The byte ranges of text whose output escaping is disabled (XSLT 3.0 section 26.2; only in a final result
+    /// tree), in order and apart.
+    pub(crate) unescaped: Vec<(u32, u32)>,
     /// The IDs and IDREFs, made on first use.
     pub(crate) ids: OnceLock<IdIndex>,
 }
@@ -193,6 +196,7 @@ impl Document {
             attributes: Vec::new(),
             namespaces: Vec::new(),
             text: String::new(),
+            unescaped: Vec::new(),
             ids: OnceLock::new(),
         }
     }
@@ -233,6 +237,7 @@ impl Document {
         doc.attributes = self.attributes.iter().map(|a| AttributeEntry { element: place[a.element as usize], ..a.clone() }).collect();
         doc.namespaces.clone_from(&self.namespaces);
         doc.text.clone_from(&self.text);
+        doc.unescaped.clone_from(&self.unescaped);
         (doc, place)
     }
 
@@ -283,6 +288,36 @@ impl Document {
     pub fn text_of(&self, i: u32) -> &str {
         let n = &self.nodes[i as usize];
         &self.text[n.text_start as usize..(n.text_start + n.text_length) as usize]
+    }
+    /// The ranges of text whose output escaping is disabled that meet the bytes start..end (by binary search).
+    pub fn unescaped_within(&self, start: u32, end: u32) -> &[(u32, u32)] {
+        let first = self.unescaped.partition_point(|r| r.1 <= start);
+        let last = self.unescaped.partition_point(|r| r.0 < end);
+        if first < last { &self.unescaped[first..last] } else { &[] }
+    }
+    /// The characters of text node i in runs, in order, each with whether its output escaping is disabled.
+    pub fn text_runs(&self, i: u32, mut run: impl FnMut(&str, bool)) {
+        let n = &self.nodes[i as usize];
+        let (start, end) = (n.text_start, n.text_start + n.text_length);
+        let marks = self.unescaped_within(start, end);
+        if marks.is_empty() {
+            run(&self.text[start as usize..end as usize], false);
+            return;
+        }
+        let mut at = start;
+        for &(a, b) in marks {
+            let (a, b) = (a.max(at), b.min(end));
+            if a > at {
+                run(&self.text[at as usize..a as usize], false);
+            }
+            if b > a {
+                run(&self.text[a as usize..b as usize], true);
+                at = b;
+            }
+        }
+        if at < end {
+            run(&self.text[at as usize..end as usize], false);
+        }
     }
     pub fn first_attribute_of(&self, element: u32) -> u32 {
         self.nodes[element as usize].first_attribute

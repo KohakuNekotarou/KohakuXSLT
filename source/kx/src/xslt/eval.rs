@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::functions::XsltState;
-use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, ModeRef, OutName, Stylesheet, Value, VarRef};
+use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, ModeRef, OutName, Stylesheet, UnescapedText, Value, VarRef};
 use super::out::{Out, SequenceOut, TreeOut};
 use super::strip::{Stripped, strip};
 use super::templates::Candidates;
@@ -638,6 +638,11 @@ impl Transformer {
                     let text = self.content(content, ctx)?;
                     out.text(&text)?;
                 }
+                Instr::Unescaped(text) => match text.as_ref() {
+                    UnescapedText::Text(t) => out.text_unescaped(t)?,
+                    UnescapedText::Template(avt) => out.text_unescaped(&self.avt(avt, ctx)?)?,
+                    UnescapedText::ValueOf(content) => out.text_unescaped(&self.content(content, ctx)?)?,
+                },
                 Instr::If { test, body } => {
                     if effective_boolean_value(&self.eval(test, ctx)?)? {
                         self.body(body, ctx, out)?;
@@ -866,6 +871,7 @@ impl Transformer {
             | Instr::TextTemplate(_)
             | Instr::Sequence(_)
             | Instr::ValueOf(_)
+            | Instr::Unescaped(_)
             | Instr::If { .. }
             | Instr::Choose { .. }
             | Instr::ForEach { .. }

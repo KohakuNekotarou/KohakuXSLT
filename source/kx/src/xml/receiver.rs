@@ -29,6 +29,11 @@ pub trait Receiver {
     fn end_start_tag(&mut self);
     fn end_element(&mut self);
     fn characters(&mut self, text: &str);
+    /// Characters whose output escaping is disabled (XSLT 3.0 section 26.2): a writer that escapes writes them as they
+    /// are; to any other receiver they are characters.
+    fn characters_unescaped(&mut self, text: &str) {
+        self.characters(text);
+    }
     fn comment(&mut self, text: &str);
     fn processing_instruction(&mut self, target: &str, data: &str);
 }

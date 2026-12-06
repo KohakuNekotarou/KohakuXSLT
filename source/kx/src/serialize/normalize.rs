@@ -14,6 +14,8 @@ use crate::xdm::item::{Item, Sequence, string_value};
 #[derive(Clone, Debug)]
 pub enum Normal {
     Text(String),
+    /// Text whose output escaping is disabled (XSLT 3.0 section 26.2), from a text node of a final result tree.
+    Unescaped(String),
     Node(NodeRef),
 }
 
@@ -55,6 +57,18 @@ fn push_text(out: &mut Vec<Normal>, text: &str) {
     }
 }
 
+fn push_unescaped(out: &mut Vec<Normal>, text: &str) {
+    match out.last_mut() {
+        Some(Normal::Unescaped(t)) => t.push_str(text),
+        _ => out.push(Normal::Unescaped(text.to_owned())),
+    }
+}
+
+/// Text node i's characters, those whose output escaping is disabled kept apart.
+fn push_text_node(out: &mut Vec<Normal>, doc: &Document, i: u32) {
+    doc.text_runs(i, |text, unescaped| if unescaped { push_unescaped(out, text) } else { push_text(out, text) });
+}
+
 fn cannot(what: &str) -> XPathError {
     XPathError::new("SENR0001", format!("{what} cannot be serialized by this output method"))
 }
@@ -87,13 +101,13 @@ pub fn normalize(items: &[Item], separator: Option<&str>, tick: &mut dyn FnMut()
                     while c != Document::NONE {
                         tick()?;
                         match doc.kind_of(c) {
-                            NodeKind::Text => push_text(&mut out, doc.text_of(c)),
+                            NodeKind::Text => push_text_node(&mut out, doc, c),
                             _ => out.push(Normal::Node(NodeRef::node(doc, c))),
                         }
                         c = doc.next_sibling_of(c);
                     }
                 }
-                NodeKind::Text => push_text(&mut out, n.doc.text_of(n.index)),
+                NodeKind::Text => push_text_node(&mut out, &n.doc, n.index),
                 NodeKind::Attribute => return Err(cannot("an attribute node")),
                 NodeKind::Namespace => return Err(cannot("a namespace node")),
                 _ => out.push(Normal::Node(n.clone())),

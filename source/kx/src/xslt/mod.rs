@@ -36,6 +36,8 @@ mod tests_character_maps;
 #[cfg(test)]
 mod tests_compile;
 #[cfg(test)]
+mod tests_output_escaping;
+#[cfg(test)]
 mod tests_globals;
 #[cfg(test)]
 mod tests_group_merge;

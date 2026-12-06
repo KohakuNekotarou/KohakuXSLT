@@ -30,6 +30,10 @@ pub(crate) trait Out {
     fn attribute(&mut self, name: &OutName, value: &str) -> R;
     fn end_element(&mut self) -> R;
     fn text(&mut self, text: &str) -> R;
+    /// Text whose output escaping is disabled (section 26.2): marked only in a final result tree, elsewhere text.
+    fn text_unescaped(&mut self, text: &str) -> R {
+        self.text(text)
+    }
     fn comment(&mut self, text: &str) -> R;
     fn processing_instruction(&mut self, target: &str, data: &str) -> R;
     /// A namespace node for the element being built.
@@ -329,6 +333,19 @@ impl Out for TreeOut {
         }
         self.flush()?;
         self.builder.characters(text);
+        Ok(())
+    }
+
+    fn text_unescaped(&mut self, text: &str) -> R {
+        if !self.final_result {
+            return self.text(text);
+        }
+        self.last_atomic = false;
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.flush()?;
+        self.builder.characters_unescaped(text);
         Ok(())
     }
 

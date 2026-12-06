@@ -66,7 +66,7 @@ fn outputs(xsl: &str, base: &str) -> String {
 }
 
 /// Each output serialized: the principal result by serialize, each secondary result by serialize_secondary.
-fn serialized(xsl: &str) -> String {
+pub(super) fn serialized(xsl: &str) -> String {
     match run_with(xsl, BASE, |_| {}, |_| {}) {
         Err(code) => code,
         Ok((t, results, mut dc)) => {

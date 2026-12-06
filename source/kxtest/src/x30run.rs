@@ -85,7 +85,8 @@ fn numbering_picture(name: &str) -> Option<&'static str> {
 fn has(kind: &str, value: &str) -> bool {
     match kind {
         // XSD_1.1: this processor's types are XSD 1.1's (any string an xs:anyURI ...), as qt3run's xsd-version.
-        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1"),
+        // disabling_output_escaping: XSLT 3.0 section 26.2, for final result trees that are serialized.
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping"),
         "unicode-version" => value.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major <= 16),
         "year_component_values" => true,
         "additional_normalization_form" | "unparsed_text_encoding" | "default_output_encoding" | "default_calendar_in_date_formatting_functions" => true,

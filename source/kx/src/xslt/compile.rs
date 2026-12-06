@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::XSLT_NAMESPACE;
 use super::attribute_table::ATTRIBUTES;
 use super::declarations::{RuleModes, alias_winners};
-use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, Value, VarRef};
+use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, UnescapedText, Value, VarRef};
 use super::output::OutputDecl;
 use super::patterns::{Pattern, compile_pattern};
 use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
@@ -1201,7 +1201,10 @@ impl Compiler {
     pub(super) fn instruction(&mut self, e: u32) -> Result<Option<Instr>, XPathError> {
         let local = self.name(e).1.to_owned();
         Ok(Some(match local.as_str() {
-            "value-of" => Instr::ValueOf(self.content(e, "XTSE0870")?),
+            "value-of" => {
+                let content = self.content(e, "XTSE0870")?;
+                if self.yes_no(e, "disable-output-escaping", false)? { Instr::Unescaped(Box::new(UnescapedText::ValueOf(content))) } else { Instr::ValueOf(content) }
+            }
             "text" => {
                 let mut text = String::new();
                 for child in self.children(e) {
@@ -1212,7 +1215,15 @@ impl Compiler {
                     }
                 }
                 // An empty xsl:text still constructs a (zero-length) text node (section 11.4.2).
-                self.text_instruction(e, &text)?
+                let instruction = self.text_instruction(e, &text)?;
+                if self.yes_no(e, "disable-output-escaping", false)? {
+                    match instruction {
+                        Instr::TextTemplate(avt) => Instr::Unescaped(Box::new(UnescapedText::Template(avt))),
+                        _ => Instr::Unescaped(Box::new(UnescapedText::Text(text))),
+                    }
+                } else {
+                    instruction
+                }
             }
             "if" => {
                 let test = self.required_xpath(e, "test")?;

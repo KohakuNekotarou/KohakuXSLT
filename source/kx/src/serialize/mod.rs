@@ -47,7 +47,7 @@ pub(crate) fn xml_declaration(params: &SerializationParams) -> String {
 pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Method, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
     if method != Method::Html && (params.doctype_system.is_some() || params.standalone.is_some()) {
         let elements = items.iter().filter(|i| matches!(i, Normal::Node(n) if n.kind() == NodeKind::Element)).count();
-        if elements > 1 || items.iter().any(|i| matches!(i, Normal::Text(_))) {
+        if elements > 1 || items.iter().any(|i| matches!(i, Normal::Text(_) | Normal::Unescaped(_))) {
             return Err(XPathError::new("SEPM0004", "doctype-system and standalone need a single element and no text at the top"));
         }
     }
@@ -59,6 +59,7 @@ pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Meth
         tick()?;
         match item {
             Normal::Text(text) => writer.characters(text),
+            Normal::Unescaped(text) => writer.characters_unescaped(text),
             Normal::Node(node) => {
                 let doc = &node.doc;
                 match node.kind() {

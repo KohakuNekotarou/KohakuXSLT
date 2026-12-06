@@ -155,7 +155,7 @@ impl Transformer {
             let mut tree = TreeOut::document(base_uri);
             for n in &normal {
                 match n {
-                    crate::serialize::normalize::Normal::Text(t) => tree.text(t)?,
+                    crate::serialize::normalize::Normal::Text(t) | crate::serialize::normalize::Normal::Unescaped(t) => tree.text(t)?,
                     crate::serialize::normalize::Normal::Node(node) => tree.copy(node, true)?,
                 }
             }

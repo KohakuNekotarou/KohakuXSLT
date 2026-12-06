@@ -50,7 +50,7 @@ pub fn emit_subtree_ticked(doc: &Document, root: u32, out: &mut dyn Receiver, ti
                 out.end_start_tag();
                 open.push(j);
             }
-            NodeKind::Text => out.characters(doc.text_of(j)),
+            NodeKind::Text => emit_text(doc, j, out),
             NodeKind::Comment => out.comment(doc.text_of(j)),
             NodeKind::ProcessingInstruction => out.processing_instruction(names.local(doc.name_of(j).fp), doc.text_of(j)),
             _ => {} // the document node itself writes nothing
@@ -61,6 +61,11 @@ pub fn emit_subtree_ticked(doc: &Document, root: u32, out: &mut dyn Receiver, ti
         out.end_element();
     }
     Ok(())
+}
+
+/// Text node i as characters, the ones whose output escaping is disabled as such.
+pub(crate) fn emit_text(doc: &Document, i: u32, out: &mut dyn Receiver) {
+    doc.text_runs(i, |text, unescaped| if unescaped { out.characters_unescaped(text) } else { out.characters(text) });
 }
 
 /// A node serialized with the XML output method and the default parameters (an XML declaration unless omitted): a
@@ -74,7 +79,7 @@ pub fn serialize_node(node: &NodeRef, options: &SerializeOptions) -> String {
     match node.kind() {
         NodeKind::Document => emit_subtree(doc, 0, &mut writer),
         NodeKind::Element => emit_subtree(doc, node.index, &mut writer),
-        NodeKind::Text => writer.characters(doc.text_of(node.index)),
+        NodeKind::Text => emit_text(doc, node.index, &mut writer),
         NodeKind::Comment => writer.comment(doc.text_of(node.index)),
         NodeKind::ProcessingInstruction => writer.processing_instruction(doc.names().local(doc.name_of(node.index).fp), doc.text_of(node.index)),
         _ => writer.characters(&node.string_value()),

@@ -660,6 +660,40 @@ impl Receiver for MarkupWriter<'_> {
         self.last = Last::Text;
     }
 
+    /// Characters written as they are: not escaped, not in a CDATA section, no character map applied (Serialization
+    /// 3.1 section 11) - but one the encoding cannot represent is a character reference still (XSLT 3.0 section 26.2).
+    fn characters_unescaped(&mut self, text: &str) {
+        if self.skip > 0 || text.is_empty() {
+            return;
+        }
+        if let Some(tag) = self.pending.take() {
+            self.write_start_tag(tag);
+            if self.skip > 0 {
+                return;
+            }
+        }
+        let (cdata, raw) = self.open.last().map_or((false, false), |o| (o.cdata, o.raw));
+        let spaces_only = text.chars().all(is_xml_space);
+        if !cdata && !raw && spaces_only && self.may_indent() {
+            self.spaces.push_str(text);
+            return;
+        }
+        if self.open.is_empty() && !spaces_only {
+            self.top_text = true;
+        }
+        self.close_tag();
+        let spaces = std::mem::take(&mut self.spaces);
+        self.out.push_str(&spaces);
+        for c in text.chars() {
+            if self.encoding.represents(c) {
+                self.out.push(c);
+            } else {
+                self.push_reference(c);
+            }
+        }
+        self.last = Last::Text;
+    }
+
     fn comment(&mut self, text: &str) {
         if self.skip > 0 {
             return;

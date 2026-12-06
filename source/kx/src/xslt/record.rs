@@ -19,6 +19,7 @@ enum Call {
     Attribute(OutName, String),
     EndElement,
     Text(String),
+    TextUnescaped(String),
     Comment(String),
     ProcessingInstruction(String, String),
     Namespace(String, String),
@@ -97,6 +98,7 @@ fn replay_calls(calls: &[Call], out: &mut dyn Out) -> R {
             Call::Attribute(name, value) => out.attribute(name, value)?,
             Call::EndElement => out.end_element()?,
             Call::Text(text) => out.text(text)?,
+            Call::TextUnescaped(text) => out.text_unescaped(text)?,
             Call::Comment(text) => out.comment(text)?,
             Call::ProcessingInstruction(target, data) => out.processing_instruction(target, data)?,
             Call::Namespace(prefix, uri) => out.namespace(prefix, uri)?,
@@ -135,7 +137,7 @@ fn vacuous(call: &Call) -> bool {
         _ => false,
     };
     match call {
-        Call::Text(text) => text.is_empty(),
+        Call::Text(text) | Call::TextUnescaped(text) => text.is_empty(),
         Call::Item(item) => all_flattened(item, |i| match i {
             Item::Atomic(a) => a.canonical().is_empty(),
             Item::Node(n) => node(n),
@@ -157,7 +159,7 @@ fn deemed_empty(top: &Top, call: &Call) -> bool {
         Call::StartElement(..) => !top.children,
         Call::Attribute(_, value) => value.is_empty(),
         Call::Namespace(_, uri) => uri.is_empty(),
-        Call::Text(text) | Call::Comment(text) => text.is_empty(),
+        Call::Text(text) | Call::TextUnescaped(text) | Call::Comment(text) => text.is_empty(),
         Call::ProcessingInstruction(_, data) => data.is_empty(),
         Call::Item(item) => all_flattened(item, |i| match i {
             Item::Atomic(a) => a.canonical().is_empty(),
@@ -217,6 +219,15 @@ impl Out for RecordingOut {
             t.text(text)?;
         }
         self.calls.push(Call::Text(text.to_owned()));
+        Ok(())
+    }
+
+    fn text_unescaped(&mut self, text: &str) -> R {
+        self.begin_top();
+        if let Some(t) = self.inside() {
+            t.text_unescaped(text)?;
+        }
+        self.calls.push(Call::TextUnescaped(text.to_owned()));
         Ok(())
     }
 

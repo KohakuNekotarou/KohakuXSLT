@@ -16,13 +16,15 @@ pub struct TreeBuilder {
     doc: Document,
     open: Vec<Open>,
     pending_text: String,
+    /// The byte ranges of pending_text whose output escaping is disabled.
+    pending_marks: Vec<(u32, u32)>,
     /// Offsets into the document's text are 32-bit: past 4GB the build fails.
     too_large: bool,
 }
 
 impl Default for TreeBuilder {
     fn default() -> Self {
-        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), too_large: false }
+        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), too_large: false }
     }
 }
 
@@ -112,7 +114,15 @@ impl TreeBuilder {
             return;
         }
         let text = std::mem::take(&mut self.pending_text);
-        self.add_node(NodeKind::Text, NodeName::default(), &text);
+        let index = self.add_node(NodeKind::Text, NodeName::default(), &text);
+        if !self.pending_marks.is_empty() {
+            let node = &self.doc.nodes[index as usize];
+            if node.text_length as usize == text.len() {
+                let start = node.text_start;
+                self.doc.unescaped.extend(self.pending_marks.iter().map(|&(a, b)| (start + a, start + b)));
+            }
+            self.pending_marks.clear();
+        }
     }
 
     fn intern(&mut self, name: Name<'_>) -> NodeName {
@@ -165,6 +175,20 @@ impl Receiver for TreeBuilder {
 
     fn characters(&mut self, text: &str) {
         self.pending_text.push_str(text);
+    }
+
+    fn characters_unescaped(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.pending_text.len();
+        self.pending_text.push_str(text);
+        // Offsets past 4GB fail the build (store), so the ones kept here are only read below that.
+        let (start, end) = (start as u32, self.pending_text.len() as u32);
+        match self.pending_marks.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => self.pending_marks.push((start, end)),
+        }
     }
 
     fn comment(&mut self, text: &str) {

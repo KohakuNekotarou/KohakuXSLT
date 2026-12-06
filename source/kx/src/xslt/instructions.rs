@@ -186,6 +186,8 @@ pub(crate) enum Instr {
     /// A text value template (expand-text="yes", section 5.6.2).
     TextTemplate(Avt),
     ValueOf(Content),
+    /// xsl:text or xsl:value-of with disable-output-escaping="yes" (section 26.2).
+    Unescaped(Box<UnescapedText>),
     Sequence(Expr),
     /// A literal result element: its name, the namespace nodes it copies, its attributes, the attribute sets it uses;
     /// inherit: whether its children have its namespace nodes ([xsl:]inherit-namespaces, here and below).
@@ -247,6 +249,13 @@ pub(crate) enum Instr {
     Unavailable(String),
     /// A dynamic error when evaluated (an element of backwards compatible behavior, XTDE0160).
     Fail { code: &'static str, message: String },
+}
+
+/// The text node of an instruction whose output escaping is disabled.
+pub(crate) enum UnescapedText {
+    Text(String),
+    Template(Avt),
+    ValueOf(Content),
 }
 
 /// What simple content is made of (section 5.7.2): select's value, or the sequence constructor's, joined by the

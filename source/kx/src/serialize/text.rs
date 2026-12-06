@@ -40,7 +40,8 @@ pub fn write_text(items: &[Normal], params: &SerializationParams, encoding: Enco
     for item in items {
         tick()?;
         match item {
-            Normal::Text(text) => push(&mut out, text, &maps, form, encoding)?,
+            // The text method escapes nothing: output escaping disabled changes nothing (XSLT 3.0 section 26.2).
+            Normal::Text(text) | Normal::Unescaped(text) => push(&mut out, text, &maps, form, encoding)?,
             Normal::Node(node) if node.kind() == NodeKind::Element => push(&mut out, &node.string_value(), &maps, form, encoding)?,
             Normal::Node(_) => {} // comments and processing instructions have no part in the string value
         }
