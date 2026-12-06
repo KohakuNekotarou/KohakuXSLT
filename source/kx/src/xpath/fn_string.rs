@@ -4,6 +4,7 @@
 //! fn:lower-case take Rust's standard case mappings; fn:normalize-unicode, the processor's own normalization
 //! (crate::unicode).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::context::FN_NAMESPACE;
@@ -100,9 +101,14 @@ fn contains_token(call: &mut CallContext<'_>, a: &Args) -> R {
 
 // --- Functions on string values ---
 
+/// The string an atomic value comes to: the value itself when it is a string, not a copy.
+fn piece(v: &Atomic) -> Cow<'_, str> {
+    v.as_str().map_or_else(|| Cow::Owned(v.canonical()), Cow::Borrowed)
+}
+
 /// fn:concat: its length counted before it is made (KXLM0003).
 fn concat(call: &mut CallContext<'_>, a: &Args) -> R {
-    let parts: Vec<String> = a.iter().filter_map(|arg| optional_atomic(arg)).map(Atomic::canonical).collect();
+    let parts: Vec<Cow<'_, str>> = a.iter().filter_map(|arg| optional_atomic(arg)).map(piece).collect();
     call.dynamic.charge(parts.iter().map(|p| p.len() as u64).sum())?;
     Ok(string(parts.concat()))
 }
@@ -110,11 +116,11 @@ fn concat(call: &mut CallContext<'_>, a: &Args) -> R {
 /// fn:string-join: its length - the separators' too - counted before it is made (KXLM0003).
 fn string_join(call: &mut CallContext<'_>, a: &Args) -> R {
     let separator = if a.len() > 1 { text(&a[1]) } else { "" };
-    let parts: Vec<String> = a[0]
+    let parts: Vec<Cow<'_, str>> = a[0]
         .iter()
         .map(|item| match item {
-            Item::Atomic(v) => v.canonical(),
-            _ => String::new(),
+            Item::Atomic(v) => piece(v),
+            _ => Cow::Borrowed(""),
         })
         .collect();
     let separators = (parts.len().saturating_sub(1) as u64).saturating_mul(separator.len() as u64);

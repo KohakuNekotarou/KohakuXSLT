@@ -13,7 +13,7 @@ use super::function_item::partial_application;
 use super::functions::{CallContext, CallSite, FunctionDef};
 use super::sequence_types::coerce_argument;
 use crate::core::error::{Place, XPathError};
-use crate::xdm::item::{QNameValue, Sequence, sequence_bytes};
+use crate::xdm::item::{QNameValue, Sequence};
 
 /// def called with values, each converted to its parameter's type.
 fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
@@ -26,7 +26,7 @@ fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mu
         (def.implementation)(&mut call, &mut values)?
     };
     // What a function makes is counted (KXLM0003).
-    dc.charge(sequence_bytes(&result))?;
+    dc.charge_items(&result)?;
     Ok(result)
 }
 

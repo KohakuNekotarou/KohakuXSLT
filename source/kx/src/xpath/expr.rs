@@ -10,7 +10,7 @@ use super::context::{DynamicContext, Focus};
 use crate::collation::Collation;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
-use crate::xdm::item::{Atomic, Item, Sequence, atomize, effective_boolean_value, sequence_bytes};
+use crate::xdm::item::{Atomic, Item, Sequence, atomize, effective_boolean_value};
 use crate::xdm::operators::{CompareOp, value_compare};
 
 pub trait Expr: Send + Sync {
@@ -99,7 +99,7 @@ pub fn append_to(out: &mut Sequence, more: Sequence, dc: &DynamicContext) -> Res
         return Ok(());
     }
     dc.check_length(out.len() + more.len())?;
-    dc.charge(sequence_bytes(&more))?;
+    dc.charge_items(&more)?;
     if out.is_empty() {
         *out = more;
     } else {

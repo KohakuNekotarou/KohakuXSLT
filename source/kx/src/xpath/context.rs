@@ -16,7 +16,7 @@ use crate::format::number::DecimalFormat;
 use crate::regex::Regex;
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
-use crate::xdm::item::{Item, QNameValue, Sequence};
+use crate::xdm::item::{Item, QNameValue, Sequence, sequence_bytes};
 use crate::xdm::types::XS_NAMESPACE;
 use crate::xml::XML_NAMESPACE;
 
@@ -451,6 +451,14 @@ impl DynamicContext {
         }
         self.made.store(made + bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Counts the bytes of items made (sequence_bytes); when nothing is counted, not even what they come to.
+    pub fn charge_items(&self, items: &[Item]) -> Result<(), XPathError> {
+        if self.limits.max_bytes == 0 {
+            return Ok(());
+        }
+        self.charge(sequence_bytes(items))
     }
 
     /// The bytes the evaluation has made so far, as charge counted them.
