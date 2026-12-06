@@ -188,6 +188,14 @@ impl Atomic {
         }
     }
 
+    /// The canonical string, given away: a string's own characters, not a copy.
+    pub fn into_canonical(self) -> String {
+        match self.value {
+            AtomicValue::String(s) => s,
+            _ => self.canonical(),
+        }
+    }
+
     /// The canonical form: fn:string of the value.
     pub fn canonical(&self) -> String {
         match &self.value {

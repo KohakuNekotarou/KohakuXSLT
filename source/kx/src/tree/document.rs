@@ -201,6 +201,14 @@ impl Document {
         }
     }
 
+    /// The bytes the document holds, roughly: its characters, nodes, attributes and namespace bindings.
+    pub fn bytes(&self) -> u64 {
+        let nodes = self.nodes.len() * std::mem::size_of::<TreeNode>();
+        let attributes = self.attributes.len() * std::mem::size_of::<AttributeEntry>();
+        let namespaces = self.namespaces.len() * std::mem::size_of::<NamespaceBinding>();
+        (self.text.len() + nodes + attributes + namespaces) as u64
+    }
+
     /// A copy of the document without the nodes keep (one entry a node) leaves out, which have no children (XSLT's
     /// whitespace stripping leaves out text nodes), and where each node went (NONE for one left out). One pass in
     /// document order, so no tree is too deep; the attributes, namespaces and text stay as they are.

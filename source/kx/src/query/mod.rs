@@ -10,6 +10,8 @@ pub use running::Running;
 pub use tree::{HostTree, HostTreeBuilder, HostTreeError};
 
 #[cfg(test)]
+mod tests_hostile;
+#[cfg(test)]
 mod tests_query;
 #[cfg(test)]
 mod tests_running;

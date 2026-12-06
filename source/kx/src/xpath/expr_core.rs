@@ -271,12 +271,14 @@ impl Expr for Concat {
         let mut parts = Vec::with_capacity(self.0.len());
         for operand in &self.0 {
             if let Some(a) = atomize_optional(operand.evaluate(dc, focus)?, "an operand of '||'")? {
-                parts.push(a.canonical());
+                parts.push(a.into_canonical());
             }
         }
-        // Its length counted before it is made (KXLM0003).
+        // Counted as fn:concat is (KXLM0003): its length before it is made, and what it made after.
         dc.charge(parts.iter().map(|p| p.len() as u64).sum())?;
-        Ok(vec![Item::Atomic(Atomic::string(parts.concat()))])
+        let value = vec![Item::Atomic(Atomic::string(parts.concat()))];
+        dc.charge_items(&value)?;
+        Ok(value)
     }
 }
 

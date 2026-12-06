@@ -151,7 +151,8 @@ fn replace(call: &mut CallContext<'_>, a: &Args) -> R {
     let pieces = replacement_pieces(text(&a[2]), regex.group_count(), flags.contains('q'))?;
     let regex = non_empty_regex(call.dynamic, pattern, flags)?;
     // Each match's output counted before it is added (KXLM0003): a replacement can be longer than what it replaces.
-    let (room, max_bytes) = (call.dynamic.bytes_left(), call.dynamic.limits.max_bytes);
+    // The result is counted again when the call returns, so only half of what is left may be made here.
+    let (room, max_bytes) = (call.dynamic.bytes_left() / 2, call.dynamic.limits.max_bytes);
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     each_match(call.dynamic, &regex, input, |m| {
@@ -302,6 +303,8 @@ fn analyze_string(call: &mut CallContext<'_>, a: &Args) -> R {
     }
     out.end_element();
     let tree = out.take().map_err(|e| XPathError::new(e.code, e.message))?;
+    // The tree is counted as made (KXLM0003).
+    call.dynamic.charge(tree.bytes())?;
     Ok(vec![Item::Node(NodeRef::root(&tree))])
 }
 

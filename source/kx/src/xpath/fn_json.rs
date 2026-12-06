@@ -291,6 +291,8 @@ fn json_to_xml(call: &mut CallContext<'_>, a: &Args) -> R {
     }
     b.out.end_document();
     let tree = b.out.take().map_err(|e| XPathError::new(e.code, e.message))?;
+    // The tree is counted as made (KXLM0003).
+    call.dynamic.charge(tree.bytes())?;
     Ok(vec![Item::Node(NodeRef::root(&tree))])
 }
 

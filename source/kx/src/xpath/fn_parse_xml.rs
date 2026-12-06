@@ -26,8 +26,10 @@ fn not_well_formed(e: &XmlError) -> XPathError {
     XPathError::new("FODC0006", e.describe())
 }
 
-fn document_of(builder: TreeBuilder) -> Result<Sequence, XPathError> {
+/// The tree built, counted as made (KXLM0003).
+fn document_of(call: &CallContext<'_>, builder: TreeBuilder) -> Result<Sequence, XPathError> {
     let doc = builder.take().map_err(|e| not_well_formed(&e))?;
+    call.dynamic.charge(doc.bytes())?;
     Ok(vec![Item::Node(NodeRef::root(&doc))])
 }
 
@@ -37,7 +39,7 @@ fn parse_xml_value(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPa
     };
     let mut builder = TreeBuilder::default();
     parse_xml(xml, &options(call), &mut builder).map_err(|e| not_well_formed(&e))?;
-    document_of(builder)
+    document_of(call, builder)
 }
 
 /// The element a fragment is parsed inside, which the tree never sees. Content that closes it early leaves a
@@ -149,7 +151,7 @@ fn parse_xml_fragment_value(call: &mut CallContext<'_>, a: &Args) -> Result<Sequ
     let mut builder = TreeBuilder::default();
     let mut unwrapped = Unwrapped { inner: &mut builder, depth: 0 };
     parse_xml(&wrapped, &options(call), &mut unwrapped).map_err(|e| not_well_formed(&e))?;
-    document_of(builder)
+    document_of(call, builder)
 }
 
 pub fn register_parse_xml_functions(lib: &mut FunctionLibrary) {
