@@ -34,6 +34,12 @@ pub(crate) fn snapshot(call: &mut CallContext<'_>, items: &[Item]) -> Result<Seq
         .collect()
 }
 
+/// copy, a copy of node's subtree, noted as one (its accumulator values are node's, section 18.2.10).
+fn noted(call: &CallContext<'_>, copy: std::sync::Arc<crate::tree::Document>, node: &NodeRef) -> std::sync::Arc<crate::tree::Document> {
+    super::accumulators::note_copy(call.dynamic, &copy, &node.doc, vec![(0, node.index, copy.node_count() as u32)]);
+    copy
+}
+
 fn out_name(node: &NodeRef) -> OutName {
     OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() }
 }
@@ -48,7 +54,7 @@ fn copy_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, XPat
         NodeKind::Document => {
             let mut tree = TreeOut::document(node.doc.base_uri());
             tree.copy_into(node, true)?;
-            Ok(NodeRef::root(&tree.finish()?))
+            Ok(NodeRef::root(&noted(call, tree.finish()?, node)))
         }
         NodeKind::Element | NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction => {
             let base = match node.parent() {
@@ -57,7 +63,7 @@ fn copy_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, XPat
             };
             let mut tree = TreeOut::parentless_with_base(&base);
             tree.copy_into(node, true)?;
-            Ok(NodeRef::node(&tree.finish()?, 0))
+            Ok(NodeRef::node(&noted(call, tree.finish()?, node), 0))
         }
     }
 }
@@ -104,6 +110,11 @@ fn snapshot_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, 
     let copied = tree.finish()?;
     // The tree's nodes in document order: the ancestors' copies, one under another, then the copy of node.
     let at = ancestors.len() as u32;
+    let mut runs: Vec<(u32, u32, u32)> = ancestors.iter().enumerate().map(|(k, a)| (k as u32, a.index, 1)).collect();
+    if copied.node_count() as u32 > at {
+        runs.push((at, node.index, copied.node_count() as u32 - at));
+    }
+    super::accumulators::note_copy(call.dynamic, &copied, &node.doc, runs);
     let parent = NodeRef::node(&copied, at - 1);
     let copy = match node.kind() {
         NodeKind::Attribute => iterate_axis(&parent, Axis::Attribute).find(|a| a.namespace_uri() == node.namespace_uri() && a.local_name() == node.local_name()),

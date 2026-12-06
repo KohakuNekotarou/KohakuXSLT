@@ -49,6 +49,8 @@ pub struct Stylesheet {
     pub(crate) attribute_sets: Vec<AttributeSet>,
     /// The keys (section 20.2), as fn:key names them.
     pub(crate) keys: Vec<super::keys::KeyDef>,
+    /// The accumulators (section 18.2), as the accumulator functions name them.
+    pub(crate) accumulators: Vec<super::accumulators::Accumulator>,
 }
 
 /// An attribute set (section 10.2): the xsl:attribute-set declarations of its name, the lower import precedence
@@ -140,6 +142,9 @@ pub(crate) struct Mode {
     pub typed: bool,
     /// Whether it can be the initial mode (section 2.3.3).
     pub initial: bool,
+    /// use-accumulators (section 18.2.2): the accumulators applicable to the trees of the initial match selection
+    /// when it is the initial mode.
+    pub accumulators: super::accumulators::Applicable,
 }
 
 /// The built-in template rules of a mode (section 6.7): what is done with an item no template rule matches.
@@ -197,7 +202,8 @@ pub(crate) enum Instr {
     ForEach { select: Expr, sort: Vec<SortKey>, body: Body },
     /// xsl:variable: its value goes to a slot of the frame.
     Variable { slot: usize, value: Value },
-    CopyOf { select: Expr, copy_namespaces: bool },
+    /// accumulators: copy-accumulators="yes" (section 18.2.10).
+    CopyOf { select: Expr, copy_namespaces: bool, accumulators: bool },
     Copy { select: Option<Expr>, copy_namespaces: bool, inherit: bool, sets: Vec<usize>, body: Body },
     /// xsl:element: the name (and namespace) value templates, and the namespaces in scope to resolve a prefix by.
     ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, sets: Vec<usize>, inherit: bool, body: Body },

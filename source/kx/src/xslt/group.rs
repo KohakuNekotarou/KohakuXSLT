@@ -233,7 +233,7 @@ impl Compiler {
             return Err(static_error("XTSE3195", "xsl:merge-source has for-each-item with for-each-source, use-accumulators or streamable, or use-accumulators without for-each-source"));
         }
         if let Some(list) = self.owned(s, "use-accumulators") {
-            self.use_accumulators(&list)?;
+            self.use_accumulators(s, &list)?;
         }
         // streamable="yes" is taken and the input read whole (the processor does not stream).
         self.yes_no(s, "streamable", false)?;

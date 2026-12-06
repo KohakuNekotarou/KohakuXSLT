@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use super::accumulators::AccumulatorState;
 use super::eval::{Message, Transformer};
 use super::group::Dynamic;
 use super::keys::KeyIndex;
@@ -42,6 +43,7 @@ pub(crate) struct XsltState {
     /// and the key of its arguments (globals::call_key).
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
     outputs: Mutex<Outputs>,
+    accumulators: Mutex<AccumulatorState>,
 }
 
 /// The final result trees xsl:result-document made.
@@ -82,7 +84,13 @@ impl XsltState {
             attribute_sets: Mutex::default(),
             results: Mutex::default(),
             outputs: Mutex::default(),
+            accumulators: Mutex::default(),
         }
+    }
+
+    /// The trees accumulators apply to, the copies, the tables of values (super::accumulators).
+    pub(crate) fn accumulators(&self) -> MutexGuard<'_, AccumulatorState> {
+        lock(&self.accumulators)
     }
 
     /// A deterministic function's result for the key, if it was called with it.
@@ -396,7 +404,7 @@ const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
 
 /// An EQName's (namespace URI, local name), a prefix resolved in the call's static context, an unprefixed name in
 /// default_uri (code: the error for what is not one, or an unbound prefix).
-fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>, code: &str, default_uri: &str) -> Result<(String, String), XPathError> {
+pub(super) fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>, code: &str, default_uri: &str) -> Result<(String, String), XPathError> {
     let text = text.trim();
     let bad = || XPathError::new(code, format!("\"{text}\" is not an EQName in scope"));
     if let Some((uri, local)) = text.strip_prefix("Q{").and_then(|t| t.split_once('}')) {
@@ -411,7 +419,7 @@ fn eqname(text: &str, call: &crate::xpath::functions::CallContext<'_>, code: &st
 }
 
 /// The string argument of a call (the empty string for the empty sequence).
-fn string_argument(args: &[Sequence], i: usize) -> Result<String, XPathError> {
+pub(super) fn string_argument(args: &[Sequence], i: usize) -> Result<String, XPathError> {
     Ok(args[i].first().map(crate::xdm::item::string_value).transpose()?.unwrap_or_default())
 }
 
@@ -518,7 +526,6 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
             implementation,
         });
     };
-    let error = |code: &'static str, message: &'static str| -> crate::xpath::functions::FunctionImpl { Box::new(move |_, _| Err(XPathError::new(code, message))) };
     let to_come = |name: &'static str| -> crate::xpath::functions::FunctionImpl {
         Box::new(move |_, _| Err(XPathError::new("KXNI0001", format!("fn:{name} is not implemented yet"))))
     };
@@ -568,8 +575,9 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     );
     add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", Box::new(key_function));
     add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", Box::new(key_function));
-    add("accumulator-before", &["xs:string"], "item()*", error("XTDE3340", "accumulator-before() names no xsl:accumulator declaration"));
-    add("accumulator-after", &["xs:string"], "item()*", error("XTDE3340", "accumulator-after() names no xsl:accumulator declaration"));
+    // Sections 18.2.6, 18.2.7.
+    add("accumulator-before", &["xs:string"], "item()*", Box::new(|call, args| super::accumulators::accumulator_function(call, args, false)));
+    add("accumulator-after", &["xs:string"], "item()*", Box::new(|call, args| super::accumulators::accumulator_function(call, args, true)));
     // The current captured substrings (section 17.2): "" for a number that has none.
     add(
         "regex-group",

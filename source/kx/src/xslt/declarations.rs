@@ -132,7 +132,7 @@ impl Compiler {
             values.push(("typed", v.to_owned()));
         }
         if let Some(list) = self.owned(e, "use-accumulators") {
-            values.push(("use-accumulators", self.use_accumulators(&list)?));
+            values.push(("use-accumulators", self.use_accumulators(e, &list)?));
         }
         self.mode_decls.push(ModeDecl { mode, precedence: self.precedence, values });
         Ok(())
@@ -279,18 +279,6 @@ impl Compiler {
             .collect()
     }
 
-    /// use-accumulators (section 18.2.2): #all, or the names of declared accumulators, each once (XTSE3300). This
-    /// processor has no accumulators yet: a name is XTSE3300, or KXNI0001 when the stylesheet declares one.
-    pub(super) fn use_accumulators(&self, list: &str) -> Result<String, XPathError> {
-        let tokens: Vec<&str> = list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).collect();
-        match tokens.as_slice() {
-            [] => Ok(String::new()),
-            ["#all"] => Ok("#all".to_owned()),
-            _ if self.accumulators_declared => Err(not_yet("use-accumulators naming an accumulator")),
-            _ => Err(static_error("XTSE3300", format!("use-accumulators=\"{list}\" names no declared accumulator"))),
-        }
-    }
-
     /// Each mode with its rules (the ones for all modes among them), the one to choose first first: the highest
     /// priority, of equals the last declared (section 6.4); and its properties, of each attribute of its xsl:mode
     /// declarations the value of the highest import precedence (XTSE0545). typed="strict" with a rule whose pattern
@@ -342,6 +330,7 @@ impl Compiler {
                 None => declared || named[m],
             };
             mode.initial = m == 0 || m == default_mode || public;
+            mode.accumulators = super::accumulators::Applicable::of(effective(&self.mode_decls, m, "use-accumulators")?);
         }
         Ok(modes)
     }

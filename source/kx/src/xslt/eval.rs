@@ -730,9 +730,21 @@ impl Transformer {
     /// it).
     fn other_instruction(&self, instruction: &Instr, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         match instruction {
-            Instr::CopyOf { select, copy_namespaces } => {
+            Instr::CopyOf { select, copy_namespaces, accumulators } => {
                 for item in self.eval(select, ctx)? {
                     match &item {
+                        // copy-accumulators="yes": the copy a raw sequence would hold, its nodes noted as copies; in a
+                        // tree, its nodes become the tree's (section 18.2.10).
+                        Item::Node(n) if *accumulators && n.is_tree_node() => {
+                            let mut copied = SequenceOut::default();
+                            copied.copy(n, *copy_namespaces)?;
+                            for c in copied.items {
+                                if let Item::Node(c) = &c {
+                                    super::accumulators::note_copy(ctx.dc, &c.doc, &n.doc, vec![(0, n.index, c.doc.node_count() as u32)]);
+                                }
+                                out.item(&c)?;
+                            }
+                        }
                         Item::Node(n) => out.copy(n, *copy_namespaces)?,
                         _ => out.item(&item)?,
                     }

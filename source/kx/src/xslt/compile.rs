@@ -41,7 +41,7 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "accumulator", "expose", "import-schema",
+    "expose", "import-schema",
     "use-package",
 ];
 
@@ -80,7 +80,7 @@ const ELEMENT_CONTENT: &[(&str, &[&str])] = &[
 
 /// The XSLT elements that are a part of certain elements only (XTSE0010 elsewhere).
 const PART_PARENTS: &[(&str, &[&str])] =
-    &[("catch", &["try"]), ("matching-substring", &["analyze-string"]), ("non-matching-substring", &["analyze-string"]), ("on-completion", &["iterate"])];
+    &[("accumulator-rule", &["accumulator"]), ("catch", &["try"]), ("matching-substring", &["analyze-string"]), ("non-matching-substring", &["analyze-string"]), ("on-completion", &["iterate"])];
 
 /// The declarations whose name may not be in a reserved namespace (section 3.7.1, XTSE0080; xsl:function's is checked
 /// with its other rules).
@@ -89,12 +89,12 @@ const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
     "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
-    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map",
+    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map", "accumulator",
 ];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "accumulator-rule", "example-element", "override", "package",
+    "accept", "example-element", "override", "package",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
@@ -128,8 +128,9 @@ pub(super) struct Compiler {
     pub(super) mode_names: Vec<Option<QNameValue>>,
     /// The xsl:mode declarations read (section 6.6.1).
     pub(super) mode_decls: Vec<super::declarations::ModeDecl>,
-    /// Whether the stylesheet declares an accumulator (use-accumulators may name one).
-    pub(super) accumulators_declared: bool,
+    /// The accumulators' names, each with the index of its xsl:accumulator declaration of the highest import
+    /// precedence among the declarations in declaration order (section 18.2.8): known before any is compiled.
+    pub(super) accumulator_names: Vec<(QNameValue, usize)>,
     /// The name tests of xsl:strip-space and xsl:preserve-space, in declaration order (section 4.4.2).
     pub(super) space_tests: Vec<super::strip::SpaceRule>,
     /// The namespace aliases in effect (section 11.1.4): one for each literal namespace URI.
@@ -243,7 +244,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         template_names: Vec::new(),
         mode_names: vec![None],
         mode_decls: Vec::new(),
-        accumulators_declared: false,
+        accumulator_names: Vec::new(),
         space_tests: Vec::new(),
         aliases: Vec::new(),
         set_names: Vec::new(),
@@ -326,6 +327,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         space: Arc::default(),
         attribute_sets: Vec::new(),
         keys: Vec::new(),
+        accumulators: Vec::new(),
     }))
 }
 
@@ -428,9 +430,6 @@ impl Compiler {
         let mut decls = Vec::with_capacity(all.len());
         for d in all {
             self.enter(d.module);
-            if self.doc.kind_of(d.element) == NodeKind::Element && self.name(d.element) == (XSLT_NAMESPACE, "accumulator") {
-                self.accumulators_declared = true;
-            }
             if self.doc.kind_of(d.element) == NodeKind::Element
                 && let (XSLT_NAMESPACE, local) = self.name(d.element)
                 && !DECLARATIONS.contains(&local)
@@ -450,6 +449,7 @@ impl Compiler {
         let mut aliases = Vec::new();
         let mut decimal_formats = Vec::new();
         let mut character_maps = Vec::new();
+        let mut accumulators_named: Vec<(QNameValue, usize, u32)> = Vec::new();
         let mut index = 0;
         for d in decls {
             self.enter(d.module);
@@ -473,6 +473,10 @@ impl Compiler {
                 // Known before any expression is compiled.
                 "decimal-format" => decimal_formats.push((d.module, d.element, d.precedence)),
                 "character-map" => character_maps.push(*d),
+                "accumulator" => {
+                    let name = self.required_name(d.element)?;
+                    accumulators_named.push((name, accumulators_named.len(), d.precedence));
+                }
                 "attribute-set" => {
                     let name = self.required_name(d.element)?;
                     if !self.set_names.iter().any(|n| same_name(n, &name)) {
@@ -483,6 +487,7 @@ impl Compiler {
             }
         }
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
+        self.accumulator_names = winners(&accumulators_named, "XTSE3350", "two accumulators are named")?;
         self.aliases = alias_winners(aliases)?;
         if !decimal_formats.is_empty() {
             self.decimal_formats = Some(Arc::new(self.decimal_format_declarations(&decimal_formats)?));
@@ -494,6 +499,7 @@ impl Compiler {
         let default_mode = self.default_mode(root)?;
         let mut globals = Vec::new();
         let mut functions = Vec::new();
+        let mut accumulators: Vec<Option<super::accumulators::Accumulator>> = Vec::new();
         for d in decls {
             self.enter(d.module);
             (self.precedence, self.level_low) = (d.precedence, d.low);
@@ -538,6 +544,7 @@ impl Compiler {
                             "namespace-alias" => {}
                             "attribute-set" => self.attribute_set_declaration(child)?,
                             "key" => self.key_declaration(child)?,
+                            "accumulator" => accumulators.push(Some(self.accumulator_declaration(child)?)),
                             // Read before the declarations, with the names (Compiler::character_maps_of).
                             "decimal-format" | "character-map" => {}
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
@@ -588,6 +595,7 @@ impl Compiler {
             space: Arc::new(super::strip::SpaceRules { rules: self.space_rules()? }),
             attribute_sets: self.attribute_sets(),
             keys: self.keys()?,
+            accumulators: self.accumulator_names.iter().filter_map(|&(_, i)| accumulators.get_mut(i).and_then(Option::take)).collect(),
         })
     }
 
@@ -1281,7 +1289,7 @@ impl Compiler {
             "variable" => self.variable(e)?,
             "copy-of" => {
                 let select = self.required_xpath(e, "select")?;
-                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)? }
+                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)?, accumulators: self.yes_no(e, "copy-accumulators", false)? }
             }
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;

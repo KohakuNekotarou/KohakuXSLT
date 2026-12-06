@@ -1,0 +1,415 @@
+//! Accumulators (XSLT 3.0 section 18.2): the xsl:accumulator declarations compiled, the trees each one is applicable
+//! to, and for each accumulator and document a table of every node's pre-descent and post-descent values. A table is
+//! filled as values are asked for: the traversal of section 18.2.4 is advanced one event at a time, without recursion,
+//! as far as the value asked for, so a value asked for while its own traversal is under way and not yet there is a
+//! cycle (XTDE3400). The nodes of a copy made by fn:copy-of, fn:snapshot or xsl:copy-of copy-accumulators="yes" have
+//! the values of the nodes they were copied from (section 18.2.10).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::compile::{Compiler, Local, same_name, static_error};
+use super::eval::{Ctx, Transformer};
+use super::functions::{XsltState, eqname, string_argument};
+use super::instructions::{Body, Expr};
+use super::out::SequenceOut;
+use super::patterns::Pattern;
+use crate::core::error::XPathError;
+use crate::core::xmlchars;
+use crate::tree::{Document, NodeKind, NodeRef};
+use crate::xdm::item::{Item, QNameValue, Sequence};
+use crate::xpath::DynamicContext;
+use crate::xpath::functions::CallContext;
+use crate::xpath::sequence_types::{SeqTypeC, coerce_argument, parse_resolved_sequence_type};
+
+/// An accumulator (section 18.2.1): the xsl:accumulator declaration of its name with the highest import precedence.
+pub(crate) struct Accumulator {
+    pub name: QNameValue,
+    /// initial-value, which sees the global variables (and a frame of initial_frame slots).
+    pub initial: Expr,
+    pub initial_frame: usize,
+    /// as: the type the values are converted to (none: item()*).
+    pub as_type: Option<SeqTypeC>,
+    pub rules: Vec<AccumulatorRule>,
+}
+
+/// An xsl:accumulator-rule: its match pattern and phase, and select or its content, which see $value in slot 0 of a
+/// frame of frame_size slots.
+pub(crate) struct AccumulatorRule {
+    pub patterns: Vec<Pattern>,
+    /// phase="end".
+    pub end: bool,
+    pub select: Option<Expr>,
+    pub body: Body,
+    pub frame_size: usize,
+    /// Whether select or the content refers to $value: the value a rule computes from an error is that error
+    /// (section 18.2.5), and a rule that does not refer to it computes a value of its own.
+    pub uses_value: bool,
+}
+
+/// The accumulators applicable to a tree (section 18.2.2): all, or those of these indexes in Stylesheet::accumulators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Applicable {
+    All,
+    Only(Vec<usize>),
+}
+
+impl Default for Applicable {
+    /// An xsl:mode without use-accumulators, and a mode no xsl:mode declares: none.
+    fn default() -> Self {
+        Self::Only(Vec::new())
+    }
+}
+
+impl Applicable {
+    fn includes(&self, a: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(list) => list.contains(&a),
+        }
+    }
+
+    /// A value Compiler::use_accumulators gave (none: the attribute is absent).
+    pub(crate) fn of(value: Option<&str>) -> Self {
+        match value {
+            Some("#all") => Self::All,
+            Some(list) => Self::Only(list.split(' ').filter_map(|t| t.parse().ok()).collect()),
+            None => Self::default(),
+        }
+    }
+}
+
+impl Compiler {
+    /// An xsl:accumulator declaration (section 18.2.1): its name, initial-value (XTSE0010 without), as, streamable
+    /// (yes or no; this processor streams no document), and one or more xsl:accumulator-rule children (XTSE0010 for
+    /// none; check_content has made sure there is nothing else).
+    pub(super) fn accumulator_declaration(&mut self, e: u32) -> Result<Accumulator, XPathError> {
+        let name = self.required_name(e)?;
+        self.yes_no(e, "streamable", false)?;
+        self.scope.clear();
+        self.frame_size = 0;
+        let initial = self.required_xpath(e, "initial-value")?;
+        let initial_frame = self.frame_size;
+        let as_type = match self.owned(e, "as") {
+            Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
+            None => None,
+        };
+        let mut rules = Vec::new();
+        for c in self.children(e) {
+            if self.doc.kind_of(c) == NodeKind::Element {
+                rules.push(self.accumulator_rule(c)?);
+            }
+        }
+        if rules.is_empty() {
+            return Err(static_error("XTSE0010", format!("xsl:accumulator {} has no xsl:accumulator-rule", name.local)));
+        }
+        Ok(Accumulator { name, initial, initial_frame, as_type, rules })
+    }
+
+    /// An xsl:accumulator-rule: match (XTSE0010 without; $value is not in scope there), phase start or end
+    /// (XTSE0020), and select or content - not both (XTSE0010) - in whose scope $value is.
+    fn accumulator_rule(&mut self, r: u32) -> Result<AccumulatorRule, XPathError> {
+        self.scope.clear();
+        self.frame_size = 0;
+        let Some(text) = self.owned(r, "match") else {
+            return Err(static_error("XTSE0010", "xsl:accumulator-rule needs a match attribute"));
+        };
+        let patterns = self.pattern(r, &text)?;
+        let end = match self.attribute(r, "phase").map(|p| p.trim_matches(xmlchars::is_whitespace)) {
+            None | Some("start") => false,
+            Some("end") => true,
+            Some(other) => return Err(static_error("XTSE0020", format!("phase=\"{other}\" is not start or end"))),
+        };
+        let value = QNameValue { prefix: String::new(), uri: String::new(), local: "value".to_owned() };
+        self.scope.push(Local { name: value, slot: 0, used: false });
+        self.frame_size = 1;
+        let select = self.optional_xpath(r, "select")?;
+        if select.is_some() && self.has_content(r) {
+            return Err(static_error("XTSE0010", "an xsl:accumulator-rule with a select attribute has no content"));
+        }
+        let body = self.body(r)?;
+        let uses_value = self.scope.first().is_some_and(|l| l.used);
+        Ok(AccumulatorRule { patterns, end, select, body, frame_size: self.frame_size, uses_value })
+    }
+
+    /// use-accumulators at e (section 18.2.2): #all, or the names of declared accumulators, each once; XTSE3300 for a
+    /// token that is no EQName, #all with another token, a name twice, a name no accumulator has. A name need not be
+    /// of an accumulator declared streamable="yes": this processor streams no document (xslt30-test's
+    /// accumulator-001 names one with streamable="no"). The value, as the attributes of xsl:mode compare it
+    /// (XTSE0545): "#all", or the accumulators' indexes ascending, between spaces.
+    pub(super) fn use_accumulators(&self, e: u32, list: &str) -> Result<String, XPathError> {
+        let bad = |why: String| static_error("XTSE3300", format!("use-accumulators=\"{list}\" {why}"));
+        let tokens: Vec<&str> = list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).collect();
+        if tokens.contains(&"#all") {
+            return if tokens.len() == 1 { Ok("#all".to_owned()) } else { Err(bad("has #all with another token".to_owned())) };
+        }
+        let mut found: Vec<usize> = Vec::new();
+        for t in tokens {
+            let name = self.qname(e, t).map_err(|_| bad(format!("has {t}, which is no EQName")))?;
+            let Some(a) = self.accumulator_names.iter().position(|(n, _)| same_name(n, &name)) else {
+                return Err(bad(format!("names {t}, which is no declared accumulator")));
+            };
+            if found.contains(&a) {
+                return Err(bad(format!("names {t} twice")));
+            }
+            found.push(a);
+        }
+        found.sort_unstable();
+        Ok(found.iter().map(usize::to_string).collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// What a transformation knows of accumulators.
+#[derive(Default)]
+pub(crate) struct AccumulatorState {
+    /// By document number: the accumulators applicable to the trees of a document where not all are.
+    applicable: HashMap<u64, Applicable>,
+    /// By document number: what a copy's nodes are copies of.
+    copies: HashMap<u64, Copied>,
+    /// By accumulator and document number.
+    tables: HashMap<(usize, u64), Arc<Mutex<Table>>>,
+}
+
+/// The nodes of a copy: runs (first in the copy, first in source, how many), each the same nodes in both.
+struct Copied {
+    source: Arc<Document>,
+    runs: Vec<(u32, u32, u32)>,
+}
+
+/// A value of an accumulator, or the error computing it gave (section 18.2.5).
+type Value = Result<Sequence, XPathError>;
+
+const NONE: u32 = u32::MAX;
+
+/// The content of initial-value, which has none.
+const NO_BODY: Body = Vec::new();
+
+/// One accumulator's values for the trees of one document: the traversal so far.
+struct Table {
+    /// Each node's pre-descent and post-descent value: an index in values (NONE: not computed yet).
+    before: Vec<u32>,
+    after: Vec<u32>,
+    values: Vec<Arc<Value>>,
+    /// The accumulator variable: an index in values.
+    current: u32,
+    /// The next node whose first visit is to come, and the nodes visited once, innermost last.
+    next: u32,
+    open: Vec<u32>,
+    /// Whether an event is being computed.
+    busy: bool,
+}
+
+impl Table {
+    fn new(nodes: usize) -> Self {
+        Self { before: vec![NONE; nodes], after: vec![NONE; nodes], values: Vec::new(), current: NONE, next: 0, open: Vec::new(), busy: false }
+    }
+
+    /// The next event of the traversal of doc's trees (section 18.2.4): (node, whether it is the end event). A node's
+    /// end event comes before the start event of the next node that is not one of its descendants.
+    fn next_event(&self, doc: &Document) -> Option<(u32, bool)> {
+        let count = doc.node_count() as u32;
+        if let Some(&top) = self.open.last()
+            && (self.next >= count || doc.depth_of(self.next) <= doc.depth_of(top))
+        {
+            return Some((top, true));
+        }
+        (self.next < count).then_some((self.next, false))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes that the documents of the initial match selection's nodes have the initial mode's accumulators (section
+/// 18.2.2).
+pub(super) fn set_applicable(state: &XsltState, items: &[Item], applicable: &Applicable) {
+    if state.transformer.stylesheet.accumulators.is_empty() {
+        return;
+    }
+    let mut known = state.accumulators();
+    for item in items {
+        if let Item::Node(n) = item {
+            known.applicable.insert(n.doc.document_number(), applicable.clone());
+        }
+    }
+}
+
+/// Notes, in a transformation of a stylesheet with accumulators, that the nodes of copy (a tree just made) are copies
+/// of nodes of source: runs as Copied has them, which must give each node of copy and the same tree structure (else
+/// nothing is noted, and copy's values are its own).
+pub(crate) fn note_copy(dc: &DynamicContext, copy: &Arc<Document>, source: &Arc<Document>, runs: Vec<(u32, u32, u32)>) {
+    let Some(state) = dc.extension.clone().and_then(|e| e.downcast::<XsltState>().ok()) else {
+        return;
+    };
+    if state.transformer.stylesheet.accumulators.is_empty() {
+        return;
+    }
+    let covered: u64 = runs.iter().map(|r| u64::from(r.2)).sum();
+    let same = |(c, s, n): (u32, u32, u32)| {
+        let (c, s, n) = (c as usize, s as usize, n as usize);
+        if c + n > copy.node_count() || s + n > source.node_count() {
+            return false;
+        }
+        let depth = |d: &Document, i: usize, first: usize| i64::from(d.depth_of(i as u32)) - i64::from(d.depth_of(first as u32));
+        (0..n).all(|k| copy.kind_of((c + k) as u32) == source.kind_of((s + k) as u32) && depth(copy, c + k, c) == depth(source, s + k, s))
+    };
+    if covered != copy.node_count() as u64 || !runs.iter().all(|&r| same(r)) {
+        return;
+    }
+    state.accumulators().copies.insert(copy.document_number(), Copied { source: source.clone(), runs });
+}
+
+/// fn:accumulator-before and fn:accumulator-after (sections 18.2.6, 18.2.7): the value the accumulator the argument
+/// names (XTDE3340) has before or after the context node - absent: XTDE3350; no node, or an attribute or namespace
+/// node: XTTE3360 - in a tree it is applicable to (XTDE3362). A copy's node has the values of the node it was copied
+/// from.
+pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Sequence], after: bool) -> Result<Sequence, XPathError> {
+    let Some(state) = call.dynamic.extension.clone().and_then(|e| e.downcast::<XsltState>().ok()) else {
+        return Err(XPathError::new("XTDE3340", "an accumulator function is called outside a transformation"));
+    };
+    let transformer = &state.transformer;
+    let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE3340", "")?;
+    let Some(a) = transformer.stylesheet.accumulators.iter().position(|d| d.name.uri == uri && d.name.local == local) else {
+        return Err(XPathError::new("XTDE3340", format!("no xsl:accumulator declaration is named {local}")));
+    };
+    let node = match call.focus.item {
+        None => return Err(XPathError::new("XTDE3350", "an accumulator function is called where there is no context item")),
+        Some(Item::Node(n)) if n.is_tree_node() => n.clone(),
+        Some(_) => return Err(XPathError::new("XTTE3360", "an accumulator function is called where the context item is no node, or an attribute or namespace node")),
+    };
+    let (doc, index, applicable) = {
+        let known = state.accumulators();
+        let (mut doc, mut index) = (node.doc.clone(), node.index);
+        while let Some(copied) = known.copies.get(&doc.document_number()) {
+            let Some(&(c, s, _)) = copied.runs.iter().find(|&&(c, _, n)| index >= c && index - c < n) else {
+                break;
+            };
+            index = s + (index - c);
+            doc = copied.source.clone();
+        }
+        let applicable = known.applicable.get(&doc.document_number()).is_none_or(|ap| ap.includes(a));
+        (doc, index, applicable)
+    };
+    if !applicable {
+        return Err(XPathError::new("XTDE3362", format!("accumulator {local} is not applicable to the tree of the context node")));
+    }
+    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
+    transformer.accumulator_value(a, &doc, index, after, &mut ctx)
+}
+
+/// What an event changed: the initial value it started a tree with (a root's start event), and the value of the
+/// rule that matched (none: the value is as it was).
+type Changes = (Option<Arc<Value>>, Option<Value>);
+
+impl Transformer {
+    /// Accumulator a's value before (or after) node index of doc: the traversal of its table advanced to it first.
+    fn accumulator_value(&self, a: usize, doc: &Arc<Document>, index: u32, after: bool, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        let acc = &self.stylesheet.accumulators[a];
+        let table = ctx.state.accumulators().tables.entry((a, doc.document_number())).or_insert_with(|| Arc::new(Mutex::new(Table::new(doc.node_count())))).clone();
+        loop {
+            ctx.dc.tick()?;
+            let (node, end, old) = {
+                let mut t = lock(&table);
+                let v = if after { t.after[index as usize] } else { t.before[index as usize] };
+                if v != NONE {
+                    return (*t.values[v as usize]).clone();
+                }
+                if t.busy {
+                    return Err(XPathError::new("XTDE3400", format!("the value of accumulator {} is needed in the course of computing it", acc.name.local)));
+                }
+                let Some((node, end)) = t.next_event(doc) else {
+                    return Err(XPathError::new("KXNI0001", "the traversal of a tree ended before the node an accumulator's value is asked for"));
+                };
+                t.busy = true;
+                // A root's start event begins the traversal of its tree with the initial value.
+                let old = (end || doc.depth_of(node) != 0).then(|| t.values[t.current as usize].clone());
+                (node, end, old)
+            };
+            let changes = self.accumulator_event(acc, doc, node, end, old, ctx);
+            let mut t = lock(&table);
+            t.busy = false;
+            let (initial, new) = changes?;
+            if let Some(initial) = initial {
+                t.values.push(initial);
+                t.current = (t.values.len() - 1) as u32;
+            }
+            if let Some(new) = new {
+                t.values.push(Arc::new(new));
+                t.current = (t.values.len() - 1) as u32;
+            }
+            let current = t.current;
+            if end {
+                t.after[node as usize] = current;
+                t.open.pop();
+            } else {
+                t.before[node as usize] = current;
+                t.open.push(node);
+                t.next += 1;
+            }
+        }
+    }
+
+    /// Section 18.2.4's delta function for the event (node, end) with the value old (none: node is a root, and the
+    /// initial value is evaluated with it as the focus): the last rule of the phase whose pattern matches node (an
+    /// error in a pattern is no match), with node as a singleton focus and old as $value - an error when old is one
+    /// and the rule refers to $value. The default mode, no current template rule, group, merge or captured substrings,
+    /// temporary output state.
+    fn accumulator_event(&self, acc: &Accumulator, doc: &Arc<Document>, node: u32, end: bool, old: Option<Arc<Value>>, ctx: &mut Ctx<'_>) -> Result<Changes, XPathError> {
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
+        ctx.mode = self.stylesheet.default_mode;
+        let result = self.outside(ctx, |s, ctx| {
+            let item = Item::Node(NodeRef::node(doc, node));
+            let (initial, old) = match old {
+                Some(old) => (None, old),
+                None => {
+                    let z = Arc::new(s.accumulator_eval(acc, Some(&acc.initial), &NO_BODY, vec![Sequence::new(); acc.initial_frame], item.clone(), ctx)?);
+                    (Some(z.clone()), z)
+                }
+            };
+            let mut chosen = None;
+            for rule in acc.rules.iter().rev().filter(|r| r.end == end) {
+                if s.patterns_match(&rule.patterns, &item, ctx)? {
+                    chosen = Some(rule);
+                    break;
+                }
+            }
+            let Some(rule) = chosen else {
+                return Ok((initial, None));
+            };
+            let mut frame = vec![Sequence::new(); rule.frame_size.max(1)];
+            match &*old {
+                Err(e) if rule.uses_value => return Ok((initial, Some(Err(e.clone())))),
+                Err(_) => {}
+                Ok(v) => frame[0] = v.clone(),
+            }
+            Ok((initial, Some(s.accumulator_eval(acc, rule.select.as_ref(), &rule.body, frame, item, ctx)?)))
+        });
+        (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.tunnel) = saved;
+        result
+    }
+
+    /// The value of select - without it, of body - with item as a singleton focus and frame as the frame, converted to
+    /// the accumulator's type: an error is the value (section 18.2.5), but for the limits' (KXLM), which end the
+    /// transformation.
+    fn accumulator_eval(&self, acc: &Accumulator, select: Option<&Expr>, body: &Body, frame: Vec<Sequence>, item: Item, ctx: &mut Ctx<'_>) -> Result<Value, XPathError> {
+        let saved = std::mem::replace(&mut ctx.frame, frame);
+        let value = self.with_focus(item, ctx, |s, ctx| match select {
+            Some(e) => s.eval(e, ctx),
+            None => {
+                let mut items = SequenceOut::default();
+                s.body(body, ctx, &mut items)?;
+                Ok(items.items)
+            }
+        });
+        ctx.frame = saved;
+        let value = value.and_then(|v| match &acc.as_type {
+            Some(t) => coerce_argument(v, t),
+            None => Ok(v),
+        });
+        match value {
+            Err(e) if e.code.starts_with("KXLM") => Err(e),
+            value => Ok(value),
+        }
+    }
+}

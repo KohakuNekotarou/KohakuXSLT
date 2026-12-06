@@ -44,6 +44,7 @@ impl Transformer {
                 let Some(item) = self.global_context_item.clone() else {
                     return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no global context item to apply them to"));
                 };
+                super::accumulators::set_applicable(&ctx.state, std::slice::from_ref(&item), &s.modes[s.default_mode].accumulators);
                 self.apply(vec![item], s.default_mode, normal, &tunnel, ctx, out)
             }
             Initial::Mode { name, select } => {
@@ -62,6 +63,7 @@ impl Transformer {
                     (None, Some(item)) => vec![item.clone()],
                     (None, None) => return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no initial match selection")),
                 };
+                super::accumulators::set_applicable(&ctx.state, &items, &s.modes[mode].accumulators);
                 self.apply(items, mode, normal, &tunnel, ctx, out)
             }
             Initial::Function { name, args } => {
