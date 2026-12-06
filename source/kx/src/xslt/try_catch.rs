@@ -182,7 +182,7 @@ impl Transformer {
                 Err(e) => e,
             },
             None => {
-                let mut recorded = RecordingOut::building();
+                let mut recorded = RecordingOut::building(out.keeps_marks());
                 match self.body(&t.body, ctx, &mut recorded) {
                     Ok(()) => return recorded.replay(out),
                     Err(e) => e,

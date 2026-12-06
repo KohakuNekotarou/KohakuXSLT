@@ -44,12 +44,19 @@ pub(crate) struct RecordingOut {
     building: bool,
     /// The element at the top level being built.
     tree: Option<TreeOut>,
+    /// Whether it is written where disabled output escaping keeps its mark (Out::keeps_marks).
+    marks: bool,
 }
 
 impl RecordingOut {
+    /// A recording to be made again where disabled output escaping keeps its mark when marks.
+    pub(crate) fn marking(marks: bool) -> Self {
+        Self { marks, ..Self::default() }
+    }
+
     /// A recording that builds the elements at its top level as well.
-    pub(crate) fn building() -> Self {
-        Self { building: true, ..Self::default() }
+    pub(crate) fn building(marks: bool) -> Self {
+        Self { building: true, marks, ..Self::default() }
     }
 
     /// A call at the top level begins an item there.
@@ -229,6 +236,10 @@ impl Out for RecordingOut {
         }
         self.calls.push(Call::TextUnescaped(text.to_owned()));
         Ok(())
+    }
+
+    fn keeps_marks(&self) -> bool {
+        self.marks
     }
 
     fn comment(&mut self, text: &str) -> R {

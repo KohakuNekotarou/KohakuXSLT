@@ -521,7 +521,8 @@ impl Transformer {
                 out.end_element()
             }
             NodeKind::Document => {
-                let mut tree = TreeOut::document(node.doc.base_uri());
+                // Its content is in the caller's output state (section 25.2).
+                let mut tree = TreeOut::document(node.doc.base_uri()).marking(out.keeps_marks());
                 content(self, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))
             }
@@ -865,7 +866,8 @@ impl Transformer {
             Instr::Unavailable(name) => return Err(XPathError::new("XTDE1450", format!("the extension instruction {name} is not available and has no xsl:fallback"))),
             Instr::Fail { code, message } => return Err(XPathError::new(*code, message.clone())),
             Instr::Document(body) => {
-                let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+                // Its content is in the caller's output state (section 25.2).
+                let mut tree = TreeOut::document(&self.stylesheet.base_uri).marking(out.keeps_marks());
                 self.body(body, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
             }

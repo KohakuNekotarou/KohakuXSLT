@@ -121,3 +121,25 @@ fn a_result_made_from_its_items_keeps_the_mark() {
     assert_eq!(serialized("item-separator='|'", "", &format!("<xsl:sequence select='1'/>{LT}")), "1|<");
     assert_eq!(serialized("build-tree='no'", "", LT), "<");
 }
+
+#[test]
+fn a_document_node_made_in_final_output_state_keeps_the_mark() {
+    // Neither xsl:document nor xsl:copy switches to temporary output state (section 25.2): their content reaches the
+    // final result tree through the new document node.
+    assert_eq!(serialized("", "", &format!("<r><xsl:document>{LT}</xsl:document></r>")), "<r><</r>");
+    assert_eq!(serialized("", "", &format!("<xsl:for-each select=\"parse-xml('&lt;a/&gt;')\"><xsl:copy><r>{LT}</r></xsl:copy></xsl:for-each>")), "<r><</r>");
+    let document = format!("<xsl:template name='t' as='document-node()'><xsl:document><d>{LT}</d></xsl:document></xsl:template>");
+    assert_eq!(serialized("", &document, "<xsl:call-template name='t'/>"), "<d><</d>");
+    // Made while a variable is evaluated, it is in temporary output state.
+    assert_eq!(serialized("", "", &format!("<xsl:variable name='v' as='node()'><xsl:document>{LT}</xsl:document></xsl:variable><r><xsl:copy-of select='$v'/></r>")), "<r>&lt;</r>");
+}
+
+#[test]
+fn a_typed_template_in_recorded_content_keeps_the_mark() {
+    // xsl:try, xsl:where-populated and the siblings of xsl:on-empty hold their content back in their caller's output
+    // state.
+    let text = format!("<xsl:template name='t' as='text()'>{LT}</xsl:template>");
+    assert_eq!(serialized("", &text, "<r><xsl:try><xsl:call-template name='t'/><xsl:catch/></xsl:try></r>"), "<r><</r>");
+    assert_eq!(serialized("", &text, "<r><xsl:where-populated><w><xsl:call-template name='t'/></w></xsl:where-populated></r>"), "<r><w><</w></r>");
+    assert_eq!(serialized("", &text, "<r><xsl:call-template name='t'/><xsl:on-empty>e</xsl:on-empty></r>"), "<r><</r>");
+}

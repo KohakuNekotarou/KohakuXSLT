@@ -53,7 +53,7 @@ impl Transformer {
                 recorded.push(None);
                 continue;
             }
-            let mut r = RecordingOut::default();
+            let mut r = RecordingOut::marking(out.keeps_marks());
             self.body(std::slice::from_ref(instruction), ctx, &mut r)?;
             filled = filled || r.has_content();
             recorded.push(Some(r));
@@ -76,7 +76,7 @@ impl Transformer {
 
     /// xsl:where-populated (section 8.4.1): the content's items at the top level that are not deemed empty.
     pub(super) fn where_populated(&self, body: &[Instr], ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
-        let mut recorded = RecordingOut::building();
+        let mut recorded = RecordingOut::building(out.keeps_marks());
         self.body(body, ctx, &mut recorded)?;
         recorded.replay_populated(out)
     }

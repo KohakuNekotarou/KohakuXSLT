@@ -109,6 +109,13 @@ impl TreeOut {
         Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false }
     }
 
+    /// The same tree, its text_unescaped marking its text when marks: a tree written where final output state writes
+    /// (section 26.2).
+    pub(crate) fn marking(mut self, marks: bool) -> Self {
+        self.marks = marks;
+        self
+    }
+
     /// A tree like parentless's, its base URI base_uri.
     pub(crate) fn parentless_with_base(base_uri: &str) -> Self {
         let mut tree = Self::parentless();
