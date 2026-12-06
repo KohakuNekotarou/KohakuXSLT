@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 use super::tree::HostTree;
 use crate::collation::Collations;
 use crate::core::error::XPathError;
-use crate::host::run_with_stack;
 use crate::xdm::item::{Item, string_value};
 use crate::xpath::resources::Resources;
 use crate::xpath::{CompiledXPath, DynamicContext, Limits, StaticContext, compile_xpath, describe_sequence, evaluate};
@@ -95,13 +94,6 @@ impl Query {
             sc.default_collation.clone_from(collation);
         }
         Ok(Self { compiled: compile_xpath(text, &sc)? })
-    }
-
-    /// The expression evaluated with tree's document node as the context item, on a thread of its own with
-    /// EVALUATION_STACK; the calling thread waits for it.
-    pub fn evaluate(&self, tree: &HostTree, options: &RunOptions) -> Result<Vec<Hit>, QueryError> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        run_with_stack(EVALUATION_STACK, || run_here(self, tree, options, cancel)).unwrap_or_else(|e| Err(QueryError::new("KXIE0001", e)))
     }
 }
 

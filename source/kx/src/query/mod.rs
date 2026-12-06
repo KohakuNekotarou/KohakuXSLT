@@ -2,12 +2,16 @@
 //! the host, so what the expression selects comes back as the host's own numbers.
 
 mod run;
+mod running;
 mod tree;
 
 pub use run::{EVALUATION_STACK, Hit, Query, QueryError, QueryOptions, RunOptions};
+pub use running::Running;
 pub use tree::{HostTree, HostTreeBuilder, HostTreeError};
 
 #[cfg(test)]
 mod tests_query;
+#[cfg(test)]
+mod tests_running;
 #[cfg(test)]
 mod tests_tree;
