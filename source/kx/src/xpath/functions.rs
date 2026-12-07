@@ -125,6 +125,24 @@ impl FunctionLibrary {
         of_name.push((arity, def.map(Arc::new)));
     }
 
+    /// Keeps the functions keep accepts (by namespace URI, local name and number of parameters) and drops the others:
+    /// from calls, named function references and lookups by name alike.
+    pub fn retain(&mut self, keep: impl Fn(&str, &str, usize) -> bool) {
+        for (uri, names) in &mut self.by_name {
+            for (local, defs) in names.iter_mut() {
+                defs.retain(|def| keep(uri, local, def.params.len()));
+            }
+            names.retain(|_, defs| !defs.is_empty());
+        }
+        self.static_only.retain(|(uri, local, def, _)| keep(uri, local, def.params.len()));
+        for (uri, names) in &mut self.dynamic {
+            for (local, bindings) in names.iter_mut() {
+                bindings.retain(|(arity, _)| keep(uri, local, *arity));
+            }
+            names.retain(|_, bindings| !bindings.is_empty());
+        }
+    }
+
     fn dynamic_of(&self, uri: &str, local: &str) -> &[DynamicBinding] {
         self.dynamic.get(uri).and_then(|names| names.get(local)).map_or(&[], Vec::as_slice)
     }

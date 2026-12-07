@@ -107,7 +107,7 @@ pub(super) fn element_implemented(local: &str) -> bool {
 
 /// Instructions this version runs later (KXNI0001 until then).
 const INSTRUCTIONS_TO_COME: &[&str] = &[
-    "array", "evaluate",
+    "array",
 ];
 
 pub(super) struct Local {
@@ -159,6 +159,9 @@ pub(super) struct Compiler {
     pub(super) globals: Vec<QNameValue>,
     /// The functions an expression may call: XSLT's and the stylesheet's own.
     pub(super) library: Arc<FunctionLibrary>,
+    /// The functions the package's xsl:evaluate instructions give their target expressions (section 10.4.1): set
+    /// once the components have their visibilities.
+    pub(super) evaluate_library: Arc<std::sync::OnceLock<Arc<FunctionLibrary>>>,
     /// The sequence constructors being compiled, one inside another (MAX_NESTING).
     pub(super) depth: usize,
     /// By module: the elements [xsl:]use-when leaves out (section 3.13.1), with their content.
@@ -315,6 +318,7 @@ impl Compiler {
             calls: Vec::new(),
             globals: Vec::new(),
             library: super::functions::library_of(instance),
+            evaluate_library: Arc::default(),
             depth: 0,
             excluded: vec![HashSet::new()],
             modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
@@ -714,6 +718,7 @@ impl Compiler {
             }
         }
         self.visibilities()?;
+        self.set_evaluate_library();
         let exported = |kind: Kind, index: usize| self.components.iter().any(|c| c.kind == kind && c.index == index && c.visibility.exported());
         // An xsl:stylesheet's functions can all be the initial function, as they could before there were packages.
         for f in self.bases.functions..self.bases.functions + next_function {
@@ -1580,6 +1585,7 @@ impl Compiler {
                 Instr::CallTemplate { template, params }
             }
             "next-match" => Instr::NextMatch { params: self.with_params(e)? },
+            "evaluate" => self.evaluate(e)?,
             "apply-imports" if self.override_rule => {
                 return Err(static_error("XTSE3460", "xsl:apply-imports is in a template rule of xsl:override: xsl:next-match invokes the rule overridden"));
             }

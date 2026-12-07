@@ -282,6 +282,8 @@ pub(crate) enum Instr {
     /// xsl:perform-sort (section 13.2): select's items, or the content's, sorted.
     PerformSort { select: Option<Expr>, sort: Vec<SortKey>, body: Body },
     CallTemplate { template: usize, params: Vec<WithParam> },
+    /// xsl:evaluate (section 10.4).
+    Evaluate(Box<super::evaluate::EvaluateC>),
     NextMatch { params: Vec<WithParam> },
     ApplyImports { params: Vec<WithParam> },
     /// A sequence constructor evaluated where it stands: an xsl:sequence's content (section 11.6), or the xsl:fallback

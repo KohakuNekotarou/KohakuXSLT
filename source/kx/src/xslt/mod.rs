@@ -11,6 +11,7 @@ mod conditional;
 mod copying;
 mod declarations;
 pub(crate) mod eval;
+mod evaluate;
 mod functions;
 mod globals;
 mod group;
@@ -43,6 +44,8 @@ mod tests_accumulators;
 mod tests_character_maps;
 #[cfg(test)]
 mod tests_compile;
+#[cfg(test)]
+mod tests_evaluate;
 #[cfg(test)]
 mod tests_output_escaping;
 #[cfg(test)]

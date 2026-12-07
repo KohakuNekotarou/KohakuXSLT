@@ -709,6 +709,7 @@ impl Transformer {
                     let (normal, tunnel) = self.passed(params, ctx)?;
                     self.invoke(&self.stylesheet.templates[*template], &normal, tunnel, ctx, out)?;
                 }
+                Instr::Evaluate(evaluate) => self.evaluate_instruction(evaluate, ctx, out)?,
                 Instr::Block(body) => self.body(body, ctx, out)?,
                 Instr::Element { name, namespaces, attributes, sets, inherit, body } => {
                     out.start_element(name, namespaces)?;
@@ -897,6 +898,7 @@ impl Transformer {
             | Instr::Variable { .. }
             | Instr::ApplyTemplates { .. }
             | Instr::CallTemplate { .. }
+            | Instr::Evaluate(_)
             | Instr::Block(_)
             | Instr::Element { .. } => self.body(std::slice::from_ref(instruction), ctx, out)?,
         }
