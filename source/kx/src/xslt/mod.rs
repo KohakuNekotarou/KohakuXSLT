@@ -24,6 +24,7 @@ mod out;
 mod output;
 mod build;
 mod package_version;
+mod overrides;
 mod packages;
 mod patterns;
 mod record;
@@ -58,6 +59,8 @@ mod tests_number;
 mod tests_copying;
 #[cfg(test)]
 mod tests_package_version;
+#[cfg(test)]
+mod tests_overrides;
 #[cfg(test)]
 mod tests_packages;
 #[cfg(test)]

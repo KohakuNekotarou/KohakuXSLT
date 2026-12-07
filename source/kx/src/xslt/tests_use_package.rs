@@ -105,6 +105,25 @@ fn the_version_range_selects() {
     assert_eq!(run("package-version='1.0 to'"), "XTSE0020");
     let none = package("", "<xsl:use-package name='urn:absent'/><xsl:template name='xsl:initial-template' visibility='public'/>");
     assert_eq!(run_packages(&none, &[&lib("1.0")], None), "XTSE3000");
+    // A name and a version given beside the package count where its xsl:package has none.
+    let bare = super::PackageSource {
+        doc: crate::tree::parse_document(package("", "<xsl:variable name='v' select='\"bare\"' visibility='public'/>").as_bytes(), &crate::xml::ParseOptions::default()).expect("the package parses"),
+        base_uri: String::new(),
+        name: Some("urn:lib".to_owned()),
+        version: Some("9.0".to_owned()),
+    };
+    let mut options = super::test_helpers::package_options(&[&lib("1.0")]);
+    options.packages.push(bare);
+    let top = package("", "<xsl:use-package name='urn:lib'/><xsl:template name='xsl:initial-template' visibility='public'><xsl:value-of select='$v'/></xsl:template>");
+    let doc = crate::tree::parse_document(top.as_bytes(), &crate::xml::ParseOptions::default()).expect("the stylesheet parses");
+    let compiled = super::compile(&doc, &options).expect("the stylesheet compiles");
+    assert!(compiled.globals.iter().any(|g| g.name.local == "v"));
+    // And the xsl:package's own name is the one it goes by.
+    let named = super::PackageSource { name: Some("urn:other".to_owned()), ..super::test_helpers::package_options(&[&lib("1.0")]).packages.remove(0) };
+    let options = super::CompileOptions { packages: vec![named], ..super::CompileOptions::default() };
+    let other = package("", "<xsl:use-package name='urn:other'/><xsl:template name='xsl:initial-template' visibility='public'/>");
+    let doc = crate::tree::parse_document(other.as_bytes(), &crate::xml::ParseOptions::default()).expect("the stylesheet parses");
+    assert_eq!(super::compile(&doc, &options).err().map(|e| e.code), Some("XTSE3000".to_owned()));
 }
 
 #[test]

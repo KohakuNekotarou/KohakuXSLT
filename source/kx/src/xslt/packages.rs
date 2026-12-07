@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::compile::{Compiler, child_nodes, not_yet, same_name, static_error};
+use super::compile::{Compiler, child_nodes, same_name, static_error};
 use super::package_version::{PackageVersion, VersionRange};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
@@ -27,8 +27,8 @@ pub struct PackageSource {
     pub doc: Arc<Document>,
     /// Its base URI ("": the document's).
     pub base_uri: String,
-    /// Its name and its version, where they are given apart from the xsl:package element (by a catalog): they
-    /// replace the element's.
+    /// A name and a version given apart from the xsl:package element (by a catalog): the ones it goes by where the
+    /// element has no name or no package-version of its own.
     pub name: Option<String>,
     pub version: Option<String>,
 }
@@ -61,10 +61,10 @@ pub(super) fn entries(sources: &[PackageSource]) -> Vec<PackageEntry> {
             })
             .map(|a| doc.attribute_value(a).to_owned())
         };
-        let Some(name) = source.name.clone().or_else(|| own("name")) else {
+        let Some(name) = own("name").or_else(|| source.name.clone()) else {
             continue;
         };
-        let version = source.version.clone().or_else(|| own("package-version")).unwrap_or_else(|| "1".to_owned());
+        let version = own("package-version").or_else(|| source.version.clone()).unwrap_or_else(|| "1".to_owned());
         if let Some(version) = PackageVersion::parse(&version) {
             out.push(PackageEntry { source: source.clone(), name: name.trim_matches(xmlchars::is_whitespace).to_owned(), version });
         }
@@ -336,7 +336,8 @@ impl Compiler {
     /// of several the highest version (XTSE3000 when there is none, XTSE3005 when it is being compiled already: it
     /// would use itself) - compiled as an instance for this package, and its components as the xsl:accept children
     /// make them visible here (XTSE3050 for two of one name).
-    pub(super) fn use_package(&mut self, e: u32) -> Result<(), XPathError> {
+    pub(super) fn use_package(&mut self, d: &super::modules::Decl) -> Result<(), XPathError> {
+        let e = d.element;
         let Some(name) = self.attribute(e, "name") else {
             return Err(static_error("XTSE0010", "xsl:use-package needs a name attribute"));
         };
@@ -345,14 +346,14 @@ impl Compiler {
         let Some(range) = VersionRange::parse(range) else {
             return Err(static_error("XTSE0020", format!("package-version=\"{range}\" is no range of package versions")));
         };
-        let mut accepts = Vec::new();
+        let (mut accepts, mut overrides) = (Vec::new(), Vec::new());
         for child in self.children(e) {
-            if self.doc.kind_of(child) != NodeKind::Element {
+            if self.doc.kind_of(child) != NodeKind::Element || self.excluded[self.module].contains(&child) {
                 continue;
             }
             match self.name(child) {
                 (XSLT_NAMESPACE, "accept") => accepts.push(self.selection(child, true, "XTSE3032")?),
-                (XSLT_NAMESPACE, "override") => return Err(not_yet("xsl:override")),
+                (XSLT_NAMESPACE, "override") => overrides.push(child),
                 _ => {}
             }
         }
@@ -376,6 +377,7 @@ impl Compiler {
         let doc = &entry.source.doc;
         let base_uri = if entry.source.base_uri.is_empty() { doc.base_uri().to_owned() } else { entry.source.base_uri.clone() };
         self.build.using.push((entry.name.clone(), entry.version.clone()));
+        let rules_from = self.build.rules.len();
         let mut used = Compiler::new(doc, base_uri, self.static_params.clone(), self.resources.clone(), self.packages.clone(), std::mem::take(&mut self.build))?;
         used.explicit = true;
         let root = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element).unwrap_or(Document::NONE);
@@ -385,7 +387,9 @@ impl Compiler {
         used.stylesheet(root, &decls)?;
         self.build = std::mem::take(&mut used.build);
         self.build.using.pop();
-        for c in accept(std::mem::take(&mut used.components), &accepts)? {
+        let mut components = std::mem::take(&mut used.components);
+        self.override_declarations(&overrides, d, &mut components, &accepts, rules_from)?;
+        for c in accept(components, &accepts)? {
             self.accepted(c)?;
         }
         Ok(())
@@ -459,7 +463,7 @@ impl Compiler {
     pub(super) fn visibilities(&mut self) -> Result<(), XPathError> {
         for (set, name) in self.set_names.iter().enumerate() {
             let declared = self.set_visibility.get(set).copied().flatten().flatten();
-            self.components.push(Component::new(Kind::AttributeSet, name.clone(), 0, self.bases.sets + set, declared));
+            self.components.push(Component::new(Kind::AttributeSet, name.clone(), 0, self.set_places[set], declared));
         }
         let modes = self.mode_components()?;
         self.components.extend(modes);

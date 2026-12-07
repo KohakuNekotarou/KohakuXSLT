@@ -8,6 +8,7 @@ use super::XSLT_NAMESPACE;
 use super::build::reserve;
 use super::compile::{Compiler, Local, is_decimal, same_name, static_error};
 use super::instructions::{AttributeSet, AttributeSetPart, ContextUse, Function, Global, Mode, OnNoMatch, Param, Rule, Template, Value, VarRef, WithParam};
+use super::overrides::{abstract_body, is_original};
 use super::packages::{Component, Kind, Visibility};
 use super::patterns::{Pattern, compile_pattern};
 use super::strip::SpaceRule;
@@ -245,7 +246,7 @@ impl Compiler {
             }
             Some(_) => {}
         }
-        self.yes_no(e, "streamable", false)?;
+        let streamable = self.yes_no(e, "streamable", false)?;
         let uses = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
         let mut attributes = false;
         for c in self.children(e) {
@@ -261,8 +262,8 @@ impl Compiler {
         }
         self.scope.clear();
         self.frame_size = 0;
-        let body = self.body(e)?;
-        self.set_parts[set].push((self.precedence, AttributeSetPart { uses, body, frame_size: self.frame_size }));
+        let body = if declared == Some(Visibility::Abstract) { abstract_body(&name) } else { self.body(e)? };
+        self.set_parts[set].push((self.precedence, AttributeSetPart { uses, body, frame_size: self.frame_size, streamable }));
         Ok(())
     }
 
@@ -275,8 +276,18 @@ impl Compiler {
         let mut sets = Vec::new();
         for token in value.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()) {
             let name = self.qname(e, token).map_err(|err| if err.code == "XTSE0020" { static_error("XTSE0710", err.message) } else { err })?;
+            // Section 3.5.3.4: in an attribute set of an xsl:override, the set it overrides.
+            if is_original(&name)
+                && let Some((Kind::AttributeSet, original, abstract_one)) = self.original
+            {
+                if abstract_one {
+                    return Err(static_error("XTSE3075", "xsl:original names an abstract attribute set"));
+                }
+                sets.push(original);
+                continue;
+            }
             let accepted = || self.accepted_sets.iter().find(|(n, _)| same_name(n, &name)).map(|&(_, place)| place);
-            match self.set_names.iter().position(|n| same_name(n, &name)).map(|set| self.bases.sets + set).or_else(accepted) {
+            match self.set_names.iter().position(|n| same_name(n, &name)).map(|set| self.set_places[set]).or_else(accepted) {
                 Some(place) => sets.push(place),
                 None => return Err(static_error("XTSE0710", format!("no attribute set is named {token}"))),
             }
@@ -290,7 +301,8 @@ impl Compiler {
             .into_iter()
             .map(|mut parts| {
                 parts.sort_by_key(|(precedence, _)| *precedence);
-                AttributeSet { parts: parts.into_iter().map(|(_, part)| part).collect() }
+                let streamable = !parts.is_empty() && parts.iter().all(|(_, part)| part.streamable);
+                AttributeSet { parts: parts.into_iter().map(|(_, part)| part).collect(), streamable }
             })
             .collect()
     }
@@ -541,26 +553,7 @@ impl Compiler {
                     self.globals.push(name);
                 }
                 "function" => {
-                    let name = self.required_name(child)?;
-                    if name.uri.is_empty() {
-                        return Err(static_error("XTSE0740", format!("the function name {} is in no namespace", name.local)));
-                    }
-                    if RESERVED_NAMESPACES.contains(&name.uri.as_str()) {
-                        return Err(static_error("XTSE0080", format!("the function name {} is in a reserved namespace", name.local)));
-                    }
-                    let params: Vec<u32> = self.children(child).into_iter().filter(|&n| self.doc.kind_of(n) == NodeKind::Element && self.name(n) == (XSLT_NAMESPACE, "param")).collect();
-                    let any = || parse_resolved_sequence_type("item()*", &StaticContext::default());
-                    let mut types = Vec::new();
-                    for &p in &params {
-                        types.push(match self.owned(p, "as") {
-                            Some(text) => parse_resolved_sequence_type(&text, &self.static_context(p)?)?,
-                            None => any()?,
-                        });
-                    }
-                    let result = match self.owned(child, "as") {
-                        Some(text) => parse_resolved_sequence_type(&text, &self.static_context(child)?)?,
-                        None => any()?,
-                    };
+                    let (name, types, result) = self.function_signature(child)?;
                     function_visibility.push(self.declared_visibility(child)?);
                     functions.push((name, d.precedence, types, result));
                 }
@@ -601,6 +594,32 @@ impl Compiler {
         Ok(())
     }
 
+    /// The name of the xsl:function e (XTSE0740 in no namespace, XTSE0080 in a reserved one), the types of its
+    /// parameters and of its result (item()* where there is no as).
+    pub(super) fn function_signature(&mut self, e: u32) -> Result<(QNameValue, Vec<SeqTypeC>, SeqTypeC), XPathError> {
+        let name = self.required_name(e)?;
+        if name.uri.is_empty() {
+            return Err(static_error("XTSE0740", format!("the function name {} is in no namespace", name.local)));
+        }
+        if RESERVED_NAMESPACES.contains(&name.uri.as_str()) {
+            return Err(static_error("XTSE0080", format!("the function name {} is in a reserved namespace", name.local)));
+        }
+        let params: Vec<u32> = self.children(e).into_iter().filter(|&n| self.doc.kind_of(n) == NodeKind::Element && self.name(n) == (XSLT_NAMESPACE, "param")).collect();
+        let any = || parse_resolved_sequence_type("item()*", &StaticContext::default());
+        let mut types = Vec::new();
+        for &p in &params {
+            types.push(match self.owned(p, "as") {
+                Some(text) => parse_resolved_sequence_type(&text, &self.static_context(p)?)?,
+                None => any()?,
+            });
+        }
+        let result = match self.owned(e, "as") {
+            Some(text) => parse_resolved_sequence_type(&text, &self.static_context(e)?)?,
+            None => any()?,
+        };
+        Ok((name, types, result))
+    }
+
     /// The name attribute of e as a QName (XTSE0010 when it is missing).
     pub(super) fn required_name(&self, e: u32) -> Result<QNameValue, XPathError> {
         let Some(name) = self.attribute(e, "name") else {
@@ -611,10 +630,8 @@ impl Compiler {
 
     /// A global xsl:variable or xsl:param (section 9.5): its value, in a frame of its own; a static one's value is the
     /// one its declaration was given (section 9.6). A stylesheet parameter does not tunnel (XTSE0020).
-    /// (index: its place among the stylesheet's globals.)
-    pub(super) fn global(&mut self, e: u32, param: bool, index: usize) -> Result<Global, XPathError> {
+    pub(super) fn global(&mut self, e: u32, param: bool) -> Result<Global, XPathError> {
         let name = self.required_name(e)?;
-        debug_assert!(same_name(&self.globals[index], &name));
         if param && self.yes_no(e, "tunnel", false)? {
             return Err(static_error("XTSE0020", format!("the stylesheet parameter {} does not tunnel", name.local)));
         }
@@ -628,10 +645,13 @@ impl Compiler {
         self.declaring_name = Some(name.clone());
         let value = self.value(e);
         self.declaring_name = None;
-        let value = value?;
+        let mut value = value?;
         // Section 9.1: an abstract variable has no select attribute and no content.
-        if !param && (value.select.is_some() || !value.body.is_empty()) && self.declared_visibility(e)? == Some(Visibility::Abstract) {
-            return Err(static_error("XTSE0010", "an abstract xsl:variable has no select attribute and no content"));
+        if !param && self.declared_visibility(e)? == Some(Visibility::Abstract) {
+            if value.select.is_some() || !value.body.is_empty() {
+                return Err(static_error("XTSE0010", "an abstract xsl:variable has no select attribute and no content"));
+            }
+            value.body = abstract_body(&name);
         }
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
@@ -651,11 +671,12 @@ impl Compiler {
         }
         self.yes_no(e, "override", true)?;
         // new-each-time is yes, no or maybe, cache a boolean (XTSE0020).
-        let deterministic = match self.attribute(e, "new-each-time") {
-            Some(value) if value.trim() == "maybe" => false,
-            Some(_) => !self.yes_no(e, "new-each-time", true)?,
-            None => false,
+        let new_each_time = match self.attribute(e, "new-each-time") {
+            Some(value) if value.trim() == "maybe" => None,
+            Some(_) => Some(self.yes_no(e, "new-each-time", true)?),
+            None => None,
         };
+        let deterministic = new_each_time == Some(false);
         self.yes_no(e, "cache", false)?;
         self.scope.clear();
         self.frame_size = 0;
@@ -698,12 +719,15 @@ impl Compiler {
             Some(text) => Some(parse_resolved_sequence_type(&text, &self.static_context(e)?)?),
             None => None,
         };
-        let body = self.body_of(e, &nodes[rest..])?;
+        let mut body = self.body_of(e, &nodes[rest..])?;
         // Section 10.3.4: an abstract function has no body.
-        if !body.is_empty() && self.declared_visibility(e)? == Some(Visibility::Abstract) {
-            return Err(static_error("XTSE0010", "an abstract xsl:function has no content but its parameters"));
+        if self.declared_visibility(e)? == Some(Visibility::Abstract) {
+            if !body.is_empty() {
+                return Err(static_error("XTSE0010", "an abstract xsl:function has no content but its parameters"));
+            }
+            body = abstract_body(&name);
         }
-        Ok(Function { name, params, as_type, body, frame_size: self.frame_size, deterministic, initial: true })
+        Ok(Function { name, params, as_type, body, frame_size: self.frame_size, deterministic, new_each_time, initial: true })
     }
 
     /// The variables an expression at e sees beyond its local ones: the global ones in scope (of each name the one
@@ -711,7 +735,13 @@ impl Compiler {
     pub(super) fn global_variables(&self, sc: &mut StaticContext) -> Vec<VarRef> {
         let visible = || self.global_scope.iter().filter(|(name, _)| self.declaring_name.as_ref().is_none_or(|n| !same_name(n, name)));
         sc.variables.extend(visible().map(|(name, _)| name.clone()));
-        visible().map(|&(_, place)| VarRef::Global(place)).collect()
+        let mut refs: Vec<VarRef> = visible().map(|&(_, place)| VarRef::Global(place)).collect();
+        // Section 3.5.3.4: in a variable of an xsl:override, the variable it overrides.
+        if let Some((Kind::Variable, original, false)) = self.original {
+            sc.variables.push(super::overrides::original_name());
+            refs.push(VarRef::Global(original));
+        }
+        refs
     }
 
     /// An xsl:template (section 6.4, 10.1): its parameters, its body, and with a match pattern its rules.
@@ -729,6 +759,18 @@ impl Compiler {
             let vars = self.global_variables(&mut sc);
             let alternatives = compile_pattern(&text, &sc, &vars)?;
             let modes = self.template_modes(e)?;
+            match self.override_modes.clone() {
+                Some(of_used) => self.check_override_modes(&modes, &of_used)?,
+                // Section 3.5.4: a rule joins a mode of a used package only from an xsl:override.
+                None => {
+                    if let RuleModes::Some(list) = &modes
+                        && let Some(&m) = list.iter().find(|&&m| self.build.modes[self.mode_ids[m]].instance != self.instance)
+                    {
+                        let name = self.mode_names[m].as_ref().map_or("", |n| n.local.as_str());
+                        return Err(static_error("XTSE3050", format!("a template rule is in the mode {name} of a used package, and not in an xsl:override")));
+                    }
+                }
+            }
             if let RuleModes::Some(list) = &modes {
                 for &m in list {
                     self.refer_to_mode(m);
@@ -777,10 +819,15 @@ impl Compiler {
                 _ => {}
             }
         }
-        let body = self.body_of(e, &nodes[rest..])?;
+        let mut body = self.body_of(e, &nodes[rest..])?;
         // Section 10.1: an abstract template has no body and no match pattern.
-        if name.is_some() && self.declared_visibility(e)? == Some(Visibility::Abstract) && (!body.is_empty() || self.attribute(e, "match").is_some()) {
-            return Err(static_error("XTSE0010", "an abstract xsl:template has no content but its parameters, and no match attribute"));
+        if let Some(name) = &name
+            && self.declared_visibility(e)? == Some(Visibility::Abstract)
+        {
+            if !body.is_empty() || self.attribute(e, "match").is_some() {
+                return Err(static_error("XTSE0010", "an abstract xsl:template has no content but its parameters, and no match attribute"));
+            }
+            body = abstract_body(name);
         }
         Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size })
     }

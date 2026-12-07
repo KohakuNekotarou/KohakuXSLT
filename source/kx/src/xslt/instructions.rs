@@ -61,6 +61,8 @@ pub struct Stylesheet {
 /// first, then in declaration order.
 pub(crate) struct AttributeSet {
     pub parts: Vec<AttributeSetPart>,
+    /// Every declaration of it says streamable="yes".
+    pub streamable: bool,
 }
 
 /// One xsl:attribute-set declaration: the sets its use-attribute-sets invokes, then its xsl:attribute instructions,
@@ -69,6 +71,7 @@ pub(crate) struct AttributeSetPart {
     pub uses: Vec<usize>,
     pub body: Body,
     pub frame_size: usize,
+    pub streamable: bool,
 }
 
 impl Stylesheet {
@@ -122,6 +125,8 @@ pub(crate) struct Function {
     pub frame_size: usize,
     /// new-each-time="no" (section 10.3.4): a call with the same arguments returns the same result.
     pub deterministic: bool,
+    /// new-each-time as it is in effect: yes, no, or maybe (None).
+    pub new_each_time: Option<bool>,
     /// Whether it can be the initial function (section 2.3.5): public or final.
     pub initial: bool,
 }

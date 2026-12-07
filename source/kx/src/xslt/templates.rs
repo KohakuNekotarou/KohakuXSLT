@@ -85,6 +85,9 @@ impl Transformer {
     /// Calls template (sections 6.4, 10.1): a frame of its own, its parameters from normal (by name) and the tunnel
     /// parameters, then its body (its result converted to as, XTTE0505). KXLM0004 past the limit of nested calls.
     pub(super) fn invoke(&self, template: &Template, normal: &[(QNameValue, Sequence)], tunnel: Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        if let Some(e) = super::overrides::abstract_error(&template.body) {
+            return Err(e);
+        }
         match (&ctx.item, template.context_use, &template.context_as) {
             (None, ContextUse::Required, _) => return Err(XPathError::new("XTTE3090", "the template requires a context item, and there is none")),
             (Some(item), ContextUse::Required | ContextUse::Optional, Some(t)) if !matches_sequence(std::slice::from_ref(item), t) => {

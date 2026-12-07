@@ -212,6 +212,15 @@ pub(super) struct Compiler {
     /// The attribute sets and the modes accepted from used packages, each with its place in the tables.
     pub(super) accepted_sets: Vec<(QNameValue, usize)>,
     pub(super) accepted_modes: Vec<(QNameValue, usize)>,
+    /// The place in the tables of each attribute set of set_names, and for one declared in an xsl:override the
+    /// place the set it overrides moved to.
+    pub(super) set_places: Vec<usize>,
+    pub(super) set_originals: Vec<(usize, usize)>,
+    /// The declarations of the xsl:override elements, until they are compiled; while one is, what xsl:original
+    /// names, and the modes of the used package.
+    pub(super) overriding: Vec<super::overrides::Overriding>,
+    pub(super) original: Option<super::overrides::Original>,
+    pub(super) override_modes: Option<Arc<Vec<(QNameValue, usize, Visibility)>>>,
     /// The packages that can be used, and where the modules are read.
     pub(super) packages: Arc<Vec<super::packages::PackageEntry>>,
     pub(super) resources: Arc<crate::xpath::resources::Resources>,
@@ -330,6 +339,11 @@ impl Compiler {
             global_scope: Vec::new(),
             accepted_sets: Vec::new(),
             accepted_modes: Vec::new(),
+            set_places: Vec::new(),
+            set_originals: Vec::new(),
+            overriding: Vec::new(),
+            original: None,
+            override_modes: None,
             packages,
             resources: resources.clone(),
         };
@@ -595,12 +609,13 @@ impl Compiler {
         self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
         self.set_visibility = self.set_names.iter().map(|_| None).collect();
         self.bases.sets = reserve(&mut self.build.sets, self.set_names.len());
+        self.set_places = (0..self.set_names.len()).map(|set| self.bases.sets + set).collect();
         self.declare_globals_and_functions(decls)?;
         // The used packages, each compiled for this one, once the places of this package's own components are taken
         // and before anything of it refers to theirs.
         for d in &uses {
             self.enter(d.module);
-            self.use_package(d.element)?;
+            self.use_package(d)?;
         }
         self.enter(0);
         let default_mode = self.default_mode(root)?;
@@ -648,7 +663,7 @@ impl Compiler {
                                 }
                             }
                             "variable" | "param" => {
-                                let mut global = self.global(child, local == "param", next_global)?;
+                                let mut global = self.global(child, local == "param")?;
                                 global.visible = self.global_wins.get(next_global).copied().unwrap_or(true);
                                 self.build.globals[self.bases.globals + next_global] = Some(global);
                                 next_global += 1;
@@ -677,6 +692,7 @@ impl Compiler {
                 _ => {}
             }
         }
+        self.overriding_declarations()?;
         let mut named_outputs = Vec::new();
         let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given, &mut named_outputs)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
         self.enter(0);
@@ -694,6 +710,12 @@ impl Compiler {
             let initial = self.instance == 0 && (!self.explicit || exported(Kind::Function, f));
             if let Some(function) = &mut self.build.functions[f] {
                 function.initial = initial;
+            }
+        }
+        // A function declared in an xsl:override is in the place of the one it overrides.
+        for c in self.components.iter().filter(|c| c.kind == Kind::Function && !c.accepted) {
+            if let Some(function) = &mut self.build.functions[c.index] {
+                function.initial = self.instance == 0 && (!self.explicit || c.visibility.exported());
             }
         }
         // What the top-level package accepts as public or final can begin a transformation too (section 2.3).
@@ -732,7 +754,13 @@ impl Compiler {
         self.build.precedences = next;
         let space = Arc::new(super::strip::SpaceRules { rules: self.space_rules()? });
         for (set, attribute_set) in self.attribute_sets().into_iter().enumerate() {
-            self.build.sets[self.bases.sets + set] = Some(attribute_set);
+            // Section 3.5.3.3: a streamable attribute set is overridden by a streamable one.
+            if let Some(&(_, original)) = self.set_originals.iter().find(|(s, _)| *s == set)
+                && self.build.sets[original].as_ref().is_some_and(|old| old.streamable && !attribute_set.streamable)
+            {
+                return Err(static_error("XTSE3070", "the attribute set in xsl:override is not streamable, and the one it overrides is"));
+            }
+            self.build.sets[self.set_places[set]] = Some(attribute_set);
         }
         let keys = self.keys()?;
         self.build.keys.extend(keys);
@@ -1526,8 +1554,16 @@ impl Compiler {
                     return Err(static_error("XTSE0010", "xsl:call-template needs a name attribute"));
                 };
                 let name = self.qname(e, &name)?;
-                let Some(template) = self.template_names.iter().find(|(n, _)| same_name(n, &name)).map(|(_, i)| *i) else {
-                    return Err(static_error("XTSE0650", format!("there is no template named {}", name.local)));
+                let template = match self.original {
+                    // Section 3.5.3.4: in a named template of an xsl:override, the template it overrides.
+                    Some((Kind::Template, _, true)) if super::overrides::is_original(&name) => {
+                        return Err(static_error("XTSE3075", "xsl:original names an abstract template"));
+                    }
+                    Some((Kind::Template, original, false)) if super::overrides::is_original(&name) => original,
+                    _ => match self.template_names.iter().find(|(n, _)| same_name(n, &name)) {
+                        Some(&(_, t)) => t,
+                        None => return Err(static_error("XTSE0650", format!("there is no template named {}", name.local))),
+                    },
                 };
                 let params = self.with_params(e)?;
                 self.calls.push((template, params.iter().filter(|p| !p.tunnel).map(|p| p.name.clone()).collect()));
