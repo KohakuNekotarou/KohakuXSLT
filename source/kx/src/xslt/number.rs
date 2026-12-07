@@ -41,6 +41,9 @@ pub(crate) struct NumberC {
     /// The instruction's number among the stylesheet's xsl:number instructions: its tables' key.
     pub id: usize,
     pub value: Option<Expr>,
+    /// XSLT 1.0 behavior of value (section 12.2): its first item only, and NaN written for none or for one that is
+    /// no integer.
+    pub first: bool,
     pub select: Option<Expr>,
     pub level: Level,
     pub count: Option<Vec<Pattern>>,
@@ -132,6 +135,7 @@ impl Compiler {
         let number = NumberC {
             id: self.numbers,
             value,
+            first: self.version_1_0(e),
             select,
             level,
             count,
@@ -268,27 +272,36 @@ fn looked_up(table: &[(u32, u32)], index: u32) -> u32 {
 }
 
 /// The integer of a value of xsl:number's value attribute (section 12.2): xs:integer(round(number($V))) - an
-/// xs:integer as it is - and XTDE0980 for one that is no integer, or below zero.
-fn place(item: &Item) -> Result<Integer, XPathError> {
-    let refused = || XPathError::new("XTDE0980", "a value of xsl:number's value attribute is no integer of 0 or more");
+/// xs:integer as it is; None for one that is no integer.
+fn integer_of(item: &Item) -> Option<Integer> {
     let Item::Atomic(a) = item else {
-        return Err(refused());
+        return None;
     };
     if let Some(i) = a.as_integer() {
-        return if i.sign() < 0 { Err(refused()) } else { Ok(i.clone()) };
+        return Some(i.clone());
     }
     let d = cast(a, Type::Double, None).ok().and_then(|d| d.as_double()).unwrap_or(f64::NAN);
     let r = round_half_up(d);
-    if !r.is_finite() || r < 0.0 {
-        return Err(refused());
+    r.is_finite().then(|| Integer::from_f64(r))
+}
+
+/// integer_of, and XTDE0980 for a value that is no integer, or below zero. lenient (XSLT 1.0 behavior): one that
+/// is no integer is None, to be written NaN.
+fn place(item: &Item, lenient: bool) -> Result<Option<Integer>, XPathError> {
+    let refused = || XPathError::new("XTDE0980", "a value of xsl:number's value attribute is no integer of 0 or more");
+    match integer_of(item) {
+        Some(i) if i.sign() < 0 => Err(refused()),
+        Some(i) => Ok(Some(i)),
+        None if lenient => Ok(None),
+        None => Err(refused()),
     }
-    Ok(Integer::from_f64(r))
 }
 
 impl Transformer {
     /// xsl:number (section 12): the place marker - from value, or the selected node's place - rebased by start-at and
     /// written by the format attributes, as a text node.
     pub(super) fn number(&self, n: &NumberC, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let mut not_a_number = false;
         let mut numbers: Vec<Integer> = match &n.value {
             Some(value) => {
                 let value = self.eval(value, ctx)?;
@@ -296,7 +309,18 @@ impl Transformer {
                 for item in &value {
                     atomize(item, &mut atoms)?;
                 }
-                atoms.iter().map(place).collect::<Result<_, _>>()?
+                if n.first {
+                    atoms.truncate(1);
+                    not_a_number = atoms.is_empty();
+                }
+                let mut numbers = Vec::with_capacity(atoms.len());
+                for atom in &atoms {
+                    match place(atom, n.first)? {
+                        Some(i) => numbers.push(i),
+                        None => not_a_number = true,
+                    }
+                }
+                numbers
             }
             None => {
                 let node = match &n.select {
@@ -346,6 +370,11 @@ impl Transformer {
             _ => None,
         };
         let language = lang.as_deref().and_then(|l| language(Some(l.trim_matches(xmlchars::is_whitespace)))).unwrap_or(Language::En);
+        if not_a_number {
+            // The one value XSLT 1.0 behavior keeps, where its number would be: after the prefix, before the suffix.
+            let (prefix, suffix) = affixes(&format);
+            return out.text(&format!("{prefix}NaN{suffix}"));
+        }
         out.text(&format_place_marker(&numbers, &format, language, ordinal, grouping.as_ref()))
     }
 
@@ -491,10 +520,10 @@ fn is_alphanumeric(c: char) -> bool {
     matches!(general_category(c), Some(Lu | Ll | Lt | Lm | Lo | Nd | Nl | No))
 }
 
-/// The place marker written by the format attribute (section 12.4): split into alphanumeric format tokens and the
-/// non-alphanumeric prefix, separators and suffix; the nth number written by the nth token (the last for the ones
-/// after), after the separator before that token ("." before the first).
-pub(crate) fn format_place_marker(numbers: &[Integer], format: &str, language: Language, ordinal: bool, grouping: Option<&(String, usize)>) -> String {
+/// A format attribute split (section 12.4) into its non-alphanumeric prefix, its alphanumeric format tokens - each
+/// with the separator before it ("" before the first) - and its suffix. One with no format token is a prefix that
+/// is the suffix too, around the token "1".
+fn format_tokens(format: &str) -> (&str, Vec<(&str, &str)>, &str) {
     let mut runs: Vec<(bool, &str)> = Vec::new();
     let mut start = 0;
     let mut kind = None;
@@ -530,6 +559,20 @@ pub(crate) fn format_place_marker(numbers: &[Integer], format: &str, language: L
         suffix = prefix;
         tokens.push(("", "1"));
     }
+    (prefix, tokens, suffix)
+}
+
+/// The prefix and the suffix of a format attribute.
+fn affixes(format: &str) -> (&str, &str) {
+    let (prefix, _, suffix) = format_tokens(format);
+    (prefix, suffix)
+}
+
+/// The place marker written by the format attribute (section 12.4): the nth number written by the nth format token
+/// (the last for the ones after), after the separator before that token ("." before the first), between the prefix
+/// and the suffix.
+pub(crate) fn format_place_marker(numbers: &[Integer], format: &str, language: Language, ordinal: bool, grouping: Option<&(String, usize)>) -> String {
+    let (prefix, tokens, suffix) = format_tokens(format);
     let mut out = String::from(prefix);
     for (i, number) in numbers.iter().enumerate() {
         let k = i.min(tokens.len() - 1);

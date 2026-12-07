@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
-use super::compat::{make_compat_arithmetic, make_compat_function_call, make_compat_general_compare, make_compat_unary};
-use super::context::{CODEPOINT_COLLATION, DynamicContext, Focus, StaticContext};
+use super::compat::{converts, make_compat_arithmetic, make_compat_function_call, make_compat_general_compare, make_compat_range, make_compat_unary};
+use super::context::{CODEPOINT_COLLATION, DynamicContext, FN_NAMESPACE, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
 use super::expr_call::{ArrowStep, make_arrow_chain, make_function_call};
 use super::expr_core::*;
@@ -373,7 +373,7 @@ impl<'a> Compiler<'a> {
     fn range(&mut self, ast: &Ast) -> C {
         let from = self.compile(&ast.children[0])?;
         let to = self.compile(&ast.children[1])?;
-        Ok(make_range(from, to, place_of(ast)))
+        Ok(if self.sc.compatibility { make_compat_range(from, to, place_of(ast)) } else { make_range(from, to, place_of(ast)) })
     }
 
     #[inline(never)]
@@ -461,12 +461,28 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn function_call(&mut self, call: &Ast) -> C {
         let args = self.arguments(&call.children)?;
-        let (def, name, site) = self.find_function(call, args.len())?;
+        let (def, name, site) = match self.find_function(call, args.len()) {
+            Ok(found) => found,
+            Err(e) => return self.missing_function(call, e),
+        };
         if args.iter().any(Option::is_none) {
             return Ok(make_partial_static_call(def, name, args, site, place_of(call)));
         }
         let args = args.into_iter().flatten().collect();
-        Ok(if self.sc.compatibility { make_compat_function_call(def, args, site, place_of(call)) } else { make_function_call(def, args, site, place_of(call)) })
+        Ok(if self.sc.compatibility && converts(&def) { make_compat_function_call(def, args, site, place_of(call)) } else { make_function_call(def, args, site, place_of(call)) })
+    }
+
+    /// What a call of a function that is not there (error: find_function's) compiles to: the error - or, where the
+    /// host has it so and the function is outside the fn namespace, an expression that raises the host's error when
+    /// it is evaluated (StaticContext::missing_function).
+    fn missing_function(&self, call: &Ast, error: XPathError) -> C {
+        let Some(code) = self.sc.missing_function.filter(|_| error.code == "XPST0017") else {
+            return Err(error);
+        };
+        if self.uri_of(&call.name, &self.sc.default_function_namespace, call)? == FN_NAMESPACE {
+            return Err(error);
+        }
+        Ok(make_raise(XPathError::new(code, error.message), place_of(call)))
     }
 
     /// The function name names with arity arguments (the name as the specification's prefix writes it, for a
@@ -504,8 +520,13 @@ impl<'a> Compiler<'a> {
         for call in &ast.children[1..] {
             if call.kind == AstKind::FunctionCall {
                 let args = self.arguments(&call.children)?;
-                let (def, name, site) = self.find_function(call, args.len() + 1)?;
-                steps.push(ArrowStep::Static { def, name, args, site, compatible: self.sc.compatibility });
+                let (def, name, site) = match self.find_function(call, args.len() + 1) {
+                    Ok(found) => found,
+                    // The whole chain is the error: evaluated, it calls the function.
+                    Err(e) => return self.missing_function(call, e),
+                };
+                let compatible = self.sc.compatibility && converts(&def);
+                steps.push(ArrowStep::Static { def, name, args, site, compatible });
             } else {
                 // DynamicCall: the function expression, then the arguments.
                 let function = self.compile(&call.children[0])?;

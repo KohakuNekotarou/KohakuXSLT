@@ -34,6 +34,8 @@ pub(crate) struct SortKey {
     pub case_order: Option<Avt>,
     pub data_type: Option<Avt>,
     pub stable: Option<Avt>,
+    /// XSLT 1.0 behavior: a sort key value of more than one item is its first item (section 13.1.2).
+    pub first: bool,
     /// The element's base URI (a relative collation URI is resolved against it) and the default collation in effect
     /// there.
     pub base_uri: String,
@@ -97,7 +99,7 @@ pub(super) fn fixed(avt: &Avt) -> Option<String> {
     for part in &avt.0 {
         match part {
             AvtPart::Text(t) => out.push_str(t),
-            AvtPart::Expr(_) => return None,
+            AvtPart::Expr(_) | AvtPart::First(_) => return None,
         }
     }
     Some(out)
@@ -164,7 +166,7 @@ impl Compiler {
             let mut next = || avts.next().flatten();
             let (order, lang, collation, case_order, data_type, stable) = (next(), next(), next(), next(), next(), next());
             let default_collation = self.static_context(s)?.default_collation;
-            keys.push(SortKey { select, body, order, lang, collation, case_order, data_type, stable, base_uri: self.element_base_uri(s), default_collation, bindings });
+            keys.push(SortKey { select, body, order, lang, collation, case_order, data_type, stable, first: self.version_1_0(s), base_uri: self.element_base_uri(s), default_collation, bindings });
         }
         Ok(keys)
     }
@@ -313,7 +315,7 @@ impl Transformer {
     }
 
     /// The sort key values of the context item (section 13.1.1): each component's select (or content) atomized,
-    /// converted as its data-type says (XTTE1020 for more than one item).
+    /// converted as its data-type says (XTTE1020 for more than one item - the first of them with XSLT 1.0 behavior).
     pub(super) fn sort_values(&self, keys: &[SortKey], orders: &[KeyOrder], ctx: &mut Ctx<'_>) -> Result<SortValues, XPathError> {
         let mut out = Vec::with_capacity(keys.len());
         for (key, order) in keys.iter().zip(orders) {
@@ -332,7 +334,10 @@ impl Transformer {
                 atomize(item, &mut atoms)?;
             }
             if atoms.len() > 1 {
-                return Err(XPathError::new("XTTE1020", format!("a sort key value is a sequence of {} items", atoms.len())));
+                if !key.first {
+                    return Err(XPathError::new("XTTE1020", format!("a sort key value is a sequence of {} items", atoms.len())));
+                }
+                atoms.truncate(1);
             }
             let atom = match atoms.pop() {
                 Some(Item::Atomic(a)) => Some(a),

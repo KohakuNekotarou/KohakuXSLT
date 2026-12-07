@@ -87,7 +87,7 @@ fn fixed(avt: &Avt) -> Option<String> {
         .iter()
         .map(|part| match part {
             AvtPart::Text(text) => Some(text.as_str()),
-            AvtPart::Expr(_) => None,
+            AvtPart::Expr(_) | AvtPart::First(_) => None,
         })
         .collect()
 }

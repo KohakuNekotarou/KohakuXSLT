@@ -165,7 +165,7 @@ impl Compiler {
         let test = self.required_xpath(e, "test")?;
         let error_code = self.optional_avt(e, "error-code")?;
         let bindings = self.bindings(e);
-        let value = Content { select: self.optional_xpath(e, "select")?, body: self.body(e)?, separator: None, spaced: false };
+        let value = Content { select: self.optional_xpath(e, "select")?, body: self.body(e)?, separator: None, spaced: false, first: false };
         Ok(Instr::Assert(Box::new(AssertC { test, value, error_code, bindings })))
     }
 }

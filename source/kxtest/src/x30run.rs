@@ -91,7 +91,7 @@ fn has(kind: &str, value: &str) -> bool {
         // disabling_output_escaping: XSLT 3.0 section 26.2, for final result trees that are serialized.
         // dtd: the reader takes the attribute types of a document type declaration (ID attributes have is-id).
         // XML_1.1: the reader takes version="1.1" documents and the serializer writes them.
-        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1" | "dynamic_evaluation"),
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1" | "backwards_compatibility" | "dynamic_evaluation"),
         // The two test sets that declare it (unicode-90: 9.0, regex-classes: 6.0, with expected documents by
         // version in folders 3.1, 5.2 and 6.0) hold results made from that version's character database. This
         // processor's is Unicode 16: the results of another version are not its own.
@@ -274,7 +274,10 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                         _ => load_source(&path.to_string_lossy()).inspect(|d| *last = Some((path.clone(), d.clone()))),
                     }
                 } else if let Some(content) = child_elements(&child).into_iter().find(|c| local_name(c) == "content") {
-                    let base = file_uri(&folder.join("_content.xml"));
+                    // The content is in the test set's file: that is its base URI (backwards-041 asks for it), written
+                    // as the URIs of the files beside it are.
+                    let own = content.doc.base_uri().rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).unwrap_or("_content.xml");
+                    let base = file_uri(&folder.join(own));
                     parse_document(content.string_value().as_bytes(), &ParseOptions { base_uri: base, ..ParseOptions::default() }).map_err(|e| e.describe())
                 } else {
                     continue;
@@ -1100,6 +1103,7 @@ mod tests {
     fn a_dtd_and_xml_1_1_are_claimed() {
         assert!(has("feature", "dtd"));
         assert!(has("feature", "XML_1.1"));
+        assert!(has("feature", "backwards_compatibility"));
         assert!(!has("feature", "streaming"));
     }
 

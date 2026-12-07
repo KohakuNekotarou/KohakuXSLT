@@ -95,6 +95,10 @@ fn arguments_of_static_function_calls() {
     // A number expected (xs:numeric): fn:number of it too, as the functions of XPath 1.0 had it.
     assert_eq!(both("round('3.7')"), pair("double 4", "XPTY0004"));
     assert_eq!(both("floor(/r/n)"), pair("double 10", "XPTY0004"));
+    // No number at all is NaN, as a node-set that selects nothing was.
+    assert_eq!(both("floor(/r/none)"), pair("double NaN", "()"));
+    assert_eq!(both("round(())"), pair("double NaN", "()"));
+    assert_eq!(both("string(abs(/r/none))"), pair("string \"NaN\"", "string \"\""));
     // An argument of the expected type is left as it is.
     assert_eq!(both("string-length('ab')"), pair("integer 2", "integer 2"));
     assert_eq!(both("round(2.5)"), pair("decimal 3", "decimal 3"));
@@ -108,6 +112,16 @@ fn arguments_of_static_function_calls() {
     assert_eq!(both("for-each(12, string-length#1)"), pair("XPTY0004", "XPTY0004"));
     // The body of an inline function is in the mode of the expression it is written in.
     assert_eq!(both("(function($x) { $x + '1' })(1)"), pair("double 2", "XPTY0004"));
+}
+
+#[test]
+fn range_operands() {
+    // Section 3.4.1: each operand is converted as an argument where xs:integer? is expected - the first item.
+    assert_eq!(both("count((1 to 5) to (3, 4))"), pair("integer 3", "XPTY0004"));
+    assert_eq!(both("count(1 to ())"), pair("integer 0", "integer 0"));
+    assert_eq!(both("count(/r/a to 3)"), pair("integer 3", "XPTY0004"));
+    // No more than that: a string is no integer in either mode.
+    assert_eq!(both("1 to '3'"), pair("XPTY0004", "XPTY0004"));
 }
 
 #[test]

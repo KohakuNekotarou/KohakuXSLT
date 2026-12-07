@@ -29,6 +29,9 @@ pub(crate) struct KeyDef {
     pub composite: bool,
     /// The collation's absolute URI.
     pub collation: String,
+    /// The key is processed in backwards compatible mode (section 20.2.2: one of its declarations has XSLT 1.0
+    /// behavior, and it is not composite): its key values, and the values asked for, are cast to strings.
+    pub strings: bool,
 }
 
 /// One xsl:key declaration: its match pattern and its key specifier (use, or the content), which sees its own local
@@ -112,7 +115,7 @@ impl Compiler {
             None => self.static_context(e)?.default_collation,
         };
         let part = KeyPart { patterns, use_expr, body, frame_size: self.frame_size };
-        self.key_parts.push((name, composite, collation, part));
+        self.key_parts.push((name, composite, collation, self.version_1_0(e), part));
         Ok(())
     }
 
@@ -120,16 +123,25 @@ impl Compiler {
     /// of composite (XTSE1222).
     pub(super) fn keys(&mut self) -> Result<Vec<KeyDef>, XPathError> {
         let mut keys: Vec<KeyDef> = Vec::new();
-        for (name, composite, collation, part) in std::mem::take(&mut self.key_parts) {
+        for (name, composite, collation, backwards, part) in std::mem::take(&mut self.key_parts) {
+            let strings = backwards && !composite;
             match keys.iter_mut().find(|k| k.name.uri == name.uri && k.name.local == name.local) {
                 Some(k) if k.collation != collation => return Err(static_error("XTSE1220", format!("the xsl:key declarations named {} have different collations", name.local))),
                 Some(k) if k.composite != composite => return Err(static_error("XTSE1222", format!("the xsl:key declarations named {} differ in composite", name.local))),
-                Some(k) => k.parts.push(part),
-                None => keys.push(KeyDef { instance: self.instance, name, parts: vec![part], composite, collation }),
+                Some(k) => {
+                    k.strings |= strings;
+                    k.parts.push(part);
+                }
+                None => keys.push(KeyDef { instance: self.instance, name, parts: vec![part], composite, collation, strings }),
             }
         }
         Ok(keys)
     }
+}
+
+/// values, each cast to xs:string: the values of a key processed in backwards compatible mode (section 20.2.2).
+pub(super) fn as_strings(values: Vec<Atomic>) -> Vec<Atomic> {
+    values.into_iter().map(|a| if a.ty() == crate::xdm::types::Type::String { a } else { Atomic::string(a.canonical()) }).collect()
 }
 
 /// The nodes of the tree under root in document order, each element's namespace nodes (when namespaces says so: only
@@ -181,7 +193,10 @@ impl Transformer {
                     if !s.patterns_match(&part.patterns, &item, ctx)? {
                         continue;
                     }
-                    let values = s.key_values(part, item.clone(), ctx)?;
+                    let mut values = s.key_values(part, item.clone(), ctx)?;
+                    if key.strings {
+                        values = as_strings(values);
+                    }
                     let values = if key.composite { vec![values] } else { values.into_iter().map(|v| vec![v]).collect() };
                     for value in values {
                         let bucket = value.iter().map(|a| group_bucket(a, tz, &collation)).collect::<Result<Vec<_>, _>>()?;

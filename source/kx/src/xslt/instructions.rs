@@ -310,6 +310,9 @@ pub(crate) struct Content {
     pub separator: Option<Avt>,
     /// The default separator is a space for content too (xsl:comment, xsl:processing-instruction, xsl:namespace).
     pub spaced: bool,
+    /// XSLT 1.0 behavior of an xsl:value-of with select and no separator: the first item of the atomized value
+    /// only (section 11.4.3).
+    pub first: bool,
 }
 
 /// A variable's value (section 9.3): select's, or the content's (a temporary tree without as), converted to as.
@@ -349,4 +352,6 @@ pub(crate) struct Avt(pub Vec<AvtPart>);
 pub(crate) enum AvtPart {
     Text(String),
     Expr(Expr),
+    /// An expression of an element with XSLT 1.0 behavior: the first item of its atomized value (section 5.6.1).
+    First(Expr),
 }

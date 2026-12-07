@@ -48,6 +48,10 @@ pub struct StaticContext {
     /// XPath 1.0 compatibility mode (section 2.1.1): the conversions of XPath 1.0 for the arguments of static
     /// function calls, the operands of arithmetic and general comparisons (xpath::compat).
     pub compatibility: bool,
+    /// The code of the error a call of a function that is not there raises when it is evaluated, where the host
+    /// has it so for a function outside the fn namespace (XSLT 3.0 section 3.9.1); None: XPST0017 when the
+    /// expression is compiled.
+    pub missing_function: Option<&'static str>,
 }
 
 /// The statically known decimal formats (XPath 3.1 section 2.1.1): the unnamed one, and the named ones by
@@ -82,6 +86,7 @@ impl Default for StaticContext {
             decimal_formats: None,
             default_collation: CODEPOINT_COLLATION.to_owned(),
             compatibility: false,
+            missing_function: None,
         }
     }
 }

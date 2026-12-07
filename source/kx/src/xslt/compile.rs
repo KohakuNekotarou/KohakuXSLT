@@ -153,7 +153,7 @@ pub(super) struct Compiler {
     pub(super) set_names: Vec<QNameValue>,
     pub(super) set_parts: Vec<Vec<(u32, super::instructions::AttributeSetPart)>>,
     /// The xsl:key declarations read: each one's name, composite, collation and pattern and key specifier.
-    pub(super) key_parts: Vec<(QNameValue, bool, String, super::keys::KeyPart)>,
+    pub(super) key_parts: Vec<(QNameValue, bool, String, bool, super::keys::KeyPart)>,
     /// The statically known decimal formats the xsl:decimal-format declarations make (None: there are none).
     pub(super) decimal_formats: Option<Arc<crate::xpath::context::DecimalFormats>>,
     /// The character maps, expanded (section 26.1): known before any output definition or instruction is read.
@@ -164,7 +164,7 @@ pub(super) struct Compiler {
     pub(super) iterations: Vec<Vec<super::iterate::IterationParam>>,
     pub(super) rules: Vec<(Rule, RuleModes)>,
     /// Each xsl:call-template: the template, and the non-tunnel parameters it passes (checked when all are read).
-    pub(super) calls: Vec<(usize, Vec<QNameValue>)>,
+    pub(super) calls: Vec<(usize, Vec<QNameValue>, bool)>,
     /// The global variables and parameters, in declaration order (known before any expression is compiled).
     pub(super) globals: Vec<QNameValue>,
     /// The functions an expression may call: XSLT's and the stylesheet's own.
@@ -730,10 +730,10 @@ impl Compiler {
         let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given, &mut named_outputs)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
         self.enter(0);
         // A call to a template another instance is still to compile is checked when all have finished.
-        for (t, passed) in std::mem::take(&mut self.calls) {
+        for (t, passed, lenient) in std::mem::take(&mut self.calls) {
             match &self.build.templates[t] {
-                Some(template) => check_call(template, &passed)?,
-                None => self.build.calls.push((t, passed)),
+                Some(template) => check_call(template, &passed, lenient)?,
+                None => self.build.calls.push((t, passed, lenient)),
             }
         }
         self.visibilities()?;
@@ -872,14 +872,21 @@ impl Compiler {
         None
     }
 
-    /// For an element of XSLT 1.0 behavior (section 3.9: the effective version 1.0), the instruction that is XTDE0160
-    /// when it is evaluated: this processor has no backwards compatible behavior for XSLT 1.0. 2.0 behavior is 3.0's,
-    /// and another version below 3.0 is taken as 2.0 (implementation-defined). None for another element.
-    pub(super) fn backwards(&self, e: u32) -> Option<Instr> {
-        let v = self.effective_version(e).filter(|v| version_one(Some(v)))?.trim().to_owned();
-        let (uri, local) = self.name(e);
-        let name = if uri == XSLT_NAMESPACE { format!("xsl:{local}") } else { local.to_owned() };
-        Some(Instr::Fail { code: "XTDE0160", message: format!("{name} has the effective version {v}, and this processor has no backwards compatible behavior for it") })
+    /// Whether e is processed with XSLT 1.0 behavior (section 3.9): its effective version is 1.0 - or another one
+    /// below 2.0, which the specification leaves to the implementation and XSLT 2.0 gave this behavior. 2.0 behavior
+    /// is 3.0's (section 3.9.2), and so is that of a version between the two.
+    pub(super) fn version_1_0(&self, e: u32) -> bool {
+        self.effective_version(e).is_some_and(|v| v.trim().parse::<f64>().is_ok_and(|v| v < 2.0))
+    }
+
+    /// The static context sc of an expression or a pattern in an attribute of e, as XSLT 1.0 behavior has it when e
+    /// has that behavior (sections 3.9.1, 5.5.3): XPath 1.0 compatibility mode, and a call of a function that is not
+    /// there XTDE1425 when it is evaluated (section 24.1.2).
+    pub(super) fn behave_1_0(&self, e: u32, sc: &mut StaticContext) {
+        if self.version_1_0(e) {
+            sc.compatibility = true;
+            sc.missing_function = Some("XTDE1425");
+        }
     }
 
     /// The attributes of the stylesheet's elements (sections 3.5, 3.13, 11.1.2), before anything is compiled: from
@@ -1194,7 +1201,7 @@ impl Compiler {
     /// Text of the stylesheet as an instruction: a text value template where expand-text is in effect at e.
     pub(super) fn text_instruction(&mut self, e: u32, text: &str) -> Result<Instr, XPathError> {
         if self.expands_text(e) {
-            let avt = self.avt(e, text)?;
+            let avt = self.value_template(e, text, false)?;
             return Ok(Instr::TextTemplate(avt));
         }
         Ok(Instr::Text(text.to_owned()))
@@ -1245,10 +1252,7 @@ impl Compiler {
         if conditional {
             body = vec![Instr::Conditional(body)];
         }
-        Ok(match self.backwards(parent) {
-            Some(fail) if !body.is_empty() => vec![fail],
-            _ => body,
-        })
+        Ok(body)
     }
 
     /// Whether whitespace text in parent, after the node before (if any) and ending with last, goes whatever
@@ -1291,15 +1295,10 @@ impl Compiler {
                     out.push(self.text_instruction(parent, &text)?);
                 }
                 NodeKind::Element => {
-                    let fail = self.backwards(child);
                     if self.name(child).0 == XSLT_NAMESPACE {
                         if let Some(instruction) = self.instruction(child)? {
-                            out.push(fail.unwrap_or(instruction));
+                            out.push(instruction);
                         }
-                    } else if let Some(fail) = fail {
-                        // Still compiled, for its static errors.
-                        self.literal_element(child)?;
-                        out.push(fail);
                     } else if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
                         // An extension instruction (section 24.2): this processor has none, so its fallback.
                         out.push(match self.fallbacks(child)? {
@@ -1354,7 +1353,8 @@ impl Compiler {
             return Err(static_error(both, format!("xsl:{} has both a select attribute and content", self.name(e).1)));
         }
         let spaced = matches!(self.name(e).1, "comment" | "processing-instruction" | "namespace");
-        Ok(Content { select, body, separator, spaced })
+        let first = self.name(e).1 == "value-of" && select.is_some() && separator.is_none() && self.version_1_0(e);
+        Ok(Content { select, body, separator, spaced, first })
     }
 
     /// yes/no attribute (with its default): yes, true, 1 or no, false, 0 (XTSE0020 for anything else).
@@ -1413,9 +1413,6 @@ impl Compiler {
         let body = self.body(e)?;
         if select.is_some() && !body.is_empty() {
             return Err(static_error("XTSE0620", "a variable has both a select attribute and content"));
-        }
-        if let Some(fail) = self.backwards(e) {
-            return Ok(Value { select: None, body: vec![fail], as_type, base_uri: self.element_base_uri(e) });
         }
         Ok(Value { select, body, as_type, base_uri: self.element_base_uri(e) })
     }
@@ -1542,7 +1539,7 @@ impl Compiler {
                 let error_code = self.optional_avt(e, "error-code")?;
                 let bindings = self.bindings(e);
                 // select and the sequence constructor may come together (section 23.1).
-                let value = Content { select: self.optional_xpath(e, "select")?, body: self.body(e)?, separator: None, spaced: false };
+                let value = Content { select: self.optional_xpath(e, "select")?, body: self.body(e)?, separator: None, spaced: false, first: false };
                 Instr::Message { value, terminate, error_code, bindings }
             }
             "sequence" => {
@@ -1600,7 +1597,7 @@ impl Compiler {
                     },
                 };
                 let params = self.with_params(e)?;
-                self.calls.push((template, params.iter().filter(|p| !p.tunnel).map(|p| p.name.clone()).collect()));
+                self.calls.push((template, params.iter().filter(|p| !p.tunnel).map(|p| p.name.clone()).collect(), self.version_1_0(e)));
                 Instr::CallTemplate { template, params }
             }
             "next-match" => Instr::NextMatch { params: self.with_params(e)? },
@@ -1760,7 +1757,16 @@ impl Compiler {
 
     /// The XPath expression text written at e, compiled in e's static context with the variables in scope.
     pub(super) fn xpath(&mut self, e: u32, text: &str) -> Result<Expr, XPathError> {
-        let (sc, vars, base) = self.expression_context(e)?;
+        self.xpath_as(e, text, true)
+    }
+
+    /// Compiler::xpath; attribute: the expression is in an attribute, where XSLT 1.0 behavior is in effect when e has
+    /// it - not in a text node (a text value template: section 3.9.1).
+    fn xpath_as(&mut self, e: u32, text: &str, attribute: bool) -> Result<Expr, XPathError> {
+        let (mut sc, vars, base) = self.expression_context(e)?;
+        if attribute {
+            self.behave_1_0(e, &mut sc);
+        }
         let xpath = compile_xpath(text, &sc)?;
         self.mark_used(base, xpath.used_externals());
         Ok(Expr { xpath, vars })
@@ -1775,7 +1781,8 @@ impl Compiler {
 
     /// Compiler::pattern, and whether the pattern refers to a local variable.
     pub(super) fn pattern_seeing(&mut self, e: u32, text: &str) -> Result<(Vec<Pattern>, bool), XPathError> {
-        let (sc, vars, base) = self.expression_context(e)?;
+        let (mut sc, vars, base) = self.expression_context(e)?;
+        self.behave_1_0(e, &mut sc);
         let mut patterns = Vec::new();
         let mut any_local = false;
         for (mut pattern, _) in compile_pattern(text, &sc, &vars)? {
@@ -1822,8 +1829,16 @@ impl Compiler {
 
     /// An attribute value template written at e (section 5.6): {expr} parts and fixed parts, {{ and }} for braces
     /// (XTSE0350 for a { without its }, XTSE0370 for a } alone). An expression ends at the } that closes it, string
-    /// literals, comments and nested braces (map and function constructors) skipped.
+    /// literals, comments and nested braces (map and function constructors) skipped. With XSLT 1.0 behavior an
+    /// expression gives the first item of its value only (section 5.6.1).
     pub(super) fn avt(&mut self, e: u32, text: &str) -> Result<Avt, XPathError> {
+        self.value_template(e, text, true)
+    }
+
+    /// A value template written at e (section 5.6): in an attribute, or in a text node (a text value template,
+    /// which XSLT 1.0 behavior leaves as it is).
+    fn value_template(&mut self, e: u32, text: &str, attribute: bool) -> Result<Avt, XPathError> {
+        let first = attribute && self.version_1_0(e);
         let chars: Vec<char> = text.chars().collect();
         let mut parts = Vec::new();
         let mut fixed = String::new();
@@ -1841,7 +1856,8 @@ impl Compiler {
                     }
                     let expression: String = chars[i + 1..end].iter().collect();
                     let expression = if blank_expression(&expression) { "()".to_owned() } else { expression };
-                    parts.push(AvtPart::Expr(self.xpath(e, &expression)?));
+                    let expression = self.xpath_as(e, &expression, attribute)?;
+                    parts.push(if first { AvtPart::First(expression) } else { AvtPart::Expr(expression) });
                     i = end + 1;
                 }
                 '}' if chars.get(i + 1) == Some(&'}') => {

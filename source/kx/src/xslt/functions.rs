@@ -315,6 +315,7 @@ fn key_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut 
             _ => None,
         })
         .collect();
+    let values = if transformer.stylesheet.keys[k].strings { super::keys::as_strings(values) } else { values };
     let tz = call.dynamic.implicit_timezone;
     let mut ctx = super::eval::Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
     let index = transformer.key_index(k, &root, &mut ctx)?;
@@ -415,7 +416,7 @@ const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("product-version", env!("CARGO_PKG_VERSION")),
     ("is-schema-aware", "no"),
     ("supports-serialization", "yes"),
-    ("supports-backwards-compatibility", "no"),
+    ("supports-backwards-compatibility", "yes"),
     ("supports-namespace-axis", "yes"),
     ("supports-streaming", "no"),
     ("supports-dynamic-evaluation", "yes"),

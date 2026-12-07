@@ -761,6 +761,7 @@ impl Compiler {
         }
         if let Some(text) = match_text {
             let mut sc = self.static_context(e)?;
+            self.behave_1_0(e, &mut sc);
             let vars = self.global_variables(&mut sc);
             let alternatives = compile_pattern(&text, &sc, &vars)?;
             let modes = self.template_modes(e)?;

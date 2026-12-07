@@ -38,7 +38,7 @@ pub(super) struct Build {
     pub modes: Vec<ModeSlot>,
     /// Each xsl:call-template to a template that was not compiled when the call's instance finished: the template,
     /// and the non-tunnel parameters passed (checked when all the instances have).
-    pub calls: Vec<(usize, Vec<QNameValue>)>,
+    pub calls: Vec<(usize, Vec<QNameValue>, bool)>,
     pub keys: Vec<KeyDef>,
     pub accumulators: Vec<Accumulator>,
     /// The package instances begun.
@@ -87,11 +87,12 @@ pub(super) fn reserve<T>(table: &mut Vec<Option<T>>, count: usize) -> usize {
     first
 }
 
-/// XTSE0680 and XTSE0690 (section 10.1.1): an xsl:call-template that passes the non-tunnel parameters named passed
-/// to template.
-pub(super) fn check_call(template: &Template, passed: &[QNameValue]) -> Result<(), XPathError> {
+/// XTSE0680 and XTSE0690 (section 10.1.2): an xsl:call-template that passes the non-tunnel parameters named passed
+/// to template. lenient: the instruction has XSLT 1.0 behavior, where a parameter the template does not declare is
+/// no error.
+pub(super) fn check_call(template: &Template, passed: &[QNameValue], lenient: bool) -> Result<(), XPathError> {
     let params = &template.params;
-    if let Some(n) = passed.iter().find(|n| !params.iter().any(|p| !p.tunnel && same_name(&p.name, n))) {
+    if !lenient && let Some(n) = passed.iter().find(|n| !params.iter().any(|p| !p.tunnel && same_name(&p.name, n))) {
         return Err(static_error("XTSE0680", format!("xsl:call-template passes {}, which the template does not declare", n.local)));
     }
     if let Some(p) = params.iter().find(|p| p.required && !p.tunnel && !passed.iter().any(|n| same_name(&p.name, n))) {
@@ -132,8 +133,8 @@ impl Build {
 
     pub(super) fn finish(self, top: Top) -> Result<Stylesheet, XPathError> {
         let templates = filled(self.templates, "a template")?;
-        for (t, passed) in &self.calls {
-            check_call(&templates[*t], passed)?;
+        for (t, passed, lenient) in &self.calls {
+            check_call(&templates[*t], passed, *lenient)?;
         }
         let mut modes = self.modes;
         for (i, (_, which)) in self.rules.iter().enumerate() {

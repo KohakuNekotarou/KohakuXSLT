@@ -183,8 +183,8 @@ impl Transformer {
     /// 3.1 section 3; another encoding has none, and the parameter is ignored).
     pub fn serialize(&self, results: &Results, dc: &mut DynamicContext) -> Result<String, XPathError> {
         match &results.principal_format {
-            Some(format) => self.serialize_items(&results.principal, format, dc),
-            None => self.serialize_items(&results.principal, &self.stylesheet.unnamed_format(), dc),
+            Some(format) => self.serialize_items(&results.principal, format, true, dc),
+            None => self.serialize_items(&results.principal, &self.stylesheet.unnamed_format(), false, dc),
         }
     }
 
@@ -196,10 +196,12 @@ impl Transformer {
 
     /// A secondary result serialized by its format, as serialize serializes the principal result.
     pub fn serialize_secondary(&self, s: &SecondaryResult, dc: &mut DynamicContext) -> Result<String, XPathError> {
-        self.serialize_items(&s.items, &s.format, dc)
+        self.serialize_items(&s.items, &s.format, true, dc)
     }
 
-    fn serialize_items(&self, items: &[Item], format: &OutputFormat, dc: &mut DynamicContext) -> Result<String, XPathError> {
+    /// explicit: an xsl:result-document made the result. For one made implicitly by a stylesheet whose version is
+    /// 1.0, html in the XHTML namespace does not make the default method xhtml (section 26.1).
+    fn serialize_items(&self, items: &[Item], format: &OutputFormat, explicit: bool, dc: &mut DynamicContext) -> Result<String, XPathError> {
         let mut params = format.params.clone();
         if !format.method_given
             && let [Item::Node(root)] = items
@@ -218,7 +220,7 @@ impl Transformer {
                 let e = NodeRef::node(doc, c);
                 if e.namespace_uri().is_empty() && e.local_name().eq_ignore_ascii_case("html") {
                     params.method = Method::Html;
-                } else if self.stylesheet.xhtml_by_default && e.namespace_uri() == crate::serialize::html::XHTML_NAMESPACE && e.local_name() == "html" {
+                } else if (explicit || self.stylesheet.xhtml_by_default) && e.namespace_uri() == crate::serialize::html::XHTML_NAMESPACE && e.local_name() == "html" {
                     params.method = Method::Xhtml;
                 }
             }
@@ -329,6 +331,22 @@ impl Transformer {
         Ok(atoms.iter().map(|a| if let Item::Atomic(a) = a { a.canonical() } else { String::new() }).collect())
     }
 
+    /// The first item of the atomized value of items as a string, nothing when there is none: what XSLT 1.0 behavior
+    /// takes of a value (sections 5.6.1, 11.4.3).
+    fn first_string(items: &[Item]) -> Result<String, XPathError> {
+        let mut atoms = Sequence::new();
+        for item in items {
+            atomize(item, &mut atoms)?;
+            if !atoms.is_empty() {
+                break;
+            }
+        }
+        Ok(match atoms.first() {
+            Some(Item::Atomic(a)) => a.canonical(),
+            _ => String::new(),
+        })
+    }
+
     /// A sequence's strings as simple content takes them (section 5.7.2): zero-length text nodes discarded, adjacent
     /// text nodes merged, then atomized and cast to strings.
     fn simple_strings(items: &[Item]) -> Result<Vec<String>, XPathError> {
@@ -362,6 +380,10 @@ impl Transformer {
                     let value = self.eval(e, ctx)?;
                     out.push_str(&Self::simple_strings(&value)?.join(" "));
                 }
+                AvtPart::First(e) => {
+                    let value = self.eval(e, ctx)?;
+                    out.push_str(&Self::first_string(&value)?);
+                }
             }
         }
         Ok(out)
@@ -370,6 +392,10 @@ impl Transformer {
     /// Simple content's string (section 5.7.2): its strings joined by the separator (a space for select, nothing for
     /// content, when the instruction gives none).
     fn content(&self, content: &Content, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
+        if let (true, Some(select)) = (content.first, &content.select) {
+            let value = self.eval(select, ctx)?;
+            return Self::first_string(&value);
+        }
         let separator = match &content.separator {
             Some(s) => self.avt(s, ctx)?,
             None if content.select.is_some() || content.spaced => " ".to_owned(),

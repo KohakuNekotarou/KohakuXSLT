@@ -1,9 +1,11 @@
 //! XPath 1.0 compatibility mode (XPath 3.1 section 2.1.1): what an expression compiled with
-//! StaticContext::compatibility does differently. The specification names the mode in four places:
+//! StaticContext::compatibility does differently. The specification names the mode in four places, and a range
+//! expression converts its operands by the rules of the first:
 //!
 //! | section | with the mode |
 //! |---|---|
 //! | 3.1.5.2 function conversion rules | an argument of a static function call that is not of the expected type: its first item when one item (or none) is expected; fn:string of it when xs:string(?) is; fn:number of it when xs:double(?) is - and then the rules of every call |
+//! | 3.4.1 range expressions | an operand is converted as an argument where xs:integer? is expected: its first item |
 //! | 3.5 arithmetic expressions | an operand is atomized; empty, it is NaN; its first item is taken; a boolean, a string, a decimal, a float or an untyped value is made a double by fn:number |
 //! | 3.7.2 general comparisons | beside a single boolean the other operand is its effective boolean value; then both are atomized; for <, <=, > and >= every value is made a double by fn:number; a pair is compared as doubles when one is a number, as strings when one is a string or both are untyped, an untyped value beside any other as that other's type |
 //! | 3.8 logical expressions | the operands are evaluated in order, the second not when the first decides (the order of this processor in either mode: nothing here) |
@@ -11,13 +13,17 @@
 //! The mode is the expression's: an inline function's body has it too, a dynamic function call and a partial
 //! application convert as without it (the note of section 3.1.5.2). Each of the first three is an expression of its
 //! own here, made when the expression is compiled; the expressions without the mode are the ones they were.
+//!
+//! The arguments converted are those of the functions of the specifications. A function the host declares in a
+//! namespace of its own takes its arguments by the rules without the mode (XSLT 3.0 sections 5.2 and 10.3.2, of
+//! xsl:function).
 
 use std::sync::Arc;
 
-use super::context::{DynamicContext, Focus};
+use super::context::{ARRAY_NAMESPACE, DynamicContext, FN_NAMESPACE, Focus, MAP_NAMESPACE, MATH_NAMESPACE};
 use super::expr::{Expr, ExprPtr, NamespacesPtr, atomize_into, placed};
 use super::expr_call::invoke;
-use super::expr_core::comparison_collation;
+use super::expr_core::{comparison_collation, make_range};
 use super::functions::{CallSite, FunctionDef};
 use super::sequence_types::{ItemTypeCKind, SeqTypeC, matches_sequence};
 use crate::collation::Collation;
@@ -25,7 +31,7 @@ use crate::core::error::{Place, XPathError};
 use crate::xdm::cast::{PrefixResolver, cast};
 use crate::xdm::item::{Atomic, Item, Sequence, effective_boolean_value, string_value};
 use crate::xdm::operators::{ArithOp, CompareOp, arithmetic, compare_as_strings, negate, unary_plus, value_compare};
-use crate::xdm::types::Type;
+use crate::xdm::types::{Type, XS_NAMESPACE};
 
 /// fn:number of a: the value cast to xs:double, NaN when it cannot be.
 fn number(a: &Atomic) -> Atomic {
@@ -169,13 +175,19 @@ pub fn make_compat_general_compare(op: CompareOp, left: ExprPtr, right: ExprPtr,
 /// An argument of a static function call converted as the mode has it (section 3.1.5.2), before the function
 /// conversion rules of every call: left as it is when it is of the expected type; else its first item when one item
 /// (or none) is expected, fn:string of that for xs:string, fn:number of it for xs:double - and for xs:numeric, the
-/// type of the functions whose parameter XPath 1.0 had as a number (fn:round, fn:floor, fn:ceiling).
+/// type of the functions whose parameter XPath 1.0 had as a number (fn:round, fn:floor, fn:ceiling). Where a number
+/// is expected an empty sequence is NaN too, though the type has it: the number XPath 1.0 made of a node-set that
+/// selects nothing (xslt30-test version-021, xpath-compat-0302).
 pub fn convert_argument(mut value: Sequence, expected: &SeqTypeC) -> Result<Sequence, XPathError> {
-    if expected.empty_sequence || !matches!(expected.occurrence, None | Some('?')) || matches_sequence(&value, expected) {
+    let atomic = |ty: Type| expected.item.kind == ItemTypeCKind::Atomic && expected.item.atomic == ty;
+    let number_expected = atomic(Type::Double) || expected.item.kind == ItemTypeCKind::Numeric;
+    if expected.empty_sequence || !matches!(expected.occurrence, None | Some('?')) {
+        return Ok(value);
+    }
+    if matches_sequence(&value, expected) && !(number_expected && value.is_empty()) {
         return Ok(value);
     }
     value.truncate(1);
-    let atomic = |ty: Type| expected.item.kind == ItemTypeCKind::Atomic && expected.item.atomic == ty;
     if atomic(Type::String) {
         let text = match value.first() {
             Some(item) => string_value(item)?,
@@ -183,7 +195,7 @@ pub fn convert_argument(mut value: Sequence, expected: &SeqTypeC) -> Result<Sequ
         };
         return Ok(vec![Item::Atomic(Atomic::string(text))]);
     }
-    if atomic(Type::Double) || expected.item.kind == ItemTypeCKind::Numeric {
+    if number_expected {
         let mut atoms = Sequence::new();
         atomize_into(&value, &mut atoms)?;
         let number = match atoms.first() {
@@ -193,6 +205,29 @@ pub fn convert_argument(mut value: Sequence, expected: &SeqTypeC) -> Result<Sequ
         return Ok(vec![Item::Atomic(number)]);
     }
     Ok(value)
+}
+
+/// The first item of the operand's value: what the mode makes of a value where one item (or none) is expected.
+struct FirstItem(ExprPtr);
+
+impl Expr for FirstItem {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let mut value = self.0.evaluate(dc, focus)?;
+        value.truncate(1);
+        Ok(value)
+    }
+}
+
+/// from to to (section 3.4.1), each operand converted as an argument of the type xs:integer? is in the mode: its
+/// first item, then as without the mode.
+pub fn make_compat_range(from: ExprPtr, to: ExprPtr, at: Place) -> ExprPtr {
+    make_range(placed(at, FirstItem(from)), placed(at, FirstItem(to)), at)
+}
+
+/// Whether the mode converts the arguments of a call of def: a function of the specifications, not one the host
+/// declares in a namespace of its own.
+pub fn converts(def: &FunctionDef) -> bool {
+    [FN_NAMESPACE, MATH_NAMESPACE, MAP_NAMESPACE, ARRAY_NAMESPACE, XS_NAMESPACE].contains(&def.uri.as_str())
 }
 
 /// values, each converted for the parameter of def it is the argument of.
