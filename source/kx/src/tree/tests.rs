@@ -309,3 +309,26 @@ fn tree_white_space_in_element_content_makes_no_text_node() {
 fn string_value_of(xml: &str) -> String {
     element(&parse(xml)).string_value()
 }
+
+#[test]
+fn tree_subtree_is_a_document_of_its_own() {
+    let doc = parse("<!DOCTYPE r [<!ATTLIST e id ID #IMPLIED>]><r xmlns:p='urn:p' xmlns='urn:d' a='1'><e id='out'/><p:m xml:id='m' xmlns='' b='2'>t<e id='in' c='3'><!--c--></e>u</p:m><e id='after'/></r>");
+    let m = doc.id_index().element_with_id("m").expect("the element is there");
+    let sub = Arc::new(doc.subtree(m, "http://example.com/base"));
+    assert_eq!(sub.base_uri(), "http://example.com/base");
+    assert_eq!(sub.document_uri(), None);
+    let root = NodeRef::document_element(&sub);
+    assert_eq!((root.local_name(), root.namespace_uri(), root.string_value().as_str()), ("m", "urn:p", "tu"));
+    assert!(root.parent().is_some_and(|p| p.kind() == NodeKind::Document));
+    assert_eq!(sub.next_sibling_of(root.index), Document::NONE);
+    // The namespaces in scope at the element are declared on it: p from outside, the default undeclared on it.
+    let bound: Vec<(String, String)> = in_scope_bindings(&sub, root.index).iter().map(|b| (sub.names().prefix(b.prefix).to_owned(), sub.names().uri_text(b.uri).to_owned())).collect();
+    assert_eq!(bound, [("xml".to_owned(), XML_NAMESPACE.to_owned()), ("p".to_owned(), "urn:p".to_owned())]);
+    // Its attributes and IDs are the subtree's alone.
+    assert_eq!(sub.attribute_count_of(root.index), 2);
+    let inner = sub.id_index().element_with_id("in").expect("the inner element");
+    assert_eq!((sub.depth_of(inner), sub.parent_of(inner), sub.attribute_value(sub.first_attribute_of(inner) + 1)), (2, root.index, "3"));
+    assert_eq!(sub.id_index().element_with_id("out"), None);
+    assert_eq!(sub.id_index().element_with_id("after"), None);
+    assert_eq!(sub.node_count(), 6);
+}

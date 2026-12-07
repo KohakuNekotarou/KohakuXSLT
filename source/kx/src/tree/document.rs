@@ -259,6 +259,49 @@ impl Document {
         (doc, place)
     }
 
+    /// A document that holds element with what is under it and nothing else of this one: element is its outermost
+    /// element, the namespaces in scope there declared on it. Its base URI is base_uri (the base URI of element's
+    /// parent), and it has no document URI. One pass in document order, so no tree is too deep; the text stays as
+    /// it is.
+    pub(crate) fn subtree(&self, element: u32, base_uri: &str) -> Document {
+        let depth = self.nodes[element as usize].depth;
+        let end = (element as usize + 1..self.nodes.len()).find(|&i| self.nodes[i].depth <= depth).unwrap_or(self.nodes.len());
+        let place = |i: u32| if i == Self::NONE { Self::NONE } else { i - element + 1 };
+        let mut doc = Document::new();
+        base_uri.clone_into(&mut doc.base_uri);
+        doc.names = self.names.clone();
+        doc.text.clone_from(&self.text);
+        doc.unescaped.clone_from(&self.unescaped);
+        doc.unparsed_entities.clone_from(&self.unparsed_entities);
+        let mut root = self.nodes[0].clone();
+        root.next = Self::NONE;
+        doc.nodes.push(root);
+        for i in element as usize..end {
+            let node = &self.nodes[i];
+            let mut copy = node.clone();
+            copy.depth -= depth - 1;
+            let at = doc.nodes.len() as u32;
+            copy.first_attribute = doc.attributes.len() as u32;
+            let attributes = node.first_attribute as usize..(node.first_attribute + node.attribute_count) as usize;
+            doc.attributes.extend(self.attributes[attributes].iter().map(|a| AttributeEntry { element: at, ..a.clone() }));
+            copy.first_namespace = doc.namespaces.len() as u32;
+            if i == element as usize {
+                copy.parent = 0;
+                copy.next = Self::NONE;
+                doc.namespaces.extend(in_scope_bindings(self, element).into_iter().filter(|b| b.prefix != NameTable::XML_PREFIX));
+                copy.namespace_count = doc.namespaces.len() as u32 - copy.first_namespace;
+            } else {
+                copy.parent = place(node.parent);
+                copy.next = place(node.next);
+                let namespaces = node.first_namespace as usize..(node.first_namespace + node.namespace_count) as usize;
+                doc.namespaces.extend_from_slice(&self.namespaces[namespaces]);
+            }
+            doc.nodes.push(copy);
+        }
+        doc.entity_bases = self.entity_bases.iter().filter(|(i, _)| (element as usize..end).contains(&(*i as usize))).map(|(i, uri)| (place(*i), uri.clone())).collect();
+        doc
+    }
+
     /// The document's IDs and IDREFs (made the first time they are asked for; the document is complete by then).
     pub fn id_index(&self) -> &IdIndex {
         self.ids.get_or_init(|| IdIndex::build(self))

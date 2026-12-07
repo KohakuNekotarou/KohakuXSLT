@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::compile::{Compiler, child_nodes, not_yet, static_error};
+use super::compile::{Compiler, child_nodes, static_error};
 use crate::core::error::XPathError;
 use crate::tree::{Document, NodeKind};
 use crate::xpath::resources::Resources;
@@ -165,9 +165,9 @@ impl Compiler {
             } else {
                 crate::core::uri::resolve_reference(href, &base).unwrap_or_else(|| href.to_owned())
             };
-            if uri.contains('#') {
-                return Err(not_yet("a module named by a fragment identifier"));
-            }
+            // A fragment identifier names a module embedded in the document (section 3.12); an empty one, nothing.
+            let uri = uri.strip_suffix('#').map_or(uri.clone(), str::to_owned);
+            let embedded = uri.contains('#');
             if stack.iter().any(|f| f.uri == uri) {
                 return Err(if kind == "include" {
                     static_error("XTSE0180", format!("{uri} includes itself"))
@@ -175,8 +175,9 @@ impl Compiler {
                     static_error("XTSE0210", format!("{uri} imports itself"))
                 });
             }
-            let doc = resources.load_document(&uri, &base).map_err(|why| static_error("XTSE0165", format!("the module {uri} cannot be read: {why}")))?;
-            self.modules.push(Module { doc, base_uri: uri.clone() });
+            let doc = super::embedded::stylesheet_module_at(&uri, &base, resources)?;
+            let base_uri = if embedded { doc.base_uri().to_owned() } else { uri.clone() };
+            self.modules.push(Module { doc, base_uri });
             self.excluded.push(HashSet::new());
             self.shadows.push(HashMap::new());
             self.extensions.push(false);
