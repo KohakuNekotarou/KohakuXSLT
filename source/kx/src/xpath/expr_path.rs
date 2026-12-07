@@ -11,7 +11,7 @@ use super::context::{DynamicContext, Focus};
 use super::expr::{Expr, ExprPtr, append_to, filter_by_predicate, placed};
 use super::node_test::{NameMode, NodeTestC, NodeTestCKind, matches_node};
 use crate::core::error::{Place, XPathError};
-use crate::tree::{Axis, Document, Fingerprint, NodeKind, NodeRef, compare_order, iterate_axis};
+use crate::tree::{Axis, Document, Fingerprint, NodeKind, NodeRef, compare_order, iterate_axis, iterate_axis_nearest};
 use crate::xdm::item::{Atomic, Item, Sequence};
 
 /// The root of the tree node is in (for an attribute or namespace node, its element's; one without a parent is its
@@ -93,6 +93,9 @@ struct AxisStep {
     test: NodeTestC,
     /// The kind of node a name test selects on this axis.
     principal: NodeKind,
+    /// The position a first predicate that is a whole number written out asks for ("[1]"): the step takes that
+    /// node and walks no further. Such a predicate is not among predicates.
+    nth: Option<usize>,
     predicates: Vec<ExprPtr>,
 }
 
@@ -106,15 +109,17 @@ impl AxisStep {
         Some((self.principal, doc.find_name(&self.test.name.uri, &self.test.name.local)))
     }
 
-    /// The nodes on the axis from origin that pass the test, in the axis's order. Each node walked past is a step of
-    /// work (one walk may cross a whole document), and the sequence is held to the length limit as it grows.
-    fn select(&self, origin: &NodeRef, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+    /// The nodes on the axis from origin that pass the test, in the axis's order - no more than limit of them, the
+    /// walk ending at the last. Each node walked past is a step of work (one walk may cross a whole document), and
+    /// the sequence is held to the length limit as it grows.
+    fn select(&self, origin: &NodeRef, dc: &mut DynamicContext, limit: Option<usize>) -> Result<Sequence, XPathError> {
         let name = self.exact_name(&origin.doc);
         let mut out = Sequence::new();
         if let Some((_, None)) = name {
             return Ok(out);
         }
-        for n in iterate_axis(origin, self.axis) {
+        let nodes = if limit.is_some() { iterate_axis_nearest(origin, self.axis) } else { iterate_axis(origin, self.axis) };
+        for n in nodes {
             let passes = match name {
                 Some((kind, Some(fp))) => n.kind() == kind && n.name().fp == fp,
                 _ => matches_node(&self.test, &n, self.principal),
@@ -122,6 +127,9 @@ impl AxisStep {
             if passes {
                 dc.check_length(out.len() + 1)?;
                 out.push(Item::Node(n));
+                if limit == Some(out.len()) {
+                    break;
+                }
             }
             dc.tick()?;
         }
@@ -136,7 +144,19 @@ impl Expr for AxisStep {
         let Item::Node(origin) = focus.context_item()? else {
             return Err(XPathError::new("XPTY0020", "an axis step needs a node as the context item"));
         };
-        let mut nodes = self.select(origin, dc)?;
+        let mut nodes = match self.nth {
+            // What every node's turn at the predicate would leave: the one at that position, or nothing.
+            Some(n) => {
+                let mut found = self.select(origin, dc, Some(n))?;
+                if found.len() == n {
+                    found.drain(..n - 1);
+                    found
+                } else {
+                    Sequence::new()
+                }
+            }
+            None => self.select(origin, dc, None)?,
+        };
         for predicate in &self.predicates {
             nodes = filter_by_predicate(nodes, predicate.as_ref(), dc)?;
         }
@@ -309,14 +329,15 @@ pub fn make_root(at: Place) -> ExprPtr {
     placed(at, Root)
 }
 
-/// A step along axis: test (resolved for the axis's principal node kind) and the predicates in order.
-pub fn make_axis_step(axis: Axis, test: NodeTestC, predicates: Vec<ExprPtr>, at: Place) -> ExprPtr {
+/// A step along axis: test (resolved for the axis's principal node kind) and the predicates in order. nth stands for
+/// a first predicate "[N]", N a whole number of 1 or more written out, which predicates then leaves out.
+pub fn make_axis_step(axis: Axis, test: NodeTestC, nth: Option<usize>, predicates: Vec<ExprPtr>, at: Place) -> ExprPtr {
     let principal = match axis {
         Axis::Attribute | Axis::AttributeTop => NodeKind::Attribute,
         Axis::Namespace | Axis::NamespaceTop => NodeKind::Namespace,
         _ => NodeKind::Element,
     };
-    placed(at, AxisStep { axis, test, principal, predicates })
+    placed(at, AxisStep { axis, test, principal, nth, predicates })
 }
 
 /// steps[0] / steps[1] / ... (two or more).

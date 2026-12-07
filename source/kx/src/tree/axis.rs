@@ -45,6 +45,9 @@ enum Mode {
     Parents,
     /// Tree nodes before back, nearest first, skipping ancestors.
     Preceding,
+    /// Tree nodes before back at depth, nearest first, as far as the parent at end: the preceding siblings, found one
+    /// at a time.
+    NearSiblings,
     /// Attribute entries cursor .. end.
     Attributes,
     /// Nodes worked out in advance.
@@ -181,6 +184,22 @@ pub fn iterate_axis(origin: &NodeRef, axis: Axis) -> AxisIter {
     it
 }
 
+/// The nodes on `axis` from `origin`, for a walk that may end early: the same nodes in the same order as
+/// iterate_axis gives. The preceding siblings are found one at a time, each by passing over the one before's
+/// subtree, where iterate_axis lists them all first (from the parent's first child - less work when all are wanted).
+pub fn iterate_axis_nearest(origin: &NodeRef, axis: Axis) -> AxisIter {
+    if axis != Axis::PrecedingSibling || !origin.is_tree_node() || origin.index == Document::NONE {
+        return iterate_axis(origin, axis);
+    }
+    let doc = origin.doc.clone();
+    let parent = doc.parent_of(origin.index);
+    let mut it = AxisIter { doc: doc.clone(), mode: Mode::Empty, pending_self: None, cursor: 0, end: parent, depth: doc.depth_of(origin.index), next_ancestor: 0, back: i64::from(origin.index) - 1 };
+    if parent != Document::NONE {
+        it.mode = Mode::NearSiblings;
+    }
+    it
+}
+
 impl Iterator for AxisIter {
     type Item = NodeRef;
 
@@ -234,6 +253,18 @@ impl Iterator for AxisIter {
                         continue;
                     }
                     return Some(NodeRef::node(doc, i));
+                }
+                None
+            }
+            Mode::NearSiblings => {
+                // Between the parent and the origin stand the parent's descendants alone: those at the origin's depth
+                // are its siblings.
+                while self.back > i64::from(self.end) {
+                    let i = self.back as u32;
+                    self.back -= 1;
+                    if doc.depth_of(i) == self.depth {
+                        return Some(NodeRef::node(doc, i));
+                    }
                 }
                 None
             }

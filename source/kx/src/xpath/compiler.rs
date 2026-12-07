@@ -572,11 +572,17 @@ impl<'a> Compiler<'a> {
             Some(t) => resolve_node_test(t, self.sc, principal_is_element, at)?,
             None => NodeTestC::default(),
         };
+        // A FIRST PREDICATE THAT IS A WHOLE NUMBER WRITTEN OUT ("following-sibling::p[1]") is the step's own: it takes
+        // the node at that position and walks no further, where a predicate is asked of every node on the axis.
+        let nth = ast.children.first().and_then(|p| {
+            let e = &p.children[0];
+            if e.kind == AstKind::Integer { e.text.parse::<usize>().ok().filter(|n| *n >= 1) } else { None }
+        });
         let mut predicates = Vec::with_capacity(ast.children.len());
-        for predicate in &ast.children {
+        for predicate in ast.children.iter().skip(usize::from(nth.is_some())) {
             predicates.push(self.compile(&predicate.children[0])?);
         }
-        Ok(make_axis_step(axis, test, predicates, at))
+        Ok(make_axis_step(axis, test, nth, predicates, at))
     }
 
     /// The steps of a path, one node. "descendant-or-self::node()/child::T" with no predicates on either step (what

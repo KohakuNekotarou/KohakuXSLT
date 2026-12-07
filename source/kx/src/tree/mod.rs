@@ -7,6 +7,6 @@ pub mod ids;
 #[cfg(test)]
 mod tests;
 
-pub use axis::{Axis, AxisIter, iterate_axis};
+pub use axis::{Axis, AxisIter, iterate_axis, iterate_axis_nearest};
 pub use builder::{TreeBuilder, parse_document, parse_document_at};
 pub use document::{Document, Fingerprint, NameTable, NamespaceBinding, NodeKind, NodeName, NodeRef, PrefixCode, UriCode, compare_order, in_scope_bindings};

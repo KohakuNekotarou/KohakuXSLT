@@ -62,6 +62,60 @@ fn path_reverse_axes_and_positions() {
 }
 
 #[test]
+fn step_with_a_written_position() {
+    // A first predicate "[N]" ends the walk at the Nth node: the same value as the predicate asked of every node.
+    for step in [
+        "/r/a/b[N]",
+        "/r/node()[N]",
+        "/r/a[N][@id = '2']/@id/string()",
+        "/r/a[N][@id = '1']/@id/string()",
+        "//c/following-sibling::*[N]",
+        "/r/a/following-sibling::node()[N]",
+        "//p:b/preceding-sibling::*[N]",
+        "/r/processing-instruction()/preceding-sibling::node()[N]",
+        "/r/comment()/preceding-sibling::*[N]/@id/string()",
+        "//c/ancestor::*[N]",
+        "//c/ancestor-or-self::node()[N]",
+        "//c/preceding::*[N]/string()",
+        "/r/a[1]/following::*[N]",
+        "/descendant::b[N]/string()",
+        "/descendant-or-self::node()[N]",
+        "/r/a/@*[N]",
+        "//b/self::b[N]/string()",
+        "//b/parent::*[N]/@id/string()",
+        "//b/text()[N]",
+    ] {
+        for n in 1..=5 {
+            let short = step.replace('N', &n.to_string());
+            let long = step.replacen("[N]", &format!("[position() = {n}]"), 1);
+            assert_eq!(on_doc(&short), on_doc(&long), "{short}");
+        }
+    }
+    assert_eq!(on_doc("//b[1]/following-sibling::*[1]/string()"), "string \"y\"");
+    assert_eq!(on_doc("/r/comment()/preceding-sibling::*[1]/@id/string()"), "string \"2\"");
+    assert_eq!(on_doc("/r/comment()/preceding-sibling::*[2]/@id/string()"), "string \"1\"");
+    assert_eq!(on_doc("count(/r/a[0])"), "integer 0");
+    assert_eq!(on_doc("count(/r/a[3])"), "integer 0");
+    // A preceding sibling with a subtree of its own is passed over whole.
+    assert_eq!(run_on("<r><s><e/><e><f/></e></s><t><e/></t><u/></r>", "/r/u/preceding-sibling::*[2]/e[2]/f/name()"), "string \"f\"");
+}
+
+#[test]
+fn step_with_a_written_position_stops_the_walk() {
+    // The next sibling, and the one before, of each of 100,000 siblings: asked of every sibling on the axis this is
+    // their square - minutes; the time limit would end it.
+    let mut xml = String::from("<r>");
+    for _ in 0..100_000 {
+        xml.push_str("<e/>");
+    }
+    xml.push_str("</r>");
+    let timed = EvalSetup { xml, limits: Limits { time_limit_ms: 20_000, ..Limits::default() }, ..EvalSetup::default() };
+    assert_eq!(run_with("count(/r/e/following-sibling::e[1])", &timed), "integer 99999");
+    assert_eq!(run_with("count(/r/e/preceding-sibling::e[1])", &timed), "integer 99999");
+    assert_eq!(run_with("count(/r/e[following-sibling::*[1][self::e]])", &timed), "integer 99999");
+}
+
+#[test]
 fn path_operator_rules() {
     assert_eq!(on_doc("(/r/a/b, /r/a/b)/."), "element b, element b");
     assert_eq!(on_doc("/r/a/(@id, b)"), "attribute id=\"1\", element b, element b, attribute id=\"2\"");
