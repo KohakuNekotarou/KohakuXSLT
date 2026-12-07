@@ -355,6 +355,19 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     fn comparison(&mut self, ast: &Ast) -> C {
+        // "=" with a range for an operand does not make the range (RangeComparison).
+        if ast.kind == AstKind::GeneralCompare && ast.text == "=" && !self.sc.compatibility {
+            if ast.children[1].kind == AstKind::Range {
+                let value = self.compile(&ast.children[0])?;
+                let (from, to) = (self.compile(&ast.children[1].children[0])?, self.compile(&ast.children[1].children[1])?);
+                return Ok(make_range_compare(value, from, to, true, self.namespaces.clone(), place_of(ast)));
+            }
+            if ast.children[0].kind == AstKind::Range {
+                let (from, to) = (self.compile(&ast.children[0].children[0])?, self.compile(&ast.children[0].children[1])?);
+                let value = self.compile(&ast.children[1])?;
+                return Ok(make_range_compare(value, from, to, false, self.namespaces.clone(), place_of(ast)));
+            }
+        }
         let left = self.compile(&ast.children[0])?;
         let right = self.compile(&ast.children[1])?;
         let op = compare_op_of(&ast.text);

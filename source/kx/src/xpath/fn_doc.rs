@@ -176,6 +176,12 @@ pub(crate) fn node_base_uri(node: &NodeRef, tick: &mut dyn FnMut() -> Result<(),
         return Ok(None);
     }
     let doc = &node.doc;
+    // A processing instruction written in another external entity than its parent (XDM 3.1 section 6.5.3).
+    if node.kind() == NodeKind::ProcessingInstruction
+        && let Some(entity) = doc.entity_base_of(node.index)
+    {
+        return Ok(Some(entity.to_owned()));
+    }
     let xml_base = doc.find_name(XML_NAMESPACE, "base");
     // The xml:base values on the element (an attribute's: its element) and its ancestors, innermost first.
     let mut values = Vec::new();

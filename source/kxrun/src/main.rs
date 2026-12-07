@@ -178,7 +178,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
         let mut source = None;
         let (doc, base_uri) = match stylesheet {
-            Some(stylesheet) => (kx::api::read_document(stylesheet, &host)?, file_uri(Path::new(stylesheet))),
+            Some(stylesheet) => (kx::api::read_stylesheet_document(stylesheet, &host)?, file_uri(Path::new(stylesheet))),
             None => {
                 let document = kx::api::read_source_document(xml_path.ok_or("no document")?, &host)?;
                 let module = kx::xslt::associated_module(&document, &resources).map_err(|e| e.describe())?;
@@ -190,7 +190,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         };
         let mut packages = Vec::new();
         for path in &options.packages {
-            let doc = kx::api::read_document(&path.to_string_lossy(), &host)?;
+            let doc = kx::api::read_stylesheet_document(&path.to_string_lossy(), &host)?;
             packages.push(kx::xslt::PackageSource { doc, base_uri: file_uri(path), name: None, version: None });
         }
         let compile_options = kx::xslt::CompileOptions { base_uri, resources, static_params, packages, ..kx::xslt::CompileOptions::default() };

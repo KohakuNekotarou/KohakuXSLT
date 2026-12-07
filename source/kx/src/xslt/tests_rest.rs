@@ -144,3 +144,18 @@ fn a_source_file_is_the_document_of_its_uri() {
         assert_eq!(run_xsl_configured(&s, None, |t| t.global_context_item = Some(Item::Node(NodeRef::root(&source)))), format!("<out named=\"true\" same=\"true\" nodes=\"{nodes}\"/>"), "{strip}");
     }
 }
+
+/// Section 5.1.1 with XML Base section 4.2: what a stylesheet module reads from an external entity has that entity's
+/// URI as its base URI, and a module read from a file names its entities by URI (xslt30-test use-when-0136).
+#[test]
+fn a_stylesheet_file_names_its_entities_by_uri() {
+    let (dir, _) = folder(&[
+        ("main.xsl", &format!("<!DOCTYPE xsl:stylesheet [<!ENTITY child SYSTEM 'child.ent'>]><xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'>&child;<xsl:template name='t'/></xsl:stylesheet>")),
+        ("child.ent", &format!("<xsl:variable name='sbu' select='static-base-uri()' static='yes' xmlns:xsl='{XSL}'/>")),
+    ]);
+    let module = crate::api::read_stylesheet_document(&dir.join("main.xsl").to_string_lossy(), &crate::api::Host::default()).unwrap();
+    let s = sheet("<xsl:template match='/'><out uri=\"{starts-with(base-uri(/*/*[1]), 'file:///')}\" entity=\"{ends-with(base-uri(/*/*[1]), '/child.ent')}\" module=\"{ends-with(base-uri(/*/*[2]), '/main.xsl')}\"/></xsl:template>");
+    assert_eq!(run_xsl_configured(&s, None, |t| t.global_context_item = Some(Item::Node(NodeRef::root(&module)))), "<out uri=\"true\" entity=\"true\" module=\"true\"/>");
+    let compiled = super::compile(&module, &super::CompileOptions { base_uri: module.base_uri().to_owned(), ..super::CompileOptions::default() }).map_err(|e| e.describe());
+    assert!(compiled.is_ok(), "{:?}", compiled.err());
+}

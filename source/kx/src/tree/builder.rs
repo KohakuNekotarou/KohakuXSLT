@@ -252,6 +252,12 @@ impl Receiver for TreeBuilder {
         let name = NodeName { fp: self.doc.names.allocate("", target), prefix: 0 };
         self.add_node(NodeKind::ProcessingInstruction, name, data);
     }
+
+    fn instruction_entity_base(&mut self, uri: &str) {
+        if let Some(last) = self.doc.nodes.len().checked_sub(1) {
+            self.doc.entity_bases.push((last as u32, uri.into()));
+        }
+    }
 }
 
 /// Parses bytes (any encoding parse_xml_bytes knows) into a Document.

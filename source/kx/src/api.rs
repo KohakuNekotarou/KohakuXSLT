@@ -45,6 +45,16 @@ pub fn read_source_document(path: &str, host: &Host) -> Result<Arc<Document>, St
     parse_document_at(&bytes, &options(&uri, host, false), &uri).map_err(|e| e.describe())
 }
 
+/// The document in a stylesheet module's file: read_document's, with the file's file: URI as its base URI, so that
+/// what it reads from an external entity has that entity's URI as its base URI (the static base URI of the
+/// declarations in it). Errors name the file by that URI. A relative path is taken from the current folder.
+pub fn read_stylesheet_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
+    let bytes = read_file(path)?;
+    let path = std::path::Path::new(path);
+    let uri = crate::host::file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    parse_document(&bytes, &options(&uri, host, true)).map_err(|e| e.describe())
+}
+
 /// read_source_document for a document in memory: bytes (any encoding the parser knows) with base_uri as its base
 /// URI, the base for its relative external identifiers too (with none, relative ones are not read).
 pub fn parse_source_document(bytes: &[u8], base_uri: &str, host: &Host) -> Result<Arc<Document>, String> {

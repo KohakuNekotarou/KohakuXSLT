@@ -1307,6 +1307,7 @@ impl<'a> Parser<'a> {
 
     fn parse_processing_instruction(&mut self, report: bool) -> R<()> {
         let at = self.pos;
+        let entity = self.positional_input();
         self.pos += 2; // "<?"
         let target = self.read_name()?;
         if target.eq_ignore_ascii_case("xml") {
@@ -1331,6 +1332,9 @@ impl<'a> Parser<'a> {
         if report {
             self.flush_text();
             self.out.processing_instruction(&target, &data);
+            if entity != self.open_entity.last().copied().unwrap_or(0) && !self.inputs[entity].uri.is_empty() {
+                self.out.instruction_entity_base(&self.inputs[entity].uri);
+            }
         }
         Ok(())
     }

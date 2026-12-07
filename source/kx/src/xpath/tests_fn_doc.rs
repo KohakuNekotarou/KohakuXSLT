@@ -141,3 +141,24 @@ fn document_and_base_uris() {
     assert_eq!(run_on("<r/>", "base-uri(/)"), "()");
     assert_eq!(run_on("<r/>", "document-uri(/)"), "()");
 }
+
+/// XDM 3.1 section 6.5.3: a processing instruction's base URI is its information item's, the URI of the external
+/// entity it is written in (xslt30-test resolve-uri-021).
+#[test]
+fn a_processing_instruction_of_an_external_entity_has_its_base() {
+    let (dir, base) = folder(&[
+        ("m.xml", r#"<!DOCTYPE r [<!ENTITY e SYSTEM "e.ent"><!ENTITY p SYSTEM "p.ent">]><r><?here d?>&e;&p;<?after d?></r>"#),
+        ("e.ent", "<c><?inner d?></c>"),
+        ("p.ent", "<?pi d?>"),
+    ]);
+    let setup = in_folder(&base);
+    for (expression, expected) in [
+        ("ends-with(base-uri(doc('m.xml')/r/processing-instruction('pi')), '/p.ent')", "boolean true"),
+        ("ends-with(base-uri(doc('m.xml')/r/processing-instruction('here')), '/m.xml')", "boolean true"),
+        ("ends-with(base-uri(doc('m.xml')/r/processing-instruction('after')), '/m.xml')", "boolean true"),
+        ("ends-with(base-uri(doc('m.xml')/r/c), '/e.ent')", "boolean true"),
+        ("ends-with(base-uri(doc('m.xml')/r/c/processing-instruction()), '/e.ent')", "boolean true"),
+    ] {
+        assert_eq!(run_with(expression, &setup), expected, "{expression} in {dir}");
+    }
+}

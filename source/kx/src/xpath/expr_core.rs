@@ -364,6 +364,81 @@ impl Expr for GeneralComparison {
     }
 }
 
+/// A general comparison "=" with a range for an operand (`$c = (32 to 55295)`): an integer of the other operand is
+/// compared with the bounds, so the range is not made for it; an item of another type is compared with the range
+/// made, as the comparison is without this.
+struct RangeComparison {
+    value: ExprPtr,
+    from: ExprPtr,
+    to: ExprPtr,
+    /// Whether the range is the right operand: the operands are evaluated from the left.
+    range_last: bool,
+    namespaces: NamespacesPtr,
+}
+
+impl RangeComparison {
+    /// The range's bounds; None for an empty range.
+    fn bounds(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Option<(Integer, Integer)>, XPathError> {
+        let Some(from) = range_operand(self.from.evaluate(dc, focus)?)? else {
+            return Ok(None);
+        };
+        let to = range_operand(self.to.evaluate(dc, focus)?)?;
+        Ok(to.filter(|to| from <= *to).map(|to| (from, to)))
+    }
+}
+
+impl Expr for RangeComparison {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        Ok(vec![Item::Atomic(Atomic::boolean(self.truth(dc, focus)?))])
+    }
+    fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        let mut items = Sequence::new();
+        let bounds = if self.range_last {
+            atomize_into(&self.value.evaluate(dc, focus)?, &mut items)?;
+            if items.is_empty() {
+                return Ok(false);
+            }
+            self.bounds(dc, focus)?
+        } else {
+            let bounds = self.bounds(dc, focus)?;
+            if bounds.is_some() {
+                atomize_into(&self.value.evaluate(dc, focus)?, &mut items)?;
+            }
+            bounds
+        };
+        let Some((from, to)) = bounds else {
+            return Ok(false);
+        };
+        let resolver = |prefix: &str| self.namespaces.resolve(prefix);
+        let codepoint = Collation::codepoint();
+        let mut made: Option<Sequence> = None;
+        for item in &items {
+            dc.tick()?;
+            let Item::Atomic(x) = item else {
+                continue;
+            };
+            if let Some(i) = x.as_integer() {
+                if from <= *i && *i <= to {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if made.is_none() {
+                made = Some(Range::expand(&from, &to, dc)?);
+            }
+            for y in made.iter().flatten() {
+                if let Item::Atomic(y) = y
+                    && general_compare_pair(CompareOp::Eq, x, y, Some(&resolver), dc.implicit_timezone, &codepoint)?
+                {
+                    return Ok(true);
+                }
+                dc.tick()?;
+            }
+        }
+        Ok(false)
+    }
+}
+
 // --- The simple map and filters ---
 
 struct SimpleMap(Vec<ExprPtr>);
@@ -454,6 +529,11 @@ pub fn make_value_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, collatio
 /// collation: the default collation, None for the codepoint collation.
 pub fn make_general_compare(op: CompareOp, left: ExprPtr, right: ExprPtr, namespaces: NamespacesPtr, collation: Option<Arc<str>>, at: Place) -> ExprPtr {
     placed(at, GeneralComparison { op, left, right, namespaces, collation })
+}
+
+/// value = (from to to), the range the right operand when range_last (make_general_compare's answer).
+pub fn make_range_compare(value: ExprPtr, from: ExprPtr, to: ExprPtr, range_last: bool, namespaces: NamespacesPtr, at: Place) -> ExprPtr {
+    placed(at, RangeComparison { value, from, to, range_last, namespaces })
 }
 
 pub fn make_simple_map(steps: Vec<ExprPtr>, at: Place) -> ExprPtr {

@@ -45,4 +45,7 @@ pub trait Receiver {
     }
     fn comment(&mut self, text: &str);
     fn processing_instruction(&mut self, target: &str, data: &str);
+    /// After processing_instruction, for one written in another external entity than its parent's start tag: the
+    /// entity's URI, the processing instruction's base URI (XDM 3.1 section 6.5.3).
+    fn instruction_entity_base(&mut self, _uri: &str) {}
 }

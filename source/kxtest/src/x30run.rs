@@ -19,7 +19,7 @@ use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::xslt::{CompileOptions, Initial, Message, PackageSource, Transformer, XSLT_NAMESPACE, compile};
 
 use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, file_uri, is_own_error, compare_xml, is_true_attribute, percent, reason_of, serialize_result, serialize_result_as, trim};
-use crate::suite_xml::{attribute, attribute_names, child_elements, field, has_attribute, host, load, load_source, local_name, print};
+use crate::suite_xml::{attribute, attribute_names, child_elements, field, has_attribute, host, load, load_source, load_stylesheet, local_name, print};
 
 /// How long one case may run.
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
@@ -189,7 +189,7 @@ struct Environment {
 /// element gives it, if it does.
 fn package_source(element: &NodeRef, folder: &Path) -> Result<PackageSource, String> {
     let path = folder.join(trim(&attribute(element, "file")));
-    let doc = load(&path.to_string_lossy())?;
+    let doc = load_stylesheet(&path.to_string_lossy())?;
     let given = |name: &str| has_attribute(element, name).then(|| trim(&attribute(element, name)).to_owned());
     Ok(PackageSource { doc, base_uri: file_uri(&path), name: given("uri"), version: given("package-version") })
 }
@@ -636,7 +636,7 @@ fn naming_a_stylesheet(env: &Environment) -> Option<&Arc<kx::tree::Document>> {
 fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcome {
     let fail = |e: XPathError| Outcome { error: Some(e), ..Outcome::default() };
     let (doc, base_uri) = match stylesheet {
-        Some(stylesheet) => match load(&stylesheet.to_string_lossy()) {
+        Some(stylesheet) => match load_stylesheet(&stylesheet.to_string_lossy()) {
             Ok(d) => (d, file_uri(stylesheet)),
             Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
         },

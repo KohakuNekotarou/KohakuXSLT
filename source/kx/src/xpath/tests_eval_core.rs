@@ -136,3 +136,36 @@ fn eval_deep_nesting() {
         assert_eq!(result.as_deref(), Ok(expected.as_str()));
     }
 }
+
+/// XPath 3.1 section 3.7.2: "=" with a range for an operand is the general comparison's own answer, and the range is
+/// not made for an integer (the idiom $c = (32 to 55295), which a made range turns into the length of the range).
+#[test]
+fn a_general_comparison_with_a_range() {
+    for (expression, expected) in [
+        ("5 = (1 to 10)", "boolean true"),
+        ("0 = (1 to 10)", "boolean false"),
+        ("11 = 1 to 10", "boolean false"),
+        ("(0, 11, 7) = (1 to 10)", "boolean true"),
+        ("(1 to 10) = 7", "boolean true"),
+        ("(1 to 10) = (11, 12)", "boolean false"),
+        ("7.0 = (1 to 10)", "boolean true"),
+        ("7.5 = (1 to 10)", "boolean false"),
+        ("7e0 = (1 to 10)", "boolean true"),
+        ("xs:untypedAtomic('7') = (1 to 10)", "boolean true"),
+        ("xs:untypedAtomic('x') = (1 to 10)", "FORG0001"),
+        ("'a' = (1 to 10)", "XPTY0004"),
+        ("() = (1 to 10)", "boolean false"),
+        ("5 = (10 to 1)", "boolean false"),
+        ("'a' = (10 to 1)", "boolean false"),
+        ("5 = (1 to ())", "boolean false"),
+        ("5 = (1 to 'x')", "XPTY0004"),
+        ("5 != (1 to 10)", "boolean true"),
+        ("xs:byte(5) = (1 to 10)", "boolean true"),
+        // A range that is too long to make is not made.
+        ("4000000000 = (1 to 5000000000)", "boolean true"),
+        ("(1 to 5000000000) = -1", "boolean false"),
+        ("count((1 to 3000)[. = (65536 to 1114111) or . = (1 to 55295)])", "integer 3000"),
+    ] {
+        assert_eq!(run(expression), expected, "{expression}");
+    }
+}
