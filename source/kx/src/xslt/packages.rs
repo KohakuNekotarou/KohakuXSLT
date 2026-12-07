@@ -402,6 +402,7 @@ impl Compiler {
             used.disable_evaluate();
         }
         used.static_dc.transform_host = self.static_dc.transform_host.clone();
+        used.static_dc.within(&self.static_dc);
         used.explicit = true;
         let root = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element).unwrap_or(Document::NONE);
         let resources = self.resources.clone();

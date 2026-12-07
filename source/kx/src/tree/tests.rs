@@ -332,3 +332,28 @@ fn tree_subtree_is_a_document_of_its_own() {
     assert_eq!(sub.id_index().element_with_id("after"), None);
     assert_eq!(sub.node_count(), 6);
 }
+
+/// The subtree of an element that has no parent (a tree whose first node is the element) is a document as another:
+/// a document node above the element, the depths counted from it.
+#[test]
+fn tree_subtree_of_a_parentless_element() {
+    use crate::xml::{Name, Receiver};
+    let mut builder = TreeBuilder::default();
+    builder.start_element(Name { prefix: "", uri: "", local: "top" }, &[]);
+    builder.attribute(Name { prefix: "", uri: "", local: "a" }, "1", 0);
+    builder.end_start_tag();
+    builder.start_element(Name { prefix: "", uri: "", local: "in" }, &[]);
+    builder.end_start_tag();
+    builder.characters("t");
+    builder.end_element();
+    builder.end_element();
+    let doc = builder.take().unwrap();
+    assert_eq!(doc.kind_of(0), NodeKind::Element);
+    let sub = Arc::new(doc.subtree(0, "http://example.com/base"));
+    assert_eq!((sub.kind_of(0), sub.depth_of(0), sub.attribute_count_of(0), sub.node_count()), (NodeKind::Document, 0, 0, 4));
+    let root = NodeRef::document_element(&sub);
+    assert_eq!((root.local_name(), sub.depth_of(root.index), sub.attribute_count_of(root.index), root.string_value().as_str()), ("top", 1, 1, "t"));
+    assert!(root.parent().is_some_and(|p| p.kind() == NodeKind::Document));
+    let inner = sub.first_child_of(root.index);
+    assert_eq!((sub.depth_of(inner), sub.parent_of(inner)), (2, root.index));
+}

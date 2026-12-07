@@ -266,37 +266,59 @@ fn call_checked(function: &Item, mut args: Vec<Sequence>, dc: &mut DynamicContex
     }
 }
 
+/// Whether item is a function or holds one in its maps and arrays, however deep: looked through with a list of
+/// what is still to see, not by recursion.
 fn holds_function(item: &Item) -> bool {
-    match item {
-        Item::Function(_) => true,
-        Item::Map(map) => map.entries().any(|(_, value)| value.iter().any(holds_function)),
-        Item::Array(array) => array.members().iter().any(|member| member.iter().any(holds_function)),
-        Item::Node(_) | Item::Atomic(_) => false,
+    let mut pending = vec![item];
+    while let Some(item) = pending.pop() {
+        match item {
+            Item::Function(_) => return true,
+            Item::Map(map) => pending.extend(map.entries().flat_map(|(_, value)| value.iter())),
+            Item::Array(array) => pending.extend(array.members().iter().flat_map(|member| member.iter())),
+            Item::Node(_) | Item::Atomic(_) => {}
+        }
     }
+    false
 }
+
+/// How deeply the maps and arrays that hold a function may stand inside one another in a value homed makes over
+/// (KXLM0004 beyond it): homed recurses once a level.
+const MAX_HOMED_NESTING: usize = 200;
 
 /// items with each function among them - those the maps and arrays hold too - made a function of home
 /// (FunctionKind::Homed): for values that pass from one run of the host language to another.
-pub fn homed(items: Sequence, home: &Home) -> Sequence {
+pub fn homed(items: Sequence, home: &Home) -> Result<Sequence, XPathError> {
+    homed_at(items, home, 0)
+}
+
+fn homed_at(items: Sequence, home: &Home, depth: usize) -> Result<Sequence, XPathError> {
     if !items.iter().any(holds_function) {
-        return items;
+        return Ok(items);
+    }
+    if depth > MAX_HOMED_NESTING {
+        return Err(XPathError::new("KXLM0004", format!("maps and arrays that hold a function nest deeper than the limit of {MAX_HOMED_NESTING}")));
     }
     items
         .into_iter()
-        .map(|item| match &item {
-            Item::Function(function) => match signature_of(&item) {
-                Some(signature) => function_item(function.name().cloned(), signature.clone(), FunctionKind::Homed { base: vec![item.clone()], home: home.clone() }),
-                None => item,
-            },
-            Item::Map(map) if holds_function(&item) => {
-                let mut made = crate::xdm::map::MapItem::new();
-                for (key, value) in map.entries() {
-                    made.insert(key.clone(), homed(value.clone(), home));
+        .map(|item| {
+            Ok(match &item {
+                Item::Function(function) => match signature_of(&item) {
+                    Some(signature) => function_item(function.name().cloned(), signature.clone(), FunctionKind::Homed { base: vec![item.clone()], home: home.clone() }),
+                    None => item,
+                },
+                Item::Map(map) if holds_function(&item) => {
+                    let mut made = crate::xdm::map::MapItem::new();
+                    for (key, value) in map.entries() {
+                        made.insert(key.clone(), homed_at(value.clone(), home, depth + 1)?);
+                    }
+                    Item::Map(Arc::new(made))
                 }
-                Item::Map(Arc::new(made))
-            }
-            Item::Array(array) if holds_function(&item) => Item::Array(Arc::new(crate::xdm::array::ArrayItem::new(array.members().iter().map(|member| homed(member.as_ref().clone(), home)).collect()))),
-            _ => item,
+                Item::Array(array) if holds_function(&item) => {
+                    let members = array.members().iter().map(|member| homed_at(member.as_ref().clone(), home, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+                    Item::Array(Arc::new(crate::xdm::array::ArrayItem::new(members)))
+                }
+                _ => item,
+            })
         })
         .collect()
 }

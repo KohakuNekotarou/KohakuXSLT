@@ -392,6 +392,17 @@ impl DynamicContext {
         self.call_depth = self.call_depth.saturating_sub(1);
     }
 
+    /// Makes this context part of outer's execution scope, for evaluations that happen inside one of outer's (the
+    /// static expressions of a stylesheet that fn:transform compiles): outer's limits and deadline, and its counts
+    /// of transformations and calls under way and of bytes made, to go on from.
+    pub(crate) fn within(&mut self, outer: &DynamicContext) {
+        self.limits = outer.limits.clone();
+        self.deadline = outer.deadline;
+        self.transform_depth = outer.transform_depth;
+        self.call_depth = outer.call_depth;
+        *self.made.get_mut() = outer.made.load(Ordering::Relaxed);
+    }
+
     /// Counts a transformation fn:transform runs beginning: KXLM0004 past MAX_TRANSFORM_DEPTH.
     pub(crate) fn enter_transform(&mut self) -> Result<(), XPathError> {
         if self.transform_depth >= MAX_TRANSFORM_DEPTH {

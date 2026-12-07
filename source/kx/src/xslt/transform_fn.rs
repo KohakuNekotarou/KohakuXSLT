@@ -60,7 +60,7 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::compile::{CompileOptions, child_nodes, compile};
+use super::compile::{CompileOptions, child_nodes, compile_within};
 use super::embedded::stylesheet_module_at;
 use super::eval::{Initial, Transformer};
 use super::functions::{SYSTEM_PROPERTIES, state};
@@ -334,23 +334,24 @@ impl TransformHost for TransformFn {
 
         // The functions among the values given are the caller's.
         let caller = dc.home();
-        let given = |values: Vec<(QNameValue, Sequence)>| -> Vec<(QNameValue, Sequence)> { values.into_iter().map(|(name, value)| (name, homed(value, &caller))).collect() };
+        let given = |values: Vec<(QNameValue, Sequence)>| -> Result<Vec<(QNameValue, Sequence)>, XPathError> { values.into_iter().map(|(name, value)| Ok((name, homed(value, &caller)?))).collect() };
         let initial = match initial {
-            Initial::Function { name, args } => Initial::Function { name, args: args.into_iter().map(|a| homed(a, &caller)).collect() },
-            Initial::Mode { unnamed, name, select } => Initial::Mode { unnamed, name, select: select.map(|s| homed(s, &caller)) },
+            Initial::Function { name, args } => Initial::Function { name, args: args.into_iter().map(|a| homed(a, &caller)).collect::<Result<_, _>>()? },
+            Initial::Mode { unnamed, name, select } => Initial::Mode { unnamed, name, select: select.map(|s| homed(s, &caller)).transpose()? },
             other => other,
         };
-        let compiled = compile(&doc, &CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?), packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true })?;
+        let options_of_it = CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?)?, packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true };
+        let compiled = compile_within(&doc, &options_of_it, Some(&*dc))?;
         let stylesheet_base = compiled.base_uri.clone();
         let mut transformer = Transformer::new(compiled);
         transformer.global_context_item = match item(options, "global-context-item", "item()")? {
-            Some(item) => homed(vec![item], &caller).into_iter().next(),
+            Some(item) => homed(vec![item], &caller)?.into_iter().next(),
             None => source.as_ref().map(|n| Item::Node(root_of(n))),
         };
         transformer.initial = initial;
-        transformer.params = given(named(options, "stylesheet-params")?);
-        transformer.initial_params = given(named(options, "template-params")?);
-        transformer.initial_tunnel_params = given(named(options, "tunnel-params")?);
+        transformer.params = given(named(options, "stylesheet-params")?)?;
+        transformer.initial_params = given(named(options, "template-params")?)?;
+        transformer.initial_tunnel_params = given(named(options, "tunnel-params")?)?;
         transformer.assertions = boolean_option(options, "enable-assertions")?.unwrap_or(false);
         transformer.messages = boolean_option(options, "enable-messages")?.unwrap_or(true);
         transformer.base_output_uri = base_output_uri.clone().unwrap_or(stylesheet_base);
@@ -392,7 +393,7 @@ impl TransformHost for TransformFn {
                 }
                 vec![Item::Atomic(Atomic::string(transformer.serialize_items(&results.principal, &format, explicit, dc)?))]
             }
-            _ => homed(std::mem::take(&mut results.principal), &home),
+            _ => homed(std::mem::take(&mut results.principal), &home)?,
         };
         if !left_out {
             delivered.push((base_output_uri.unwrap_or_else(|| "output".to_owned()), principal));
@@ -401,7 +402,7 @@ impl TransformHost for TransformFn {
             if !is_absolute(&secondary.uri) {
                 return Err(bad_options(format!("the result document {} has no absolute URI: base-output-uri is needed, or a base URI of the stylesheet", secondary.uri)));
             }
-            let value = if delivery == Delivery::Serialized { vec![Item::Atomic(Atomic::string(transformer.serialize_secondary(secondary, dc)?))] } else { homed(secondary.items.clone(), &home) };
+            let value = if delivery == Delivery::Serialized { vec![Item::Atomic(Atomic::string(transformer.serialize_secondary(secondary, dc)?))] } else { homed(secondary.items.clone(), &home)? };
             delivered.push((secondary.uri.clone(), value));
         }
         let mut map = MapItem::new();

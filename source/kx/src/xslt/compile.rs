@@ -385,9 +385,19 @@ impl Compiler {
 
 /// Compiles the stylesheet doc holds.
 pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Stylesheet>, XPathError> {
+    compile_within(doc, options, None)
+}
+
+/// compile, for a stylesheet that an evaluation under way compiles (fn:transform): its static expressions are part
+/// of outer's execution scope, so that the transformations they run in turn are counted with outer's and its
+/// limits hold for them.
+pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, outer: Option<&crate::xpath::DynamicContext>) -> Result<Arc<Stylesheet>, XPathError> {
     let base_uri = if options.base_uri.is_empty() { doc.base_uri().to_owned() } else { options.base_uri.clone() };
     let packages = Arc::new(super::packages::entries(&options.packages));
     let mut c = Compiler::new(doc, base_uri, options.static_params.clone(), options.resources.clone(), packages, Build::default())?;
+    if let Some(outer) = outer {
+        c.static_dc.within(outer);
+    }
     if !options.dynamic_evaluation {
         c.disable_evaluate();
     }

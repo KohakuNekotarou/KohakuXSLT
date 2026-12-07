@@ -397,3 +397,57 @@ fn the_inner_transformation_writes_its_own_result_documents() {
     let xsl = stylesheet("<xsl:template name='xsl:initial-template'><xsl:result-document href='http://example.com/b.xml'><b/></xsl:result-document></xsl:template>");
     assert_eq!(evaluate("for-each(1 to 2, function($i) { count(map:keys(transform(map{'stylesheet-text': $a, 'base-output-uri': 'http://example.com/a.xml'}))) })", &[("a", &xsl)]), "1 1");
 }
+
+/// A static expression that transforms with its own stylesheet: the transformations of the stylesheets compiled one
+/// inside another are counted as one nesting (KXLM0004), not each from none.
+#[test]
+fn a_static_expression_that_transforms_itself_stops() {
+    let xsl = format!(
+        "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='self' static='yes'/>\
+         <xsl:variable name='again' static='yes' select=\"transform(map{{'stylesheet-text': $self, 'static-params': map{{QName('', 'self'): $self}}}})?output\"/>\
+         <xsl:template name='xsl:initial-template'><out/></xsl:template></xsl:stylesheet>"
+    );
+    let options = CompileOptions { static_params: vec![(QNameValue { prefix: String::new(), uri: String::new(), local: "self".to_owned() }, vec![Item::Atomic(Atomic::string(xsl.as_str()))])], ..CompileOptions::default() };
+    assert_eq!(run_full_in(&xsl, None, &options, |_| {}, |_| {}, false, |_| {}), "KXLM0004");
+}
+
+/// The limits of the calling evaluation hold while the stylesheet fn:transform names is compiled: the bytes its
+/// static expressions make, and the time they take.
+#[test]
+fn the_limits_span_the_inner_stylesheet_s_static_expressions() {
+    let big = stylesheet("<xsl:variable name='big' static='yes' select=\"string-length(string-join((1 to 20000) ! 'abcdefghij'))\"/><xsl:template name='xsl:initial-template'><out/></xsl:template>");
+    let limited = |dc: &mut DynamicContext| dc.limits = Limits { max_bytes: 100_000, ..Limits::default() };
+    assert_eq!(evaluate_in("transform(map{'stylesheet-text': $a})?output", &[("a", &big)], |_| {}, limited), "KXLM0003");
+    assert_eq!(evaluate("transform(map{'stylesheet-text': $a})?output", &[("a", &big)]), "<out/>");
+
+    let slow = stylesheet("<xsl:variable name='slow' static='yes' select='count((1 to 1000)[some $j in 1 to 100000 satisfies $j = -1])'/><xsl:template name='xsl:initial-template'><out/></xsl:template>");
+    let limited = |dc: &mut DynamicContext| dc.limits = Limits { time_limit_ms: 100, ..Limits::default() };
+    let started = std::time::Instant::now();
+    assert_eq!(evaluate_in("transform(map{'stylesheet-text': $a})?output", &[("a", &slow)], |_| {}, limited), "KXLM0002");
+    assert!(started.elapsed() < std::time::Duration::from_millis(2500), "the static expression ran on for {:?}", started.elapsed());
+}
+
+/// Maps and arrays that pass into the transformation are looked through for functions without recursion: an array
+/// nested a hundred thousand deep is a value like another; one that holds a function that deep is KXLM0004.
+#[test]
+fn deeply_nested_values_pass_into_the_transformation() {
+    let inner = stylesheet("<xsl:param name='p'/><xsl:template name='xsl:initial-template'><xsl:sequence select='array:size($p)' xmlns:array='http://www.w3.org/2005/xpath-functions/array'/></xsl:template>");
+    let deep = |bottom: &str| format!("transform(map{{'stylesheet-text': $a, 'stylesheet-params': map{{QName('', 'p'): fold-left(1 to 100000, {bottom}, function($x, $i) {{ [$x] }})}}}})?output");
+    assert_eq!(evaluate(&deep("[]"), &[("a", &inner)]), "1");
+    assert_eq!(evaluate(&deep("[abs#1]"), &[("a", &inner)]), "KXLM0004");
+    // A function a few levels down is one of the calling transformation still.
+    assert_eq!(evaluate("transform(map{'stylesheet-text': $a, 'stylesheet-params': map{QName('', 'p'): [[map{'f': abs#1}]]}})?output", &[("a", &inner)]), "1");
+}
+
+/// A stylesheet-node that is an element without a parent (a variable's as="element()") is a module as another.
+#[test]
+fn a_parentless_element_is_a_stylesheet_node() {
+    let inner = stylesheet("<xsl:template name='xsl:initial-template'><in/></xsl:template>");
+    let outer = format!(
+        "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:param name='a'/><xsl:template name='xsl:initial-template'>\
+         <xsl:variable name='module' as='element()'><xsl:copy-of select='parse-xml($a)/*'/></xsl:variable>\
+         <xsl:sequence select=\"transform(map{{'stylesheet-node': $module}})?output\"/></xsl:template></xsl:stylesheet>"
+    );
+    let given = |t: &mut Transformer| t.params.push((QNameValue { prefix: String::new(), uri: String::new(), local: "a".to_owned() }, vec![Item::Atomic(Atomic::string(inner.as_str()))]));
+    assert_eq!(run_full_in(&outer, None, &CompileOptions::default(), given, |_| {}, false, |_| {}), "<in/>");
+}

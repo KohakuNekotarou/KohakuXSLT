@@ -273,13 +273,18 @@ impl Document {
         doc.text.clone_from(&self.text);
         doc.unescaped.clone_from(&self.unescaped);
         doc.unparsed_entities.clone_from(&self.unparsed_entities);
+        // The document node: this document's, or one made here when element stands in a tree that has none (a
+        // parentless element's).
         let mut root = self.nodes[0].clone();
+        if root.kind != NodeKind::Document {
+            root = TreeNode { kind: NodeKind::Document, depth: 0, parent: Self::NONE, next: Self::NONE, name: NodeName::default(), text_start: 0, text_length: 0, first_attribute: 0, attribute_count: 0, first_namespace: 0, namespace_count: 0 };
+        }
         root.next = Self::NONE;
         doc.nodes.push(root);
         for i in element as usize..end {
             let node = &self.nodes[i];
             let mut copy = node.clone();
-            copy.depth -= depth - 1;
+            copy.depth = copy.depth - depth + 1;
             let at = doc.nodes.len() as u32;
             copy.first_attribute = doc.attributes.len() as u32;
             let attributes = node.first_attribute as usize..(node.first_attribute + node.attribute_count) as usize;
