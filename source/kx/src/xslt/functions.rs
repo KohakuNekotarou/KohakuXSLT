@@ -388,7 +388,7 @@ fn state(dc: &crate::xpath::DynamicContext) -> Option<&XsltState> {
 const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("version", "3.0"),
     ("vendor", "Kohaku"),
-    ("vendor-url", ""),
+    ("vendor-url", "https://github.com/KohakuNekotarou"),
     ("product-name", "Kohaku XSLT"),
     ("product-version", env!("CARGO_PKG_VERSION")),
     ("is-schema-aware", "no"),
