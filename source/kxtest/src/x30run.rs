@@ -91,7 +91,7 @@ fn has(kind: &str, value: &str) -> bool {
         // disabling_output_escaping: XSLT 3.0 section 26.2, for final result trees that are serialized.
         // dtd: the reader takes the attribute types of a document type declaration (ID attributes have is-id).
         // XML_1.1: the reader takes version="1.1" documents and the serializer writes them.
-        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1"),
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1" | "dynamic_evaluation"),
         // The two test sets that declare it (unicode-90: 9.0, regex-classes: 6.0, with expected documents by
         // version in folders 3.1, 5.2 and 6.0) hold results made from that version's character database. This
         // processor's is Unicode 16: the results of another version are not its own.
@@ -132,6 +132,9 @@ fn unsatisfied(dependencies: &[(String, String, bool)]) -> Option<String> {
         }
         if kind == "enable_assertions" {
             continue; // either way: the case runs with assertions as it asks (Test::assertions)
+        }
+        if (kind.as_str(), value.as_str()) == ("feature", "dynamic_evaluation") {
+            continue; // either way: the case's stylesheet is compiled with xsl:evaluate or without (Test::dynamic_evaluation)
         }
         if has(kind, value) != *wanted {
             return Some(format!("dependency {kind}={value}{}", if *wanted { "" } else { " (absent)" }));
@@ -478,6 +481,8 @@ struct Test {
     serialize: bool,
     /// The enable_assertions dependency: xsl:assert is evaluated.
     assertions: bool,
+    /// The dynamic_evaluation feature: false when the case wants a processor without it.
+    dynamic_evaluation: bool,
     /// The base output URI: output/@file against the test set's folder ("#absent": none), results/<case>.out there
     /// when output gives no file.
     base_output_uri: String,
@@ -500,7 +505,7 @@ fn read_initial_params(t: &mut Test, element: &NodeRef) {
 
 fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
     let base_output_uri = file_uri(&folder.join("results").join(format!("{case_name}.out")));
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, base_output_uri, packages: Vec::new(), unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, dynamic_evaluation: true, base_output_uri, packages: Vec::new(), unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -571,7 +576,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         Ok(d) => d,
         Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect() }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
@@ -998,7 +1003,8 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
             }
             // The case's enable_assertions over its set's.
             let assertions = dependencies.iter().rev().find(|(kind, ..)| kind == "enable_assertions").is_some_and(|(.., wanted)| *wanted);
-            let t = test.as_ref().map(|t| Test { assertions, ..read_test(t, &set_folder, &case_name) });
+            let dynamic_evaluation = !dependencies.iter().any(|(kind, value, wanted)| kind == "feature" && value == "dynamic_evaluation" && !*wanted);
+            let t = test.as_ref().map(|t| Test { assertions, dynamic_evaluation, ..read_test(t, &set_folder, &case_name) });
             let stylesheet = t.as_ref().and_then(|t| t.stylesheet.clone()).or_else(|| env.stylesheet.clone());
             if verdict.is_none() {
                 verdict = match (&t, &stylesheet) {
@@ -1195,6 +1201,7 @@ mod tests {
         write(&format!("{root}/tests/t/both.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'><out>t</out></xsl:template><xsl:template match='/'><out>m</out></xsl:template></xsl:stylesheet>"));
         write(&format!("{root}/tests/t/rd.xsl"), &initial("<out>p</out><xsl:result-document href='r/sec.xml' method='text'>s</xsl:result-document>"));
         write(&format!("{root}/tests/t/json2.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output method='json'/><xsl:template name='xsl:initial-template'><xsl:sequence select='1, 2'/></xsl:template></xsl:stylesheet>"));
+        write(&format!("{root}/tests/t/evaluate.xsl"), &initial("<out><xsl:value-of select=\"system-property('xsl:supports-dynamic-evaluation')\"/></out>"));
         write(&format!("{root}/tests/t/cou.xsl"), &initial("<out><xsl:value-of select='empty(current-output-uri())'/></out>"));
         write(&format!("{root}/tests/t/cou2.xsl"), &initial("<out><xsl:value-of select='current-output-uri()'/></out>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
@@ -1226,6 +1233,9 @@ mod tests {
             case("doctype-other", "xhtml.xsl", "", "<assert-serialization><![CDATA[<!DOCTYPE html SYSTEM \"x\"><html xmlns=\"http://www.w3.org/1999/xhtml\"><body></body></html>]]></assert-serialization>"),
             // This processor's types are XSD 1.1's (as qt3run's xsd-version).
             case("xsd10", "one.xsl", "<dependencies><feature value='XSD_1.1' satisfied='false'/></dependencies>", "<assert>true()</assert>"),
+            // The dynamic_evaluation feature: a case runs with xsl:evaluate, or without when it wants a processor without.
+            case("evaluate-on", "evaluate.xsl", "<dependencies><feature value='dynamic_evaluation'/></dependencies>", "<assert>/out = 'yes'</assert>"),
+            case("evaluate-off", "evaluate.xsl", "<dependencies><feature value='dynamic_evaluation' satisfied='false'/></dependencies>", "<assert>/out = 'no'</assert>"),
             case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
             case("source-select", "name.xsl", "<environment><source role='.' select='/r/a'><content><![CDATA[<r><a/></r>]]></content></source></environment>", "<assert-xml><![CDATA[<out>a</out>]]></assert-xml>"),
@@ -1264,7 +1274,7 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
+        for name in ["evaluate-on", "evaluate-off", "xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));

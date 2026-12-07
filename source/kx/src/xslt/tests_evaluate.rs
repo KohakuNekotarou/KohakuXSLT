@@ -1,6 +1,7 @@
 //! xsl:evaluate (XSLT 3.0 section 10.4).
 
-use super::test_helpers::{XSL, run_xsl};
+use super::CompileOptions;
+use super::test_helpers::{XSL, package_options, run_options, run_xsl};
 
 const SOURCE: &str = "<doc><a>1</a><a>2</a></doc>";
 
@@ -52,6 +53,11 @@ fn sees_only_its_params() {
     assert_eq!(evaluate(r#"xpath="'$v * 2'""#, "<xsl:with-param name='v' select='7'/>"), "14");
     assert_eq!(evaluate(r#"xpath="'$f:v'""#, "<xsl:with-param name='f:v' select='7'/>"), "7");
     assert_eq!(evaluate(r#"xpath="'$v'""#, "<xsl:with-param name='v' as='xs:string' select='/doc/a[2]'/>"), "2");
+    // The xsl:with-param is all the declaration the parameter has: its as is the parameter's required type.
+    assert_eq!(evaluate(r#"xpath="'$v'""#, "<xsl:with-param name='v' as='xs:integer' select=\"'x'\"/>"), "XTTE0590");
+    // Section 9.10: no tunnel parameters here.
+    assert_eq!(evaluate(r#"xpath="'$v'""#, "<xsl:with-param name='v' select='1' tunnel='yes'/>"), "XTSE0020");
+    assert_eq!(evaluate(r#"xpath="'$v'""#, "<xsl:with-param name='v' select='1' tunnel='no'/>"), "1");
 }
 
 #[test]
@@ -157,4 +163,41 @@ fn the_result_is_converted_to_as() {
 fn the_base_uri_is_the_attribute_or_the_instruction() {
     assert_eq!(evaluate(r#"xpath="'static-base-uri()'" base-uri="http://example.com/{'x'}""#, ""), "http://example.com/x");
     assert_eq!(evaluate(r#"xpath="'resolve-uri(''y'')'" base-uri="http://example.com/x""#, ""), "http://example.com/y");
+}
+
+/// run, with dynamic evaluation disabled when the stylesheet is compiled (section 10.4.4).
+fn run_disabled(decls: &str, body: &str) -> String {
+    let options = CompileOptions { dynamic_evaluation: false, ..CompileOptions::default() };
+    run_options(&sheet(decls, body), Some(SOURCE), &options, |_| {})
+}
+
+#[test]
+fn disabled_statically() {
+    let available = "<xsl:value-of select=\"element-available('xsl:evaluate'), system-property('xsl:supports-dynamic-evaluation')\"/>";
+    assert_eq!(run("", available), "<out>true yes</out>");
+    assert_eq!(run_disabled("", available), "<out>false no</out>");
+    // In a static expression too.
+    let statically = "<xsl:text use-when=\"element-available('xsl:evaluate')\">e</xsl:text><xsl:text use-when=\"system-property('xsl:supports-dynamic-evaluation') = 'yes'\">p</xsl:text>";
+    assert_eq!(run("", statically), "<out>ep</out>");
+    assert_eq!(run_disabled("", statically), "<out/>");
+    // The other elements and properties are as they were.
+    assert_eq!(run_disabled("", "<xsl:value-of select=\"element-available('xsl:if'), system-property('xsl:version')\"/>"), "<out>true 3.0</out>");
+    // Fallback processing with an xsl:fallback; without one an error when the instruction is evaluated, not before.
+    assert_eq!(run_disabled("", r#"<xsl:evaluate xpath="'1'"><xsl:fallback>no</xsl:fallback></xsl:evaluate>"#), "<out>no</out>");
+    assert_eq!(run_disabled("", r#"<xsl:evaluate xpath="'1'"/>"#), "XTDE3175");
+    assert_eq!(run_disabled("", r#"<xsl:if test="false()"><xsl:evaluate xpath="'1'"/></xsl:if>ok"#), "<out>ok</out>");
+    assert_eq!(run_disabled("", r#"<xsl:try><xsl:evaluate xpath="'1'"/><xsl:catch errors="*:XTDE3175">caught</xsl:catch></xsl:try>"#), "<out>caught</out>");
+}
+
+#[test]
+fn a_used_package_is_disabled_with_its_user() {
+    let library = format!(
+        "<xsl:package name='urn:lib' package-version='1.0' version='3.0' xmlns:xsl='{XSL}' xmlns:f='urn:f'><xsl:function name='f:supported' visibility='public'><xsl:sequence select=\"system-property('xsl:supports-dynamic-evaluation')\"/></xsl:function><xsl:function name='f:evaluated' visibility='public'><xsl:evaluate xpath=\"'1'\"/></xsl:function></xsl:package>"
+    );
+    let top = |select: &str| format!("<xsl:package version='3.0' xmlns:xsl='{XSL}' xmlns:f='urn:f' exclude-result-prefixes='#all'><xsl:use-package name='urn:lib'/><xsl:template name='xsl:initial-template' visibility='public'><out><xsl:value-of select='{select}'/></out></xsl:template></xsl:package>");
+    let mut options = package_options(&[&library]);
+    assert_eq!(run_options(&top("f:supported(), f:evaluated()"), None, &options, |_| {}), "<out>yes 1</out>");
+    options.dynamic_evaluation = false;
+    assert_eq!(run_options(&top("f:supported()"), None, &options, |_| {}), "<out>no</out>");
+    assert_eq!(run_options(&top("f:evaluated()"), None, &options, |_| {}), "XTDE3175");
 }

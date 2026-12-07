@@ -178,7 +178,7 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_pa
             let doc = kx::api::read_document(&path.to_string_lossy(), &host)?;
             packages.push(kx::xslt::PackageSource { doc, base_uri: file_uri(path), name: None, version: None });
         }
-        let compile_options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params, packages };
+        let compile_options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params, packages, ..kx::xslt::CompileOptions::default() };
         let compiled = kx::xslt::compile(&doc, &compile_options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;

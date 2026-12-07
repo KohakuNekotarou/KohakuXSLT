@@ -13,7 +13,7 @@ use super::packages::{Kind, Visibility};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::{NodeKind, NodeRef, in_scope_bindings};
-use crate::xdm::item::{Item, Sequence};
+use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xdm::types::XS_NAMESPACE;
 use crate::xpath::context::{ARRAY_NAMESPACE, FN_NAMESPACE, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use crate::xpath::functions::FunctionLibrary;
@@ -51,8 +51,22 @@ pub(crate) struct EvaluateC {
 }
 
 impl Compiler {
+    /// Disables the dynamic evaluation feature statically (section 10.4.4), before anything is compiled.
+    pub(super) fn disable_evaluate(&mut self) {
+        self.dynamic_evaluation = false;
+        self.library = super::functions::without_evaluate(&self.library);
+        self.static_functions = super::functions::without_evaluate(&self.static_functions);
+    }
+
     /// An xsl:evaluate instruction at e.
     pub(super) fn evaluate(&mut self, e: u32) -> Result<Instr, XPathError> {
+        if !self.dynamic_evaluation {
+            // Section 10.4.4: fallback processing, or an error when (and only when) the instruction is evaluated.
+            return Ok(match self.fallbacks(e)? {
+                Some(body) => Instr::Block(body),
+                None => Instr::Fail { code: "XTDE3175", message: "xsl:evaluate is disabled".to_owned() },
+            });
+        }
         let Some(xpath) = self.owned(e, "xpath") else {
             return Err(static_error("XTSE0010", "xsl:evaluate needs an xpath attribute"));
         };
@@ -81,6 +95,9 @@ impl Compiler {
         let context_item = self.optional_xpath(e, "context-item")?;
         let namespace_context = self.optional_xpath(e, "namespace-context")?;
         let params = self.with_params(e)?;
+        if params.iter().any(|p| p.tunnel) {
+            return Err(static_error("XTSE0020", "a parameter of xsl:evaluate is not a tunnel parameter"));
+        }
         let _: Option<Body> = self.fallbacks(e)?;
         let library = self.evaluate_library.clone();
         Ok(Instr::Evaluate(Box::new(EvaluateC { xpath, required, base_uri, with_params, context_item, namespace_context, schema_aware, params, statics, library })))
@@ -143,7 +160,10 @@ impl Transformer {
             boolean(&value).ok_or_else(|| XPathError::new("XTDE0030", format!("schema-aware=\"{value}\" is not a boolean")))?;
         }
         // The parameters: the xsl:with-param children, then the map of with-params, whose values win.
-        let (mut params, _) = self.passed(&c.params, ctx)?;
+        let mut params: Vec<(QNameValue, Sequence)> = Vec::with_capacity(c.params.len());
+        for p in &c.params {
+            params.push((p.name.clone(), self.value(&p.value, ctx, "XTTE0590")?));
+        }
         if let Some(with_params) = &c.with_params {
             let value = self.eval(with_params, ctx)?;
             let [Item::Map(map)] = value.as_slice() else {

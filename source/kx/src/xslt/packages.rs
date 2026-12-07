@@ -398,6 +398,9 @@ impl Compiler {
         self.build.using.push((entry.name.clone(), entry.version.clone()));
         let rules_from = self.build.rules.len();
         let mut used = Compiler::new(doc, base_uri, self.static_params.clone(), self.resources.clone(), self.packages.clone(), std::mem::take(&mut self.build))?;
+        if !self.dynamic_evaluation {
+            used.disable_evaluate();
+        }
         used.explicit = true;
         let root = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element).unwrap_or(Document::NONE);
         let resources = self.resources.clone();

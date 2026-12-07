@@ -26,7 +26,7 @@ use crate::xpath::functions::FunctionLibrary;
 use crate::xpath::sequence_types::{SeqTypeC, parse_resolved_sequence_type};
 use crate::xpath::{StaticContext, compile_xpath};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CompileOptions {
     /// The stylesheet's base URI ("": the document's).
     pub base_uri: String,
@@ -36,6 +36,16 @@ pub struct CompileOptions {
     pub static_params: Vec<(QNameValue, crate::xdm::item::Sequence)>,
     /// The packages xsl:use-package may name (section 3.5.2).
     pub packages: Vec<super::packages::PackageSource>,
+    /// Whether xsl:evaluate is there (the dynamic evaluation feature, section 27.6). When it is not the feature is
+    /// statically disabled (section 10.4.4): the instruction does its xsl:fallback or is XTDE3175 when evaluated,
+    /// element-available and system-property say so.
+    pub dynamic_evaluation: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true }
+    }
 }
 
 /// How deeply sequence constructors may stand inside one another in a stylesheet (literal result elements and
@@ -162,6 +172,10 @@ pub(super) struct Compiler {
     /// The functions the package's xsl:evaluate instructions give their target expressions (section 10.4.1): set
     /// once the components have their visibilities.
     pub(super) evaluate_library: Arc<std::sync::OnceLock<Arc<FunctionLibrary>>>,
+    /// The functions of a static expression (section 9.7).
+    pub(super) static_functions: Arc<FunctionLibrary>,
+    /// Whether xsl:evaluate is there (CompileOptions::dynamic_evaluation).
+    pub(super) dynamic_evaluation: bool,
     /// The sequence constructors being compiled, one inside another (MAX_NESTING).
     pub(super) depth: usize,
     /// By module: the elements [xsl:]use-when leaves out (section 3.13.1), with their content.
@@ -319,6 +333,8 @@ impl Compiler {
             globals: Vec::new(),
             library: super::functions::library_of(instance),
             evaluate_library: Arc::default(),
+            static_functions: super::functions::static_library(),
+            dynamic_evaluation: true,
             depth: 0,
             excluded: vec![HashSet::new()],
             modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
@@ -368,6 +384,9 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
     let base_uri = if options.base_uri.is_empty() { doc.base_uri().to_owned() } else { options.base_uri.clone() };
     let packages = Arc::new(super::packages::entries(&options.packages));
     let mut c = Compiler::new(doc, base_uri, options.static_params.clone(), options.resources.clone(), packages, Build::default())?;
+    if !options.dynamic_evaluation {
+        c.disable_evaluate();
+    }
     let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };

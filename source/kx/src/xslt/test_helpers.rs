@@ -53,7 +53,7 @@ pub(crate) fn module_options(modules: &[(&str, &str)]) -> CompileOptions {
         let doc = parse_document(text.as_bytes(), &options).expect("the module parses");
         resources.documents.insert(uri, doc);
     }
-    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources), static_params: Vec::new(), packages: Vec::new() }
+    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources), ..CompileOptions::default() }
 }
 
 /// CompileOptions whose packages are the ones the texts hold, each under the name and version its xsl:package gives.

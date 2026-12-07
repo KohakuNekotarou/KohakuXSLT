@@ -53,7 +53,7 @@ impl Compiler {
     fn static_context_at(&self, e: u32) -> Result<(StaticContext, Vec<Sequence>), XPathError> {
         let mut sc = self.static_context(e)?;
         sc.default_collation = StaticContext::default().default_collation;
-        sc.functions = Some(super::functions::static_library());
+        sc.functions = Some(self.static_functions.clone());
         let mut chosen: Vec<&StaticVar> = Vec::new();
         for v in self.statics.iter().rev() {
             match chosen.iter_mut().find(|w| same_name(&w.name, &v.name)) {

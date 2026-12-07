@@ -418,7 +418,7 @@ const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("supports-backwards-compatibility", "no"),
     ("supports-namespace-axis", "yes"),
     ("supports-streaming", "no"),
-    ("supports-dynamic-evaluation", "no"),
+    ("supports-dynamic-evaluation", "yes"),
     ("supports-higher-order-functions", "yes"),
     ("xpath-version", "3.1"),
     ("xsd-version", "1.1"),
@@ -685,6 +685,33 @@ pub(crate) fn library_of(instance: usize) -> Arc<FunctionLibrary> {
                     result
                 }),
             )
+        });
+    }
+    Arc::new(lib)
+}
+
+/// lib as it answers with the dynamic evaluation feature statically disabled (section 10.4.4): xsl:evaluate is not an
+/// available element and the property xsl:supports-dynamic-evaluation is "no", wherever the call appears.
+pub(crate) fn without_evaluate(lib: &FunctionLibrary) -> Arc<FunctionLibrary> {
+    let mut lib = lib.clone();
+    let answers: [(&str, &'static str, &'static str, fn() -> crate::xdm::item::Sequence); 2] = [
+        ("system-property", "XTDE1390", "supports-dynamic-evaluation", || vec![Item::Atomic(crate::xdm::item::Atomic::string("no"))]),
+        ("element-available", "XTDE1440", "evaluate", || boolean(false)),
+    ];
+    for (function, code, name, answer) in answers {
+        lib.rewrap(FN_NAMESPACE, function, |def| {
+            let inner = def.clone();
+            FunctionDef {
+                uri: def.uri.clone(),
+                local: def.local.clone(),
+                params: def.params.clone(),
+                result: def.result.clone(),
+                variadic: def.variadic,
+                implementation: Box::new(move |call, args| match eqname(&string_argument(args, 0)?, call, code, "") {
+                    Ok((uri, local)) if uri == super::XSLT_NAMESPACE && local == name => Ok(answer()),
+                    _ => (inner.implementation)(call, args),
+                }),
+            }
         });
     }
     Arc::new(lib)
