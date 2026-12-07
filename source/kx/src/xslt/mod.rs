@@ -37,6 +37,7 @@ mod sort;
 mod static_eval;
 mod strip;
 mod templates;
+mod transform_fn;
 mod try_catch;
 #[cfg(test)]
 mod test_helpers;
@@ -104,6 +105,8 @@ mod tests_sort;
 mod tests_static;
 #[cfg(test)]
 mod tests_templates;
+#[cfg(test)]
+mod tests_transform_fn;
 
 pub use associated::{associated_module, associated_stylesheet};
 pub use compile::{CompileOptions, compile};
@@ -111,6 +114,7 @@ pub use embedded::{embedded_module, stylesheet_module_at};
 pub use packages::{MAX_INSTANCES, MAX_USE_DEPTH, PackageSource};
 pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};
 pub use instructions::Stylesheet;
+pub use transform_fn::TransformFn;
 
 /// The XSLT namespace.
 pub const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";

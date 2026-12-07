@@ -31,6 +31,10 @@ pub struct Stylesheet {
     /// Whether html in the XHTML namespace as the result's first element makes the default method xhtml: not when
     /// the principal stylesheet module's outermost element has the version 1.0 (section 26.1).
     pub(crate) xhtml_by_default: bool,
+    /// Whether xsl:evaluate is there (CompileOptions::dynamic_evaluation).
+    pub(crate) dynamic_evaluation: bool,
+    /// CompileOptions::allow_transform.
+    pub(crate) allow_transform: bool,
     /// Whether the raw result is made a tree (section 2.3.6): the unnamed output definition's build-tree, else yes
     /// but for the json and adaptive methods.
     pub(crate) build_tree: bool,

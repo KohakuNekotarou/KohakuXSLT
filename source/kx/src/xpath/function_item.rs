@@ -8,7 +8,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use super::context::{DynamicContext, Focus};
+use super::context::{DynamicContext, Focus, Home};
 use super::expr::ExprPtr;
 use super::functions::{CallContext, CallSite, FunctionDef};
 use super::sequence_types::{ItemTypeC, ItemTypeCKind, SeqTypeC, coerce_argument, matches_sequence};
@@ -77,6 +77,9 @@ pub enum FunctionKind {
     Partial { base: Sequence, fixed: Vec<Option<Sequence>> },
     /// A function (one item) coerced to this item's signature.
     Coerced { base: Sequence },
+    /// A function (one item) of another run of the host language - a transformation fn:transform ran, or the one
+    /// that called it: it is called with what that run has in the dynamic context for its functions.
+    Homed { base: Sequence, home: Home },
 }
 
 pub struct FunctionItem {
@@ -107,7 +110,7 @@ impl FunctionValue for FunctionItem {
                 out.push(std::mem::take(base));
                 out
             }
-            FunctionKind::Coerced { base } => vec![std::mem::take(base)],
+            FunctionKind::Coerced { base } | FunctionKind::Homed { base, .. } => vec![std::mem::take(base)],
         }
     }
 }
@@ -251,10 +254,51 @@ fn call_checked(function: &Item, mut args: Vec<Sequence>, dc: &mut DynamicContex
                     let value = call_function(&base[0], args, dc)?;
                     coerce_argument(value, &item.signature.result)
                 }
+                FunctionKind::Homed { base, home } => {
+                    let saved = dc.enter_home(home);
+                    let value = call_function(&base[0], args, dc);
+                    dc.leave_home(saved);
+                    value
+                }
             }
         }
         Item::Node(_) | Item::Atomic(_) => Err(XPathError::new("XPTY0004", "an item that is not a function is called")),
     }
+}
+
+fn holds_function(item: &Item) -> bool {
+    match item {
+        Item::Function(_) => true,
+        Item::Map(map) => map.entries().any(|(_, value)| value.iter().any(holds_function)),
+        Item::Array(array) => array.members().iter().any(|member| member.iter().any(holds_function)),
+        Item::Node(_) | Item::Atomic(_) => false,
+    }
+}
+
+/// items with each function among them - those the maps and arrays hold too - made a function of home
+/// (FunctionKind::Homed): for values that pass from one run of the host language to another.
+pub fn homed(items: Sequence, home: &Home) -> Sequence {
+    if !items.iter().any(holds_function) {
+        return items;
+    }
+    items
+        .into_iter()
+        .map(|item| match &item {
+            Item::Function(function) => match signature_of(&item) {
+                Some(signature) => function_item(function.name().cloned(), signature.clone(), FunctionKind::Homed { base: vec![item.clone()], home: home.clone() }),
+                None => item,
+            },
+            Item::Map(map) if holds_function(&item) => {
+                let mut made = crate::xdm::map::MapItem::new();
+                for (key, value) in map.entries() {
+                    made.insert(key.clone(), homed(value.clone(), home));
+                }
+                Item::Map(Arc::new(made))
+            }
+            Item::Array(array) if holds_function(&item) => Item::Array(Arc::new(crate::xdm::array::ArrayItem::new(array.members().iter().map(|member| homed(member.as_ref().clone(), home)).collect()))),
+            _ => item,
+        })
+        .collect()
 }
 
 /// A partial application of function (section 3.1.5.1): the arguments given (Some) converted to its parameter

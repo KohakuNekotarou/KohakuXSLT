@@ -403,12 +403,12 @@ fn no_merge_group() -> XPathError {
     XPathError::new("XTDE3480", "current-merge-group() is called where there is no current merge group")
 }
 
-fn state(dc: &crate::xpath::DynamicContext) -> Option<&XsltState> {
+pub(super) fn state(dc: &crate::xpath::DynamicContext) -> Option<&XsltState> {
     dc.extension.as_deref().and_then(|e| e.downcast_ref::<XsltState>())
 }
 
 /// The system properties (section 20.4.4), all in the XSLT namespace: name and value.
-const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
+pub(super) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("version", "3.0"),
     ("vendor", "Kohaku"),
     ("vendor-url", "https://github.com/KohakuNekotarou"),

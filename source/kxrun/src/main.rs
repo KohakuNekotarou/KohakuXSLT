@@ -210,6 +210,8 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         }
         let mut dc = DynamicContext::default();
         dc.resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
+        // fn:transform may name the packages given (package-name).
+        dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: compile_options.packages.clone(), ..kx::xslt::TransformFn::default() }));
         dc.limits.time_limit_ms = 60_000;
         dc.implicit_timezone = kx_win::local_timezone_minutes();
         dc.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });

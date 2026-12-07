@@ -192,7 +192,10 @@ impl Transformer {
         if ctx.dc.has_read(&uri) {
             return Err(XPathError::new("XTDE1500", format!("{uri} is written after it was read")));
         }
-        let format = self.result_format(rd, ctx)?;
+        let mut format = self.result_format(rd, ctx)?;
+        if let Some(build_tree) = self.secondary_build_tree {
+            format.build_tree = build_tree;
+        }
         let output = (!uri.is_empty()).then(|| Arc::<str>::from(uri.as_str()));
         let items = self.with_dynamic(Dynamic { final_output: true, output, ..d }, ctx, |s, ctx| {
             s.final_result(&uri, format.build_tree, format.params.item_separator.as_deref(), ctx, |s, ctx, out| s.body(&rd.body, ctx, out))

@@ -16,8 +16,8 @@ fn hof_lookup_name_arity() {
     assert_eq!(run("function-lookup(xs:QName('fn:concat'), 4294967296) instance of function(*)"), "boolean true");
     assert_eq!(run("function-lookup(xs:QName('fn:concat'), 340282366920938463463374607431768211456)"), "FOAR0002");
     assert_eq!(run("function-lookup(xs:QName('fn:abs'), 340282366920938463463374607431768211456)"), "()");
-    // A function of the specifications not built yet is not taken for one that does not exist.
-    assert_eq!(run("function-lookup(xs:QName('fn:transform'), 1)"), "KXNI0001");
+    // fn:transform is there though no host runs transformations here (calling it is FOXT0004).
+    assert_eq!(run("exists(function-lookup(xs:QName('fn:transform'), 1))"), "boolean true");
     assert_eq!(run("function-name(fn:substring#2)"), "QName {http://www.w3.org/2005/xpath-functions}fn:substring");
     assert_eq!(run("function-name(function-lookup(xs:QName('fn:substring'), 2))"), "QName {http://www.w3.org/2005/xpath-functions}fn:substring");
     assert_eq!(run("function-name(function($node){count($node/*)})"), "()");

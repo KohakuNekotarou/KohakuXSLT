@@ -25,7 +25,7 @@ fn fn_static_errors() {
     assert_eq!(run("fn:nosuch()"), "XPST0017");
     assert_eq!(run("nosuch:f()"), "XPST0081");
     assert_eq!(run("Q{urn:x}f()"), "XPST0017");
-    assert_eq!(run("fn:transform(map{})"), "KXNI0001");
+    assert_eq!(run("fn:transform(map{})"), "FOXT0004"); // no host runs transformations here
     assert_eq!(run("fn:matches('a')"), "XPST0017"); // not an arity the specification has
     assert_eq!(run("math:pi()"), "double 3.141592653589793");
     assert_eq!(run("xs:date('2000-01-01')"), "date 2000-01-01");

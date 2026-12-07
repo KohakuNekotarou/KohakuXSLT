@@ -114,7 +114,7 @@ fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure
     run_full_in(xsl, source, options, configure, seen, serialized, |_| {})
 }
 
-fn run_full_in(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool, setup: impl FnOnce(&mut DynamicContext)) -> String {
+pub(crate) fn run_full_in(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool, setup: impl FnOnce(&mut DynamicContext)) -> String {
     let doc = match parse_document(xsl.as_bytes(), &ParseOptions::default()) {
         Ok(d) => d,
         Err(e) => return format!("XML: {}", e.describe()),

@@ -252,8 +252,16 @@ pub(crate) struct OuterScope {
     filtered_documents: HashMap<usize, HashMap<String, Arc<Document>>>,
     filtered_collections: HashMap<usize, HashMap<String, Sequence>>,
     item_calls: u32,
-    current: Option<DateTimeValue>,
-    implicit_seed: Option<u64>,
+}
+
+/// What a run of a host language (an XSLT transformation) has in the dynamic context for its functions to reach it
+/// by. A function item that leaves the run for another - through fn:transform, either way - is called with it
+/// (FunctionKind::Homed).
+#[derive(Clone, Default)]
+pub struct Home {
+    pub extension: Option<Arc<dyn Any + Send + Sync>>,
+    pub document_filter: Option<DocumentFilter>,
+    pub document_filter_id: usize,
 }
 
 /// A document as a host language wants the documents fn:doc and fn:collection give (DynamicContext::document_filter).
@@ -390,9 +398,9 @@ impl DynamicContext {
     }
 
     /// Takes out what the host language's run under way keeps here for itself - the resources it has written, its
-    /// document filter and the documents that made, the function item calls it is inside, its current dateTime and
-    /// implicit seed - so that another run (a transformation fn:transform asks for) starts without them, an
-    /// execution scope of its own; restore_scope puts them back. The limits go on counting.
+    /// document filter and the documents that made, the function item calls it is inside - so that another run (a
+    /// transformation fn:transform asks for) starts without them; restore_scope puts them back. The current
+    /// dateTime stays, and the limits go on counting: it is one execution scope.
     pub(crate) fn set_aside_scope(&mut self) -> OuterScope {
         OuterScope {
             unreadable: std::mem::take(&mut self.unreadable),
@@ -401,8 +409,6 @@ impl DynamicContext {
             filtered_documents: std::mem::take(&mut self.filtered_documents),
             filtered_collections: std::mem::take(&mut self.filtered_collections),
             item_calls: std::mem::take(&mut self.item_calls),
-            current: self.current.take(),
-            implicit_seed: self.implicit_seed.take(),
         }
     }
 
@@ -413,8 +419,26 @@ impl DynamicContext {
         self.filtered_documents = scope.filtered_documents;
         self.filtered_collections = scope.filtered_collections;
         self.item_calls = scope.item_calls;
-        self.current = scope.current;
-        self.implicit_seed = scope.implicit_seed;
+    }
+
+    /// The home of the run under way.
+    pub fn home(&self) -> Home {
+        Home { extension: self.extension.clone(), document_filter: self.document_filter.clone(), document_filter_id: self.document_filter_id }
+    }
+
+    /// Puts home in the place of the run under way, for a call of one of its functions (a function item call);
+    /// leave_home, given what this returns, puts the run back.
+    pub(crate) fn enter_home(&mut self, home: &Home) -> (OuterScope, Option<Arc<dyn Any + Send + Sync>>) {
+        let scope = self.set_aside_scope();
+        self.document_filter = home.document_filter.clone();
+        self.document_filter_id = home.document_filter_id;
+        self.item_calls = 1;
+        (scope, std::mem::replace(&mut self.extension, home.extension.clone()))
+    }
+
+    pub(crate) fn leave_home(&mut self, saved: (OuterScope, Option<Arc<dyn Any + Send + Sync>>)) {
+        self.extension = saved.1;
+        self.restore_scope(saved.0);
     }
 
     pub(crate) fn enter_item_call(&mut self) {

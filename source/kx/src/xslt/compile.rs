@@ -40,11 +40,15 @@ pub struct CompileOptions {
     /// statically disabled (section 10.4.4): the instruction does its xsl:fallback or is XTDE3175 when evaluated,
     /// element-available and system-property say so.
     pub dynamic_evaluation: bool,
+    /// Whether fn:transform is there: in the static expressions, whose transformations may name the packages
+    /// above, and - unless the host changes Transformer::allow_transform - when the stylesheet runs. When it is not,
+    /// the function is disabled (FOXT0004).
+    pub allow_transform: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true }
+        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true, allow_transform: true }
     }
 }
 
@@ -387,6 +391,9 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
     if !options.dynamic_evaluation {
         c.disable_evaluate();
     }
+    if options.allow_transform {
+        c.static_dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: options.packages.clone(), dynamic_evaluation: options.dynamic_evaluation }));
+    }
     let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };
@@ -406,7 +413,10 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
             c.package_attributes(root)?;
         }
         let top = c.stylesheet(root, &decls)?;
-        return std::mem::take(&mut c.build).finish(top).map(Arc::new);
+        return std::mem::take(&mut c.build).finish(top).map(|mut stylesheet| {
+            stylesheet.allow_transform = options.allow_transform;
+            Arc::new(stylesheet)
+        });
     }
     c.check_attributes(root)?;
     if c.excluded[0].contains(&root) {
@@ -427,6 +437,8 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         output: xslt_output_defaults(),
         output_method_given: false,
         xhtml_by_default: !version_one(c.xsl_attribute(root, "version")),
+        dynamic_evaluation: c.dynamic_evaluation,
+        allow_transform: options.allow_transform,
         build_tree: true,
         base_uri: c.base_uri,
         rules,
@@ -806,6 +818,7 @@ impl Compiler {
             output_method_given,
             named_outputs,
             xhtml_by_default,
+            dynamic_evaluation: self.dynamic_evaluation,
             build_tree,
             base_uri: self.base_uri.clone(),
             default_mode: self.mode_ids[default_mode],

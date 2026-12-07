@@ -122,6 +122,14 @@ fn nothing_is_read_from_outside() {
     assert_eq!(code(&tree, "doc('http://example.com/')", &run), "FODC0002");
 }
 
+#[test]
+fn query_has_no_transform() {
+    // A query has no XSLT processor to call: fn:transform is disabled.
+    let tree = book();
+    let stylesheet = "<xsl:stylesheet version=\"3.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template name=\"xsl:initial-template\"><a/></xsl:template></xsl:stylesheet>";
+    assert_eq!(code(&tree, &format!("transform(map{{'stylesheet-text': '{stylesheet}'}})?output"), &RunOptions::default()), "FOXT0004");
+}
+
 /// A host's UCA of the tests' own: the HTML ASCII collation for every request (InDesign's ICU is kxtest's to test).
 struct HostUca;
 

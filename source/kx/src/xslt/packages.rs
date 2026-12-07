@@ -401,6 +401,7 @@ impl Compiler {
         if !self.dynamic_evaluation {
             used.disable_evaluate();
         }
+        used.static_dc.transform_host = self.static_dc.transform_host.clone();
         used.explicit = true;
         let root = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element).unwrap_or(Document::NONE);
         let resources = self.resources.clone();

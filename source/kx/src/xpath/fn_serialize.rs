@@ -132,6 +132,67 @@ fn from_map(map: &MapItem) -> Result<SerializationParams, XPathError> {
     Ok(p)
 }
 
+/// base with the parameters map gives over it (fn:transform's serialization-params, F&O 3.1 section 16.3.2): an
+/// entry's value takes the place of base's - () is the parameter's default - and the parameters that list names or
+/// characters (cdata-section-elements, suppress-indentation, use-character-maps) add theirs to base's, as an
+/// xsl:output declaration of higher import precedence does; a parameter with no entry is base's. With it, whether
+/// the map gives the method (None: it has no entry for it).
+pub(crate) fn parameters_over(map: &MapItem, base: &SerializationParams) -> Result<(SerializationParams, Option<bool>), XPathError> {
+    let given = from_map(map)?;
+    let mut p = base.clone();
+    let mut method = None;
+    let added = |names: &mut Vec<ExpandedName>, more: Vec<ExpandedName>, cleared: bool| {
+        if cleared {
+            names.clear();
+        }
+        for name in more {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    };
+    for name in PARAMETER_NAMES {
+        let Some(value) = map.get(&Atomic::string(name)) else {
+            continue;
+        };
+        match name {
+            "allow-duplicate-names" => p.allow_duplicate_names = given.allow_duplicate_names,
+            "byte-order-mark" => p.byte_order_mark = given.byte_order_mark,
+            "cdata-section-elements" => added(&mut p.cdata_section_elements, given.cdata_section_elements.clone(), value.is_empty()),
+            "doctype-public" => p.doctype_public = given.doctype_public.clone(),
+            "doctype-system" => p.doctype_system = given.doctype_system.clone(),
+            "encoding" => p.encoding = given.encoding.clone(),
+            "escape-uri-attributes" => p.escape_uri_attributes = given.escape_uri_attributes,
+            "html-version" => p.html_version = given.html_version,
+            "include-content-type" => p.include_content_type = given.include_content_type,
+            "indent" => p.indent = given.indent,
+            "item-separator" => p.item_separator = given.item_separator.clone(),
+            "json-node-output-method" => p.json_node_output_method = given.json_node_output_method,
+            "media-type" => p.media_type = given.media_type.clone(),
+            "method" => {
+                p.method = given.method;
+                method = Some(!value.is_empty());
+            }
+            "normalization-form" => p.normalization_form = given.normalization_form.clone(),
+            "omit-xml-declaration" => p.omit_xml_declaration = given.omit_xml_declaration,
+            "standalone" => p.standalone = given.standalone,
+            "suppress-indentation" => added(&mut p.suppress_indentation, given.suppress_indentation.clone(), value.is_empty()),
+            "undeclare-prefixes" => p.undeclare_prefixes = given.undeclare_prefixes,
+            "use-character-maps" => {
+                if value.is_empty() {
+                    p.use_character_maps.clear();
+                }
+                for (c, replacement) in &given.use_character_maps {
+                    p.use_character_maps.retain(|(had, _)| had != c);
+                    p.use_character_maps.push((*c, replacement.clone()));
+                }
+            }
+            _ => p.version = given.version.clone(), // "version"
+        }
+    }
+    Ok((p, method))
+}
+
 /// The parameters $params gives: () the defaults, an output:serialization-parameters element, or a map;
 /// XPTY0004 for anything else.
 fn parameters(arg: Option<&Sequence>) -> Result<SerializationParams, XPathError> {

@@ -110,6 +110,16 @@ pub struct Transformer {
     /// The base output URI (section 2.3.6): the principal result's URI, against which xsl:result-document's href is
     /// resolved; "" for none.
     pub base_output_uri: String,
+    /// Whether the secondary results are made trees, as build_tree says of the principal one; None: as the format
+    /// of each xsl:result-document says.
+    pub secondary_build_tree: Option<bool>,
+    /// Whether xsl:message instructions are evaluated (fn:transform's enable-messages; they are by default). One
+    /// that is not evaluated does not end the transformation either.
+    pub messages: bool,
+    /// Whether the stylesheet may call fn:transform (as CompileOptions::allow_transform said, unless the host
+    /// changes it): when it may and the dynamic context has no TransformHost, one with no packages runs the
+    /// transformations; when it may not, the function is disabled while the transformation runs (FOXT0004).
+    pub allow_transform: bool,
 }
 
 /// The state of the instruction being evaluated: its focus and the frame of its template's local variables.
@@ -132,27 +142,42 @@ pub(super) struct Ctx<'a> {
 
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
-        let build_tree = stylesheet.build_tree;
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new() }
+        let (build_tree, allow_transform) = (stylesheet.build_tree, stylesheet.allow_transform);
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new(), secondary_build_tree: None, messages: true, allow_transform }
     }
 
     /// Runs the transformation in dc.
     pub fn run(&self, dc: &mut DynamicContext) -> Result<Results, XPathError> {
+        self.run_homed(dc).map(|(results, _)| results)
+    }
+
+    /// run, and what the transformation had in dc for its functions: a function item among its results is called
+    /// with it after the transformation has ended.
+    pub(super) fn run_homed(&self, dc: &mut DynamicContext) -> Result<(Results, crate::xpath::context::Home), XPathError> {
         let primed = self.primed()?;
         dc.begin_outer()?;
         let state = Arc::new(XsltState::new(primed.clone()));
         let extension: Arc<dyn std::any::Any + Send + Sync> = state.clone();
-        let saved = dc.extension.replace(extension);
+        let saved = dc.extension.replace(extension.clone());
         // The documents fn:doc and fn:collection give are stripped as the stylesheet says (section 4.4).
         let space = primed.stylesheet.space.clone();
         let filter: Option<crate::xpath::context::DocumentFilter> = space.strips_any().then(|| Arc::new(move |d: Arc<Document>| strip(&d, &space).map_or(d, |(s, _)| s)) as _);
+        let home = crate::xpath::context::Home { extension: Some(extension), document_filter: filter.clone(), document_filter_id: 0 };
         let saved_filter = dc.set_document_filter(filter);
+        let saved_host = dc.transform_host.clone();
+        if !self.allow_transform {
+            dc.transform_host = None;
+        } else if saved_host.is_none() {
+            dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: Vec::new(), dynamic_evaluation: primed.stylesheet.dynamic_evaluation }));
+        }
         let result = primed.start(dc, state.clone());
+        dc.transform_host = saved_host;
         dc.set_document_filter(saved_filter);
         dc.extension = saved;
         dc.end_outer();
         let outputs = state.take_outputs();
-        result.and_then(|principal| Self::results(principal, outputs, state.take_messages(), state.take_warnings()))
+        let results = result.and_then(|principal| Self::results(principal, outputs, state.take_messages(), state.take_warnings()))?;
+        Ok((results, home))
     }
 
     /// The results: the secondary results, and the principal result - the result document for the base output URI
@@ -201,7 +226,7 @@ impl Transformer {
 
     /// explicit: an xsl:result-document made the result. For one made implicitly by a stylesheet whose version is
     /// 1.0, html in the XHTML namespace does not make the default method xhtml (section 26.1).
-    fn serialize_items(&self, items: &[Item], format: &OutputFormat, explicit: bool, dc: &mut DynamicContext) -> Result<String, XPathError> {
+    pub(super) fn serialize_items(&self, items: &[Item], format: &OutputFormat, explicit: bool, dc: &mut DynamicContext) -> Result<String, XPathError> {
         let mut params = format.params.clone();
         if !format.method_given
             && let [Item::Node(root)] = items
@@ -580,6 +605,9 @@ impl Transformer {
     /// would, then the sequence constructor's result (section 5.7.1); with terminate, the transformation ends with
     /// error-code (XTMM9000 by default, and for a value that is no EQName).
     fn message(&self, value: &Content, terminate: &Option<Avt>, error_code: &Option<Avt>, bindings: &[(String, String)], ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
+        if !self.messages {
+            return Ok(());
+        }
         let content = self.message_content(value, ctx)?;
         let stop = match terminate {
             None => false,

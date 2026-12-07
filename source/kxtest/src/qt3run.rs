@@ -103,7 +103,7 @@ fn has(kind: &str, value: &str) -> bool {
     match kind {
         "feature" => {
             // xpath-1.0-compatibility: a case that depends on it is evaluated in that mode (compatibility_wanted).
-            matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation" | "xpath-1.0-compatibility")
+            matches!(value, "fn-transform-XSLT" | "fn-transform-XSLT30" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation" | "xpath-1.0-compatibility")
                 || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
         }
         "xsd-version" => value == "1.1",
@@ -276,6 +276,7 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
     }
     dc.variables.clone_from(&env.variable_values);
     dc.resources = env.resources.clone();
+    dc.transform_host = Some(Arc::new(kx::xslt::TransformFn::default()));
     dc.collations = collations();
     if let Some(result) = result {
         sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: "result".into() });
