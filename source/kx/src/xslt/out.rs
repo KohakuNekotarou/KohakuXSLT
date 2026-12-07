@@ -99,6 +99,14 @@ impl TreeOut {
         Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false }
     }
 
+    /// A tree under a document node that is a copy of another: of's base URI, and its unparsed entities (sections
+    /// 11.9.1, 11.9.2).
+    pub(crate) fn document_copy(of: &crate::tree::Document) -> Self {
+        let mut tree = Self::document(of.base_uri());
+        tree.builder.set_unparsed_entities(of.unparsed_entities.clone());
+        tree
+    }
+
     /// The final result tree under a document node (section 2.3.6).
     pub(crate) fn final_result(base_uri: &str) -> Self {
         Self { final_result: true, marks: true, ..Self::document(base_uri) }
@@ -599,7 +607,7 @@ impl Out for SequenceOut {
                 Ok(())
             }
             NodeKind::Document => {
-                let mut tree = TreeOut::document(node.doc.base_uri());
+                let mut tree = TreeOut::document_copy(&node.doc);
                 tree.copy_into(node, copy_namespaces)?;
                 let doc = tree.finish()?;
                 self.items.push(Item::Node(NodeRef::root(&doc)));

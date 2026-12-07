@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::ids::IdIndex;
-use crate::xml::XML_NAMESPACE;
+use crate::xml::{UnparsedEntity, XML_NAMESPACE};
 
 pub type Fingerprint = u32;
 pub type PrefixCode = u32;
@@ -181,6 +181,9 @@ pub struct Document {
     pub(crate) unescaped: Vec<(u32, u32)>,
     /// The IDs and IDREFs, made on first use.
     pub(crate) ids: OnceLock<IdIndex>,
+    /// The unparsed entities its document type declaration declared (the unparsed-entities property), the first of
+    /// each name; None for a document without one. A copy of the document node shares them.
+    pub(crate) unparsed_entities: Option<Arc<Vec<UnparsedEntity>>>,
 }
 
 impl Document {
@@ -198,6 +201,7 @@ impl Document {
             text: String::new(),
             unescaped: Vec::new(),
             ids: OnceLock::new(),
+            unparsed_entities: None,
         }
     }
 
@@ -246,6 +250,7 @@ impl Document {
         doc.namespaces.clone_from(&self.namespaces);
         doc.text.clone_from(&self.text);
         doc.unescaped.clone_from(&self.unescaped);
+        doc.unparsed_entities.clone_from(&self.unparsed_entities);
         (doc, place)
     }
 
@@ -266,6 +271,10 @@ impl Document {
     }
     pub fn base_uri(&self) -> &str {
         &self.base_uri
+    }
+    /// The unparsed entity of the name, when the document has one.
+    pub fn unparsed_entity(&self, name: &str) -> Option<&UnparsedEntity> {
+        self.unparsed_entities.as_ref()?.iter().find(|e| e.name == name)
     }
     /// The URI the document was retrieved from, when it has one (its document-uri property).
     pub fn document_uri(&self) -> Option<&str> {

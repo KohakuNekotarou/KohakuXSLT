@@ -42,6 +42,12 @@ pub fn read_source_document(path: &str, host: &Host) -> Result<Arc<Document>, St
     parse_document(&bytes, &options(&uri, host)).map_err(|e| e.describe())
 }
 
+/// read_source_document for a document in memory: bytes (any encoding the parser knows) with base_uri as its base
+/// URI, the base for its relative external identifiers too (with none, relative ones are not read).
+pub fn parse_source_document(bytes: &[u8], base_uri: &str, host: &Host) -> Result<Arc<Document>, String> {
+    parse_document(bytes, &options(base_uri, host)).map_err(|e| e.describe())
+}
+
 /// Reads an XML file (any encoding the parser knows) and writes it back out as UTF-8 XML. Paths are UTF-8. The
 /// error: "<path>:<line>:<column>: <message>" when the input is not well-formed, otherwise what went wrong.
 pub fn copy_xml_file(in_path: &str, out_path: &str, host: &Host) -> Result<(), String> {

@@ -552,7 +552,7 @@ impl Transformer {
             }
             NodeKind::Document => {
                 // Its content is in the caller's output state (section 25.2).
-                let mut tree = TreeOut::document(node.doc.base_uri()).marking(out.keeps_marks());
+                let mut tree = TreeOut::document_copy(&node.doc).marking(out.keeps_marks());
                 content(self, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))
             }

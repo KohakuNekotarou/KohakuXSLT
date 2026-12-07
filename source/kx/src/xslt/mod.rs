@@ -71,6 +71,8 @@ mod tests_package_local;
 #[cfg(test)]
 mod tests_packages;
 #[cfg(test)]
+mod tests_unparsed_entities;
+#[cfg(test)]
 mod tests_use_package;
 #[cfg(test)]
 mod tests_parentless;

@@ -84,6 +84,7 @@ fn dtd_info_reports_the_external_subset_and_unparsed_entities() {
     assert_eq!(dtd.unparsed_entities.len(), 1);
     assert_eq!(dtd.unparsed_entities[0].name, "pic");
     assert_eq!(dtd.unparsed_entities[0].system_id, "p.gif");
+    assert_eq!(dtd.unparsed_entities[0].uri, "p.gif");
     assert_eq!(dtd.unparsed_entities[0].notation, "gif");
 }
 

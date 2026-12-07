@@ -38,7 +38,8 @@ fn parse_xml_value(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPa
         return Ok(Sequence::new());
     };
     let mut builder = TreeBuilder::default();
-    parse_xml(xml, &options(call), &mut builder).map_err(|e| not_well_formed(&e))?;
+    let info = parse_xml(xml, &options(call), &mut builder).map_err(|e| not_well_formed(&e))?;
+    builder.set_dtd_info(info);
     document_of(call, builder)
 }
 

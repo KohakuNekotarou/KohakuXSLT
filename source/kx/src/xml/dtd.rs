@@ -90,4 +90,7 @@ pub struct UnparsedEntity {
     pub system_id: String,
     pub public_id: String,
     pub notation: String,
+    /// The system identifier made absolute against the URI of the entity that declares it (XML 1.0 section 4.2.2);
+    /// as written when that entity has no absolute URI.
+    pub uri: String,
 }

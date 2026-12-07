@@ -1127,6 +1127,7 @@ impl<'a> Parser<'a> {
                 system_id: decl.system_id.clone(),
                 public_id: decl.public_id.clone(),
                 notation: decl.notation.clone(),
+                uri: crate::core::uri::resolve_reference(&decl.system_id, &decl.base_uri).unwrap_or_else(|| decl.system_id.clone()),
             });
         }
         let table = if parameter { &mut self.dtd.parameter_entities } else { &mut self.dtd.general_entities };

@@ -11,9 +11,8 @@ use std::time::Instant;
 
 use kx::core::error::XPathError;
 use kx::host::{read_file, run_with_stack, write_file};
-use kx::tree::{NodeRef, parse_document};
+use kx::tree::NodeRef;
 use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_value};
-use kx::xml::ParseOptions;
 use kx::collation::Collations;
 use kx::xpath::resources::{Resources, TextResource};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
@@ -278,7 +277,7 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                     // as the URIs of the files beside it are.
                     let own = content.doc.base_uri().rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).unwrap_or("_content.xml");
                     let base = file_uri(&folder.join(own));
-                    parse_document(content.string_value().as_bytes(), &ParseOptions { base_uri: base, ..ParseOptions::default() }).map_err(|e| e.describe())
+                    kx::api::parse_source_document(content.string_value().as_bytes(), &base, &host())
                 } else {
                     continue;
                 };
@@ -1083,6 +1082,8 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
 mod tests {
     use super::*;
     use crate::suite_xml::testing::{scratch, write};
+    use kx::tree::parse_document;
+    use kx::xml::ParseOptions;
 
     const XSL: &str = "http://www.w3.org/1999/XSL/Transform";
 

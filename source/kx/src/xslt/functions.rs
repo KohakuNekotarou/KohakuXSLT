@@ -653,9 +653,49 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
             Ok(uri.map(|u| vec![Item::Atomic(crate::xdm::item::Atomic::from_string(&*u, crate::xdm::types::Type::AnyUri))]).unwrap_or_default())
         }),
     );
+    // Sections 20.4.2, 20.4.3: the forms with one argument take the context item.
+    for (local, public) in [("unparsed-entity-uri", false), ("unparsed-entity-public-id", true)] {
+        let result = if public { "xs:string" } else { "xs:anyURI" };
+        add(
+            local,
+            &["xs:string"],
+            result,
+            Box::new(move |call, args| {
+                let item = call.focus.context_item()?.clone();
+                unparsed_entity(&args[0], &item, public)
+            }),
+        );
+        add(local, &["xs:string", "node()"], result, Box::new(move |_, args| unparsed_entity(&args[0], &args[1][0], public)));
+    }
     // Section 18.1.3: whether xsl:source-document streamable="yes" can read the document - which this processor
     // reads whole, so whenever fn:doc can.
     add("stream-available", &["xs:string?"], "xs:boolean", Box::new(|call, args| crate::xpath::fn_doc::doc_available(call, args)));
+}
+
+/// fn:unparsed-entity-uri and fn:unparsed-entity-public-id (sections 20.4.2, 20.4.3): of the unparsed entity named
+/// name in the document item is a node of, its URI (public: its public identifier) - zero-length when the document
+/// has no such entity, or the entity no public identifier. XPTY0004 for an item that is no node (the context item);
+/// XTDE1370, XTDE1380 for a node of a tree whose root is no document node.
+fn unparsed_entity(name: &Sequence, item: &Item, public: bool) -> Result<Sequence, XPathError> {
+    use crate::xdm::item::Atomic;
+    let Item::Node(node) = item else {
+        return Err(XPathError::new("XPTY0004", "the context item is no node: unparsed entities are a document's"));
+    };
+    let mut root = node.clone();
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    if root.kind() != crate::tree::NodeKind::Document {
+        let code = if public { "XTDE1380" } else { "XTDE1370" };
+        return Err(XPathError::new(code, "the node is in a tree whose root is no document node: it has no unparsed entities"));
+    }
+    let name = string_argument(std::slice::from_ref(name), 0)?;
+    let entity = node.doc.unparsed_entity(&name);
+    Ok(vec![Item::Atomic(if public {
+        Atomic::string(entity.map_or("", |e| e.public_id.as_str()))
+    } else {
+        Atomic::from_string(entity.map_or("", |e| e.uri.as_str()), crate::xdm::types::Type::AnyUri)
+    })])
 }
 
 /// The library of the expressions of the package that is instance among the packages of a stylesheet (0: the

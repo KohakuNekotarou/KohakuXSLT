@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::document::{AttributeEntry, Document, NamespaceBinding, NodeKind, NodeName, PrefixCode, TreeNode};
 use crate::core::error::XmlError;
-use crate::xml::{Name, NamespaceDecl, ParseOptions, Receiver, parse_xml_bytes};
+use crate::xml::{DtdInfo, Name, NamespaceDecl, ParseOptions, Receiver, UnparsedEntity, parse_xml_bytes};
 
 struct Open {
     index: u32,
@@ -32,6 +32,19 @@ impl TreeBuilder {
     /// The URI the document was retrieved from (its document-uri property); none unless set.
     pub fn set_document_uri(&mut self, uri: &str) {
         self.doc.document_uri = uri.to_owned();
+    }
+
+    /// What the document type declaration of the document parsed said, as far as the tree keeps it: the unparsed
+    /// entities.
+    pub fn set_dtd_info(&mut self, info: DtdInfo) {
+        if !info.unparsed_entities.is_empty() {
+            self.doc.unparsed_entities = Some(Arc::new(info.unparsed_entities));
+        }
+    }
+
+    /// The document's unparsed entities: those of the document node it is a copy of.
+    pub fn set_unparsed_entities(&mut self, entities: Option<Arc<Vec<UnparsedEntity>>>) {
+        self.doc.unparsed_entities = entities;
     }
 
     /// The document built (call after end_document); XML-LIMIT past 4GB of text.
@@ -206,7 +219,8 @@ impl Receiver for TreeBuilder {
 /// Parses bytes (any encoding parse_xml_bytes knows) into a Document.
 pub fn parse_document(bytes: &[u8], options: &ParseOptions) -> Result<Arc<Document>, XmlError> {
     let mut builder = TreeBuilder::default();
-    parse_xml_bytes(bytes, options, &mut builder)?;
+    let info = parse_xml_bytes(bytes, options, &mut builder)?;
+    builder.set_dtd_info(info);
     builder.take()
 }
 
@@ -214,6 +228,7 @@ pub fn parse_document(bytes: &[u8], options: &ParseOptions) -> Result<Arc<Docume
 pub fn parse_document_at(bytes: &[u8], options: &ParseOptions, document_uri: &str) -> Result<Arc<Document>, XmlError> {
     let mut builder = TreeBuilder::default();
     builder.set_document_uri(document_uri);
-    parse_xml_bytes(bytes, options, &mut builder)?;
+    let info = parse_xml_bytes(bytes, options, &mut builder)?;
+    builder.set_dtd_info(info);
     builder.take()
 }

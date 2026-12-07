@@ -52,7 +52,7 @@ fn copy_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, XPat
         NodeKind::Attribute => TreeOut::parentless_attribute(&out_name(node), &node.string_value()),
         NodeKind::Namespace => TreeOut::parentless_namespace(node.local_name(), &node.string_value()),
         NodeKind::Document => {
-            let mut tree = TreeOut::document(node.doc.base_uri());
+            let mut tree = TreeOut::document_copy(&node.doc);
             tree.copy_into(node, true)?;
             Ok(NodeRef::root(&noted(call, tree.finish()?, node)))
         }
@@ -84,7 +84,7 @@ fn snapshot_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, 
     };
     ancestors.reverse();
     // The root's base URI is its tree's; each element below keeps its own xml:base, an attribute copied.
-    let mut tree = if root.kind() == NodeKind::Document { TreeOut::document(root.doc.base_uri()) } else { TreeOut::parentless_with_base(root.doc.base_uri()) };
+    let mut tree = if root.kind() == NodeKind::Document { TreeOut::document_copy(&root.doc) } else { TreeOut::parentless_with_base(root.doc.base_uri()) };
     let doc = &node.doc;
     let names = doc.names();
     let mut open = 0;

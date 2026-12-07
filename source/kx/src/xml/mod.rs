@@ -16,7 +16,7 @@ mod tests_external;
 use std::sync::Arc;
 
 pub use decoder::decode_xml_bytes;
-pub use dtd::DtdInfo;
+pub use dtd::{DtdInfo, UnparsedEntity};
 pub use parser::{parse_xml, parse_xml_bytes};
 pub use receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver};
 
