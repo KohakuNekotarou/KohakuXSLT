@@ -135,9 +135,10 @@ fn the_initial_function_is_public_or_final() {
     assert_eq!(call(&p, "shut"), "XTDE0041");
     let exposed = package("", &format!("{body}<xsl:expose component='function' names='f:plain#0' visibility='public'/>"));
     assert_eq!(call(&exposed, "plain"), "p");
-    // In xsl:stylesheet a function is public only when it says so... but every function was an initial function
-    // before packages, and stays one.
-    assert_eq!(call(&sheet(body), "plain"), "p");
+    // An xsl:stylesheet is a package that exposes its templates and modes only (section 3.5.3.1): a function is
+    // public when it says so.
+    assert_eq!(call(&sheet(body), "plain"), "XTDE0041");
+    assert_eq!(call(&sheet(body), "open"), "o");
 }
 
 #[test]

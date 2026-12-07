@@ -219,11 +219,13 @@ struct Table {
     open: Vec<u32>,
     /// Whether an event is being computed.
     busy: bool,
+    /// The error of the initial value: the error of every value of the tree (section 18.2.5).
+    failed: Option<XPathError>,
 }
 
 impl Table {
     fn new(nodes: usize) -> Self {
-        Self { before: vec![NONE; nodes], after: vec![NONE; nodes], values: Vec::new(), current: NONE, next: 0, open: Vec::new(), busy: false }
+        Self { before: vec![NONE; nodes], after: vec![NONE; nodes], values: Vec::new(), current: NONE, next: 0, open: Vec::new(), busy: false, failed: None }
     }
 
     /// The next event of the traversal of doc's trees (section 18.2.4): (node, whether it is the end event). A node's
@@ -381,6 +383,9 @@ impl Transformer {
             ctx.dc.tick()?;
             let (node, end, old) = {
                 let mut t = lock(&table);
+                if let Some(e) = &t.failed {
+                    return Err(e.clone());
+                }
                 let v = if after { t.after[index as usize] } else { t.before[index as usize] };
                 if v != NONE {
                     return (*t.values[v as usize]).clone();
@@ -401,6 +406,10 @@ impl Transformer {
             t.busy = false;
             let (initial, new) = changes?;
             if let Some(initial) = initial {
+                if let Err(e) = &*initial {
+                    t.failed = Some(e.clone());
+                    return Err(e.clone());
+                }
                 t.values.push(initial);
                 t.current = (t.values.len() - 1) as u32;
             }

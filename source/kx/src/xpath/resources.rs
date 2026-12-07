@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::host::FileEntityResolver;
 use crate::tree::{Document, parse_document_at};
+use crate::xml::{Name, NamespaceDecl, Receiver, parse_xml_bytes};
 use crate::xdm::item::Sequence;
 use crate::xml::{DecodeHook, EntityResolver, Fetched, ParseOptions};
 
@@ -89,6 +90,21 @@ impl Resources {
         }
     }
 
+    /// Whether the resource at location (an absolute URI) is read through the resolver and is well-formed XML at
+    /// least as far as the end of its first start tag (fn:stream-available): nothing of it is kept.
+    pub fn begins_as_xml(&self, location: &str, static_base: &str) -> bool {
+        let Some(resolver) = &self.resolver else {
+            return false;
+        };
+        let Fetched::Read { bytes, .. } = resolver.fetch(location, static_base) else {
+            return false;
+        };
+        let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), ..ParseOptions::default() };
+        let mut probe = FirstTag(false);
+        let _ = parse_xml_bytes(&bytes, &options, &mut probe);
+        probe.0
+    }
+
     /// The document at location (an absolute URI) read through the resolver and parsed - its base URI location -
     /// with document_uri as its document URI (a host preparing a document to be found under another URI). Why not.
     pub fn read_document(&self, location: &str, static_base: &str, document_uri: &str) -> Result<Arc<Document>, String> {
@@ -102,4 +118,21 @@ impl Resources {
         let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), ..ParseOptions::default() };
         parse_document_at(&bytes, &options, document_uri).map_err(|e| e.describe())
     }
+}
+
+/// Whether a first start tag came to its end: all a document is asked when only its beginning matters.
+struct FirstTag(bool);
+
+impl Receiver for FirstTag {
+    fn start_document(&mut self, _base_uri: &str) {}
+    fn end_document(&mut self) {}
+    fn start_element(&mut self, _name: Name<'_>, _declared_here: &[NamespaceDecl]) {}
+    fn attribute(&mut self, _name: Name<'_>, _value: &str, _flags: u8) {}
+    fn end_start_tag(&mut self) {
+        self.0 = true;
+    }
+    fn end_element(&mut self) {}
+    fn characters(&mut self, _text: &str) {}
+    fn comment(&mut self, _text: &str) {}
+    fn processing_instruction(&mut self, _target: &str, _data: &str) {}
 }

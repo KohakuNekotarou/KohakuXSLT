@@ -99,7 +99,7 @@ fn output_definition() {
 
 #[test]
 fn initial_mode_and_function() {
-    let s = stylesheet("<xsl:template match='/' mode='m'>[<xsl:apply-templates mode='#current'/>]</xsl:template><xsl:template match='/'>no</xsl:template><xsl:template match='.[. instance of xs:integer]' mode='m'>i<xsl:value-of select='.'/></xsl:template><xsl:function name='f:add'><xsl:param name='a' as='xs:integer'/><xsl:param name='b' as='xs:integer'/><xsl:sequence select='$a + $b'/></xsl:function>");
+    let s = stylesheet("<xsl:template match='/' mode='m'>[<xsl:apply-templates mode='#current'/>]</xsl:template><xsl:template match='/'>no</xsl:template><xsl:template match='.[. instance of xs:integer]' mode='m'>i<xsl:value-of select='.'/></xsl:template><xsl:function name='f:add' visibility='public'><xsl:param name='a' as='xs:integer'/><xsl:param name='b' as='xs:integer'/><xsl:sequence select='$a + $b'/></xsl:function>");
     let doc = Some("<doc>x</doc>");
     assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { unnamed: false, name: Some(name("m")), select: None }), "[x]");
     assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { unnamed: false, name: Some(name("m")), select: Some(vec![integer(1), integer(2)]) }), "i1i2");

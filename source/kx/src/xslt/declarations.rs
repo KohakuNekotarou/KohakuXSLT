@@ -681,8 +681,10 @@ impl Compiler {
             Some(_) => Some(self.yes_no(e, "new-each-time", true)?),
             None => None,
         };
-        let deterministic = new_each_time == Some(false);
-        self.yes_no(e, "cache", false)?;
+        // cache="yes" asks for the results to be kept (section 10.3.8): they are, unless each call is to give new
+        // nodes (new-each-time="yes").
+        let cached = self.yes_no(e, "cache", false)?;
+        let deterministic = new_each_time == Some(false) || (cached && new_each_time != Some(true));
         self.scope.clear();
         self.frame_size = 0;
         let nodes = self.children(e);

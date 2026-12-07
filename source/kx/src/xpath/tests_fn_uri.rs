@@ -34,6 +34,9 @@ fn resolve_uri() {
         (r#"resolve-uri("this doc.html", "http://www.example.com/that doc.html")"#, r#"anyURI "http://www.example.com/this doc.html""#),
         ("resolve-uri(\"\u{E7}.html\", \"http://www.example.com/\u{E0}.html\")", "anyURI \"http://www.example.com/\u{E7}.html\""),
         (r#"boolean(resolve-uri(string-join(for $x in 1 to 10 return "blah","z"),"http://localhost/"))"#, "boolean true"),
+        // RFC 3986 section 3.5: a fragment has no '#' (xslt30-test resolve-uri-018).
+        (r###"resolve-uri("##some.uri", "http://localhost/base/")"###, "FORG0002"),
+        (r##"string(resolve-uri("a#b", "http://localhost/base/"))"##, r##"string "http://localhost/base/a#b""##),
         (r#"resolve-uri("x")"#, "FONS0005"),
         (r#"resolve-uri()"#, "XPST0017"),
     ]);

@@ -164,6 +164,16 @@ impl Transformer {
         let filter: Option<crate::xpath::context::DocumentFilter> = space.strips_any().then(|| Arc::new(move |d: Arc<Document>| strip(&d, &space).map_or(d, |(s, _)| s)) as _);
         let home = crate::xpath::context::Home { extension: Some(extension), document_filter: filter.clone(), document_filter_id: 0 };
         let saved_filter = dc.set_document_filter(filter);
+        // The documents handed over are the documents of their URIs: fn:doc gives them, not copies read again.
+        let handed = primed.global_context_item.iter().chain(match &primed.initial {
+            Initial::Mode { select: Some(items), .. } => items.as_slice(),
+            _ => &[],
+        });
+        for item in handed {
+            if let Item::Node(n) = item {
+                dc.adopt_document(&n.doc);
+            }
+        }
         let saved_host = dc.transform_host.clone();
         if !self.allow_transform {
             dc.transform_host = None;

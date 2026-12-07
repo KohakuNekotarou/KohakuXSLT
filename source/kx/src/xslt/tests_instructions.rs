@@ -280,7 +280,9 @@ fn message_content_errors() {
     let (_, messages) = run_xsl_messages(&initial("<xsl:message select='1 div 0'/><out/>"), None);
     assert!(messages[0].contains("FOAR0001"), "{messages:?}");
     assert_eq!(run("<xsl:message terminate='yes' select='1 div 0'/>"), "XTMM9000");
-    assert_eq!(run("<xsl:message terminate='maybe'>x</xsl:message>"), "XTDE0030");
+    // A value that is no boolean: static when it is written as it is (section 2.9), dynamic from an expression.
+    assert_eq!(run("<xsl:message terminate='maybe'>x</xsl:message>"), "XTSE0020");
+    assert_eq!(run("<xsl:message terminate=\"{'maybe'}\">x</xsl:message>"), "XTDE0030");
 }
 
 #[test]

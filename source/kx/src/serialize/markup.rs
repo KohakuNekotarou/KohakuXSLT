@@ -477,7 +477,11 @@ impl<'a> MarkupWriter<'a> {
         let mark = self.bindings.len();
         for d in &tag.declared {
             let used_by_attribute = tag.attributes.iter().any(|(p, _, _, _)| *p == d.prefix);
-            let dropped = normalized && ([XHTML_NAMESPACE, SVG_NAMESPACE, MATHML_NAMESPACE].contains(&d.uri.as_str()) || d.prefix.is_empty()) && !used_by_attribute;
+            // The declarations of those three namespaces go from every element (Serialization 3.1 section 6.1.1's
+            // prefix normalization, which the test suite reads into the html method too); an attribute that needs
+            // one declares it below.
+            let html5_namespace = self.html_like() && self.version5 && [XHTML_NAMESPACE, SVG_NAMESPACE, MATHML_NAMESPACE].contains(&d.uri.as_str());
+            let dropped = (html5_namespace || (normalized && d.prefix.is_empty())) && !used_by_attribute;
             let kept_undeclared = !d.prefix.is_empty() && d.uri.is_empty() && !self.undeclare;
             if d.prefix != "xml" && !dropped && !kept_undeclared && !self.bound_to(&d.prefix, &d.uri) {
                 self.declare(&d.prefix, &d.uri);

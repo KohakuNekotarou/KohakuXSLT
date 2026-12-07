@@ -48,7 +48,7 @@ pub(crate) struct XsltState {
     key_indexes: Mutex<KeyIndexes>,
     /// The tables of numbers xsl:number made (super::number).
     number_tables: Mutex<HashMap<NumberTableKey, NumberTable>>,
-    /// The results of the calls of deterministic stylesheet functions (new-each-time="no"): by the function's index
+    /// The results of the calls of deterministic stylesheet functions (new-each-time="no", cache="yes"): by the function's index
     /// and the key of its arguments (globals::call_key).
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
     outputs: Mutex<Outputs>,
@@ -518,7 +518,9 @@ fn add_static_functions(lib: &mut FunctionLibrary) {
         &["xs:string"],
         "xs:boolean",
         Box::new(|call, args| {
-            let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1440", "")?;
+            // An unprefixed name is in the default namespace in scope, kept under "" (Compiler::static_context).
+            let default = call.site.namespaces.bindings.get("").cloned().unwrap_or_default();
+            let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1440", &default)?;
             Ok(boolean((uri == super::XSLT_NAMESPACE && super::compile::element_implemented(&local)) || (uri == EXSLT_COMMON_NAMESPACE && local == "document")))
         }),
     ));
@@ -670,7 +672,7 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     }
     // Section 18.1.3: whether xsl:source-document streamable="yes" can read the document - which this processor
     // reads whole, so whenever fn:doc can.
-    add("stream-available", &["xs:string?"], "xs:boolean", Box::new(|call, args| crate::xpath::fn_doc::doc_available(call, args)));
+    add("stream-available", &["xs:string?"], "xs:boolean", Box::new(|call, args| crate::xpath::fn_doc::stream_available(call, args)));
     // EXSLT's exsl:node-set, which XSLT 1.0 stylesheets make a node-set of a result tree fragment with: a temporary
     // tree is nodes already, so its argument as it is.
     lib.add(FunctionDef {

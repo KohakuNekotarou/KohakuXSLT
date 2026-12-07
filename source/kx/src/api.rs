@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::host::{FileEntityResolver, read_file, write_file};
 use crate::serialize::{SerializeOptions, serialize_node};
-use crate::tree::{Document, NodeRef, parse_document};
+use crate::tree::{Document, NodeRef, parse_document, parse_document_at};
 use crate::xml::{DecodeHook, ParseOptions};
 
 /// What the host lends the library: a decoder for the legacy encodings (Shift_JIS ...), when it has one.
@@ -36,13 +36,13 @@ pub fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
 }
 
 /// The document in an XML file as a transformation's source: read_document's, with the file's file: URI as its base
-/// URI, so that relative URIs resolved against it (fn:doc, fn:document) name the files beside it. Errors name the
+/// URI and its document URI, so that relative URIs resolved against it (fn:doc, fn:document) name the files beside it. Errors name the
 /// file by that URI. A relative path is taken from the current folder (file_uri_of takes an absolute one).
 pub fn read_source_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
     let bytes = read_file(path)?;
     let path = std::path::Path::new(path);
     let uri = crate::host::file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-    parse_document(&bytes, &options(&uri, host, false)).map_err(|e| e.describe())
+    parse_document_at(&bytes, &options(&uri, host, false), &uri).map_err(|e| e.describe())
 }
 
 /// read_source_document for a document in memory: bytes (any encoding the parser knows) with base_uri as its base

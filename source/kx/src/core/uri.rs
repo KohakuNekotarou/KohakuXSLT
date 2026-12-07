@@ -107,6 +107,9 @@ pub fn check_reference(reference: &str) -> Result<(), String> {
             return Err(format!("'%' at {} does not begin a %HH escape", i + 1));
         }
     }
+    if reference.bytes().filter(|&b| b == b'#').count() > 1 {
+        return Err("a fragment has no '#' in it".into());
+    }
     if scheme(reference).is_none() {
         let first_segment = &reference[..reference.find(['/', '?', '#']).unwrap_or(reference.len())];
         if first_segment.contains(':') {

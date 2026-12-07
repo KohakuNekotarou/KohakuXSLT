@@ -107,6 +107,8 @@ mod tests_static;
 mod tests_templates;
 #[cfg(test)]
 mod tests_transform_fn;
+#[cfg(test)]
+mod tests_rest;
 
 pub use associated::{associated_module, associated_stylesheet};
 pub use compile::{CompileOptions, compile};

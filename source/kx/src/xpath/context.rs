@@ -297,6 +297,15 @@ impl DynamicContext {
         Ok(doc)
     }
 
+    /// Makes doc - a document the host read itself and handed over, as it is now - the document of its document URI
+    /// while the document filter in effect stays: fn:doc then gives this very document (XDM 3.1 section 6.1.2),
+    /// unless one of that URI is there already.
+    pub fn adopt_document(&mut self, doc: &Arc<Document>) {
+        if let Some(uri) = doc.document_uri() {
+            self.filtered_documents.entry(self.document_filter_id).or_default().entry(uri.to_owned()).or_insert_with(|| doc.clone());
+        }
+    }
+
     /// The items the host made the collection uri (None: there is none), its document nodes as document_filter
     /// makes them - the same ones each time.
     pub fn collection(&mut self, uri: &str) -> Option<Sequence> {

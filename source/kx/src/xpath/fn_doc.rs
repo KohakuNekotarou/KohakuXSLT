@@ -251,6 +251,28 @@ pub(crate) fn doc_available(call: &mut CallContext<'_>, a: &Args) -> Result<Sequ
     }
 }
 
+/// fn:stream-available (XSLT 3.0 section 18.1.4): whether the resource can be read and is well-formed XML at least
+/// as far as the end of its first start tag - a document fn:doc gives, or one that goes wrong after that tag.
+pub(crate) fn stream_available(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
+    let Some(uri) = text(&a[0]) else {
+        return Ok(boolean_value(false));
+    };
+    match document(call, uri) {
+        Ok(_) => return Ok(boolean_value(true)),
+        Err(e) if e.code == "FODC0005" => return Ok(boolean_value(false)),
+        Err(e) if e.code != "FODC0002" => return Err(e),
+        Err(_) => {}
+    }
+    let Ok(absolute) = absolute_uri(call, uri) else {
+        return Ok(boolean_value(false));
+    };
+    if absolute.contains('#') || call.dynamic.check_readable(&absolute).is_err() {
+        return Ok(boolean_value(false));
+    }
+    let resources = call.dynamic.resources.clone();
+    Ok(boolean_value(resources.begins_as_xml(&absolute, &call.site.base_uri)))
+}
+
 /// fn:collection: the items the host made the collection.
 fn collection(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
     let uri = collection_uri(call, a)?;

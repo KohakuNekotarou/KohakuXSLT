@@ -142,7 +142,8 @@ pub(crate) struct Function {
     pub as_type: Option<SeqTypeC>,
     pub body: Body,
     pub frame_size: usize,
-    /// new-each-time="no" (section 10.3.4): a call with the same arguments returns the same result.
+    /// new-each-time="no" (section 10.3.4), or cache="yes" without new-each-time="yes" (section 10.3.8): a call with
+    /// the same arguments returns the result of the first one.
     pub deterministic: bool,
     /// new-each-time as it is in effect: yes, no, or maybe (None).
     pub new_each_time: Option<bool>,

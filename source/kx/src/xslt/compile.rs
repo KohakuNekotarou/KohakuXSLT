@@ -751,9 +751,10 @@ impl Compiler {
         self.visibilities()?;
         self.set_evaluate_library();
         let exported = |kind: Kind, index: usize| self.components.iter().any(|c| c.kind == kind && c.index == index && c.visibility.exported());
-        // An xsl:stylesheet's functions can all be the initial function, as they could before there were packages.
+        // The initial function is public or final in the top-level package (section 2.3.5): an xsl:stylesheet's
+        // functions are private unless they say otherwise (section 3.5.3.1 exposes its templates and modes only).
         for f in self.bases.functions..self.bases.functions + next_function {
-            let initial = self.instance == 0 && (!self.explicit || exported(Kind::Function, f));
+            let initial = self.instance == 0 && exported(Kind::Function, f);
             if let Some(function) = &mut self.build.functions[f] {
                 function.initial = initial;
             }
@@ -761,7 +762,7 @@ impl Compiler {
         // A function declared in an xsl:override is in the place of the one it overrides.
         for c in self.components.iter().filter(|c| c.kind == Kind::Function && !c.accepted) {
             if let Some(function) = &mut self.build.functions[c.index] {
-                function.initial = self.instance == 0 && (!self.explicit || c.visibility.exported());
+                function.initial = self.instance == 0 && c.visibility.exported();
             }
         }
         // What the top-level package accepts as public or final can begin a transformation too (section 2.3).
@@ -1006,8 +1007,14 @@ impl Compiler {
             self.evaluate_shadows(e, |target| target == "use-when")?;
         }
         let use_when = if xslt { self.attribute(e, "use-when") } else { self.xsl_attribute(e, "use-when") }.map(str::to_owned);
+        // Where forwards compatible behavior is in effect, an XSLT element this version does not define is set
+        // aside or falls back whatever its attributes are (section 3.10): an error in its use-when is not one.
+        let unknown = xslt && own.is_none() && outer;
         if let Some(text) = use_when
-            && !self.use_when(e, &text)?
+            && !match self.use_when(e, &text) {
+                Err(_) if unknown => true,
+                kept => kept?,
+            }
         {
             self.excluded[self.module].insert(e);
             if !outermost {
@@ -1560,6 +1567,12 @@ impl Compiler {
             "document" => Instr::Document(self.body(e)?),
             "message" => {
                 let terminate = self.optional_avt(e, "terminate")?;
+                // Written without curly brackets, a value that is no boolean is a static error (section 2.9).
+                if let Some(text) = terminate.as_ref().and_then(super::sort::fixed)
+                    && !matches!(text.trim(), "yes" | "no" | "true" | "false" | "1" | "0")
+                {
+                    return Err(static_error("XTSE0020", format!("terminate=\"{text}\" is not yes or no")));
+                }
                 let error_code = self.optional_avt(e, "error-code")?;
                 let bindings = self.bindings(e);
                 // select and the sequence constructor may come together (section 23.1).
@@ -1760,8 +1773,10 @@ impl Compiler {
     pub(super) fn static_context(&self, e: u32) -> Result<StaticContext, XPathError> {
         let mut sc = StaticContext::default();
         sc.namespaces.clear();
+        // The default namespace is kept under "" for fn:element-available (section 20.2.2); a name in an expression
+        // never takes it (resolve_prefix gives xpath-default-namespace for no prefix).
         for (prefix, uri) in self.bindings(e) {
-            if !prefix.is_empty() {
+            if !prefix.is_empty() || !uri.is_empty() {
                 sc.namespaces.insert(prefix, uri);
             }
         }

@@ -105,7 +105,7 @@ impl Transformer {
     /// slots, no focus, no current template rule, no tunnel parameters; its result converted to as (XTTE0780).
     pub(super) fn call_function_in(&self, index: usize, args: Vec<Sequence>, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
         let f = &self.stylesheet.functions[index];
-        // A deterministic function (new-each-time="no") gives a call with the same arguments the same result.
+        // A deterministic function (new-each-time="no", cache="yes") gives a call with the same arguments the same result.
         let key = if f.deterministic { call_key(&args).map(|k| (index, k)) } else { None };
         if let Some(k) = &key
             && let Some(value) = ctx.state.result_of(k)

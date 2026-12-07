@@ -25,6 +25,12 @@ use crate::suite_xml::{attribute, attribute_names, child_elements, field, has_at
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
 /// How long a case of the set catalog may run: the suite's tests of itself, which read every stylesheet of the suite.
 const CATALOG_TIME_LIMIT_MS: u32 = 120_000;
+
+/// How much of a failing result a verdict shows: 120 bytes, or what the environment variable KXTEST_SHOWN says
+/// (for reading one case's whole result).
+pub(crate) fn shown() -> usize {
+    std::env::var("KXTEST_SHOWN").ok().and_then(|v| v.parse().ok()).unwrap_or(120)
+}
 /// The most bytes one test case's transformation may make (KXLM0003 beyond it).
 const CASE_MAX_BYTES: u64 = 1 << 30;
 
@@ -202,6 +208,8 @@ fn param_value(element: &NodeRef, context: Option<&Item>) -> Result<Sequence, XP
             sc.namespaces.insert(prefix, uri);
         }
     }
+    // A relative URI in the expression is taken from the test set's file (mode-1802's doc('mode-14.xml')).
+    sc.base_uri = file_uri(Path::new(element.doc.base_uri()));
     let compiled = compile_xpath(if text.trim().is_empty() { "()" } else { &text }, &sc)?;
     let mut dc = DynamicContext::default();
     if let Some(item) = context {
@@ -892,6 +900,8 @@ impl Judge<'_> {
         if has_attribute(assertion, "file") {
             match read_file(&self.folder.join(attribute(assertion, "file")).to_string_lossy()) {
                 // A file's line ends are the checkout's (CRLF on Windows); a parsed result's are LF.
+                // encoding: the file's own (select-6101's ISO-8859-1), UTF-8 without it.
+                Ok(bytes) if attribute(assertion, "encoding").eq_ignore_ascii_case("iso-8859-1") => expected = bytes.iter().map(|&b| char::from(b)).collect::<String>().replace("\r\n", "\n"),
                 Ok(bytes) => expected = String::from_utf8_lossy(&bytes).replace("\r\n", "\n"),
                 Err(e) => return self.note(&format!("{what} (file not read: {e})")),
             }
@@ -975,7 +985,7 @@ fn judge_case(outcome: &Outcome, assertion: &NodeRef, folder: &Path) -> Verdict 
         Some(Ok(s)) if is_about_serialization(assertion) => format!("(serialized) {s}"),
         _ => serialize_result(&outcome.principal).unwrap_or_else(|| "(not serializable)".into()),
     };
-    Verdict::new("fail", format!("got {}; expected {}", &got[..got.floor_char_boundary(120)], judge.why))
+    Verdict::new("fail", format!("got {}; expected {}", &got[..got.floor_char_boundary(shown())], judge.why))
 }
 
 // --- The run ---

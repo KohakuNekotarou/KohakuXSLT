@@ -884,7 +884,7 @@ fn judge_case(env: &Environment, outcome: &Outcome, assertion: &NodeRef, options
         }
         return Verdict::new("fail", outcome.error_text());
     }
-    Verdict::new("fail", format!("got {}; expected {}", describe_sequence_within(&outcome.value, 120), judge.why))
+    Verdict::new("fail", format!("got {}; expected {}", describe_sequence_within(&outcome.value, crate::x30run::shown()), judge.why))
 }
 
 // --- The run ---
