@@ -1306,7 +1306,12 @@ impl Compiler {
                             out.push(instruction);
                         }
                     } else if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
-                        // An extension instruction (section 24.2): this processor has none, so its fallback.
+                        // An extension instruction (section 24.2). EXSLT's exsl:document is the one this processor
+                        // has, an xsl:result-document by the attributes the two share; another does its fallback.
+                        if self.name(child) == (super::functions::EXSLT_COMMON_NAMESPACE, "document") {
+                            out.push(self.result_document(child)?);
+                            continue;
+                        }
                         out.push(match self.fallbacks(child)? {
                             Some(body) => Instr::Block(body),
                             None => Instr::Unavailable(format!("Q{{{}}}{}", self.name(child).0, self.name(child).1)),

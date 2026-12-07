@@ -227,3 +227,12 @@ fn the_processor_says_it_has_the_feature() {
     // A static error of a 1.0 stylesheet is reported as ever.
     assert_eq!(run("1.0", "", "<xsl:if/>"), "XTSE0010");
 }
+
+#[test]
+fn exsl_node_set_gives_its_argument() {
+    // EXSLT common: what a 1.0 stylesheet turns a result tree fragment into a node-set with.
+    let decls = "<xsl:variable name='t'><a/><a/></xsl:variable>";
+    let body = "<xsl:value-of xmlns:exsl='http://exslt.org/common' select=\"concat(count(exsl:node-set($t)/a), ' ', function-available('exsl:node-set'))\"/>";
+    assert_eq!(both(decls, body), pair("2 true", "2 true"));
+    assert_eq!(run("1.0", "", "<xsl:value-of xmlns:exsl='http://exslt.org/common' select=\"function-available('exsl:object-type')\"/>"), "false");
+}

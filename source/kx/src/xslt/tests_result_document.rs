@@ -275,3 +275,20 @@ fn many_secondary_results_are_checked_in_linear_time() {
     assert_eq!(results.secondary.len(), 10000);
     assert!(start.elapsed().as_secs_f64() < 2.0, "{:?}", start.elapsed());
 }
+
+#[test]
+fn exsl_document_writes_a_secondary_result() {
+    // EXSLT common's exsl:document, which XSLT 1.0 stylesheets write their other outputs with: an extension
+    // instruction where its namespace is an extension namespace, doing what xsl:result-document does.
+    let xsl = |version: &str, prefixes: &str, body: &str| {
+        format!("<xsl:stylesheet version='{version}' xmlns:xsl='{XSL}' xmlns:exsl='http://exslt.org/common' {prefixes}><xsl:template match='/'>{body}</xsl:template></xsl:stylesheet>")
+    };
+    let write = "<out><xsl:if test=\"element-available('exsl:document')\"><exsl:document href='{1 + 1}.txt' method='text' encoding='UTF-8' indent='no'>t<xsl:fallback>f</xsl:fallback></exsl:document></xsl:if></out>";
+    for version in ["1.0", "3.0"] {
+        assert_eq!(serialized(&xsl(version, "extension-element-prefixes='exsl'", write)), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><out/>\n[file:///out/2.txt] t", "{version}");
+    }
+    // Where the namespace is not an extension namespace it is a literal result element.
+    assert_eq!(outputs(&xsl("3.0", "", "<exsl:document href='a.txt'/>"), BASE), "<exsl:document xmlns:exsl=\"http://exslt.org/common\" href=\"a.txt\"/>");
+    // Other elements of the namespace are no instructions.
+    assert_eq!(outputs(&xsl("3.0", "extension-element-prefixes='exsl'", "<xsl:value-of select=\"element-available('exsl:other')\"/><exsl:other><xsl:fallback>f</xsl:fallback></exsl:other>"), BASE), "falsef");
+}

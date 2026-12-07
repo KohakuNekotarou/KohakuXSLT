@@ -511,14 +511,15 @@ fn add_static_functions(lib: &mut FunctionLibrary) {
     ));
     lib.add(def("function-available", &["xs:string"], "xs:boolean", Box::new(function_available)));
     lib.add(def("function-available", &["xs:string", "xs:integer"], "xs:boolean", Box::new(function_available)));
-    // element-available (section 20.2.2): an XSLT element this processor implements; it has no extension instructions.
+    // element-available (section 20.2.2): an XSLT element this processor implements, or its one extension
+    // instruction (exsl:document).
     lib.add(def(
         "element-available",
         &["xs:string"],
         "xs:boolean",
         Box::new(|call, args| {
             let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1440", "")?;
-            Ok(boolean(uri == super::XSLT_NAMESPACE && super::compile::element_implemented(&local)))
+            Ok(boolean((uri == super::XSLT_NAMESPACE && super::compile::element_implemented(&local)) || (uri == EXSLT_COMMON_NAMESPACE && local == "document")))
         }),
     ));
     // type-available (section 20.2.3): the built-in types (section 3.14).
@@ -670,7 +671,20 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     // Section 18.1.3: whether xsl:source-document streamable="yes" can read the document - which this processor
     // reads whole, so whenever fn:doc can.
     add("stream-available", &["xs:string?"], "xs:boolean", Box::new(|call, args| crate::xpath::fn_doc::doc_available(call, args)));
+    // EXSLT's exsl:node-set, which XSLT 1.0 stylesheets make a node-set of a result tree fragment with: a temporary
+    // tree is nodes already, so its argument as it is.
+    lib.add(FunctionDef {
+        uri: EXSLT_COMMON_NAMESPACE.to_owned(),
+        local: "node-set".to_owned(),
+        params: vec![signature_type("item()*")],
+        result: signature_type("item()*"),
+        variadic: false,
+        implementation: Box::new(|_, args| Ok(args[0].clone())),
+    });
 }
+
+/// The namespace of EXSLT's common module.
+pub(super) const EXSLT_COMMON_NAMESPACE: &str = "http://exslt.org/common";
 
 /// fn:unparsed-entity-uri and fn:unparsed-entity-public-id (sections 20.4.2, 20.4.3): of the unparsed entity named
 /// name in the document item is a node of, its URI (public: its public identifier) - zero-length when the document
