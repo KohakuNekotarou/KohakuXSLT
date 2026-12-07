@@ -78,6 +78,9 @@ impl fmt::Debug for FunctionDef {
 pub struct FunctionLibrary {
     /// uri -> local name -> the definitions of that name.
     by_name: HashMap<String, HashMap<String, Vec<Arc<FunctionDef>>>>,
+    /// The names that only the static context maps to a function: uri and local name, then the function and the
+    /// name it has for itself (XSLT's xsl:original, section 3.5.3.4).
+    static_only: Vec<(String, String, Arc<FunctionDef>, QNameValue)>,
 }
 
 impl fmt::Debug for FunctionLibrary {
@@ -98,6 +101,22 @@ impl FunctionLibrary {
             for def in defs.iter_mut() {
                 *def = Arc::new(wrap(def));
             }
+        }
+    }
+
+    /// Makes uri:local a name of the static context alone for def, a function whose own name is name: a call and
+    /// a named function reference find it, and its function item has its own name; what looks a name up when the
+    /// expression is evaluated (find) does not.
+    pub fn add_static_only(&mut self, uri: &str, local: &str, def: FunctionDef, name: QNameValue) {
+        self.static_only.push((uri.to_owned(), local.to_owned(), Arc::new(def), name));
+    }
+
+    /// The function a call or a named function reference of that name and arity names, and the name of its own
+    /// where that is another one.
+    pub fn find_static(&self, uri: &str, local: &str, arity: usize) -> Option<(&Arc<FunctionDef>, Option<&QNameValue>)> {
+        match self.static_only.iter().find(|(u, l, def, _)| u == uri && l == local && def.takes(arity)) {
+            Some((_, _, def, name)) => Some((def, Some(name))),
+            None => self.find(uri, local, arity).map(|def| (def, None)),
         }
     }
 

@@ -471,7 +471,7 @@ impl<'a> Compiler<'a> {
         let local = named.name.local.as_str();
         let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
         let name = function_item_name(&uri, local, &named.name.prefix);
-        let Some(def) = library.find(&uri, local, arity) else {
+        let Some((def, own_name)) = library.find_static(&uri, local, arity) else {
             if is_not_built_yet(&uri, local, arity) {
                 return Err(not_yet(&format!("{}:{local}#{arity} is", name.prefix), named));
             }
@@ -485,7 +485,7 @@ impl<'a> Compiler<'a> {
             decimal_formats: self.sc.decimal_formats.clone(),
             default_collation: Arc::from(self.sc.default_collation.as_str()),
         };
-        Ok((def.clone(), name, site))
+        Ok((def.clone(), own_name.cloned().unwrap_or(name), site))
     }
 
     /// E => f(a) => $g() => (expr)(b): each step given the value so far as its first argument - one chain,

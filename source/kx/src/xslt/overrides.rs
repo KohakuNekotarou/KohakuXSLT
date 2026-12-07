@@ -62,6 +62,12 @@ pub(super) fn abstract_error(body: &[Instr]) -> Option<XPathError> {
     }
 }
 
+/// Whether the message of an error for a name that is not declared names one whose local part is "original", as
+/// the names of xsl:original are written.
+fn names_original(message: &str) -> bool {
+    message.split(|c: char| c.is_whitespace() || c == '$').any(|word| word.split('#').next().and_then(|name| name.rsplit([':', '}']).next()) == Some("original"))
+}
+
 /// Whether two types are identical (section 3.5.3.3): each is a subtype of the other.
 fn identical(a: &SeqTypeC, b: &SeqTypeC) -> bool {
     subtype(a, b) && subtype(b, a)
@@ -267,7 +273,7 @@ impl Compiler {
             (self.original, self.override_modes) = (None, None);
             done.map_err(|e| {
                 // The names xsl:original would have are not declared when the overridden component is abstract.
-                if abstract_one && matches!(e.code.as_str(), "XPST0008" | "XPST0017") && e.message.contains("original") {
+                if abstract_one && matches!(e.code.as_str(), "XPST0008" | "XPST0017") && names_original(&e.message) {
                     static_error("XTSE3075", "xsl:original names an abstract component")
                 } else {
                     e
@@ -306,14 +312,18 @@ impl Compiler {
                 let saved = self.library.clone();
                 if !abstract_one && let Some(signature) = &o.signature {
                     let mut library = (*saved).clone();
-                    library.add(FunctionDef {
-                        uri: XSLT_NAMESPACE.to_owned(),
-                        local: "original".to_owned(),
+                    // A name of the static context alone: the function item has the name of the function, and
+                    // no lookup by name finds xsl:original (section 3.5.3.4).
+                    let name = self.required_name(e)?;
+                    let def = FunctionDef {
+                        uri: name.uri.clone(),
+                        local: name.local.clone(),
                         params: signature.0.clone(),
                         result: signature.1.clone(),
                         variadic: false,
                         implementation: Box::new(move |call, args| super::globals::call_function(original, call, args)),
-                    });
+                    };
+                    library.add_static_only(XSLT_NAMESPACE, "original", def, name);
                     self.library = Arc::new(library);
                 }
                 let function = self.function(e);

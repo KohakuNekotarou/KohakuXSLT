@@ -52,6 +52,13 @@ fn original_escapes_as_item() {
     let top = package("", &format!("<xsl:use-package name='urn:q'><xsl:override>{f}</xsl:override></xsl:use-package>{apply}\
         <xsl:template name='xsl:initial-template' visibility='public'><xsl:value-of select='f:total(3)'/></xsl:template>"));
     assert_eq!(run_packages(&top, &[&package("name='urn:q'", LIB)], None), "41");
+    // The item has the name of the function; xsl:original is no name a lookup finds, and the function's own name
+    // finds the overriding one (section 3.5.3.4).
+    let names = "<xsl:function name='f:price' as='xs:integer'><xsl:param name='n' as='xs:integer'/>\
+        <xsl:sequence select=\"if ($n = 0) then 100 else string-length(string-join((local-name-from-QName(function-name(xsl:original#1)), namespace-uri-from-QName(function-name(xsl:original#1)), \
+            string(empty(function-lookup(xs:QName('xsl:original'), 1))), string(function-available('xsl:original')), string(function-lookup(xs:QName('f:price'), 1)(0))), '|'))\"/></xsl:function>";
+    // "price|urn:f|true|false|100"
+    assert_eq!(overriding(LIB, names, "<xsl:value-of select='f:price(1)'/>"), "26");
     // Outside the overriding declaration the name is unknown.
     assert_eq!(overriding(LIB, "", "<xsl:value-of select='xsl:original(1)'/>"), "XPST0017");
     assert_eq!(overriding(LIB, "", "<xsl:call-template name='xsl:original'/>"), "XTSE0650");
@@ -137,6 +144,8 @@ const ABSTRACT: &str = "<xsl:function name='f:hook' visibility='abstract' as='xs
 
 #[test]
 fn abstract_components() {
+    // A name that only has "original" in it is the error it would be anywhere.
+    assert_eq!(overriding(ABSTRACT, "<xsl:function name='f:hook' as='xs:integer'><xsl:sequence select='f:original-one()'/></xsl:function>", "<ok/>"), "XPST0017");
     let lib = package("name='urn:q'", ABSTRACT);
     // Hidden where nothing accepts them: an invocation is a dynamic error.
     assert_eq!(run_packages(&user("", "<xsl:value-of select='f:run()'/>"), &[&lib], None), "XTDE3052");
