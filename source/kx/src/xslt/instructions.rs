@@ -55,6 +55,18 @@ pub struct Stylesheet {
     pub(crate) keys: Vec<super::keys::KeyDef>,
     /// The accumulators (section 18.2), as the accumulator functions name them.
     pub(crate) accumulators: Vec<super::accumulators::Accumulator>,
+    /// What is local to each library package (section 3.5.5).
+    pub(crate) libraries: Vec<LibraryLocal>,
+}
+
+/// What a library package has for itself (section 3.5.5): its output definitions, and its whitespace stripping for
+/// the documents its own calls of fn:doc, fn:document and fn:collection read. (instance: the number of the package
+/// among the packages of the stylesheet; the top-level package is 0, and its own are the stylesheet's.)
+pub(crate) struct LibraryLocal {
+    pub instance: usize,
+    pub unnamed: super::eval::OutputFormat,
+    pub named: Vec<(QNameValue, super::eval::OutputFormat)>,
+    pub space: Arc<super::strip::SpaceRules>,
 }
 
 /// An attribute set (section 10.2): the xsl:attribute-set declarations of its name, the lower import precedence

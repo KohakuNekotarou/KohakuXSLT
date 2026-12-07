@@ -73,6 +73,12 @@ pub(crate) fn run_packages(xsl: &str, packages: &[&str], source: Option<&str>) -
     run_full(xsl, source, &package_options(packages), |_| {}, |_| {}, false)
 }
 
+/// run_xsl compiled with options (its packages, its prepared documents), and what the transformation gave shown to
+/// seen.
+pub(crate) fn run_options(xsl: &str, source: Option<&str>, options: &CompileOptions, seen: impl FnOnce(&super::Results)) -> String {
+    run_full_in(xsl, source, options, |_| {}, seen, false, |dc| dc.resources = options.resources.clone())
+}
+
 /// run_packages with the transformer set up by configure first.
 pub(crate) fn run_packages_configured(xsl: &str, packages: &[&str], source: Option<&str>, configure: impl FnOnce(&mut Transformer)) -> String {
     run_full(xsl, source, &package_options(packages), configure, |_| {}, false)

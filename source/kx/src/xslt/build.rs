@@ -47,6 +47,7 @@ pub(super) struct Build {
     /// so that an instance's rules come before those of the instances it uses (section 3.5.4) and
     /// xsl:apply-imports stays within its instance.
     pub precedences: u32,
+    pub libraries: Vec<super::instructions::LibraryLocal>,
     /// The packages being compiled, the outermost first: each one's name and version (XTSE3005 for one that would
     /// use itself).
     pub using: Vec<(String, super::package_version::PackageVersion)>,
@@ -155,6 +156,7 @@ impl Build {
             attribute_sets: filled(self.sets, "an attribute set")?,
             keys: self.keys,
             accumulators: self.accumulators,
+            libraries: self.libraries,
         })
     }
 }

@@ -92,6 +92,15 @@ impl FunctionLibrary {
         self.by_name.entry(def.uri.clone()).or_default().entry(def.local.clone()).or_default().push(Arc::new(def));
     }
 
+    /// Each function of that name replaced by what wrap makes of it.
+    pub fn rewrap(&mut self, uri: &str, local: &str, wrap: impl Fn(&Arc<FunctionDef>) -> FunctionDef) {
+        if let Some(defs) = self.by_name.get_mut(uri).and_then(|names| names.get_mut(local)) {
+            for def in defs.iter_mut() {
+                *def = Arc::new(wrap(def));
+            }
+        }
+    }
+
     /// The function of that name and arity.
     pub fn find(&self, uri: &str, local: &str, arity: usize) -> Option<&Arc<FunctionDef>> {
         self.by_name.get(uri)?.get(local)?.iter().find(|def| def.takes(arity))

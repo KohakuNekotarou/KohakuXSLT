@@ -25,6 +25,8 @@ const PARAMETERS: &[&str] = &[
 
 /// A compiled xsl:result-document.
 pub(crate) struct ResultDocumentC {
+    /// The package it is in, by its number: the output definitions are that package's (section 3.5.5).
+    instance: usize,
     format: Option<Avt>,
     href: Option<Avt>,
     /// The serialization attributes it has: each name and value template.
@@ -60,7 +62,7 @@ impl Compiler {
             }
         }
         let body = self.body(e)?;
-        Ok(Instr::ResultDocument(Box::new(ResultDocumentC { format, href, parameters, character_maps, bindings: self.bindings(e), doc: self.doc.clone(), element: e, base_uri: self.element_base_uri(e), body })))
+        Ok(Instr::ResultDocument(Box::new(ResultDocumentC { instance: self.instance, format, href, parameters, character_maps, bindings: self.bindings(e), doc: self.doc.clone(), element: e, base_uri: self.element_base_uri(e), body })))
     }
 }
 
@@ -207,12 +209,14 @@ impl Transformer {
     /// take), then by the parameter document; cdata-section-elements and suppress-indentation put together.
     fn result_format(&self, rd: &ResultDocumentC, ctx: &mut Ctx<'_>) -> Result<OutputFormat, XPathError> {
         let s = &self.stylesheet;
+        // The output definitions of the package the instruction is in.
+        let library = s.libraries.iter().find(|l| l.instance == rd.instance);
         let mut format = match &rd.format {
-            None => s.unnamed_format(),
+            None => library.map_or_else(|| s.unnamed_format(), |l| l.unnamed.clone()),
             Some(avt) => {
                 let text = self.avt(avt, ctx)?;
                 let (uri, local) = eqname(&text, &rd.bindings).ok_or_else(|| XPathError::new("XTDE1460", format!("format=\"{text}\" is not an EQName")))?;
-                let named = s.named_outputs.iter().find(|(n, _)| n.uri == uri && n.local == local);
+                let named = library.map_or(&s.named_outputs, |l| &l.named).iter().find(|(n, _)| n.uri == uri && n.local == local);
                 named.map(|(_, f)| f.clone()).ok_or_else(|| XPathError::new("XTDE1460", format!("there is no output definition named {text}")))?
             }
         };

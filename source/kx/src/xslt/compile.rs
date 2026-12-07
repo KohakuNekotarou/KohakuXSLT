@@ -212,6 +212,8 @@ pub(super) struct Compiler {
     /// The attribute sets and the modes accepted from used packages, each with its place in the tables.
     pub(super) accepted_sets: Vec<(QNameValue, usize)>,
     pub(super) accepted_modes: Vec<(QNameValue, usize)>,
+    /// The place in Stylesheet::accumulators of the first accumulator of accumulator_names.
+    pub(super) accumulator_base: usize,
     /// The place in the tables of each attribute set of set_names, and for one declared in an xsl:override the
     /// place the set it overrides moved to.
     pub(super) set_places: Vec<usize>,
@@ -310,7 +312,7 @@ impl Compiler {
             rules: Vec::new(),
             calls: Vec::new(),
             globals: Vec::new(),
-            library: super::functions::library(),
+            library: super::functions::library_of(instance),
             depth: 0,
             excluded: vec![HashSet::new()],
             modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
@@ -339,6 +341,7 @@ impl Compiler {
             global_scope: Vec::new(),
             accepted_sets: Vec::new(),
             accepted_modes: Vec::new(),
+            accumulator_base: 0,
             set_places: Vec::new(),
             set_originals: Vec::new(),
             overriding: Vec::new(),
@@ -411,6 +414,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         attribute_sets: Vec::new(),
         keys: Vec::new(),
         accumulators: Vec::new(),
+        libraries: Vec::new(),
     }))
 }
 
@@ -617,6 +621,8 @@ impl Compiler {
             self.enter(d.module);
             self.use_package(d)?;
         }
+        // The accumulators of this package go to the table after those of the packages it uses.
+        self.accumulator_base = self.build.accumulators.len();
         self.enter(0);
         let default_mode = self.default_mode(root)?;
         // The next template's place, and how many global variables and functions are compiled.

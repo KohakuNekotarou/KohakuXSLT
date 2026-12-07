@@ -261,13 +261,13 @@ impl XsltState {
 /// fn:key (section 20.2.2): the key the first argument names (XTDE1260), in the tree of the context node or of the
 /// third argument - whose root is a document node (XTDE1270) - the nodes with the values asked for; with the third
 /// argument, those in its subtree.
-fn key_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+fn key_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence], instance: usize) -> Result<Sequence, XPathError> {
     let Some(state) = call.dynamic.extension.clone().and_then(|e| e.downcast::<XsltState>().ok()) else {
         return Err(XPathError::new("XTDE1260", "key() is called outside a transformation"));
     };
     let transformer = &state.transformer;
     let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE1260", "")?;
-    let Some(k) = transformer.stylesheet.keys.iter().position(|d| d.name.uri == uri && d.name.local == local) else {
+    let Some(k) = transformer.stylesheet.keys.iter().position(|d| d.instance == instance && d.name.uri == uri && d.name.local == local) else {
         return Err(XPathError::new("XTDE1260", format!("no xsl:key declaration is named {local}")));
     };
     let top = match args.get(2).map(|a| a.first()) {
@@ -570,11 +570,12 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
         "xs:anyAtomicType*",
         Box::new(|call, _| dynamic_of(call).merge.map(|m| m.key.clone()).ok_or_else(|| XPathError::new("XTDE3510", "current-merge-key() is called where there is no current merge key"))),
     );
-    add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", Box::new(key_function));
-    add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", Box::new(key_function));
+    // The keys and the accumulators of the top-level package: library_of gives a library package its own.
+    add("key", &["xs:string", "xs:anyAtomicType*"], "node()*", Box::new(|call, args| key_function(call, args, 0)));
+    add("key", &["xs:string", "xs:anyAtomicType*", "node()"], "node()*", Box::new(|call, args| key_function(call, args, 0)));
     // Sections 18.2.6, 18.2.7.
-    add("accumulator-before", &["xs:string"], "item()*", Box::new(|call, args| super::accumulators::accumulator_function(call, args, false)));
-    add("accumulator-after", &["xs:string"], "item()*", Box::new(|call, args| super::accumulators::accumulator_function(call, args, true)));
+    add("accumulator-before", &["xs:string"], "item()*", Box::new(|call, args| super::accumulators::accumulator_function(call, args, false, 0)));
+    add("accumulator-after", &["xs:string"], "item()*", Box::new(|call, args| super::accumulators::accumulator_function(call, args, true, 0)));
     // The current captured substrings (section 17.2): "" for a number that has none.
     add(
         "regex-group",
@@ -632,6 +633,42 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
     // Section 18.1.3: whether xsl:source-document streamable="yes" can read the document - which this processor
     // reads whole, so whenever fn:doc can.
     add("stream-available", &["xs:string?"], "xs:boolean", Box::new(|call, args| crate::xpath::fn_doc::doc_available(call, args)));
+}
+
+/// The library of the expressions of the package that is instance among the packages of a stylesheet (0: the
+/// top-level package, whose library is library()). In a library package, what a name given when the function is
+/// called names is that package's (section 3.5.3.6: a function item keeps the package it was made in): fn:key's
+/// keys, the accumulator functions' accumulators, and for fn:doc, fn:document and fn:collection the package's own
+/// whitespace stripping (section 3.5.5).
+pub(crate) fn library_of(instance: usize) -> Arc<FunctionLibrary> {
+    if instance == 0 {
+        return library();
+    }
+    let mut lib = (*library()).clone();
+    let same = |def: &Arc<FunctionDef>, implementation| FunctionDef { uri: def.uri.clone(), local: def.local.clone(), params: def.params.clone(), result: def.result.clone(), variadic: def.variadic, implementation };
+    lib.rewrap(FN_NAMESPACE, "key", |def| same(def, Box::new(move |call, args| key_function(call, args, instance))));
+    for (local, after) in [("accumulator-before", false), ("accumulator-after", true)] {
+        lib.rewrap(FN_NAMESPACE, local, |def| same(def, Box::new(move |call, args| super::accumulators::accumulator_function(call, args, after, instance))));
+    }
+    for local in ["doc", "document", "collection"] {
+        lib.rewrap(FN_NAMESPACE, local, |def| {
+            let inner = def.clone();
+            same(
+                def,
+                Box::new(move |call, args| {
+                    let space = state(call.dynamic).and_then(|s| s.transformer.stylesheet.libraries.iter().find(|l| l.instance == instance)).map(|l| l.space.clone());
+                    let filter: Option<crate::xpath::context::DocumentFilter> = space
+                        .filter(|space| space.strips_any())
+                        .map(|space| Arc::new(move |d: Arc<crate::tree::Document>| super::strip::strip(&d, &space).map_or(d, |(stripped, _)| stripped)) as _);
+                    let before = call.dynamic.swap_document_filter(instance, filter);
+                    let result = (inner.implementation)(call, args);
+                    call.dynamic.swap_document_filter(before.0, before.1);
+                    result
+                }),
+            )
+        });
+    }
+    Arc::new(lib)
 }
 
 /// The library of the stylesheet's expressions: the static library, current(), and the functions to come.

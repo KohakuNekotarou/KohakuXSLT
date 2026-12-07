@@ -21,6 +21,9 @@ use crate::xpath::expr_path::node_key;
 
 /// A key (section 20.2.1): the xsl:key declarations of one name.
 pub(crate) struct KeyDef {
+    /// The package it is declared in, by its number among the packages of the stylesheet: a key is local to its
+    /// package (section 3.5.5).
+    pub instance: usize,
     pub name: QNameValue,
     pub parts: Vec<KeyPart>,
     pub composite: bool,
@@ -122,7 +125,7 @@ impl Compiler {
                 Some(k) if k.collation != collation => return Err(static_error("XTSE1220", format!("the xsl:key declarations named {} have different collations", name.local))),
                 Some(k) if k.composite != composite => return Err(static_error("XTSE1222", format!("the xsl:key declarations named {} differ in composite", name.local))),
                 Some(k) => k.parts.push(part),
-                None => keys.push(KeyDef { name, parts: vec![part], composite, collation }),
+                None => keys.push(KeyDef { instance: self.instance, name, parts: vec![part], composite, collation }),
             }
         }
         Ok(keys)

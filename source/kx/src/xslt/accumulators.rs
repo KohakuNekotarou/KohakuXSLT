@@ -25,6 +25,9 @@ use crate::xpath::sequence_types::{SeqTypeC, coerce_argument, parse_resolved_seq
 
 /// An accumulator (section 18.2.1): the xsl:accumulator declaration of its name with the highest import precedence.
 pub(crate) struct Accumulator {
+    /// The package it is declared in, by its number among the packages of the stylesheet: an accumulator is local
+    /// to its package (section 3.5.5).
+    pub instance: usize,
     pub name: QNameValue,
     /// initial-value, which sees the global variables (and a frame of initial_frame slots).
     pub initial: Expr,
@@ -106,7 +109,7 @@ impl Compiler {
         if rules.is_empty() {
             return Err(static_error("XTSE0010", format!("xsl:accumulator {} has no xsl:accumulator-rule", name.local)));
         }
-        Ok(Accumulator { name, initial, initial_frame, as_type, rules, streamable })
+        Ok(Accumulator { instance: self.instance, name, initial, initial_frame, as_type, rules, streamable })
     }
 
     /// An xsl:accumulator-rule: match (XTSE0010 without; $value is not in scope there), phase start or end
@@ -139,12 +142,18 @@ impl Compiler {
     /// token that is no EQName, #all with another token, a name twice, a name no accumulator has. A name need not be
     /// of an accumulator declared streamable="yes": this processor streams no document (xslt30-test's
     /// accumulator-001 names one with streamable="no"). The value, as the attributes of xsl:mode compare it
-    /// (XTSE0545): "#all", or the accumulators' indexes ascending, between spaces.
+    /// (XTSE0545): "#all", or the accumulators' places in Stylesheet::accumulators ascending, between spaces.
     pub(super) fn use_accumulators(&self, e: u32, list: &str) -> Result<String, XPathError> {
         let bad = |why: String| static_error("XTSE3300", format!("use-accumulators=\"{list}\" {why}"));
         let tokens: Vec<&str> = list.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).collect();
+        let places = |own: &mut dyn Iterator<Item = usize>| own.map(|a| (self.accumulator_base + a).to_string()).collect::<Vec<_>>().join(" ");
         if tokens.contains(&"#all") {
-            return if tokens.len() == 1 { Ok("#all".to_owned()) } else { Err(bad("has #all with another token".to_owned())) };
+            if tokens.len() != 1 {
+                return Err(bad("has #all with another token".to_owned()));
+            }
+            // All the accumulators of this package (section 3.5.5): where the stylesheet has other packages, by
+            // their places.
+            return Ok(if self.build.instances == 1 { "#all".to_owned() } else { places(&mut (0..self.accumulator_names.len())) });
         }
         let mut found: Vec<usize> = Vec::new();
         for t in tokens {
@@ -158,7 +167,7 @@ impl Compiler {
             found.push(a);
         }
         found.sort_unstable();
-        Ok(found.iter().map(usize::to_string).collect::<Vec<_>>().join(" "))
+        Ok(places(&mut found.into_iter()))
     }
 
     /// The accumulators use-accumulators at e makes applicable to the documents xsl:source-document or
@@ -315,13 +324,13 @@ pub(crate) fn note_copy(dc: &DynamicContext, copy: &Arc<Document>, source: &Arc<
 /// names (XTDE3340) has before or after the context node - absent: XTDE3350; no node, or an attribute or namespace
 /// node: XTTE3360 - in a tree it is applicable to (XTDE3362). A copy's node has the values of the node it was copied
 /// from.
-pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Sequence], after: bool) -> Result<Sequence, XPathError> {
+pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Sequence], after: bool, instance: usize) -> Result<Sequence, XPathError> {
     let Some(state) = call.dynamic.extension.clone().and_then(|e| e.downcast::<XsltState>().ok()) else {
         return Err(XPathError::new("XTDE3340", "an accumulator function is called outside a transformation"));
     };
     let transformer = &state.transformer;
     let (uri, local) = eqname(&string_argument(args, 0)?, call, "XTDE3340", "")?;
-    let Some(a) = transformer.stylesheet.accumulators.iter().position(|d| d.name.uri == uri && d.name.local == local) else {
+    let Some(a) = transformer.stylesheet.accumulators.iter().position(|d| d.instance == instance && d.name.uri == uri && d.name.local == local) else {
         return Err(XPathError::new("XTDE3340", format!("no xsl:accumulator declaration is named {local}")));
     };
     let node = match call.focus.item {

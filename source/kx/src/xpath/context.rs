@@ -197,9 +197,11 @@ pub struct DynamicContext {
     loaded_documents: HashMap<String, Result<Arc<Document>, String>>,
     /// What a host language makes of each document fn:doc and fn:collection give (XSLT strips whitespace text
     /// nodes), and what it made of them while it has been in effect: the same nodes each time.
+    /// Each filter is known by a number, and what it made is kept under that number.
     document_filter: Option<DocumentFilter>,
-    filtered_documents: HashMap<String, Arc<Document>>,
-    filtered_collections: HashMap<String, Sequence>,
+    document_filter_id: usize,
+    filtered_documents: HashMap<usize, HashMap<String, Arc<Document>>>,
+    filtered_collections: HashMap<usize, HashMap<String, Sequence>>,
     /// What fn:unparsed-text and fn:json-doc have read (or failed to), by absolute URI, the same way.
     loaded_texts: HashMap<String, Result<Arc<TextResource>, String>>,
     /// The collations the evaluation can name (the host lends the UCA's implementation).
@@ -228,7 +230,7 @@ impl DynamicContext {
     /// resolver) - its base URI and document URI absolute_uri. static_base goes to the resolver (the rule about
     /// other machines). Why not, when there is none; the answer, either way, is kept.
     pub fn document(&mut self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, String> {
-        if let Some(doc) = self.filtered_documents.get(absolute_uri) {
+        if let Some(doc) = self.filtered_documents.get(&self.document_filter_id).and_then(|made| made.get(absolute_uri)) {
             return Ok(doc.clone());
         }
         let answer = match self.loaded_documents.get(absolute_uri) {
@@ -243,14 +245,14 @@ impl DynamicContext {
             return answer;
         };
         let doc = filter(doc.clone());
-        self.filtered_documents.insert(absolute_uri.to_owned(), doc.clone());
+        self.filtered_documents.entry(self.document_filter_id).or_default().insert(absolute_uri.to_owned(), doc.clone());
         Ok(doc)
     }
 
     /// The items the host made the collection uri (None: there is none), its document nodes as document_filter
     /// makes them - the same ones each time.
     pub fn collection(&mut self, uri: &str) -> Option<Sequence> {
-        if let Some(items) = self.filtered_collections.get(uri) {
+        if let Some(items) = self.filtered_collections.get(&self.document_filter_id).and_then(|made| made.get(uri)) {
             return Some(items.clone());
         }
         let items = self.resources.collections.get(uri)?.clone();
@@ -264,7 +266,7 @@ impl DynamicContext {
                 _ => item,
             })
             .collect();
-        self.filtered_collections.insert(uri.to_owned(), items.clone());
+        self.filtered_collections.entry(self.document_filter_id).or_default().insert(uri.to_owned(), items.clone());
         Some(items)
     }
 
@@ -273,7 +275,15 @@ impl DynamicContext {
     pub fn set_document_filter(&mut self, filter: Option<DocumentFilter>) -> Option<DocumentFilter> {
         self.filtered_documents.clear();
         self.filtered_collections.clear();
+        self.document_filter_id = 0;
         std::mem::replace(&mut self.document_filter, filter)
+    }
+
+    /// Puts in effect the filter known by the number id - the same filter each time the number is given - and gives
+    /// back the one that was in effect, with its number. What each filter made is kept for it: a document is the
+    /// same nodes each time under one number, and other nodes under another.
+    pub fn swap_document_filter(&mut self, id: usize, filter: Option<DocumentFilter>) -> (usize, Option<DocumentFilter>) {
+        (std::mem::replace(&mut self.document_filter_id, id), std::mem::replace(&mut self.document_filter, filter))
     }
 
     /// The text resource at absolute_uri (XPath 3.1's available text resources), its octets as they were the first

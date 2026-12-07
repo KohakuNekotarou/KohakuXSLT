@@ -62,6 +62,8 @@ mod tests_package_version;
 #[cfg(test)]
 mod tests_overrides;
 #[cfg(test)]
+mod tests_package_local;
+#[cfg(test)]
 mod tests_packages;
 #[cfg(test)]
 mod tests_use_package;

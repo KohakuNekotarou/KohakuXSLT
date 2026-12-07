@@ -384,8 +384,11 @@ impl Compiler {
         let resources = self.resources.clone();
         let decls = used.collect(root, &resources)?;
         used.package_attributes(root)?;
-        used.stylesheet(root, &decls)?;
+        let top = used.stylesheet(root, &decls)?;
         self.build = std::mem::take(&mut used.build);
+        // Section 3.5.5: its output definitions and its whitespace stripping are its own.
+        let unnamed = super::eval::OutputFormat { params: top.output, method_given: top.output_method_given, build_tree: top.build_tree };
+        self.build.libraries.push(super::instructions::LibraryLocal { instance: used.instance, unnamed, named: top.named_outputs, space: top.space });
         self.build.using.pop();
         let mut components = std::mem::take(&mut used.components);
         self.override_declarations(&overrides, d, &mut components, &accepts, rules_from)?;
