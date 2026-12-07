@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
 use super::attribute_table::ATTRIBUTES;
+use super::build::{Bases, Build, Top, check_call, reserve};
 use super::declarations::{RuleModes, alias_winners};
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, UnescapedText, Value, VarRef};
 use super::output::OutputDecl;
@@ -33,6 +34,8 @@ pub struct CompileOptions {
     pub resources: Arc<crate::xpath::resources::Resources>,
     /// The static parameters' values (section 9.6), supplied before the stylesheet is compiled.
     pub static_params: Vec<(QNameValue, crate::xdm::item::Sequence)>,
+    /// The packages xsl:use-package may name (section 3.5.2).
+    pub packages: Vec<super::packages::PackageSource>,
 }
 
 /// How deeply sequence constructors may stand inside one another in a stylesheet (literal result elements and
@@ -43,7 +46,6 @@ pub const MAX_NESTING: usize = 512;
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
     "import-schema",
-    "use-package",
 ];
 
 /// Section D's XSLT elements that must be empty: only comments, processing instructions and whitespace that is
@@ -90,7 +92,7 @@ const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
     "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
-    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map", "accumulator", "expose",
+    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map", "accumulator", "expose", "use-package",
 ];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
@@ -198,6 +200,21 @@ pub(super) struct Compiler {
     pub(super) mode_refs: Vec<usize>,
     /// By attribute set (its place in set_names): the visibility its declarations say (the outer None: none read yet).
     pub(super) set_visibility: Vec<Option<Option<Visibility>>>,
+    /// The tables of the compilation (super::build), the package instance this compiler reads, and the first places
+    /// of its own components in the tables.
+    pub(super) build: Build,
+    pub(super) instance: usize,
+    pub(super) bases: Bases,
+    /// By mode named so far (mode_names): its place in the tables.
+    pub(super) mode_ids: Vec<usize>,
+    /// The global variables in scope, each with its place in the tables.
+    pub(super) global_scope: Vec<(QNameValue, usize)>,
+    /// The attribute sets and the modes accepted from used packages, each with its place in the tables.
+    pub(super) accepted_sets: Vec<(QNameValue, usize)>,
+    pub(super) accepted_modes: Vec<(QNameValue, usize)>,
+    /// The packages that can be used, and where the modules are read.
+    pub(super) packages: Arc<Vec<super::packages::PackageEntry>>,
+    pub(super) resources: Arc<crate::xpath::resources::Resources>,
 }
 
 pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
@@ -250,55 +267,83 @@ pub(super) fn child_nodes(doc: &Document, e: u32) -> Vec<u32> {
     out
 }
 
+impl Compiler {
+    /// A compiler for the package (or stylesheet) doc holds, as the next instance of build.
+    pub(super) fn new(
+        doc: &Arc<Document>,
+        base_uri: String,
+        static_params: Vec<(QNameValue, Sequence)>,
+        resources: Arc<crate::xpath::resources::Resources>,
+        packages: Arc<Vec<super::packages::PackageEntry>>,
+        mut build: Build,
+    ) -> Result<Compiler, XPathError> {
+        let instance = build.instances;
+        build.instances += 1;
+        let unnamed = build.new_mode(instance, None);
+        let mut c = Compiler {
+            doc: doc.clone(),
+            base_uri: base_uri.clone(),
+            scope: Vec::new(),
+            frame_size: 0,
+            template_names: Vec::new(),
+            mode_names: vec![None],
+            mode_decls: Vec::new(),
+            accumulator_names: Vec::new(),
+            space_tests: Vec::new(),
+            aliases: Vec::new(),
+            set_names: Vec::new(),
+            set_parts: Vec::new(),
+            key_parts: Vec::new(),
+            decimal_formats: None,
+            character_maps: HashMap::new(),
+            numbers: 0,
+            iterations: Vec::new(),
+            rules: Vec::new(),
+            calls: Vec::new(),
+            globals: Vec::new(),
+            library: super::functions::library(),
+            depth: 0,
+            excluded: vec![HashSet::new()],
+            modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
+            module: 0,
+            precedence: 0,
+            level_low: 0,
+            declaring_name: None,
+            global_wins: Vec::new(),
+            statics: Vec::new(),
+            static_values: HashMap::new(),
+            static_params,
+            static_dc: crate::xpath::DynamicContext::default(),
+            shadows: vec![HashMap::new()],
+            extensions: vec![false],
+            level_precedence: vec![None],
+            explicit: false,
+            declared_modes: false,
+            components: Vec::new(),
+            exposes: Vec::new(),
+            mode_refs: Vec::new(),
+            set_visibility: Vec::new(),
+            build,
+            instance,
+            bases: Bases::default(),
+            mode_ids: vec![unnamed],
+            global_scope: Vec::new(),
+            accepted_sets: Vec::new(),
+            accepted_modes: Vec::new(),
+            packages,
+            resources: resources.clone(),
+        };
+        c.static_dc.resources = resources;
+        c.static_dc.begin_outer()?;
+        Ok(c)
+    }
+}
+
 /// Compiles the stylesheet doc holds.
 pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Stylesheet>, XPathError> {
     let base_uri = if options.base_uri.is_empty() { doc.base_uri().to_owned() } else { options.base_uri.clone() };
-    let mut c = Compiler {
-        doc: doc.clone(),
-        base_uri: base_uri.clone(),
-        scope: Vec::new(),
-        frame_size: 0,
-        template_names: Vec::new(),
-        mode_names: vec![None],
-        mode_decls: Vec::new(),
-        accumulator_names: Vec::new(),
-        space_tests: Vec::new(),
-        aliases: Vec::new(),
-        set_names: Vec::new(),
-        set_parts: Vec::new(),
-        key_parts: Vec::new(),
-        decimal_formats: None,
-        character_maps: HashMap::new(),
-        numbers: 0,
-        iterations: Vec::new(),
-        rules: Vec::new(),
-        calls: Vec::new(),
-        globals: Vec::new(),
-        library: super::functions::library(),
-        depth: 0,
-        excluded: vec![HashSet::new()],
-        modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
-        module: 0,
-        precedence: 0,
-        level_low: 0,
-        declaring_name: None,
-        global_wins: Vec::new(),
-        statics: Vec::new(),
-        static_values: HashMap::new(),
-        static_params: options.static_params.clone(),
-        static_dc: crate::xpath::DynamicContext::default(),
-        shadows: vec![HashMap::new()],
-        extensions: vec![false],
-        level_precedence: vec![None],
-        explicit: false,
-        declared_modes: false,
-        components: Vec::new(),
-        exposes: Vec::new(),
-        mode_refs: Vec::new(),
-        set_visibility: Vec::new(),
-    };
-    c.static_dc.resources = options.resources.clone();
-    c.static_dc.begin_outer()?;
+    let packages = Arc::new(super::packages::entries(&options.packages));
+    let mut c = Compiler::new(doc, base_uri, options.static_params.clone(), options.resources.clone(), packages, Build::default())?;
     let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
     };
@@ -317,7 +362,8 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         if c.explicit {
             c.package_attributes(root)?;
         }
-        return c.stylesheet(root, &decls).map(Arc::new);
+        let top = c.stylesheet(root, &decls)?;
+        return std::mem::take(&mut c.build).finish(top).map(Arc::new);
     }
     c.check_attributes(root)?;
     if c.excluded[0].contains(&root) {
@@ -443,9 +489,8 @@ impl Compiler {
     /// A stylesheet whose main module's root is root, from the declarations of its modules (super::modules): the
     /// unknown ones reported before anything is compiled, the named templates (the one of the highest import
     /// precedence of each name), the globals and functions declared, then each compiled in its module.
-    pub(super) fn stylesheet(&mut self, root: u32, all: &[super::modules::Decl]) -> Result<Stylesheet, XPathError> {
+    pub(super) fn stylesheet(&mut self, root: u32, all: &[super::modules::Decl]) -> Result<Top, XPathError> {
         let xhtml_by_default = !version_one(self.attribute(root, "version"));
-        let mut templates: Vec<Template> = Vec::new();
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
         let mut outputs: Vec<OutputDecl> = Vec::new();
@@ -475,7 +520,9 @@ impl Compiler {
         let mut accumulators_named: Vec<(QNameValue, usize, u32)> = Vec::new();
         // Each named template's visibility attribute, by the template's index.
         let mut named_visibility: Vec<(usize, Option<Visibility>)> = Vec::new();
-        let mut index = 0;
+        let mut uses = Vec::new();
+        self.bases.templates = self.build.templates.len();
+        let mut index = self.bases.templates;
         for d in decls {
             self.enter(d.module);
             if d.simplified {
@@ -499,6 +546,13 @@ impl Compiler {
                         None => {}
                     }
                     index += 1;
+                }
+                // Section 3.5.2: in the stylesheet level of the principal module, the one of the highest precedence.
+                "use-package" => {
+                    if self.level_precedence.first().copied().flatten() != Some(d.precedence) {
+                        return Err(static_error("XTSE3008", "xsl:use-package is in a module that is imported"));
+                    }
+                    uses.push(*d);
                 }
                 // Only in the package manifest (section 3.5).
                 "expose" => {
@@ -526,6 +580,7 @@ impl Compiler {
                 _ => {}
             }
         }
+        self.build.templates.resize_with(index, || None);
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
         for (name, index) in &self.template_names {
             let declared = named_visibility.iter().find(|(i, _)| i == index).and_then(|(_, v)| *v);
@@ -539,19 +594,27 @@ impl Compiler {
         self.character_maps = self.character_maps_of(&character_maps)?;
         self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
         self.set_visibility = self.set_names.iter().map(|_| None).collect();
+        self.bases.sets = reserve(&mut self.build.sets, self.set_names.len());
         self.declare_globals_and_functions(decls)?;
+        // The used packages, each compiled for this one, once the places of this package's own components are taken
+        // and before anything of it refers to theirs.
+        for d in &uses {
+            self.enter(d.module);
+            self.use_package(d.element)?;
+        }
         self.enter(0);
         let default_mode = self.default_mode(root)?;
-        let mut globals = Vec::new();
-        let mut functions = Vec::new();
+        // The next template's place, and how many global variables and functions are compiled.
+        let (mut next_template, mut next_global, mut next_function) = (self.bases.templates, 0, 0);
         let mut accumulators: Vec<Option<super::accumulators::Accumulator>> = Vec::new();
         for d in decls {
             self.enter(d.module);
             (self.precedence, self.level_low) = (d.precedence, d.low);
             let child = d.element;
             if d.simplified {
-                let index = templates.len();
-                templates.push(self.simplified_template(child, index)?);
+                let template = self.simplified_template(child, next_template)?;
+                self.build.templates[next_template] = Some(template);
+                next_template += 1;
                 continue;
             }
             match self.doc.kind_of(child) {
@@ -563,8 +626,9 @@ impl Compiler {
                     if uri == XSLT_NAMESPACE {
                         match local {
                             "template" => {
-                                let index = templates.len();
-                                templates.push(self.template(child, index)?);
+                                let template = self.template(child, next_template)?;
+                                self.build.templates[next_template] = Some(template);
+                                next_template += 1;
                             }
                             "output" => outputs.push(OutputDecl { precedence: d.precedence, module: d.module, element: child, attributes: self.own_attributes(child) }),
                             "global-context-item" => {
@@ -572,6 +636,10 @@ impl Compiler {
                                     return Err(static_error("XTSE3087", "a stylesheet module has two xsl:global-context-item declarations"));
                                 }
                                 let declared = self.global_context_item(child)?;
+                                // Section 3.5.6: a library package has no global context item to require.
+                                if self.instance != 0 && declared.0 == ContextUse::Required {
+                                    return Err(XPathError::new("XTTE0590", "a library package requires a global context item, and only the top-level package has one"));
+                                }
                                 match &global_context {
                                     Some(earlier) if format!("{earlier:?}") != format!("{declared:?}") => {
                                         return Err(static_error("XTSE3087", "the xsl:global-context-item declarations of the stylesheet differ"));
@@ -580,10 +648,16 @@ impl Compiler {
                                 }
                             }
                             "variable" | "param" => {
-                                let index = globals.len();
-                                globals.push(self.global(child, local == "param", index)?);
+                                let mut global = self.global(child, local == "param", next_global)?;
+                                global.visible = self.global_wins.get(next_global).copied().unwrap_or(true);
+                                self.build.globals[self.bases.globals + next_global] = Some(global);
+                                next_global += 1;
                             }
-                            "function" => functions.push(self.function(child)?),
+                            "function" => {
+                                let function = self.function(child)?;
+                                self.build.functions[self.bases.functions + next_function] = Some(function);
+                                next_function += 1;
+                            }
                             "mode" => self.mode_declaration(child)?,
                             "strip-space" | "preserve-space" => self.space_declaration(child, local == "strip-space")?,
                             "namespace-alias" => {}
@@ -591,7 +665,7 @@ impl Compiler {
                             "key" => self.key_declaration(child)?,
                             "accumulator" => accumulators.push(Some(self.accumulator_declaration(child)?)),
                             // Read before the declarations, with the names.
-                            "decimal-format" | "character-map" | "expose" => {}
+                            "decimal-format" | "character-map" | "expose" | "use-package" => {}
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }
@@ -606,51 +680,75 @@ impl Compiler {
         let mut named_outputs = Vec::new();
         let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given, &mut named_outputs)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
         self.enter(0);
-        for (t, passed) in &self.calls {
-            let params = &templates[*t].params;
-            if let Some(n) = passed.iter().find(|n| !params.iter().any(|p| !p.tunnel && same_name(&p.name, n))) {
-                return Err(static_error("XTSE0680", format!("xsl:call-template passes {}, which the template does not declare", n.local)));
+        // A call to a template another instance is still to compile is checked when all have finished.
+        for (t, passed) in std::mem::take(&mut self.calls) {
+            match &self.build.templates[t] {
+                Some(template) => check_call(template, &passed)?,
+                None => self.build.calls.push((t, passed)),
             }
-            if let Some(p) = params.iter().find(|p| p.required && !p.tunnel && !passed.iter().any(|n| same_name(&p.name, n))) {
-                return Err(static_error("XTSE0690", format!("xsl:call-template does not pass the required parameter {}", p.name.local)));
-            }
-        }
-        for (g, global) in globals.iter_mut().enumerate() {
-            global.visible = self.global_wins.get(g).copied().unwrap_or(true);
         }
         self.visibilities()?;
         let exported = |kind: Kind, index: usize| self.components.iter().any(|c| c.kind == kind && c.index == index && c.visibility.exported());
         // An xsl:stylesheet's functions can all be the initial function, as they could before there were packages.
-        for (f, function) in functions.iter_mut().enumerate() {
-            function.initial = !self.explicit || exported(Kind::Function, f);
+        for f in self.bases.functions..self.bases.functions + next_function {
+            let initial = self.instance == 0 && (!self.explicit || exported(Kind::Function, f));
+            if let Some(function) = &mut self.build.functions[f] {
+                function.initial = initial;
+            }
         }
-        let template_names: Vec<(QNameValue, usize)> = self.template_names.iter().filter(|(_, t)| exported(Kind::Template, *t)).cloned().collect();
+        // What the top-level package accepts as public or final can begin a transformation too (section 2.3).
+        let template_names: Vec<(QNameValue, usize)> = self.components.iter().filter(|c| c.kind == Kind::Template && c.visibility.exported()).map(|c| (c.name.clone(), c.index)).collect();
         let is_initial = |n: &QNameValue| n.uri == XSLT_NAMESPACE && n.local == "initial-template";
         let private_initial_template = self.template_names.iter().any(|(n, _)| is_initial(n)) && !template_names.iter().any(|(n, _)| is_initial(n));
-        let modes = self.modes(default_mode)?;
-        let rules = std::mem::take(&mut self.rules).into_iter().map(|(r, _)| r).collect();
-        Ok(Stylesheet {
-            templates,
+        self.modes(default_mode)?;
+        if self.instance == 0 {
+            for c in self.components.iter().filter(|c| c.accepted && c.visibility.exported()) {
+                match c.kind {
+                    Kind::Function => {
+                        if let Some(function) = &mut self.build.functions[c.index] {
+                            function.initial = true;
+                        }
+                    }
+                    Kind::Mode => self.build.modes[c.index].mode.initial = true,
+                    _ => {}
+                }
+            }
+        }
+        // The rules go to the tables with the import precedences of this instance above those of the instances
+        // finished before it, which are the ones it uses.
+        let first = self.build.precedences;
+        let mut next = first;
+        for (mut rule, which) in std::mem::take(&mut self.rules) {
+            rule.precedence += first;
+            rule.low += first;
+            next = next.max(rule.precedence + 1);
+            let modes = match which {
+                // All the modes of this package: not the ones it accepts.
+                RuleModes::All => self.mode_ids.iter().copied().filter(|&m| self.build.modes[m].instance == self.instance).collect(),
+                RuleModes::Some(list) => list.into_iter().map(|m| self.mode_ids[m]).collect(),
+            };
+            self.build.rules.push((rule, modes));
+        }
+        self.build.precedences = next;
+        let space = Arc::new(super::strip::SpaceRules { rules: self.space_rules()? });
+        for (set, attribute_set) in self.attribute_sets().into_iter().enumerate() {
+            self.build.sets[self.bases.sets + set] = Some(attribute_set);
+        }
+        let keys = self.keys()?;
+        self.build.keys.extend(keys);
+        self.build.accumulators.extend(self.accumulator_names.iter().filter_map(|&(_, i)| accumulators.get_mut(i).and_then(Option::take)));
+        Ok(Top {
             template_names,
             private_initial_template,
-            simplified: None,
-            named_outputs,
             output,
             output_method_given,
+            named_outputs,
             xhtml_by_default,
             build_tree,
             base_uri: self.base_uri.clone(),
-            rules,
-            modes,
-            default_mode,
-            mode_names: self.mode_names.clone(),
-            globals,
-            functions,
+            default_mode: self.mode_ids[default_mode],
             global_context: global_context.unwrap_or((ContextUse::Optional, None)),
-            space: Arc::new(super::strip::SpaceRules { rules: self.space_rules()? }),
-            attribute_sets: self.attribute_sets(),
-            keys: self.keys()?,
-            accumulators: self.accumulator_names.iter().filter_map(|&(_, i)| accumulators.get_mut(i).and_then(Option::take)).collect(),
+            space,
         })
     }
 
@@ -1401,18 +1499,23 @@ impl Compiler {
                     None => self.xpath(e, "child::node()")?,
                 };
                 let mode_text = self.owned(e, "mode");
-                let mode = match mode_text.as_deref().map(str::trim) {
-                    None | Some("#default") => ModeRef::Mode(self.default_mode(e)?),
-                    Some("#current") => ModeRef::Current,
-                    Some("#unnamed") => ModeRef::Mode(0),
+                // The mode among those this package names, then its place in the tables.
+                let named = match mode_text.as_deref().map(str::trim) {
+                    None | Some("#default") => Some(self.default_mode(e)?),
+                    Some("#current") => None,
+                    Some("#unnamed") => Some(0),
                     Some(q) => {
                         let name = self.qname(e, q)?;
-                        ModeRef::Mode(self.mode_index(name))
+                        Some(self.mode_index(name))
                     }
                 };
-                if let ModeRef::Mode(m) = mode {
-                    self.refer_to_mode(m);
-                }
+                let mode = match named {
+                    Some(m) => {
+                        self.refer_to_mode(m);
+                        ModeRef::Mode(self.mode_ids[m])
+                    }
+                    None => ModeRef::Current,
+                };
                 let params = self.with_params(e)?;
                 let sorts: Vec<u32> = self.children(e).into_iter().filter(|&c| self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "sort")).collect();
                 let sort = self.sort_keys(&sorts)?;

@@ -109,6 +109,8 @@ pub(crate) struct Global {
     pub fixed: Option<crate::xdm::item::Sequence>,
     /// Not masked by another of its name with a higher import precedence (section 9.5).
     pub visible: bool,
+    /// Declared in a library package: evaluated without the global context item (section 3.5.6).
+    pub library: bool,
 }
 
 /// A stylesheet function (section 10.3): its parameters are the first slots of its frame.

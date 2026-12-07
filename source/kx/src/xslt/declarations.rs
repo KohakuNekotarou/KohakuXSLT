@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
+use super::build::reserve;
 use super::compile::{Compiler, Local, is_decimal, same_name, static_error};
 use super::instructions::{AttributeSet, AttributeSetPart, ContextUse, Function, Global, Mode, OnNoMatch, Param, Rule, Template, Value, VarRef, WithParam};
 use super::packages::{Component, Kind, Visibility};
@@ -96,6 +97,10 @@ impl Compiler {
         let mode = match self.owned(e, "name") {
             Some(n) => {
                 let name = self.qname(e, n.trim_matches(xmlchars::is_whitespace))?;
+                // Section 3.5.4: not a mode accepted from a used package.
+                if self.accepted_modes.iter().any(|(accepted, _)| same_name(accepted, &name)) {
+                    return Err(static_error("XTSE3050", format!("xsl:mode declares {}, and a mode of that name is accepted from a used package", name.local)));
+                }
                 self.mode_index(name)
             }
             None => 0,
@@ -270,8 +275,9 @@ impl Compiler {
         let mut sets = Vec::new();
         for token in value.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()) {
             let name = self.qname(e, token).map_err(|err| if err.code == "XTSE0020" { static_error("XTSE0710", err.message) } else { err })?;
-            match self.set_names.iter().position(|n| same_name(n, &name)) {
-                Some(set) => sets.push(set),
+            let accepted = || self.accepted_sets.iter().find(|(n, _)| same_name(n, &name)).map(|&(_, place)| place);
+            match self.set_names.iter().position(|n| same_name(n, &name)).map(|set| self.bases.sets + set).or_else(accepted) {
+                Some(place) => sets.push(place),
                 None => return Err(static_error("XTSE0710", format!("no attribute set is named {token}"))),
             }
         }
@@ -297,26 +303,29 @@ impl Compiler {
     /// stylesheet (default_mode), or public: xsl:stylesheet is a package that exposes every mode as public (section
     /// 3.5), so a mode is public unless an xsl:mode declares it private, and a mode no xsl:mode declares counts when a
     /// template rule names it.
-    pub(super) fn modes(&self, default_mode: usize) -> Result<Vec<Mode>, XPathError> {
-        let mut modes: Vec<Mode> = self.mode_names.iter().map(|_| Mode::default()).collect();
-        let mut named = vec![false; modes.len()];
-        for (i, (_, which)) in self.rules.iter().enumerate() {
+    pub(super) fn modes(&mut self, default_mode: usize) -> Result<(), XPathError> {
+        let count = self.mode_names.len();
+        // By mode: whether a template rule names it, and whether one of its rules begins with an element's name.
+        let mut named = vec![false; count];
+        let mut element_first = vec![false; count];
+        for (rule, which) in &self.rules {
+            let first = rule.patterns.iter().any(Pattern::names_element_first);
             match which {
-                RuleModes::All => modes.iter_mut().for_each(|m| m.rules.push(i)),
+                RuleModes::All => element_first.iter_mut().for_each(|e| *e |= first),
                 RuleModes::Some(list) => {
                     for &m in list {
-                        modes[m].rules.push(i);
                         named[m] = true;
+                        element_first[m] |= first;
                     }
                 }
             }
         }
-        for (m, mode) in modes.iter_mut().enumerate() {
-            // The one to choose first first: the highest import precedence, then priority, then the last declared.
-            mode.rules.sort_by(|&a, &b| {
-                let (ra, rb) = (&self.rules[a].0, &self.rules[b].0);
-                rb.precedence.cmp(&ra.precedence).then(rb.priority.total_cmp(&ra.priority)).then(b.cmp(&a))
-            });
+        for m in 0..count {
+            let place = self.mode_ids[m];
+            if self.build.modes[place].instance != self.instance {
+                continue;
+            }
+            let mut mode = Mode::default();
             for attr in MODE_PROPERTIES {
                 effective(&self.mode_decls, m, attr)?;
             }
@@ -331,20 +340,22 @@ impl Compiler {
             mode.fail_on_multiple = effective(&self.mode_decls, m, "on-multiple-match")? == Some("fail");
             let typed = effective(&self.mode_decls, m, "typed")?;
             mode.typed = matches!(typed, Some("yes" | "strict" | "lax"));
-            if typed == Some("strict") && mode.rules.iter().any(|&r| self.rules[r].0.patterns.iter().any(Pattern::names_element_first)) {
+            if typed == Some("strict") && element_first[m] {
                 return Err(static_error("XTSE3105", "a template rule of a mode with typed=\"strict\" begins its pattern with an element name, and there is no element declaration"));
             }
             // Section 2.3.3: the unnamed mode, the package's default mode, a mode an xsl:mode declares that is public
             // or final, and where modes need no declaration one that only a template rule names - unless an
             // xsl:expose that matches it leaves it private.
             let declared = self.mode_decls.iter().any(|d| d.mode == m);
-            let component = self.components.iter().find(|c| c.kind == Kind::Mode && c.index == m);
+            let component = self.components.iter().find(|c| c.kind == Kind::Mode && c.index == place);
             let exported = component.is_some_and(|c| c.visibility.exported());
             let hidden = component.is_some_and(|c| c.exposed) && !exported;
-            mode.initial = m == 0 || m == default_mode || if declared { exported } else { !self.declared_modes && named[m] && !hidden };
+            mode.initial = self.instance == 0 && (m == 0 || m == default_mode || if declared { exported } else { !self.declared_modes && named[m] && !hidden });
             mode.accumulators = super::accumulators::Applicable::of(effective(&self.mode_decls, m, "use-accumulators")?);
+            let slot = &mut self.build.modes[place];
+            (slot.mode, slot.strict) = (mode, typed == Some("strict"));
         }
-        Ok(modes)
+        Ok(())
     }
 
     /// The named modes as components, each with the visibility an xsl:mode declaration says.
@@ -352,15 +363,18 @@ impl Compiler {
         let mut out = Vec::new();
         for (m, name) in self.mode_names.iter().enumerate() {
             let Some(name) = name else { continue };
+            if self.build.modes[self.mode_ids[m]].instance != self.instance {
+                continue;
+            }
             let declared = effective(&self.mode_decls, m, "visibility")?.and_then(|v| Visibility::parse(v, false));
-            out.push(Component::new(Kind::Mode, name.clone(), 0, m, declared));
+            out.push(Component::new(Kind::Mode, name.clone(), 0, self.mode_ids[m], declared));
         }
         Ok(out)
     }
 
-    /// Whether an xsl:mode declares mode m.
+    /// Whether mode m is declared (section 3.5.4.1): an xsl:mode declares it, or it is accepted from a used package.
     pub(super) fn mode_declared(&self, m: usize) -> bool {
-        self.mode_decls.iter().any(|d| d.mode == m)
+        self.mode_decls.iter().any(|d| d.mode == m) || self.build.modes[self.mode_ids[m]].instance != self.instance
     }
 
     /// The mode named name, registered when first named.
@@ -368,7 +382,13 @@ impl Compiler {
         if let Some(i) = self.mode_names.iter().position(|m| m.as_ref().is_some_and(|n| same_name(n, &name))) {
             return i;
         }
+        // A mode accepted from a used package is that package's; another is this package's own.
+        let place = match self.accepted_modes.iter().find(|(n, _)| same_name(n, &name)) {
+            Some(&(_, place)) => place,
+            None => self.build.new_mode(self.instance, Some(name.clone())),
+        };
         self.mode_names.push(Some(name));
+        self.mode_ids.push(place);
         self.mode_names.len() - 1
     }
 
@@ -547,11 +567,15 @@ impl Compiler {
                 _ => {}
             }
         }
+        self.bases.globals = reserve(&mut self.build.globals, self.globals.len());
+        self.bases.functions = reserve(&mut self.build.functions, functions.len());
         let wins = super::compile::winners(&global_names, "XTSE0630", "two global variables or parameters are named")?;
         self.global_wins = (0..self.globals.len()).map(|g| wins.iter().any(|(_, i)| *i == g)).collect();
         for (name, g) in &wins {
             let (declared, param) = global_facts[*g];
-            self.components.push(Component { param, ..Component::new(Kind::Variable, name.clone(), 0, *g, declared) });
+            let place = self.bases.globals + *g;
+            self.components.push(Component { param, ..Component::new(Kind::Variable, name.clone(), 0, place, declared) });
+            self.global_scope.push((name.clone(), place));
         }
         // A function's identity is its name and arity: the arity goes into the name for the choice of the winners.
         let keyed: Vec<(QNameValue, usize, u32)> = functions
@@ -561,14 +585,16 @@ impl Compiler {
             .collect();
         for (_, index) in super::compile::winners(&keyed, "XTSE0770", "two functions have the name and arity")? {
             let (name, _, types, result) = functions[index].clone();
-            self.components.push(Component::new(Kind::Function, name.clone(), types.len(), index, function_visibility[index]));
+            let place = self.bases.functions + index;
+            let signature = Some(Arc::new((types.clone(), result.clone())));
+            self.components.push(Component { signature, ..Component::new(Kind::Function, name.clone(), types.len(), place, function_visibility[index]) });
             library.add(FunctionDef {
                 uri: name.uri,
                 local: name.local,
                 params: types,
                 result,
                 variadic: false,
-                implementation: Box::new(move |call, args| super::globals::call_function(index, call, args)),
+                implementation: Box::new(move |call, args| super::globals::call_function(place, call, args)),
             });
         }
         self.library = Arc::new(library);
@@ -594,7 +620,7 @@ impl Compiler {
         }
         if let Some(fixed) = self.static_values.get(&(self.module, e)).cloned() {
             let value = Value { select: None, body: Vec::new(), as_type: None, base_uri: String::new() };
-            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true });
+            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true, library: self.instance != 0 });
         }
         self.scope.clear();
         self.frame_size = 0;
@@ -610,7 +636,7 @@ impl Compiler {
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
         }
-        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true })
+        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true, library: self.instance != 0 })
     }
 
     /// An xsl:function (section 10.3): its parameters (no default value, XTSE0760; a name twice, XTSE0580), the
@@ -683,10 +709,9 @@ impl Compiler {
     /// The variables an expression at e sees beyond its local ones: the global ones in scope (of each name the one
     /// of the highest import precedence, none of the name being declared), added to sc.
     pub(super) fn global_variables(&self, sc: &mut StaticContext) -> Vec<VarRef> {
-        let visible: Vec<usize> =
-            (0..self.globals.len()).filter(|&g| self.global_wins.get(g).copied().unwrap_or(true) && self.declaring_name.as_ref().is_none_or(|n| !same_name(n, &self.globals[g]))).collect();
-        sc.variables.extend(visible.iter().map(|&g| self.globals[g].clone()));
-        visible.into_iter().map(VarRef::Global).collect()
+        let visible = || self.global_scope.iter().filter(|(name, _)| self.declaring_name.as_ref().is_none_or(|n| !same_name(n, name)));
+        sc.variables.extend(visible().map(|(name, _)| name.clone()));
+        visible().map(|&(_, place)| VarRef::Global(place)).collect()
     }
 
     /// An xsl:template (section 6.4, 10.1): its parameters, its body, and with a match pattern its rules.

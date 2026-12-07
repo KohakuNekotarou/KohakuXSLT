@@ -2,11 +2,75 @@
 //! global variables and parameters, attribute sets and named modes - and the visibility of each, as its declaration
 //! and the xsl:expose declarations of the package give it (section 3.5.3.1).
 
-use super::compile::{Compiler, same_name, static_error};
+use std::sync::Arc;
+
+use super::XSLT_NAMESPACE;
+use super::compile::{Compiler, child_nodes, not_yet, same_name, static_error};
+use super::package_version::{PackageVersion, VersionRange};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
-use crate::tree::NodeKind;
+use crate::tree::{Document, NodeKind};
 use crate::xdm::item::QNameValue;
+use crate::xpath::functions::FunctionDef;
+use crate::xpath::sequence_types::SeqTypeC;
+
+/// The most package instances one compilation makes, and the most packages that may use one another in a chain
+/// (KXLM0007 beyond): a package used by two others is compiled for each, so a chain of such pairs doubles with
+/// every link.
+pub const MAX_INSTANCES: usize = 1000;
+pub const MAX_USE_DEPTH: usize = 64;
+
+/// A package that xsl:use-package may name (section 3.5.2).
+#[derive(Clone)]
+pub struct PackageSource {
+    /// The document whose outermost element is its xsl:package.
+    pub doc: Arc<Document>,
+    /// Its base URI ("": the document's).
+    pub base_uri: String,
+    /// Its name and its version, where they are given apart from the xsl:package element (by a catalog): they
+    /// replace the element's.
+    pub name: Option<String>,
+    pub version: Option<String>,
+}
+
+/// A package that can be used: its source with the name and the version it goes by.
+pub(super) struct PackageEntry {
+    pub source: PackageSource,
+    pub name: String,
+    pub version: PackageVersion,
+}
+
+/// The packages of sources that can be used: those whose outermost element is xsl:package, with a name and a
+/// version that is one (1 when there is none, section 3.5.1).
+pub(super) fn entries(sources: &[PackageSource]) -> Vec<PackageEntry> {
+    let mut out = Vec::new();
+    for source in sources {
+        let doc = &source.doc;
+        let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
+            continue;
+        };
+        let n = doc.name_of(root);
+        if doc.names().uri(n.fp) != XSLT_NAMESPACE || doc.names().local(n.fp) != "package" {
+            continue;
+        }
+        let first = doc.first_attribute_of(root);
+        let own = |local: &str| {
+            (first..first + doc.attribute_count_of(root)).find(|&a| {
+                let an = doc.attribute_name(a);
+                doc.names().uri(an.fp).is_empty() && doc.names().local(an.fp) == local
+            })
+            .map(|a| doc.attribute_value(a).to_owned())
+        };
+        let Some(name) = source.name.clone().or_else(|| own("name")) else {
+            continue;
+        };
+        let version = source.version.clone().or_else(|| own("package-version")).unwrap_or_else(|| "1".to_owned());
+        if let Some(version) = PackageVersion::parse(&version) {
+            out.push(PackageEntry { source: source.clone(), name: name.trim_matches(xmlchars::is_whitespace).to_owned(), version });
+        }
+    }
+    out
+}
 
 /// The visibility of a component (section 3.5.3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,12 +127,21 @@ pub(super) struct Component {
     pub visibility: Visibility,
     /// Whether an xsl:expose matched it.
     pub exposed: bool,
+    /// Accepted from a used package, not declared in this one.
+    pub accepted: bool,
+    /// A function's parameter types and result type.
+    pub signature: Option<Arc<(Vec<SeqTypeC>, SeqTypeC)>>,
 }
 
 impl Component {
     /// A component as its declaration makes it, before xsl:expose is applied.
     pub(super) fn new(kind: Kind, name: QNameValue, arity: usize, index: usize, declared: Option<Visibility>) -> Component {
-        Component { kind, name, arity, index, declared, param: false, visibility: Visibility::Private, exposed: false }
+        Component { kind, name, arity, index, declared, param: false, visibility: Visibility::Private, exposed: false, accepted: false, signature: None }
+    }
+
+    /// Whether other has its symbolic identifier (section 3.5.3): the kind, the name, and a function's arity.
+    pub(super) fn homonymous(&self, other: &Component) -> bool {
+        self.kind == other.kind && self.arity == other.arity && same_name(&self.name, &other.name)
     }
 }
 
@@ -134,7 +207,7 @@ impl Selection {
 
     /// A token that is no wildcard and matches none of the components (its text, for the message).
     pub(super) fn unmatched(&self, components: &[Component]) -> Option<String> {
-        self.tokens.iter().filter(|t| !t.wildcard()).find(|t| !components.iter().any(|c| !c.param && self.kind.is_none_or(|k| k == c.kind) && t.matches(c))).map(|t| match t {
+        self.tokens.iter().filter(|t| !t.wildcard()).find(|t| !components.iter().any(|c| !c.param && !c.accepted && self.kind.is_none_or(|k| k == c.kind) && t.matches(c))).map(|t| match t {
             NameToken::Name(n) => n.local.clone(),
             NameToken::Function(n, arity) => format!("{}#{arity}", n.local),
             _ => String::new(),
@@ -161,6 +234,10 @@ fn consistent(declared: Visibility, exposed: Visibility) -> bool {
 /// abstract would become abstract.
 pub(super) fn expose(components: &mut [Component], exposes: &[Selection]) -> Result<(), XPathError> {
     for c in components.iter_mut() {
+        // What is accepted from a used package has the visibility xsl:accept gave it.
+        if c.accepted {
+            continue;
+        }
         if c.param {
             c.visibility = Visibility::Public;
             continue;
@@ -189,6 +266,49 @@ pub(super) fn expose(components: &mut [Component], exposes: &[Selection]) -> Res
     Ok(())
 }
 
+/// The visibility xsl:accept gives, by its visibility attribute, to a component with the visibility used in the used
+/// package (the table of section 3.5.3.2): None where that is not permitted.
+fn acceptable(accept: Visibility, used: Visibility) -> Option<Visibility> {
+    match (accept, used) {
+        (Visibility::Public, Visibility::Public) => Some(Visibility::Public),
+        (Visibility::Private | Visibility::Final, Visibility::Public | Visibility::Final) => Some(accept),
+        (Visibility::Abstract, Visibility::Abstract) => Some(Visibility::Abstract),
+        (Visibility::Hidden, Visibility::Public | Visibility::Final | Visibility::Abstract) => Some(Visibility::Hidden),
+        _ => None,
+    }
+}
+
+/// The components of a used package as the using package has them (section 3.5.3.2): each with the visibility the
+/// last xsl:accept that names it gives (XTSE3040 when the table does not permit it), else the last that matches it
+/// by a part of its name and may give it its visibility, else the last such that matches it by "*"; without one,
+/// what is public or final becomes private, and all else hidden. The hidden ones are left out: nothing in the using
+/// package refers to them. XTSE3030 for a name that is no component's.
+pub(super) fn accept(components: Vec<Component>, accepts: &[Selection]) -> Result<Vec<Component>, XPathError> {
+    // What the used package itself accepted counts as its component here.
+    let all: Vec<Component> = components.into_iter().map(|c| Component { accepted: false, ..c }).collect();
+    for a in accepts {
+        if let Some(name) = a.unmatched(&all) {
+            return Err(static_error("XTSE3030", format!("xsl:accept names {name}, which is no component of the used package")));
+        }
+    }
+    let mut out = Vec::new();
+    for c in all {
+        let last = |how: Match| accepts.iter().rev().filter(|a| a.matches(&c) == Some(how)).find_map(|a| acceptable(a.visibility, c.visibility));
+        let visibility = match accepts.iter().rev().find(|a| a.matches(&c) == Some(Match::Explicit)) {
+            Some(a) => acceptable(a.visibility, c.visibility)
+                .ok_or_else(|| static_error("XTSE3040", format!("xsl:accept cannot make {} {:?}: the used package has it {:?}", c.name.local, a.visibility, c.visibility)))?,
+            None => last(Match::Partial).or_else(|| last(Match::All)).unwrap_or(match c.visibility {
+                Visibility::Public | Visibility::Final => Visibility::Private,
+                _ => Visibility::Hidden,
+            }),
+        };
+        if visibility != Visibility::Hidden {
+            out.push(Component { visibility, declared: None, exposed: false, accepted: true, ..c });
+        }
+    }
+    Ok(out)
+}
+
 /// A selection of every component of a kind, as xsl:stylesheet exposes its named templates and modes.
 pub(super) fn all_of(kind: Kind, visibility: Visibility) -> Selection {
     Selection { kind: Some(kind), tokens: vec![NameToken::All], visibility }
@@ -199,11 +319,107 @@ impl Compiler {
     /// package-version, a version of section 3.5.1 (XTSE0020).
     pub(super) fn package_attributes(&mut self, root: u32) -> Result<(), XPathError> {
         self.declared_modes = self.yes_no(root, "declared-modes", true)?;
-        if let Some(version) = self.attribute(root, "package-version")
-            && super::package_version::PackageVersion::parse(version).is_none()
-        {
+        let version = self.attribute(root, "package-version").unwrap_or("1");
+        let Some(version) = PackageVersion::parse(version) else {
             return Err(static_error("XTSE0020", format!("package-version=\"{version}\" is no package version")));
+        };
+        // The top-level package is being compiled under its own name; a used one under the name it was found by.
+        if self.instance == 0
+            && let Some(name) = self.attribute(root, "name")
+        {
+            self.build.using.push((name.trim_matches(xmlchars::is_whitespace).to_owned(), version));
         }
+        Ok(())
+    }
+
+    /// xsl:use-package (section 3.5.2): the package of that name whose version the package-version range takes -
+    /// of several the highest version (XTSE3000 when there is none, XTSE3005 when it is being compiled already: it
+    /// would use itself) - compiled as an instance for this package, and its components as the xsl:accept children
+    /// make them visible here (XTSE3050 for two of one name).
+    pub(super) fn use_package(&mut self, e: u32) -> Result<(), XPathError> {
+        let Some(name) = self.attribute(e, "name") else {
+            return Err(static_error("XTSE0010", "xsl:use-package needs a name attribute"));
+        };
+        let name = name.trim_matches(xmlchars::is_whitespace).to_owned();
+        let range = self.attribute(e, "package-version").unwrap_or("*");
+        let Some(range) = VersionRange::parse(range) else {
+            return Err(static_error("XTSE0020", format!("package-version=\"{range}\" is no range of package versions")));
+        };
+        let mut accepts = Vec::new();
+        for child in self.children(e) {
+            if self.doc.kind_of(child) != NodeKind::Element {
+                continue;
+            }
+            match self.name(child) {
+                (XSLT_NAMESPACE, "accept") => accepts.push(self.selection(child, true, "XTSE3032")?),
+                (XSLT_NAMESPACE, "override") => return Err(not_yet("xsl:override")),
+                _ => {}
+            }
+        }
+        let mut best: Option<usize> = None;
+        for (i, entry) in self.packages.iter().enumerate() {
+            if entry.name == name && range.matches(&entry.version) && best.is_none_or(|b| entry.version > self.packages[b].version) {
+                best = Some(i);
+            }
+        }
+        let Some(best) = best else {
+            return Err(static_error("XTSE3000", format!("there is no package named {name} of a version in the range asked for")));
+        };
+        let packages = self.packages.clone();
+        let entry = &packages[best];
+        if self.build.using.iter().any(|(n, v)| *n == entry.name && *v == entry.version) {
+            return Err(static_error("XTSE3005", format!("the package {name} uses itself")));
+        }
+        if self.build.instances >= MAX_INSTANCES || self.build.using.len() >= MAX_USE_DEPTH {
+            return Err(XPathError::new("KXLM0007", format!("the stylesheet uses packages past the limit of {MAX_INSTANCES} uses, or of {MAX_USE_DEPTH} one inside another")));
+        }
+        let doc = &entry.source.doc;
+        let base_uri = if entry.source.base_uri.is_empty() { doc.base_uri().to_owned() } else { entry.source.base_uri.clone() };
+        self.build.using.push((entry.name.clone(), entry.version.clone()));
+        let mut used = Compiler::new(doc, base_uri, self.static_params.clone(), self.resources.clone(), self.packages.clone(), std::mem::take(&mut self.build))?;
+        used.explicit = true;
+        let root = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element).unwrap_or(Document::NONE);
+        let resources = self.resources.clone();
+        let decls = used.collect(root, &resources)?;
+        used.package_attributes(root)?;
+        used.stylesheet(root, &decls)?;
+        self.build = std::mem::take(&mut used.build);
+        self.build.using.pop();
+        for c in accept(std::mem::take(&mut used.components), &accepts)? {
+            self.accepted(c)?;
+        }
+        Ok(())
+    }
+
+    /// Component c, accepted from a used package, is in scope here by its name (XTSE3050 for a second of its name,
+    /// accepted or declared).
+    fn accepted(&mut self, c: Component) -> Result<(), XPathError> {
+        let declared_set = c.kind == Kind::AttributeSet && self.set_names.iter().any(|n| same_name(n, &c.name));
+        if declared_set || self.components.iter().any(|other| other.homonymous(&c)) {
+            return Err(static_error("XTSE3050", format!("two components of the package are named {}: one is accepted from a used package", c.name.local)));
+        }
+        match c.kind {
+            Kind::Template => self.template_names.push((c.name.clone(), c.index)),
+            Kind::Variable => self.global_scope.push((c.name.clone(), c.index)),
+            Kind::AttributeSet => self.accepted_sets.push((c.name.clone(), c.index)),
+            Kind::Mode => self.accepted_modes.push((c.name.clone(), c.index)),
+            Kind::Function => {
+                if let Some(signature) = &c.signature {
+                    let place = c.index;
+                    let mut library = (*self.library).clone();
+                    library.add(FunctionDef {
+                        uri: c.name.uri.clone(),
+                        local: c.name.local.clone(),
+                        params: signature.0.clone(),
+                        result: signature.1.clone(),
+                        variadic: false,
+                        implementation: Box::new(move |call, args| super::globals::call_function(place, call, args)),
+                    });
+                    self.library = Arc::new(library);
+                }
+            }
+        }
+        self.components.push(c);
         Ok(())
     }
 
@@ -243,13 +459,15 @@ impl Compiler {
     pub(super) fn visibilities(&mut self) -> Result<(), XPathError> {
         for (set, name) in self.set_names.iter().enumerate() {
             let declared = self.set_visibility.get(set).copied().flatten().flatten();
-            self.components.push(Component::new(Kind::AttributeSet, name.clone(), 0, set, declared));
+            self.components.push(Component::new(Kind::AttributeSet, name.clone(), 0, self.bases.sets + set, declared));
         }
         let modes = self.mode_components()?;
         self.components.extend(modes);
         let exposes = if self.explicit { std::mem::take(&mut self.exposes) } else { vec![all_of(Kind::Mode, Visibility::Public), all_of(Kind::Template, Visibility::Public)] };
         expose(&mut self.components, &exposes)?;
-        if let Some(c) = self.components.iter().find(|c| c.visibility == Visibility::Abstract) {
+        if self.instance == 0
+            && let Some(c) = self.components.iter().find(|c| c.visibility == Visibility::Abstract)
+        {
             return Err(static_error("XTSE3080", format!("{} is abstract in the package the transformation is to run", c.name.local)));
         }
         if !self.declared_modes {

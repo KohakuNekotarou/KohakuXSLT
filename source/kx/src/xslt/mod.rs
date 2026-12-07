@@ -22,6 +22,7 @@ mod modules;
 mod number;
 mod out;
 mod output;
+mod build;
 mod package_version;
 mod packages;
 mod patterns;
@@ -60,6 +61,8 @@ mod tests_package_version;
 #[cfg(test)]
 mod tests_packages;
 #[cfg(test)]
+mod tests_use_package;
+#[cfg(test)]
 mod tests_parentless;
 #[cfg(test)]
 mod tests_regex_iterate;
@@ -83,6 +86,7 @@ mod tests_static;
 mod tests_templates;
 
 pub use compile::{CompileOptions, compile};
+pub use packages::{MAX_INSTANCES, MAX_USE_DEPTH, PackageSource};
 pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};
 pub use instructions::Stylesheet;
 

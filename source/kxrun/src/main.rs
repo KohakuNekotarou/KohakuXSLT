@@ -4,12 +4,13 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt [--assertions] [--out <file>] <xsl> [<xml>] [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] [--out <file>] [--package <file>]... <xsl> [<xml>] [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
 //!                                 Q{uri}local or local) and prints the result; with --out, writes the principal
 //!                                 result to file and the secondary results to the files their URIs name under
-//!                                 its folder, and prints the paths written
+//!                                 its folder, and prints the paths written; each --package file holds a
+//!                                 package the stylesheet's xsl:use-package can name
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -39,7 +40,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
     ExitCode::from(2)
 }
 
@@ -129,6 +130,8 @@ struct XsltOptions {
     assertions: bool,
     /// --out: the file the principal result is written to, its folder the one secondary results are written under.
     out: Option<PathBuf>,
+    /// --package, each: the file of a package xsl:use-package can name.
+    packages: Vec<PathBuf>,
 }
 
 fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, options: XsltOptions) -> ExitCode {
@@ -170,7 +173,12 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_pa
     let result = (|| -> Result<Vec<String>, String> {
         let doc = kx::api::read_document(stylesheet, &host)?;
         let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
-        let compile_options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params };
+        let mut packages = Vec::new();
+        for path in &options.packages {
+            let doc = kx::api::read_document(&path.to_string_lossy(), &host)?;
+            packages.push(kx::xslt::PackageSource { doc, base_uri: file_uri(path), name: None, version: None });
+        }
+        let compile_options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params, packages };
         let compiled = kx::xslt::compile(&doc, &compile_options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;
@@ -273,6 +281,10 @@ fn main() -> ExitCode {
                 match rest {
                     ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
                     ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
+                    ["--package", file, more @ ..] => {
+                        options.packages.push(PathBuf::from(*file));
+                        rest = more;
+                    }
                     _ => break,
                 }
             }

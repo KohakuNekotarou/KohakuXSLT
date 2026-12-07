@@ -5,9 +5,6 @@
 //! holds and versions that compare equal (1 and 1.0) are accepted by the same ranges. Those places are marked
 //! "Reading:" below.
 
-// The ranges wait for xsl:use-package.
-#![allow(dead_code)]
-
 use std::cmp::Ordering;
 use std::fmt;
 

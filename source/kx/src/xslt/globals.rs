@@ -55,11 +55,9 @@ impl Transformer {
                     None if *unnamed => 0,
                     None => s.default_mode,
                     // Section 2.3.3: a mode that is not public and that no template rule names is not an initial mode.
-                    Some(n) => s
-                        .mode_names
-                        .iter()
-                        .position(|m| m.as_ref().is_some_and(|m| same_name(m, n)))
-                        .filter(|&m| s.modes[m].initial)
+                    // Packages may each have a mode of the name: the one the top-level package sees.
+                    Some(n) => (0..s.modes.len())
+                        .find(|&m| s.modes[m].initial && s.mode_names[m].as_ref().is_some_and(|m| same_name(m, n)))
                         .ok_or_else(|| XPathError::new("XTDE0045", format!("the stylesheet has no mode named {} that can be the initial mode", n.local)))?,
                 };
                 let items = match (select, &self.global_context_item) {
@@ -138,7 +136,9 @@ impl Transformer {
         let frame = vec![Sequence::new(); decl.frame_size];
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.frame, frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
         (ctx.position, ctx.size, ctx.mode) = (0, 0, self.stylesheet.default_mode);
-        if let Some(item) = self.global_focus() {
+        if !decl.library
+            && let Some(item) = self.global_focus()
+        {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
         // Section 8.3: an error here is not caught by an xsl:try around the reference.

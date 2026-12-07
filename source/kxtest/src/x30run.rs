@@ -16,7 +16,7 @@ use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_
 use kx::xml::ParseOptions;
 use kx::xpath::resources::Resources;
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
-use kx::xslt::{CompileOptions, Initial, Message, Transformer, XSLT_NAMESPACE, compile};
+use kx::xslt::{CompileOptions, Initial, Message, PackageSource, Transformer, XSLT_NAMESPACE, compile};
 
 use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, collations, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, same_xml_but_whitespace, serialize_result, trim};
 use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, load_source, local_name, print};
@@ -96,6 +96,8 @@ fn has(kind: &str, value: &str) -> bool {
         "default_html_version" => value == "5",
         "maximum_number_of_decimal_digits" => true,
         "on-multiple-match" => value == "recover",
+        // Of the versions a range takes, xsl:use-package takes the highest.
+        "package_version_resolution" => value == "highest_version",
         "combinations_for_numbering" => numbering_picture(value).is_some_and(kx::format::numbering::supports_numbering),
         "languages_for_numbering" => kx::format::language(Some(value)).is_some(),
         _ => false,
@@ -148,7 +150,18 @@ struct Environment {
     static_params: Vec<(QNameValue, Sequence)>,
     /// A stylesheet the environment names (used when the test names none).
     stylesheet: Option<PathBuf>,
+    /// The packages with role "secondary": the ones xsl:use-package can name.
+    packages: Vec<PackageSource>,
     resources: Arc<Resources>,
+}
+
+/// A package element with role "secondary": the package in its file, under the name (uri) and the version the
+/// element gives it, if it does.
+fn package_source(element: &NodeRef, folder: &Path) -> Result<PackageSource, String> {
+    let path = folder.join(trim(&attribute(element, "file")));
+    let doc = load(&path.to_string_lossy())?;
+    let given = |name: &str| has_attribute(element, name).then(|| trim(&attribute(element, name)).to_owned());
+    Ok(PackageSource { doc, base_uri: file_uri(&path), name: given("uri"), version: given("package-version") })
 }
 
 /// The value of a catalog element's select, evaluated with context as its context item. catalog-schema.xsd calls its
@@ -301,7 +314,11 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                 env.unusable = "schema".into();
                 return Arc::new(env);
             }
-            "collation" | "resource" | "collection" | "package" | "output" => {
+            "package" => match package_source(&child, folder) {
+                Ok(package) => env.packages.push(package),
+                Err(e) => env.failed = e,
+            },
+            "collation" | "resource" | "collection" | "output" => {
                 env.unusable = format!("environment {}", local_name(&child));
                 return Arc::new(env);
             }
@@ -361,6 +378,8 @@ struct Test {
     /// The base output URI: output/@file against the test set's folder ("#absent": none), results/<case>.out there
     /// when output gives no file.
     base_output_uri: String,
+    /// The packages with role "secondary": the ones xsl:use-package can name, besides the environment's.
+    packages: Vec<PackageSource>,
     unusable: String,
     failed: String,
 }
@@ -378,7 +397,7 @@ fn read_initial_params(t: &mut Test, element: &NodeRef) {
 
 fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
     let base_output_uri = file_uri(&folder.join("results").join(format!("{case_name}.out")));
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, base_output_uri, unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, base_output_uri, packages: Vec::new(), unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -431,7 +450,10 @@ fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
                 }
             }
             "package" => match trim(&attribute(&child, "role")) {
-                "secondary" => t.unusable = "environment package".into(),
+                "secondary" => match package_source(&child, folder) {
+                    Ok(package) => t.packages.push(package),
+                    Err(e) => t.failed = e,
+                },
                 _ => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
             },
             _ => {}
@@ -446,7 +468,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         Ok(d) => d,
         Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect() }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect() }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };

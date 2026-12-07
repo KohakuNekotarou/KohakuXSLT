@@ -53,7 +53,29 @@ pub(crate) fn module_options(modules: &[(&str, &str)]) -> CompileOptions {
         let doc = parse_document(text.as_bytes(), &options).expect("the module parses");
         resources.documents.insert(uri, doc);
     }
-    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources), static_params: Vec::new() }
+    CompileOptions { base_uri: MAIN_URI.to_owned(), resources: std::sync::Arc::new(resources), static_params: Vec::new(), packages: Vec::new() }
+}
+
+/// CompileOptions whose packages are the ones the texts hold, each under the name and version its xsl:package gives.
+pub(crate) fn package_options(packages: &[&str]) -> CompileOptions {
+    let packages = packages
+        .iter()
+        .map(|text| {
+            let doc = parse_document(text.as_bytes(), &ParseOptions::default()).expect("the package parses");
+            super::PackageSource { doc, base_uri: String::new(), name: None, version: None }
+        })
+        .collect();
+    CompileOptions { packages, ..CompileOptions::default() }
+}
+
+/// run_xsl with the packages xsl:use-package can name.
+pub(crate) fn run_packages(xsl: &str, packages: &[&str], source: Option<&str>) -> String {
+    run_full(xsl, source, &package_options(packages), |_| {}, |_| {}, false)
+}
+
+/// run_packages with the transformer set up by configure first.
+pub(crate) fn run_packages_configured(xsl: &str, packages: &[&str], source: Option<&str>, configure: impl FnOnce(&mut Transformer)) -> String {
+    run_full(xsl, source, &package_options(packages), configure, |_| {}, false)
 }
 
 /// run_xsl with the main stylesheet at MAIN_URI and its modules prepared; serialized: by its output definition.
