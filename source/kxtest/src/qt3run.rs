@@ -9,8 +9,9 @@ use std::time::Instant;
 
 use kx::collation::{Collation, Collations, html_ascii_case_insensitive};
 use kx::core::error::XPathError;
+use kx::core::xmlchars::XmlVersion;
 use kx::host::{file_uri_of, read_file, run_with_stack, write_file};
-use kx::serialize::{SerializeOptions, serialize_node};
+use kx::serialize::{SerializationParams, SerializeOptions, serialize, serialize_node};
 use kx::tree::{Document, NamespaceBinding, NodeKind, NodeRef, in_scope_bindings, parse_document};
 use kx::xdm::deep_equal::deep_equal;
 use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_value};
@@ -106,7 +107,9 @@ fn has(kind: &str, value: &str) -> bool {
                 || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
         }
         "xsd-version" => value == "1.1",
-        "xml-version" => value.starts_with("1.0"),
+        // A case for XML 1.0's characters or for XML 1.1's is evaluated with them (xml11_wanted); the editions of XML
+        // 1.0 before the fifth had other names.
+        "xml-version" => value.split_whitespace().any(|v| matches!(v, "1.0" | "1.0:5+" | "1.1")),
         "language" => kx::format::language(Some(value)).is_some(),
         "default-language" => value == "en",
         "format-integer-sequence" => kx::format::numbering::supports_numbering(value),
@@ -119,6 +122,25 @@ fn has(kind: &str, value: &str) -> bool {
 /// Whether the dependencies ask for XPath 1.0 compatibility mode.
 fn compatibility_wanted(dependencies: &[NodeRef]) -> bool {
     dependencies.iter().any(|d| attribute(d, "type") == "feature" && trim(&attribute(d, "value")) == "xpath-1.0-compatibility" && trim(&attribute(d, "satisfied")) != "false")
+}
+
+/// Whether the dependencies ask for XML 1.1 and not for XML 1.0: strings may hold XML 1.1's characters, and assert-xml
+/// reads XML 1.1.
+fn xml11_wanted(dependencies: &[NodeRef]) -> bool {
+    dependencies.iter().any(|d| {
+        let value = attribute(d, "value");
+        let has = |version: &str| value.split_whitespace().any(|v| v == version);
+        attribute(d, "type") == "xml-version" && has("1.1") && !has("1.0") && !has("1.0:5+")
+    })
+}
+
+/// What a case is evaluated with, as its dependencies ask.
+#[derive(Clone, Copy, Default)]
+struct Mode {
+    /// XPath 1.0 compatibility mode.
+    compatibility: bool,
+    /// XML 1.1's characters, not XML 1.0's.
+    xml11: bool,
 }
 
 /// None when the dependency is satisfied, else what is missing.
@@ -236,19 +258,22 @@ fn read_decimal_format(element: &NodeRef, formats: &mut DecimalFormats) -> Resul
 /// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
 /// $result.
 fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>) -> Result<Sequence, XPathError> {
-    evaluate_in_mode(env, text, options, result, query_base, false)
+    evaluate_in_mode(env, text, options, result, query_base, Mode::default())
 }
 
-/// evaluate_in, in XPath 1.0 compatibility mode when compatibility.
-fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>, compatibility: bool) -> Result<Sequence, XPathError> {
+/// evaluate_in, as mode says.
+fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>, mode: Mode) -> Result<Sequence, XPathError> {
     let mut sc = static_context_of(env);
-    sc.compatibility = compatibility;
+    sc.compatibility = mode.compatibility;
     sc.base_uri = match query_base {
         Some(base) if !env.static_base_given => base.to_owned(),
         _ => env.base_uri.clone(),
     };
     sc.variables.clone_from(&env.variable_names);
     let mut dc = DynamicContext::default();
+    if mode.xml11 {
+        dc.xml_version = XmlVersion::V1_1;
+    }
     dc.variables.clone_from(&env.variable_values);
     dc.resources = env.resources.clone();
     dc.collations = collations();
@@ -451,8 +476,8 @@ impl Outcome {
     }
 }
 
-fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str, compatibility: bool) -> Outcome {
-    match evaluate_in_mode(env, expression, options, None, Some(query_base), compatibility) {
+fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str, mode: Mode) -> Outcome {
+    match evaluate_in_mode(env, expression, options, None, Some(query_base), mode) {
         Ok(value) => Outcome { value, ..Outcome::default() },
         Err(e) => Outcome {
             error: true,
@@ -474,7 +499,14 @@ fn escape_text(s: &str) -> String {
 /// adjacent atomic values separated by a space, arrays flattened (Serialization 3.1, sequence normalization). None
 /// for what cannot be serialized (attribute and namespace nodes on their own, maps and functions: SENR0001).
 pub(crate) fn serialize_result(value: &[Item]) -> Option<String> {
+    serialize_result_as(value, false)
+}
+
+/// serialize_result; with xml11 as XML 1.1: a prefix the tree undeclares is undeclared, and the characters only XML
+/// 1.1 has are character references.
+pub(crate) fn serialize_result_as(value: &[Item], xml11: bool) -> Option<String> {
     let options = SerializeOptions { omit_xml_declaration: true };
+    let xml11_params = SerializationParams { version: "1.1".into(), undeclare_prefixes: true, omit_xml_declaration: true, ..SerializationParams::default() };
     let mut out = String::new();
     let mut previous_atomic = false;
     let mut pending: Vec<Item> = value.iter().rev().cloned().collect();
@@ -490,7 +522,11 @@ pub(crate) fn serialize_result(value: &[Item]) -> Option<String> {
                 if matches!(node.kind(), NodeKind::Attribute | NodeKind::Namespace) {
                     return None;
                 }
-                out += &serialize_node(node, &options);
+                if xml11 {
+                    out += &serialize(std::slice::from_ref(&item), &xml11_params, &mut || Ok(())).ok()?;
+                } else {
+                    out += &serialize_node(node, &options);
+                }
                 previous_atomic = false;
             }
             Item::Atomic(_) => {
@@ -540,18 +576,22 @@ fn same_element(doc: &Document, a: u32, b: u32, ignore_prefixes: bool) -> bool {
 /// Whether two XML fragments are the same tree: elements (names, attributes, namespaces unless ignore_prefixes),
 /// text, comments and processing instructions. Not recursive.
 /// Whitespace text outside the elements (at the top of either fragment) is not compared: canonical XML drops it.
+#[cfg(test)]
 pub(crate) fn same_xml(a: &str, b: &str, ignore_prefixes: bool) -> bool {
-    compare_xml(a, b, ignore_prefixes, false)
+    compare_xml(a, b, ignore_prefixes, false, false)
 }
 
-/// Whether a and b are the same XML but for whitespace text nodes anywhere (not a pass: a note on a failure).
-pub(crate) fn same_xml_but_whitespace(a: &str, b: &str, ignore_prefixes: bool) -> bool {
-    compare_xml(a, b, ignore_prefixes, true)
+#[cfg(test)]
+fn same_xml_but_whitespace(a: &str, b: &str, ignore_prefixes: bool) -> bool {
+    compare_xml(a, b, ignore_prefixes, true, false)
 }
 
-fn compare_xml(a: &str, b: &str, ignore_prefixes: bool, blank_anywhere: bool) -> bool {
+/// same_xml; with blank_anywhere, but for whitespace text nodes anywhere (not a pass: a note on a failure); with
+/// xml11 the fragments are read as XML 1.1.
+pub(crate) fn compare_xml(a: &str, b: &str, ignore_prefixes: bool, blank_anywhere: bool, xml11: bool) -> bool {
     // Both in one document, so their names share codes: <z><z>a</z><z>b</z></z>.
-    let Ok(doc) = parse_document(format!("<z><z>{a}</z><z>{b}</z></z>").as_bytes(), &ParseOptions::default()) else {
+    let declaration = if xml11 { "<?xml version=\"1.1\"?>" } else { "" };
+    let Ok(doc) = parse_document(format!("{declaration}<z><z>{a}</z><z>{b}</z></z>").as_bytes(), &ParseOptions::default()) else {
         return false;
     };
     let outer = NodeRef::document_element(&doc).index;
@@ -621,6 +661,8 @@ struct Judge<'a> {
     options: &'a Qt3RunOptions,
     folder: &'a Path,
     outcome: &'a Outcome,
+    /// What the case was evaluated with: its assertions read XML 1.1 when it did.
+    mode: Mode,
     /// What the assertions that failed expected, separated by " | ".
     why: String,
 }
@@ -679,9 +721,14 @@ impl Judge<'_> {
         Tri::False
     }
 
+    /// An assertion's expression, with the characters the case was evaluated with.
+    fn evaluate(&self, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>) -> Result<Sequence, XPathError> {
+        evaluate_in_mode(self.env, text, options, result, query_base, Mode { xml11: self.mode.xml11, ..Mode::default() })
+    }
+
     /// A boolean expression with $result bound; false (noted) when it cannot be evaluated.
     fn holds(&mut self, text: &str, what: &str) -> Tri {
-        match evaluate_in(self.env, text, self.options, Some(&self.outcome.value), None) {
+        match self.evaluate(text, self.options, Some(&self.outcome.value), None) {
             Ok(v) => match v.as_slice() {
                 [Item::Atomic(a)] if a.ty() == Type::Boolean && a.as_bool() == Some(true) => Tri::True,
                 _ => self.note(what),
@@ -692,7 +739,7 @@ impl Judge<'_> {
 
     /// The value of an expected-value expression; None (noted) when it cannot be evaluated.
     fn expected(&mut self, text: &str, what: &str) -> Option<Sequence> {
-        match evaluate_in(self.env, &format!("({text})"), self.options, Some(&self.outcome.value), None) {
+        match self.evaluate(&format!("({text})"), self.options, Some(&self.outcome.value), None) {
             Ok(v) => Some(v),
             Err(e) => {
                 self.note(&format!("{what} (not checked: {} {})", e.code, e.message));
@@ -726,7 +773,7 @@ impl Judge<'_> {
             }
             "assert-eq" => self.holds(&format!("$result eq ({text})"), &what),
             "assert-type" => self.holds(&format!("$result instance of {text}"), &what),
-            "assert" => match evaluate_in(self.env, &text, self.options, Some(r), None).and_then(|v| effective_boolean_value(&v)) {
+            "assert" => match self.evaluate(&text, self.options, Some(r), None).and_then(|v| effective_boolean_value(&v)) {
                 Ok(true) => Tri::True,
                 Ok(false) => self.note(&what),
                 Err(e) => self.note(&format!("{what} (not checked: {} {})", e.code, e.message)),
@@ -774,7 +821,7 @@ impl Judge<'_> {
                 Err(e) => return self.note(&format!("assert-xml (file not read: {e})")),
             }
         }
-        let Some(actual) = serialize_result(&self.outcome.value) else {
+        let Some(actual) = serialize_result_as(&self.outcome.value, self.mode.xml11) else {
             return self.note("assert-xml (the result cannot be serialized)");
         };
         // The expected XML is a document (or a fragment): white space before its first markup and after its last is
@@ -783,7 +830,7 @@ impl Judge<'_> {
         if trimmed.starts_with('<') && trimmed.ends_with('>') {
             expected = trimmed.to_owned();
         }
-        if actual == expected || same_xml(&actual, &expected, is_true_attribute(assertion, "ignore-prefixes")) {
+        if actual == expected || compare_xml(&actual, &expected, is_true_attribute(assertion, "ignore-prefixes"), false, self.mode.xml11) {
             return Tri::True;
         }
         self.note(&what[..what.floor_char_boundary(200)])
@@ -821,8 +868,8 @@ fn expects_error(node: &NodeRef) -> bool {
     local_name(node) == "error" || child_elements(node).iter().any(expects_error)
 }
 
-fn judge_case(env: &Environment, outcome: &Outcome, assertion: &NodeRef, options: &Qt3RunOptions, folder: &Path) -> Verdict {
-    let mut judge = Judge { env, options, folder, outcome, why: String::new() };
+fn judge_case(env: &Environment, outcome: &Outcome, assertion: &NodeRef, options: &Qt3RunOptions, folder: &Path, mode: Mode) -> Verdict {
+    let mut judge = Judge { env, options, folder, outcome, mode, why: String::new() };
     let t = judge.check(assertion);
     if t == Tri::True {
         return Verdict::new("pass", if outcome.error { outcome.code.clone() } else { String::new() });
@@ -982,7 +1029,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
             }
             let expression = test.as_ref().map(NodeRef::string_value).unwrap_or_default();
             let mut verdict = dependencies.iter().find_map(unsatisfied).map(|missing| Verdict::new("n/a", missing));
-            let compatibility = compatibility_wanted(&dependencies);
+            let mode = Mode { compatibility: compatibility_wanted(&dependencies), xml11: xml11_wanted(&dependencies) };
             let mut env = None;
             if verdict.is_none() {
                 env = match &environment {
@@ -1019,8 +1066,8 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                 (None, Some(result), Some(env)) => match child_elements(result).first() {
                     None => Verdict::new("n/a", "no assertion"),
                     Some(assertion) => run_with_stack(CASE_STACK, || {
-                        let outcome = run_case(env, &expression, options, &set_base, compatibility);
-                        judge_case(env, &outcome, assertion, options, &set_folder)
+                        let outcome = run_case(env, &expression, options, &set_base, mode);
+                        judge_case(env, &outcome, assertion, options, &set_folder, mode)
                     })
                     .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
                 },
@@ -1197,6 +1244,10 @@ mod tests {
   <test-case name="not"><test>1</test><result><not><assert-eq>2</assert-eq></not></result></test-case>
   <test-case name="compatibility"><dependency type="feature" value="xpath-1.0-compatibility"/><test>'3' + 1</test><result><assert-eq>4</assert-eq></result></test-case>
   <test-case name="no-compatibility"><test>'3' + 1</test><result><error code="XPTY0004"/></result></test-case>
+  <test-case name="xml11"><dependency type="xml-version" value="1.1"/><test>codepoints-to-string(8)</test><result><all-of><assert>string-to-codepoints($result) eq 8</assert><assert-eq>codepoints-to-string(8)</assert-eq></all-of></result></test-case>
+  <test-case name="xml10"><dependency type="xml-version" value="1.0"/><test>codepoints-to-string(8)</test><result><error code="FOCH0001"/></result></test-case>
+  <test-case name="xml-either"><dependency type="xml-version" value="1.0:5+ 1.1"/><test>codepoints-to-string(8)</test><result><error code="FOCH0001"/></result></test-case>
+  <test-case name="xml10-old"><dependency type="xml-version" value="1.0:4-"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="dependency"><dependency type="feature" value="schemaImport"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="dependency-absent"><dependency type="feature" value="staticTyping" satisfied="false"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="serialization"><test>1</test><result><serialization-matches>1</serialization-matches></result></test-case>
@@ -1269,6 +1320,11 @@ mod tests {
             ("not", "pass"),
             ("compatibility", "pass"),
             ("no-compatibility", "pass"),
+            // A case for XML 1.1 is evaluated with its characters, one for XML 1.0 (or for either) with XML 1.0's.
+            ("xml11", "pass"),
+            ("xml10", "pass"),
+            ("xml-either", "pass"),
+            ("xml10-old", "n/a"),
             ("dependency", "n/a"),
             ("dependency-absent", "pass"),
             ("serialization", "n/a"),

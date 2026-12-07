@@ -91,6 +91,8 @@ pub fn serialize_node(node: &NodeRef, options: &SerializeOptions) -> String {
         _ => writer.characters(&node.string_value()),
     }
     writer.end_document();
-    let _ = writer.finish(); // with UTF-8 and no character maps nothing can fail
+    // With UTF-8 and no character maps the one thing that can fail is a character XML 1.0 has not (from an XML 1.1
+    // document); it is written as a character reference all the same.
+    let _ = writer.finish();
     out
 }

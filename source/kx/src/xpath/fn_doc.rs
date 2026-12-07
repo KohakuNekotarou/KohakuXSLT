@@ -71,7 +71,7 @@ fn unparsed(call: &mut CallContext<'_>, href: &str, encoding: Option<&str>) -> R
         check_encoding(name, call.dynamic.resources.decoder.as_ref())?;
     }
     let resource = text_resource(call, href)?;
-    decode_text(&resource, encoding, call.dynamic.resources.decoder.as_ref())
+    decode_text(&resource, encoding, call.dynamic.resources.decoder.as_ref(), call.dynamic.xml_version)
 }
 
 fn raised(e: TextError) -> XPathError {

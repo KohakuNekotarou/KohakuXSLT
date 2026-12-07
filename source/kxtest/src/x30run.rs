@@ -18,11 +18,13 @@ use kx::xpath::resources::{Resources, TextResource};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::xslt::{CompileOptions, Initial, Message, PackageSource, Transformer, XSLT_NAMESPACE, compile};
 
-use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, same_xml_but_whitespace, serialize_result, trim};
+use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, file_uri, is_own_error, compare_xml, is_true_attribute, percent, reason_of, serialize_result, serialize_result_as, trim};
 use crate::suite_xml::{attribute, attribute_names, child_elements, field, has_attribute, host, load, load_source, local_name, print};
 
 /// How long one case may run.
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
+/// How long a case of the set catalog may run: the suite's tests of itself, which read every stylesheet of the suite.
+const CATALOG_TIME_LIMIT_MS: u32 = 120_000;
 /// The most bytes one test case's transformation may make (KXLM0003 beyond it).
 const CASE_MAX_BYTES: u64 = 1 << 30;
 
@@ -134,6 +136,9 @@ fn unsatisfied(dependencies: &[(String, String, bool)]) -> Option<String> {
         }
         if (kind.as_str(), value.as_str()) == ("feature", "dynamic_evaluation") {
             continue; // either way: the case's stylesheet is compiled with xsl:evaluate or without (Test::dynamic_evaluation)
+        }
+        if (kind.as_str(), value.as_str()) == ("feature", "XML_1.1") {
+            continue; // either way: the case runs with XML 1.1's characters or with XML 1.0's (Test::xml11)
         }
         if has(kind, value) != *wanted {
             return Some(format!("dependency {kind}={value}{}", if *wanted { "" } else { " (absent)" }));
@@ -508,6 +513,10 @@ struct Test {
     assertions: bool,
     /// The dynamic_evaluation feature: false when the case wants a processor without it.
     dynamic_evaluation: bool,
+    /// The XML_1.1 feature: strings may hold XML 1.1's characters when the case depends on it.
+    xml11: bool,
+    /// How long the case may run.
+    time_limit_ms: u32,
     /// The base output URI: output/@file against the test set's folder ("#absent": none), results/<case>.out there
     /// when output gives no file.
     base_output_uri: String,
@@ -530,7 +539,7 @@ fn read_initial_params(t: &mut Test, element: &NodeRef) {
 
 fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
     let base_output_uri = file_uri(&folder.join("results").join(format!("{case_name}.out")));
-    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, dynamic_evaluation: true, base_output_uri, packages: Vec::new(), unusable: String::new(), failed: String::new() };
+    let mut t = Test { stylesheet: None, params: Vec::new(), static_params: Vec::new(), initial: Initial::Default, mode_select: None, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), result_var: String::new(), tree: None, serialize: false, assertions: false, dynamic_evaluation: true, xml11: false, time_limit_ms: CASE_TIME_LIMIT_MS, base_output_uri, packages: Vec::new(), unusable: String::new(), failed: String::new() };
     for child in child_elements(test) {
         match local_name(&child) {
             "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
@@ -628,9 +637,12 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         }
     }
     let mut dc = DynamicContext::default();
+    if test.xml11 {
+        dc.xml_version = kx::core::xmlchars::XmlVersion::V1_1;
+    }
     dc.resources = env.resources.clone();
     dc.collations = collations();
-    dc.limits.time_limit_ms = CASE_TIME_LIMIT_MS;
+    dc.limits.time_limit_ms = test.time_limit_ms;
     dc.limits.max_bytes = CASE_MAX_BYTES;
     match transformer.run(&mut dc) {
         Ok(results) => {
@@ -813,7 +825,7 @@ impl Judge<'_> {
                 }
                 if actual == expected { Tri::True } else { self.note(&what) }
             }
-            "assert-xml" => self.check_xml(assertion, &serialize_result(&r), &what),
+            "assert-xml" => self.check_xml(assertion, &serialize_result_as(&r, attribute(assertion, "xml-version") == "1.1"), &what),
             "assert-serialization" => {
                 let serialized = match &self.outcome.serialized {
                     Some(Ok(s)) => Some(s.clone()),
@@ -864,11 +876,13 @@ impl Judge<'_> {
         // A document type declaration is compared apart (its whitespace collapsed), the rest as XML.
         let ((actual_doctype, actual_rest), (expected_doctype, expected_rest)) = (split_doctype(&actual), split_doctype(&expected));
         let ignore_prefixes = is_true_attribute(assertion, "ignore-prefixes");
-        if actual_doctype == expected_doctype && same_xml(actual_rest, expected_rest, ignore_prefixes) {
+        // xml-version="1.1": the expected XML is XML 1.1 (prefixes undeclared, the characters XML 1.0 has not).
+        let xml11 = attribute(assertion, "xml-version") == "1.1";
+        if actual_doctype == expected_doctype && compare_xml(actual_rest, expected_rest, ignore_prefixes, false, xml11) {
             return Tri::True;
         }
         // Canonical XML keeps whitespace text, so this stays a failure; it is told apart for the ledger.
-        if actual_doctype == expected_doctype && same_xml_but_whitespace(actual_rest, expected_rest, ignore_prefixes) {
+        if actual_doctype == expected_doctype && compare_xml(actual_rest, expected_rest, ignore_prefixes, true, xml11) {
             return self.note(&format!("[only whitespace text differs] {what}"));
         }
         self.note(what)
@@ -1029,7 +1043,9 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
             // The case's enable_assertions over its set's.
             let assertions = dependencies.iter().rev().find(|(kind, ..)| kind == "enable_assertions").is_some_and(|(.., wanted)| *wanted);
             let dynamic_evaluation = !dependencies.iter().any(|(kind, value, wanted)| kind == "feature" && value == "dynamic_evaluation" && !*wanted);
-            let t = test.as_ref().map(|t| Test { assertions, dynamic_evaluation, ..read_test(t, &set_folder, &case_name) });
+            let xml11 = dependencies.iter().any(|(kind, value, wanted)| kind == "feature" && value == "XML_1.1" && *wanted);
+            let time_limit_ms = if set_name == "catalog" { CATALOG_TIME_LIMIT_MS } else { CASE_TIME_LIMIT_MS };
+            let t = test.as_ref().map(|t| Test { assertions, dynamic_evaluation, xml11, time_limit_ms, ..read_test(t, &set_folder, &case_name) });
             let stylesheet = t.as_ref().and_then(|t| t.stylesheet.clone()).or_else(|| env.stylesheet.clone());
             if verdict.is_none() {
                 verdict = match (&t, &stylesheet) {
@@ -1230,6 +1246,7 @@ mod tests {
         write(&format!("{root}/tests/t/rd.xsl"), &initial("<out>p</out><xsl:result-document href='r/sec.xml' method='text'>s</xsl:result-document>"));
         write(&format!("{root}/tests/t/json2.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output method='json'/><xsl:template name='xsl:initial-template'><xsl:sequence select='1, 2'/></xsl:template></xsl:stylesheet>"));
         write(&format!("{root}/tests/t/evaluate.xsl"), &initial("<out><xsl:value-of select=\"system-property('xsl:supports-dynamic-evaluation')\"/></out>"));
+        write(&format!("{root}/tests/t/xml11.xsl"), &initial("<a xmlns:n='urn:n' xsl:inherit-namespaces='no'><xsl:element name='b'><xsl:value-of select='codepoints-to-string(7)'/></xsl:element></a>"));
         write(&format!("{root}/tests/t/cou.xsl"), &initial("<out><xsl:value-of select='empty(current-output-uri())'/></out>"));
         write(&format!("{root}/tests/t/cou2.xsl"), &initial("<out><xsl:value-of select='current-output-uri()'/></out>"));
         write(&format!("{root}/tests/t/spaced.xsl"), &format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template' expand-text='yes'>\n  {{'s'}}\n</xsl:template></xsl:stylesheet>"));
@@ -1264,6 +1281,11 @@ mod tests {
             // The dynamic_evaluation feature: a case runs with xsl:evaluate, or without when it wants a processor without.
             case("evaluate-on", "evaluate.xsl", "<dependencies><feature value='dynamic_evaluation'/></dependencies>", "<assert>/out = 'yes'</assert>"),
             case("evaluate-off", "evaluate.xsl", "<dependencies><feature value='dynamic_evaluation' satisfied='false'/></dependencies>", "<assert>/out = 'no'</assert>"),
+            // The XML_1.1 feature: a case runs with XML 1.1's characters, or with XML 1.0's when it wants a processor
+            // without; assert-xml xml-version="1.1" reads XML 1.1 (a prefix undeclared, a control character).
+            case("xml11", "xml11.xsl", "<dependencies><feature value='XML_1.1'/></dependencies>", "<assert-xml xml-version='1.1'><![CDATA[<a xmlns:n=\"urn:n\"><b xmlns:n=\"\">&#7;</b></a>]]></assert-xml>"),
+            case("xml11-declared", "xml11.xsl", "<dependencies><feature value='XML_1.1'/></dependencies>", "<assert-xml xml-version='1.1'><![CDATA[<a xmlns:n=\"urn:n\"><b>&#7;</b></a>]]></assert-xml>"),
+            case("xml10", "xml11.xsl", "<dependencies><feature value='XML_1.1' satisfied='false'/></dependencies>", "<error code='FOCH0001'/>"),
             case("matches", "one.xsl", "", "<serialization-matches flags='i'>^&lt;\\?XML</serialization-matches>"),
             case("source", "count.xsl", "<environment ref='two-a'/>", "<assert-xml><![CDATA[<out>2</out>]]></assert-xml>"),
             case("source-select", "name.xsl", "<environment><source role='.' select='/r/a'><content><![CDATA[<r><a/></r>]]></content></source></environment>", "<assert-xml><![CDATA[<out>a</out>]]></assert-xml>"),
@@ -1302,9 +1324,10 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["evaluate-on", "evaluate-off", "xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
+        for name in ["evaluate-on", "evaluate-off", "xml11", "xml10", "xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
+        assert!(verdict("xml11-declared").starts_with("fail"), "{}", verdict("xml11-declared"));
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
         assert!(!verdict("wrong").contains("whitespace"), "{}", verdict("wrong"));
         assert!(verdict("xml-whitespace").starts_with("fail ") && verdict("xml-whitespace").contains("expected [only whitespace text differs] assert-xml"), "{}", verdict("xml-whitespace"));

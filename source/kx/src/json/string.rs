@@ -1,6 +1,8 @@
 //! The characters of JSON strings: decoding what a string holds into XDM text (F&O 3.1 sections 17.5.1 and 17.5.3,
 //! the escape and fallback options).
 
+use crate::core::xmlchars::XmlVersion;
+
 /// What a JSON string holds as written between its quotation marks; the reader has checked its escapes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RawString<'a>(pub &'a str);
@@ -55,7 +57,8 @@ impl RawString<'_> {
     /// for its escape as written (or, for such a character written as it is, for its \uXXXX). Escaped: the special
     /// characters (is_special) as escapes, every other character as it is, whether or not it was escaped; fallback
     /// is not called.
-    pub fn decode<E>(&self, escaping: Escaping, fallback: &mut dyn FnMut(&str) -> Result<String, E>) -> Result<String, E> {
+    /// version says which code points are XML characters.
+    pub fn decode<E>(&self, escaping: Escaping, version: XmlVersion, fallback: &mut dyn FnMut(&str) -> Result<String, E>) -> Result<String, E> {
         let s = self.0;
         let mut out = String::with_capacity(s.len());
         let mut i = 0;
@@ -64,7 +67,7 @@ impl RawString<'_> {
             let Some(escaped) = rest.strip_prefix('\\') else {
                 let Some(c) = rest.chars().next() else { break };
                 i += c.len_utf8();
-                emit(&mut out, u32::from(c), None, escaping, fallback)?;
+                emit(&mut out, u32::from(c), None, escaping, version, fallback)?;
                 continue;
             };
             let (unit, written) = match escaped.as_bytes().first() {
@@ -86,11 +89,11 @@ impl RawString<'_> {
                 && let Some(low) = hex4(next).filter(|&u| is_low_surrogate(u))
             {
                 let c = 0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                emit(&mut out, c, None, escaping, fallback)?;
+                emit(&mut out, c, None, escaping, version, fallback)?;
                 i += 12;
                 continue;
             }
-            emit(&mut out, unit, Some(&rest[..written]), escaping, fallback)?;
+            emit(&mut out, unit, Some(&rest[..written]), escaping, version, fallback)?;
             i += written;
         }
         Ok(out)
@@ -179,10 +182,10 @@ pub fn normalized_key(key: &str, escaped: bool) -> Result<Vec<u16>, InvalidEscap
 }
 
 /// Writes code point c, written in the input as written (an escape) or as itself (None).
-fn emit<E>(out: &mut String, c: u32, written: Option<&str>, escaping: Escaping, fallback: &mut dyn FnMut(&str) -> Result<String, E>) -> Result<(), E> {
+fn emit<E>(out: &mut String, c: u32, written: Option<&str>, escaping: Escaping, version: XmlVersion, fallback: &mut dyn FnMut(&str) -> Result<String, E>) -> Result<(), E> {
     match escaping {
         Escaping::Escaped if is_special(c) => push_escape(out, c),
-        Escaping::Unescaped if !is_xml_char(c) => {
+        Escaping::Unescaped if !char::from_u32(c).is_some_and(|ch| version.permits(ch)) => {
             let escape = match written {
                 Some(w) => w.to_owned(),
                 None => format!("\\u{c:04X}"),

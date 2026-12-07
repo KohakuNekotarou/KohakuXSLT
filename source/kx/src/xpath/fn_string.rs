@@ -42,13 +42,14 @@ fn context_string(call: &CallContext<'_>) -> Result<String, XPathError> {
 
 // --- Code points ---
 
-fn codepoints_to_string(a: &Args) -> R {
+fn codepoints_to_string(call: &CallContext<'_>, a: &Args) -> R {
+    let version = call.dynamic.xml_version;
     let mut out = String::with_capacity(a[0].len());
     for item in &a[0] {
         let Item::Atomic(v) = item else {
             continue;
         };
-        let c = v.as_integer().and_then(Integer::as_i64).and_then(|n| u32::try_from(n).ok()).and_then(char::from_u32).filter(|c| xmlchars::is_char(*c));
+        let c = v.as_integer().and_then(Integer::as_i64).and_then(|n| u32::try_from(n).ok()).and_then(char::from_u32).filter(|c| version.permits(*c));
         match c {
             Some(c) => out.push(c),
             None => return Err(XPathError::new("FOCH0001", format!("{} is not the code point of an XML character", v.canonical()))),
@@ -229,7 +230,7 @@ fn define_matching(lib: &mut FunctionLibrary, name: &str, f: fn(&Collation, &str
 
 pub fn register_string_functions(lib: &mut FunctionLibrary) {
     let fn_ = FN_NAMESPACE;
-    define(lib, fn_, "codepoints-to-string", &["xs:integer*"], |_, a| codepoints_to_string(a));
+    define(lib, fn_, "codepoints-to-string", &["xs:integer*"], |call, a| codepoints_to_string(call, a));
     define(lib, fn_, "string-to-codepoints", &["xs:string?"], |call, a| string_to_codepoints(call, a));
     define(lib, fn_, "compare", &["xs:string?", "xs:string?"], |call, a| compare(call, a));
     define(lib, fn_, "compare", &["xs:string?", "xs:string?", "xs:string"], |call, a| compare(call, a));

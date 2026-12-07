@@ -15,6 +15,26 @@ pub fn is_char11(c: char) -> bool {
     matches!(c, '\u{1}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
 }
 
+/// The version of XML whose Char production says which characters a string may hold (XSLT 3.0 section 4.1): asked by
+/// what makes a string out of code points - fn:codepoints-to-string, the JSON functions, fn:unparsed-text. A tree
+/// read from an XML 1.1 document holds XML 1.1's characters whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XmlVersion {
+    #[default]
+    V1_0,
+    V1_1,
+}
+
+impl XmlVersion {
+    /// Whether c is a character of this version of XML.
+    pub fn permits(self, c: char) -> bool {
+        match self {
+            XmlVersion::V1_0 => is_char(c),
+            XmlVersion::V1_1 => is_char11(c),
+        }
+    }
+}
+
 /// XML 1.1 RestrictedChar: [#x1-#x8] | [#xB-#xC] | [#xE-#x1F] | [#x7F-#x84] | [#x86-#x9F] - one may only be written as
 /// a character reference.
 pub fn is_restricted_char11(c: char) -> bool {

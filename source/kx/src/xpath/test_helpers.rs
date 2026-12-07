@@ -40,6 +40,8 @@ pub(crate) struct EvalSetup {
     pub collations: Option<Arc<Collations>>,
     /// XPath 1.0 compatibility mode.
     pub compatibility: bool,
+    /// The version of XML whose characters strings may hold.
+    pub xml_version: crate::core::xmlchars::XmlVersion,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -63,6 +65,7 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     }
     dc.limits = setup.limits.clone();
     dc.implicit_timezone = setup.implicit_timezone;
+    dc.xml_version = setup.xml_version;
     if let Some(resources) = &setup.resources {
         dc.resources = resources.clone();
     }

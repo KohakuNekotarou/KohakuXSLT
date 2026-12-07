@@ -3,6 +3,7 @@
 //! DecodeHook. A leading byte order mark is not part of the text.
 
 use super::resources::TextResource;
+use crate::core::xmlchars::XmlVersion;
 use crate::json::is_xml_char;
 use crate::xml::{DecodeHook, ParseOptions, decode_xml_bytes};
 
@@ -156,9 +157,9 @@ fn is_xml_media_type(media_type: &str) -> bool {
     matches!(t.as_str(), "text/xml" | "application/xml") || ((t.starts_with("text/") || t.starts_with("application/")) && t.ends_with("+xml"))
 }
 
-/// FOUT1190 for the first character of text that XML does not allow.
-fn check_xml_characters(text: &str) -> Result<(), TextError> {
-    match text.chars().enumerate().find(|(_, c)| !is_xml_char(u32::from(*c))) {
+/// FOUT1190 for the first character of text that the version of XML does not allow.
+fn check_xml_characters(text: &str, version: XmlVersion) -> Result<(), TextError> {
+    match text.chars().enumerate().find(|(_, c)| !version.permits(*c)) {
         Some((i, c)) => Err(error("FOUT1190", format!("character {} (U+{:04X}) is not an XML character", i + 1, c as u32))),
         None => Ok(()),
     }
@@ -166,8 +167,9 @@ fn check_xml_characters(text: &str) -> Result<(), TextError> {
 
 /// The string fn:unparsed-text makes of resource (14.6.5): in the encoding external information gives; by XML's
 /// rules for an XML media type; in $encoding; by its byte order mark; or else UTF-8 (FOUT1200 when it is not).
-/// $encoding, when given, must name an encoding that can be read, whether it is used or not.
-pub fn decode_text(resource: &TextResource, encoding: Option<&str>, decoder: Option<&DecodeHook>) -> Result<String, TextError> {
+/// $encoding, when given, must name an encoding that can be read, whether it is used or not. FOUT1190 for a character
+/// that is none of version's.
+pub fn decode_text(resource: &TextResource, encoding: Option<&str>, decoder: Option<&DecodeHook>, version: XmlVersion) -> Result<String, TextError> {
     if let Some(name) = encoding {
         check_encoding(name, decoder)?;
     }
@@ -185,7 +187,7 @@ pub fn decode_text(resource: &TextResource, encoding: Option<&str>, decoder: Opt
     } else {
         decode_unicode(bytes, Unicode::Utf8).map_err(|why| error("FOUT1200", format!("no encoding is given, and the resource is not UTF-8: {why}")))?
     };
-    check_xml_characters(&text)?;
+    check_xml_characters(&text, version)?;
     Ok(text)
 }
 

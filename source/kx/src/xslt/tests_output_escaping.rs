@@ -143,3 +143,22 @@ fn a_typed_template_in_recorded_content_keeps_the_mark() {
     assert_eq!(serialized("", &text, "<r><xsl:where-populated><w><xsl:call-template name='t'/></w></xsl:where-populated></r>"), "<r><w><</w></r>");
     assert_eq!(serialized("", &text, "<r><xsl:call-template name='t'/><xsl:on-empty>e</xsl:on-empty></r>"), "<r><</r>");
 }
+
+/// Serialization 3.1 section 5.1.1: what the output's XML version has not is a serialization error (SERE0006). The
+/// characters come from a source that is XML 1.1.
+#[test]
+fn the_output_writes_only_the_characters_of_its_xml_version() {
+    let source = "<?xml version='1.1'?><a>&#1;</a>";
+    let sheet = |output: &str, body: &str| format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:output omit-xml-declaration='yes' {output}/><xsl:template match='/'>{body}</xsl:template></xsl:stylesheet>");
+    let copy = "<xsl:copy-of select='a'/>";
+    assert_eq!(serialize_xsl(&sheet("", copy), Some(source)), "SERE0006");
+    assert_eq!(serialize_xsl(&sheet("version='1.1'", copy), Some(source)), "<a>&#x1;</a>");
+    assert_eq!(serialize_xsl(&sheet("version='1.1'", "<r a='{a}'/>"), Some(source)), "<r a=\"&#x1;\"/>");
+    // XML 1.1 takes its control characters only as character references, which a comment and a processing
+    // instruction cannot hold.
+    assert_eq!(serialize_xsl(&sheet("version='1.1'", "<r><xsl:comment select='a'/></r>"), Some(source)), "SERE0006");
+    assert_eq!(serialize_xsl(&sheet("version='1.1'", "<r><xsl:processing-instruction name='p' select='a'/></r>"), Some(source)), "SERE0006");
+    assert_eq!(serialize_xsl(&sheet("version='1.1' method='xhtml'", "<r><xsl:comment select='a'/></r>"), Some(source)), "SERE0006");
+    // The html and text methods have no XML version.
+    assert_eq!(serialize_xsl(&sheet("method='text'", "<xsl:value-of select='string-length(a)'/>"), Some(source)), "1");
+}

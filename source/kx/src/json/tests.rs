@@ -97,7 +97,7 @@ fn decode(raw: &str, escaping: Escaping) -> (String, Vec<String>) {
     let raw = j(raw);
     let mut calls = Vec::new();
     let out = RawString(&raw)
-        .decode::<()>(escaping, &mut |escape| {
+        .decode::<()>(escaping, crate::core::xmlchars::XmlVersion::V1_0, &mut |escape| {
             calls.push(escape.to_owned());
             Ok(format!("<{escape}>"))
         })

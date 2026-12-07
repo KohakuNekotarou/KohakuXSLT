@@ -16,6 +16,7 @@ use super::html::{self, MATHML_NAMESPACE, SVG_NAMESPACE, XHTML_NAMESPACE};
 use super::params::{ExpandedName, Method, SerializationParams};
 use crate::core::error::XPathError;
 use crate::core::uri::escape_html_uri;
+use crate::core::xmlchars::{self, XmlVersion};
 use crate::unicode::{Form, is_composing, normalize};
 use crate::xml::{Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
@@ -93,6 +94,9 @@ pub struct MarkupWriter<'a> {
     /// Text other than white space has been written outside any element.
     top_text: bool,
     escape_uri: bool,
+    /// The version of XML the xml and xhtml methods write (None for html): SERE0006 for a character it does not
+    /// permit (section 5.1.1).
+    xml_version: Option<XmlVersion>,
     /// undeclare-prefixes: a prefix undeclared in the tree is undeclared in the output (XML 1.1 only); else it is
     /// left declared.
     undeclare: bool,
@@ -153,6 +157,11 @@ impl<'a> MarkupWriter<'a> {
             doctype_done: false,
             top_text: false,
             escape_uri: params.escape_uri_attributes,
+            xml_version: match method {
+                Method::Html => None,
+                _ if params.version == "1.1" => Some(XmlVersion::V1_1),
+                _ => Some(XmlVersion::V1_0),
+            },
             undeclare: params.undeclare_prefixes,
             content_type,
             open: Vec::new(),
@@ -189,6 +198,18 @@ impl<'a> MarkupWriter<'a> {
     fn check_representable(&mut self, text: &str, what: &str) {
         if let Some(c) = text.chars().find(|&c| !self.encoding.represents(c)) {
             self.fail(XPathError::new("SERE0008", format!("U+{:04X} in {what} cannot be represented in the encoding, and a character reference is not allowed there", c as u32)));
+        }
+    }
+
+    /// SERE0006 unless the version of XML written permits every character of text: where a character reference can
+    /// stand for one (references), the characters the version has; in a comment or a processing instruction, not
+    /// those XML 1.1 only takes as character references either.
+    fn check_permitted(&mut self, text: &str, references: bool) {
+        let Some(version) = self.xml_version else { return };
+        let refused = |c: char| !version.permits(c) || (!references && version == XmlVersion::V1_1 && xmlchars::is_restricted_char11(c));
+        if let Some(c) = text.chars().find(|&c| refused(c)) {
+            let version = if version == XmlVersion::V1_1 { "1.1" } else { "1.0" };
+            self.fail(XPathError::new("SERE0006", format!("U+{:04X} cannot be written in XML {version}{}", c as u32, if references { "" } else { " outside text and attribute values" })));
         }
     }
 
@@ -284,6 +305,7 @@ impl<'a> MarkupWriter<'a> {
 
     /// text escaped as the method requires (section 4, rule e).
     fn escape(&mut self, text: &str, attribute: bool) {
+        self.check_permitted(text, true);
         let html = self.method == Method::Html;
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -329,6 +351,7 @@ impl<'a> MarkupWriter<'a> {
     /// the encoding cannot represent, CR, NEL, LINE SEPARATOR and the control characters - written as character
     /// references between sections.
     fn write_cdata(&mut self, text: &str) {
+        self.check_permitted(text, true);
         let encoding = self.encoding;
         let outside = |c: char| !encoding.represents(c) || matches!(c, '\r' | '\u{85}' | '\u{2028}') || is_control(c);
         let mut run = String::new();
@@ -703,6 +726,7 @@ impl Receiver for MarkupWriter<'_> {
         }
         self.before_child(false, false);
         self.check_representable(text, "a comment");
+        self.check_permitted(text, false);
         self.out.push_str("<!--");
         self.out.push_str(text);
         self.out.push_str("-->");
@@ -717,6 +741,7 @@ impl Receiver for MarkupWriter<'_> {
         self.before_child(false, false);
         self.check_representable(target, "a processing instruction");
         self.check_representable(data, "a processing instruction");
+        self.check_permitted(data, false);
         let html = self.method == Method::Html;
         if html && (data.contains('>') || target.contains('>')) {
             self.fail(XPathError::new("SERE0015", "the html output method ends a processing instruction with '>', so it cannot contain one"));

@@ -54,7 +54,8 @@ fn string_options(options: Option<&MapItem>) -> Result<StringOptions, XPathError
 /// raw decoded as the options say: a character XML does not allow is what the fallback function returns for its
 /// escape (U+FFFD when there is none).
 fn decode(call: &mut CallContext<'_>, raw: RawString<'_>, options: &StringOptions) -> Result<String, XPathError> {
-    raw.decode(options.escaping, &mut |escape: &str| match &options.fallback {
+    let version = call.dynamic.xml_version;
+    raw.decode(options.escaping, version, &mut |escape: &str| match &options.fallback {
         None => Ok("\u{FFFD}".to_owned()),
         Some(f) => {
             let value = call_function(f, vec![vec![Item::Atomic(Atomic::string(escape))]], call.dynamic)?;
