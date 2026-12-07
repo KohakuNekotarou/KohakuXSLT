@@ -3,6 +3,7 @@
 //! host: what a transformation may read comes from its DynamicContext.
 
 mod accumulators;
+mod associated;
 mod analyze;
 mod character_maps;
 mod attribute_table;
@@ -10,6 +11,7 @@ mod compile;
 mod conditional;
 mod copying;
 mod declarations;
+mod embedded;
 pub(crate) mod eval;
 mod evaluate;
 mod functions;
@@ -87,6 +89,10 @@ mod tests_source_document;
 #[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]
+mod tests_associated;
+#[cfg(test)]
+mod tests_embedded;
+#[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
 mod tests_modes;
@@ -99,7 +105,9 @@ mod tests_static;
 #[cfg(test)]
 mod tests_templates;
 
+pub use associated::{associated_module, associated_stylesheet};
 pub use compile::{CompileOptions, compile};
+pub use embedded::{embedded_module, stylesheet_module_at};
 pub use packages::{MAX_INSTANCES, MAX_USE_DEPTH, PackageSource};
 pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};
 pub use instructions::Stylesheet;

@@ -92,7 +92,8 @@ fn has(kind: &str, value: &str) -> bool {
         // disabling_output_escaping: XSLT 3.0 section 26.2, for final result trees that are serialized.
         // dtd: the reader takes the attribute types of a document type declaration (ID attributes have is-id).
         // XML_1.1: the reader takes version="1.1" documents and the serializer writes them.
-        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1" | "backwards_compatibility" | "dynamic_evaluation"),
+        // xsl-stylesheet-processing-instruction: a case without a stylesheet runs the one its source names.
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1" | "xsl-stylesheet-processing-instruction" | "backwards_compatibility" | "dynamic_evaluation"),
         // The two test sets that declare it (unicode-90: 9.0, regex-classes: 6.0, with expected documents by
         // version in folders 3.1, 5.2 and 6.0) hold results made from that version's character database. This
         // processor's is Unicode 16: the results of another version are not its own.
@@ -225,7 +226,8 @@ struct Row {
 struct Job {
     env: Arc<Environment>,
     test: Test,
-    stylesheet: PathBuf,
+    /// None: the stylesheet the source names for itself (an xml-stylesheet processing instruction).
+    stylesheet: Option<PathBuf>,
     assertion: NodeRef,
 }
 
@@ -243,7 +245,7 @@ fn run_jobs(jobs: &[Job], folder: &Path) -> Vec<(Verdict, u128)> {
                     let Some(job) = jobs.get(i) else { break };
                     let started = Instant::now();
                     let verdict = run_with_stack(CASE_STACK, || {
-                        let outcome = run_case(&job.env, &job.test, &job.stylesheet);
+                        let outcome = run_case(&job.env, &job.test, job.stylesheet.as_deref());
                         judge_case(&outcome, &job.assertion, folder)
                     })
                     .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}")));
@@ -348,7 +350,7 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                     }
                 }
             }
-            "stylesheet" => env.stylesheet = Some(folder.join(attribute(&child, "file"))),
+            "stylesheet" if !matches!(trim(&attribute(&child, "role")), "secondary") => env.stylesheet = Some(folder.join(attribute(&child, "file"))),
             "schema" => {
                 env.unusable = "schema".into();
                 return Arc::new(env);
@@ -604,13 +606,32 @@ fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
     t
 }
 
-fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
+/// The source's document when it names a stylesheet for itself.
+fn naming_a_stylesheet(env: &Environment) -> Option<&Arc<kx::tree::Document>> {
+    match &env.context {
+        Some(Item::Node(n)) if kx::xslt::associated_stylesheet(&n.doc).is_some() => Some(&n.doc),
+        _ => None,
+    }
+}
+
+/// The case run with the stylesheet in the file or, without one, with the one its source names for itself.
+fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcome {
     let fail = |e: XPathError| Outcome { error: Some(e), ..Outcome::default() };
-    let doc = match load(&stylesheet.to_string_lossy()) {
-        Ok(d) => d,
-        Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
+    let (doc, base_uri) = match stylesheet {
+        Some(stylesheet) => match load(&stylesheet.to_string_lossy()) {
+            Ok(d) => (d, file_uri(stylesheet)),
+            Err(e) => return fail(XPathError::new("XTSE0010", format!("the stylesheet is not well-formed: {e}"))),
+        },
+        None => match naming_a_stylesheet(env).map(|source| kx::xslt::associated_module(source, &env.resources)) {
+            Some(Ok(Some(module))) => {
+                let base_uri = module.base_uri().to_owned();
+                (module, base_uri)
+            }
+            Some(Err(e)) => return fail(e),
+            _ => return fail(XPathError::new("XTSE0165", "the source names no stylesheet")),
+        },
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri: file_uri(stylesheet), resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri, resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
@@ -1051,7 +1072,7 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
                 verdict = match (&t, &stylesheet) {
                     (Some(t), _) if !t.unusable.is_empty() => Some(Verdict::new("n/a", t.unusable.clone())),
                     (Some(t), _) if !t.failed.is_empty() => Some(Verdict::new("fail", t.failed.clone())),
-                    (_, None) => Some(Verdict::new("n/a", "no stylesheet")),
+                    (_, None) if naming_a_stylesheet(&env).is_none() => Some(Verdict::new("n/a", "no stylesheet")),
                     _ => None,
                 };
             }
@@ -1059,7 +1080,7 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
             let verdict = match (verdict, &result, t, stylesheet) {
                 (Some(v), _, _, _) => Ok(v),
                 (None, None, _, _) => Ok(Verdict::new("n/a", "no result")),
-                (None, Some(result), Some(t), Some(stylesheet)) => match child_elements(result).first() {
+                (None, Some(result), Some(t), stylesheet) => match child_elements(result).first() {
                     None => Ok(Verdict::new("n/a", "no assertion")),
                     Some(assertion) => {
                         jobs.push(Job { env: env.clone(), test: t, stylesheet, assertion: assertion.clone() });
@@ -1281,6 +1302,9 @@ mod tests {
             // The dynamic_evaluation feature: a case runs with xsl:evaluate, or without when it wants a processor without.
             case("evaluate-on", "evaluate.xsl", "<dependencies><feature value='dynamic_evaluation'/></dependencies>", "<assert>/out = 'yes'</assert>"),
             case("evaluate-off", "evaluate.xsl", "<dependencies><feature value='dynamic_evaluation' satisfied='false'/></dependencies>", "<assert>/out = 'no'</assert>"),
+            // No stylesheet: the one the source names with an xml-stylesheet processing instruction, here embedded.
+            "<test-case name='associated'><environment><source role='.'><content><![CDATA[<?xml-stylesheet type='text/xsl' href='#s'?><doc><xsl:stylesheet xml:id='s' version='3.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><out><xsl:value-of select='doc/p'/></out></xsl:template></xsl:stylesheet><p>v</p></doc>]]></content></source></environment><dependencies><feature value='xsl-stylesheet-processing-instruction'/></dependencies><test/><result><assert-xml><![CDATA[<out>v</out>]]></assert-xml></result></test-case>".to_owned(),
+            "<test-case name='not-associated'><environment><source role='.'><content><![CDATA[<doc/>]]></content></source></environment><test/><result><assert>true()</assert></result></test-case>".to_owned(),
             // The XML_1.1 feature: a case runs with XML 1.1's characters, or with XML 1.0's when it wants a processor
             // without; assert-xml xml-version="1.1" reads XML 1.1 (a prefix undeclared, a control character).
             case("xml11", "xml11.xsl", "<dependencies><feature value='XML_1.1'/></dependencies>", "<assert-xml xml-version='1.1'><![CDATA[<a xmlns:n=\"urn:n\"><b xmlns:n=\"\">&#7;</b></a>]]></assert-xml>"),
@@ -1324,10 +1348,11 @@ mod tests {
         run_x30(&root, &out, &X30RunOptions::default());
         let v = verdicts(&out);
         let verdict = |name: &str| v.get(name).map(|(verdict, detail)| format!("{verdict} {detail}")).unwrap_or_else(|| "(none)".into());
-        for name in ["evaluate-on", "evaluate-off", "xml11", "xml10", "xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
+        for name in ["evaluate-on", "evaluate-off", "xml11", "xml10", "associated", "xml", "xml-space", "assert", "string", "string-spaced", "coded", "coded-prefixed", "error", "any", "not", "matches", "source", "source-select", "static", "doctype", "initial-params", "initial-mode-params", "result-var", "source-apply", "no-source-call", "result-doc", "output-absent", "output-file", "serialization-error", "file-crlf"] {
             assert!(verdict(name).starts_with("pass"), "{name}: {}", verdict(name));
         }
         assert!(verdict("xml11-declared").starts_with("fail"), "{}", verdict("xml11-declared"));
+        assert_eq!(verdict("not-associated"), "n/a no stylesheet");
         assert!(verdict("wrong").starts_with("fail"), "{}", verdict("wrong"));
         assert!(!verdict("wrong").contains("whitespace"), "{}", verdict("wrong"));
         assert!(verdict("xml-whitespace").starts_with("fail ") && verdict("xml-whitespace").contains("expected [only whitespace text differs] assert-xml"), "{}", verdict("xml-whitespace"));

@@ -4,13 +4,14 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt [--assertions] [--out <file>] [--package <file>]... <xsl> [<xml>] [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] [--out <file>] [--package <file>]... (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
 //!                                 Q{uri}local or local) and prints the result; with --out, writes the principal
 //!                                 result to file and the secondary results to the files their URIs name under
 //!                                 its folder, and prints the paths written; each --package file holds a
-//!                                 package the stylesheet's xsl:use-package can name
+//!                                 package the stylesheet's xsl:use-package can name; --associated runs the
+//!                                 stylesheet the document names with an xml-stylesheet processing instruction
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -40,7 +41,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... <stylesheet> [<xml file>] [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]...");
     ExitCode::from(2)
 }
 
@@ -132,11 +133,14 @@ struct XsltOptions {
     out: Option<PathBuf>,
     /// --package, each: the file of a package xsl:use-package can name.
     packages: Vec<PathBuf>,
+    /// --associated: the stylesheet is the one the document names for itself.
+    associated: bool,
 }
 
-fn xslt(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, options: XsltOptions) -> ExitCode {
-    let (stylesheet, xml_path) = (stylesheet.to_owned(), xml_path.map(str::to_owned));
-    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(&stylesheet, xml_path.as_deref(), params, static_params, &options)) {
+/// stylesheet None: the one the document at xml_path names for itself.
+fn xslt(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static_params: Params, options: XsltOptions) -> ExitCode {
+    let (stylesheet, xml_path) = (stylesheet.map(str::to_owned), xml_path.map(str::to_owned));
+    match kx::host::run_with_stack(EVALUATION_STACK, move || transform(stylesheet.as_deref(), xml_path.as_deref(), params, static_params, &options)) {
         Ok(code) => code,
         Err(e) => {
             print(&e);
@@ -167,18 +171,29 @@ fn secondary_path(out_file: &Path, uri: &str) -> Result<PathBuf, String> {
 /// of the secondary results, which are not written; with out, writes the principal result to it and each secondary
 /// result to secondary_path, and prints the paths - every result serialized and placed before any is written, so
 /// that one that cannot be leaves nothing written.
-fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_params: Params, options: &XsltOptions) -> ExitCode {
+fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static_params: Params, options: &XsltOptions) -> ExitCode {
     let host = host();
     let encode = |name: &str, text: &str| kx::serialize::encoding::encode(name, text).map_err(|e| e.describe());
     let result = (|| -> Result<Vec<String>, String> {
-        let doc = kx::api::read_document(stylesheet, &host)?;
         let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
+        let mut source = None;
+        let (doc, base_uri) = match stylesheet {
+            Some(stylesheet) => (kx::api::read_document(stylesheet, &host)?, file_uri(Path::new(stylesheet))),
+            None => {
+                let document = kx::api::read_source_document(xml_path.ok_or("no document")?, &host)?;
+                let module = kx::xslt::associated_module(&document, &resources).map_err(|e| e.describe())?;
+                let module = module.ok_or("the document names no XSLT stylesheet (an xml-stylesheet processing instruction before its outermost element)")?;
+                source = Some(document);
+                let base_uri = module.base_uri().to_owned();
+                (module, base_uri)
+            }
+        };
         let mut packages = Vec::new();
         for path in &options.packages {
             let doc = kx::api::read_document(&path.to_string_lossy(), &host)?;
             packages.push(kx::xslt::PackageSource { doc, base_uri: file_uri(path), name: None, version: None });
         }
-        let compile_options = kx::xslt::CompileOptions { base_uri: file_uri(Path::new(stylesheet)), resources, static_params, packages, ..kx::xslt::CompileOptions::default() };
+        let compile_options = kx::xslt::CompileOptions { base_uri, resources, static_params, packages, ..kx::xslt::CompileOptions::default() };
         let compiled = kx::xslt::compile(&doc, &compile_options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;
@@ -187,7 +202,10 @@ fn transform(stylesheet: &str, xml_path: Option<&str>, params: Params, static_pa
             transformer.base_output_uri = file_uri(out);
         }
         if let Some(path) = xml_path {
-            let source = kx::api::read_source_document(path, &host)?;
+            let source = match source {
+                Some(read) => read,
+                None => kx::api::read_source_document(path, &host)?,
+            };
             transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
         }
         let mut dc = DynamicContext::default();
@@ -280,6 +298,7 @@ fn main() -> ExitCode {
             loop {
                 match rest {
                     ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
+                    ["--associated", more @ ..] => (options.associated, rest) = (true, more),
                     ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
                     ["--package", file, more @ ..] => {
                         options.packages.push(PathBuf::from(*file));
@@ -289,9 +308,10 @@ fn main() -> ExitCode {
                 }
             }
             match rest {
-                [stylesheet, more @ ..] => match xslt_arguments(more) {
-                    Some((xml, params, static_params)) => xslt(stylesheet, xml, params, static_params, options),
-                    None => usage(),
+                [first, more @ ..] => match xslt_arguments(more) {
+                    Some((xml, params, static_params)) if !options.associated => xslt(Some(first), xml, params, static_params, options),
+                    Some((None, params, static_params)) => xslt(None, Some(first), params, static_params, options),
+                    _ => usage(),
                 },
                 [] => usage(),
             }
