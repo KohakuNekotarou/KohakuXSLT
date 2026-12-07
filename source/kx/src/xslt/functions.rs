@@ -694,7 +694,9 @@ pub(crate) fn library_of(instance: usize) -> Arc<FunctionLibrary> {
 /// available element and the property xsl:supports-dynamic-evaluation is "no", wherever the call appears.
 pub(crate) fn without_evaluate(lib: &FunctionLibrary) -> Arc<FunctionLibrary> {
     let mut lib = lib.clone();
-    let answers: [(&str, &'static str, &'static str, fn() -> crate::xdm::item::Sequence); 2] = [
+    // The function, its error for what is no name, the name it is asked about, and its answer then.
+    type Answer = (&'static str, &'static str, &'static str, fn() -> crate::xdm::item::Sequence);
+    let answers: [Answer; 2] = [
         ("system-property", "XTDE1390", "supports-dynamic-evaluation", || vec![Item::Atomic(crate::xdm::item::Atomic::string("no"))]),
         ("element-available", "XTDE1440", "evaluate", || boolean(false)),
     ];

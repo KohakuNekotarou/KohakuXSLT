@@ -2,8 +2,8 @@
 //! compiled in a static context the instruction's place gives it and evaluated with the parameters and the context
 //! item the instruction passes.
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::compile::{Compiler, static_error};
 use super::eval::{Ctx, Transformer};
@@ -18,6 +18,7 @@ use crate::xdm::types::XS_NAMESPACE;
 use crate::xpath::context::{ARRAY_NAMESPACE, FN_NAMESPACE, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext};
 use crate::xpath::functions::FunctionLibrary;
 use crate::xpath::sequence_types::{SeqTypeC, coerce_argument, parse_resolved_sequence_type};
+use crate::xpath::compiler::CompiledXPath;
 use crate::xpath::{Focus, compile_xpath, evaluate_with_focus};
 
 /// The functions XSLT adds to the standard function namespace that a target expression cannot call (section 10.4.1):
@@ -27,6 +28,56 @@ const XSLT_ONLY: &[&str] = &[
     "current-merge-group", "current-merge-key", "current-output-uri", "document", "element-available", "function-available", "key", "regex-group",
     "snapshot", "stream-available", "system-property", "type-available", "unparsed-entity-public-id", "unparsed-entity-uri",
 ];
+
+/// How many compiled target expressions one xsl:evaluate instruction remembers (section 10.4.3's note): past it all
+/// are forgotten, so that a stylesheet evaluating expression after expression does not grow.
+pub(super) const EVALUATE_CACHE: usize = 256;
+
+/// The longest target expression (in bytes) that is remembered: a longer one is compiled each time.
+pub(super) const REMEMBERED_TEXT: usize = 4096;
+
+/// What a compiled target expression depends on, besides its instruction.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Key {
+    pub(super) text: String,
+    /// The parameters' names (namespace URI, local name), in the order of their values.
+    pub(super) variables: Vec<(String, String)>,
+    /// base-uri's value.
+    pub(super) base_uri: Option<String>,
+    /// The namespaces of the namespace-context node: prefix ("": the default namespace) and URI.
+    pub(super) namespaces: Option<Vec<(String, String)>>,
+}
+
+/// The compiled target expressions an instruction remembers.
+#[derive(Default)]
+pub(super) struct Remembered(Mutex<HashMap<Key, Arc<CompiledXPath>>>);
+
+impl Remembered {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Arc<CompiledXPath>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The expression of key: the one remembered, else what compile makes of it (remembered when it compiles).
+    pub(super) fn get(&self, key: Key, compile: impl FnOnce(&Key) -> Result<Arc<CompiledXPath>, XPathError>) -> Result<Arc<CompiledXPath>, XPathError> {
+        if let Some(found) = self.lock().get(&key) {
+            return Ok(found.clone());
+        }
+        let compiled = compile(&key)?;
+        if key.text.len() <= REMEMBERED_TEXT {
+            let mut remembered = self.lock();
+            if remembered.len() >= EVALUATE_CACHE {
+                remembered.clear();
+            }
+            remembered.insert(key, compiled.clone());
+        }
+        Ok(compiled)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
 
 /// A compiled xsl:evaluate.
 pub(crate) struct EvaluateC {
@@ -48,6 +99,32 @@ pub(crate) struct EvaluateC {
     /// The functions a target expression of this package can call: set when the package's components have their
     /// visibilities.
     library: Arc<OnceLock<Arc<FunctionLibrary>>>,
+    remembered: Remembered,
+}
+
+impl EvaluateC {
+    /// The target expression of key compiled: in the instruction's static context, with the namespaces, the base URI
+    /// and the variables of key. Section 10.4: a static error of it is XTDE3160 (a limit's error is the limit's).
+    fn compile(&self, key: &Key) -> Result<Arc<CompiledXPath>, XPathError> {
+        let mut sc = self.statics.clone();
+        if let Some(bindings) = &key.namespaces {
+            sc.namespaces.clear();
+            sc.default_element_namespace.clear();
+            for (prefix, uri) in bindings {
+                if prefix.is_empty() {
+                    sc.default_element_namespace.clone_from(uri);
+                } else {
+                    sc.namespaces.insert(prefix.clone(), uri.clone());
+                }
+            }
+        }
+        if let Some(base_uri) = &key.base_uri {
+            sc.base_uri.clone_from(base_uri);
+        }
+        sc.functions = self.library.get().cloned();
+        sc.variables = key.variables.iter().map(|(uri, local)| QNameValue { prefix: String::new(), uri: uri.clone(), local: local.clone() }).collect();
+        compile_xpath(&key.text, &sc).map_err(|e| if e.code.starts_with("KXLM") { e } else { XPathError::new("XTDE3160", format!("the target expression of xsl:evaluate is not valid: {} {}", e.code, e.message)) })
+    }
 }
 
 impl Compiler {
@@ -100,7 +177,7 @@ impl Compiler {
         }
         let _: Option<Body> = self.fallbacks(e)?;
         let library = self.evaluate_library.clone();
-        Ok(Instr::Evaluate(Box::new(EvaluateC { xpath, required, base_uri, with_params, context_item, namespace_context, schema_aware, params, statics, library })))
+        Ok(Instr::Evaluate(Box::new(EvaluateC { xpath, required, base_uri, with_params, context_item, namespace_context, schema_aware, params, statics, library, remembered: Remembered::default() })))
     }
 
     /// Gives the package's xsl:evaluate instructions their functions (section 10.4.1), once its components have their
@@ -189,33 +266,29 @@ impl Transformer {
             }
             None => None,
         };
-        let mut sc = c.statics.clone();
-        if let Some(namespace_context) = &c.namespace_context {
-            let value = self.eval(namespace_context, ctx)?;
-            let [Item::Node(node)] = value.as_slice() else {
-                return Err(XPathError::new("XTTE3170", "namespace-context of xsl:evaluate does not give one node"));
-            };
-            sc.namespaces.clear();
-            sc.default_element_namespace.clear();
-            if let Some(element) = namespace_element(node) {
-                let names = element.doc.names();
-                for binding in in_scope_bindings(&element.doc, element.index) {
-                    match names.prefix(binding.prefix) {
-                        "" => names.uri_text(binding.uri).clone_into(&mut sc.default_element_namespace),
-                        prefix => {
-                            sc.namespaces.insert(prefix.to_owned(), names.uri_text(binding.uri).to_owned());
-                        }
+        let namespaces = match &c.namespace_context {
+            Some(namespace_context) => {
+                let value = self.eval(namespace_context, ctx)?;
+                let [Item::Node(node)] = value.as_slice() else {
+                    return Err(XPathError::new("XTTE3170", "namespace-context of xsl:evaluate does not give one node"));
+                };
+                let mut bindings = Vec::new();
+                if let Some(element) = namespace_element(node) {
+                    let names = element.doc.names();
+                    for binding in in_scope_bindings(&element.doc, element.index) {
+                        bindings.push((names.prefix(binding.prefix).to_owned(), names.uri_text(binding.uri).to_owned()));
                     }
                 }
+                Some(bindings)
             }
-        }
-        if let Some(base_uri) = &c.base_uri {
-            sc.base_uri = self.avt(base_uri, ctx)?;
-        }
-        sc.functions = c.library.get().cloned();
-        sc.variables = params.iter().map(|(name, _)| name.clone()).collect();
-        // Section 10.4: a static error of the target expression is XTDE3160. A limit's error is the limit's.
-        let compiled = compile_xpath(&text, &sc).map_err(|e| if e.code.starts_with("KXLM") { e } else { XPathError::new("XTDE3160", format!("the target expression of xsl:evaluate is not valid: {} {}", e.code, e.message)) })?;
+            None => None,
+        };
+        let base_uri = match &c.base_uri {
+            Some(base_uri) => Some(self.avt(base_uri, ctx)?),
+            None => None,
+        };
+        let key = Key { text, variables: params.iter().map(|(name, _)| (name.uri.clone(), name.local.clone())).collect(), base_uri, namespaces };
+        let compiled = c.remembered.get(key, |key| c.compile(key))?;
         let values: Vec<Sequence> = params.into_iter().map(|(_, value)| value).collect();
         let saved = std::mem::replace(&mut ctx.dc.variables, values);
         let focus = match &context {
