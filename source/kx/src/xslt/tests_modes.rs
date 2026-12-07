@@ -112,7 +112,7 @@ fn initial_modes() {
     // initial mode unless it is declared private; one with no xsl:mode when a template rule names it.
     let s = sheet("<xsl:mode name='open' visibility='public' on-no-match='deep-copy'/><xsl:mode name='declared' on-no-match='deep-copy'/><xsl:mode name='closed' visibility='private'/><xsl:template match='b' mode='used closed'>u</xsl:template><xsl:template match='/'><xsl:apply-templates mode='applied'/></xsl:template>");
     let doc = Some("<b/>");
-    let initial = |mode: &str| run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { name: Some(name(mode)), select: None });
+    let initial = |mode: &str| run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { unnamed: false, name: Some(name(mode)), select: None });
     assert_eq!(initial("open"), "<b/>");
     assert_eq!(initial("declared"), "<b/>");
     assert_eq!(initial("used"), "u");

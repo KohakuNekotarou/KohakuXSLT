@@ -101,9 +101,9 @@ fn output_definition() {
 fn initial_mode_and_function() {
     let s = stylesheet("<xsl:template match='/' mode='m'>[<xsl:apply-templates mode='#current'/>]</xsl:template><xsl:template match='/'>no</xsl:template><xsl:template match='.[. instance of xs:integer]' mode='m'>i<xsl:value-of select='.'/></xsl:template><xsl:function name='f:add'><xsl:param name='a' as='xs:integer'/><xsl:param name='b' as='xs:integer'/><xsl:sequence select='$a + $b'/></xsl:function>");
     let doc = Some("<doc>x</doc>");
-    assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { name: Some(name("m")), select: None }), "[x]");
-    assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { name: Some(name("m")), select: Some(vec![integer(1), integer(2)]) }), "i1i2");
-    assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { name: Some(name("zz")), select: None }), "XTDE0045");
+    assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { unnamed: false, name: Some(name("m")), select: None }), "[x]");
+    assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { unnamed: false, name: Some(name("m")), select: Some(vec![integer(1), integer(2)]) }), "i1i2");
+    assert_eq!(run_xsl_configured(&s, doc, |t| t.initial = Initial::Mode { unnamed: false, name: Some(name("zz")), select: None }), "XTDE0045");
     assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Function { name: f("add"), args: vec![vec![integer(1)], vec![integer(2)]] }), "3");
     assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Function { name: f("nothing"), args: Vec::new() }), "XTDE0041");
     // Section 2.3.5: an argument is converted by the function conversion rules, as in a function call - their type
@@ -319,7 +319,7 @@ fn initial_template_and_mode_parameters() {
         t.initial_tunnel_params = vec![(f("b"), vec![integer(2)])];
     };
     assert_eq!(run_xsl_configured(&s, None, |t| { t.initial = Initial::Template(name("t")); supplied(t) }), "1 2-2");
-    assert_eq!(run_xsl_configured(&s, None, |t| { t.initial = Initial::Mode { name: None, select: Some(vec![integer(5)]) }; supplied(t) }), "6");
+    assert_eq!(run_xsl_configured(&s, None, |t| { t.initial = Initial::Mode { unnamed: false, name: None, select: Some(vec![integer(5)]) }; supplied(t) }), "6");
     assert_eq!(run_xsl_configured(&s, None, |t| t.initial = Initial::Template(name("r"))), "XTDE0700");
 }
 

@@ -74,14 +74,15 @@ fn errors_name_their_codes() {
 }
 
 #[test]
-fn a_package_is_still_to_come() {
-    // Section 3.5: xsl:package as the outermost element is a package, not an error (KXNI0001 until packages come);
-    // it is read as a stylesheet is, so its static errors are reported.
+fn a_package_is_read_as_a_stylesheet_is() {
+    // Section 3.5: xsl:package as the outermost element is a package, read as a stylesheet is, so its static errors
+    // are reported. Its named templates are private unless they say otherwise.
     let package = |content: &str| super::test_helpers::run_xsl(&format!("<xsl:package version='3.0' xmlns:xsl='{}'>{content}</xsl:package>", super::test_helpers::XSL), None);
-    assert_eq!(package("<xsl:template name='xsl:initial-template'>x</xsl:template>"), "KXNI0001");
+    assert_eq!(package("<xsl:template name='xsl:initial-template'>x</xsl:template>"), "XTDE0040");
+    assert_eq!(package("<xsl:template name='xsl:initial-template' visibility='public'>x</xsl:template>"), "x");
     assert_eq!(package("<xsl:param name='p' visibility='private'/>"), "XTSE0090");
     // Its static parameters are known to its shadow attributes, as a stylesheet's are (xslt30-test accumulator-001).
-    assert_eq!(package("<xsl:param name='s' static='yes' select=\"'no'\"/><xsl:mode _streamable='{$s}'/>"), "KXNI0001");
+    assert_eq!(package("<xsl:param name='s' static='yes' select=\"'no'\"/><xsl:mode _streamable='{$s}'/><xsl:template name='xsl:initial-template' visibility='public'>x</xsl:template>"), "x");
     assert_eq!(package("<xsl:template name='xsl:initial-template'><xsl:value-of select='$nope'/></xsl:template>"), "XPST0008");
 }
 

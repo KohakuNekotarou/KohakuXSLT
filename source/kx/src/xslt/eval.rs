@@ -42,8 +42,9 @@ pub enum Initial {
     Default,
     /// The named template.
     Template(QNameValue),
-    /// Templates applied in a mode (None: the default mode) to select (None: the global context item).
-    Mode { name: Option<QNameValue>, select: Option<Sequence> },
+    /// Templates applied in a mode (unnamed: the unnamed mode; else None: the default mode) to select (None: the
+    /// global context item).
+    Mode { unnamed: bool, name: Option<QNameValue>, select: Option<Sequence> },
     /// The stylesheet function of that name and arity called with args.
     Function { name: QNameValue, args: Vec<Sequence> },
 }

@@ -22,6 +22,8 @@ mod modules;
 mod number;
 mod out;
 mod output;
+mod package_version;
+mod packages;
 mod patterns;
 mod record;
 mod result_document;
@@ -53,6 +55,10 @@ mod tests_keys;
 mod tests_number;
 #[cfg(test)]
 mod tests_copying;
+#[cfg(test)]
+mod tests_package_version;
+#[cfg(test)]
+mod tests_packages;
 #[cfg(test)]
 mod tests_parentless;
 #[cfg(test)]

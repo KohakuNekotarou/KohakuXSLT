@@ -404,7 +404,8 @@ fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
                     "" | "#default" | "#unnamed" => None,
                     _ => Some(param_name(&child)),
                 };
-                t.initial = Initial::Mode { name, select: None };
+                let unnamed = trim(&attribute(&child, "name")) == "#unnamed";
+                t.initial = Initial::Mode { unnamed, name, select: None };
                 t.mode_select = has_attribute(&child, "select").then(|| child.clone());
                 read_initial_params(&mut t, &child);
             }
@@ -429,7 +430,10 @@ fn read_test(test: &NodeRef, folder: &Path, case_name: &str) -> Test {
                     t.base_output_uri = if trim(&file) == "#absent" { String::new() } else { file_uri(&folder.join(trim(&file))) };
                 }
             }
-            "package" => t.unusable = "packages".into(),
+            "package" => match trim(&attribute(&child, "role")) {
+                "secondary" => t.unusable = "environment package".into(),
+                _ => t.stylesheet = Some(folder.join(attribute(&child, "file"))),
+            },
             _ => {}
         }
     }
@@ -453,7 +457,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     // No initial-template, -mode or -function: with a source, templates are applied to it (function-lookup-008),
     // though the stylesheet has xsl:initial-template; without one, Initial::Default calls that template.
     if matches!(test.initial, Initial::Default) && env.context.is_some() {
-        transformer.initial = Initial::Mode { name: None, select: None };
+        transformer.initial = Initial::Mode { unnamed: false, name: None, select: None };
     }
     transformer.assertions = test.assertions;
     transformer.base_output_uri = test.base_output_uri.clone();
@@ -462,9 +466,9 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
     if let Some(tree) = test.tree {
         transformer.build_tree = tree;
     }
-    if let (Initial::Mode { name, .. }, Some(select)) = (&test.initial, &test.mode_select) {
+    if let (Initial::Mode { unnamed, name, .. }, Some(select)) = (&test.initial, &test.mode_select) {
         match param_value(select, env.context.as_ref()) {
-            Ok(items) => transformer.initial = Initial::Mode { name: name.clone(), select: Some(items) },
+            Ok(items) => transformer.initial = Initial::Mode { unnamed: *unnamed, name: name.clone(), select: Some(items) },
             Err(e) => return fail(e),
         }
     }

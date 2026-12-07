@@ -14,8 +14,12 @@ use crate::xpath::sequence_types::SeqTypeC;
 /// A compiled stylesheet.
 pub struct Stylesheet {
     pub(crate) templates: Vec<Template>,
-    /// The named templates: each name with its template of the highest import precedence.
+    /// The named templates that can be the initial template (section 2.3.4) - the public and final ones: each name
+    /// with its template of the highest import precedence.
     pub(crate) template_names: Vec<(QNameValue, usize)>,
+    /// Whether a template is named xsl:initial-template and cannot be the initial template: the error when there is
+    /// no global context item to apply templates to instead (XTDE0040, section 2.3.4).
+    pub(crate) private_initial_template: bool,
     /// The template a simplified stylesheet (a literal result element as the stylesheet) makes.
     pub(crate) simplified: Option<usize>,
     /// The unnamed output definition (XSLT's defaults where xsl:output says nothing).
@@ -116,6 +120,8 @@ pub(crate) struct Function {
     pub frame_size: usize,
     /// new-each-time="no" (section 10.3.4): a call with the same arguments returns the same result.
     pub deterministic: bool,
+    /// Whether it can be the initial function (section 2.3.5): public or final.
+    pub initial: bool,
 }
 
 /// A template rule (section 6.4): a template's match pattern - one alternative of it, or all with a priority given.

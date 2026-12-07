@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use super::XSLT_NAMESPACE;
-use super::compile::{Compiler, Local, is_decimal, not_yet, same_name, static_error};
+use super::compile::{Compiler, Local, is_decimal, same_name, static_error};
 use super::instructions::{AttributeSet, AttributeSetPart, ContextUse, Function, Global, Mode, OnNoMatch, Param, Rule, Template, Value, VarRef, WithParam};
+use super::packages::{Component, Kind, Visibility};
 use super::patterns::{Pattern, compile_pattern};
 use super::strip::SpaceRule;
 use crate::core::error::XPathError;
@@ -230,19 +231,28 @@ impl Compiler {
         let Some(set) = self.set_names.iter().position(|n| same_name(n, &name)) else {
             return Err(static_error("XTSE0710", format!("no attribute set is named {}", name.local)));
         };
-        match self.attribute(e, "visibility").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
-            None | Some("public" | "private" | "final") => {}
-            Some("abstract") => return Err(not_yet("an abstract attribute set")),
-            Some(v) => return Err(static_error("XTSE0020", format!("visibility=\"{v}\" is not public, private, final or abstract"))),
+        // Section 10.2.2: on all the declarations of the set or on none, with one value.
+        let declared = self.declared_visibility(e)?;
+        match self.set_visibility[set] {
+            None => self.set_visibility[set] = Some(declared),
+            Some(earlier) if earlier != declared => {
+                return Err(static_error("XTSE0010", format!("the xsl:attribute-set declarations named {} differ in visibility", name.local)));
+            }
+            Some(_) => {}
         }
         self.yes_no(e, "streamable", false)?;
         let uses = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
+        let mut attributes = false;
         for c in self.children(e) {
             let blank = self.doc.kind_of(c) == NodeKind::Text && self.doc.text_of(c).chars().all(xmlchars::is_whitespace);
             let attribute = self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "attribute");
+            attributes |= attribute;
             if !blank && !attribute && matches!(self.doc.kind_of(c), NodeKind::Element | NodeKind::Text) {
                 return Err(static_error("XTSE0010", "an xsl:attribute-set contains only xsl:attribute instructions"));
             }
+        }
+        if declared == Some(Visibility::Abstract) && (attributes || self.attribute(e, "use-attribute-sets").is_some()) {
+            return Err(static_error("XTSE0010", "an abstract xsl:attribute-set has no xsl:attribute and no use-attribute-sets"));
         }
         self.scope.clear();
         self.frame_size = 0;
@@ -324,15 +334,33 @@ impl Compiler {
             if typed == Some("strict") && mode.rules.iter().any(|&r| self.rules[r].0.patterns.iter().any(Pattern::names_element_first)) {
                 return Err(static_error("XTSE3105", "a template rule of a mode with typed=\"strict\" begins its pattern with an element name, and there is no element declaration"));
             }
+            // Section 2.3.3: the unnamed mode, the package's default mode, a mode an xsl:mode declares that is public
+            // or final, and where modes need no declaration one that only a template rule names - unless an
+            // xsl:expose that matches it leaves it private.
             let declared = self.mode_decls.iter().any(|d| d.mode == m);
-            let public = match effective(&self.mode_decls, m, "visibility")? {
-                Some(v) => v != "private",
-                None => declared || named[m],
-            };
-            mode.initial = m == 0 || m == default_mode || public;
+            let component = self.components.iter().find(|c| c.kind == Kind::Mode && c.index == m);
+            let exported = component.is_some_and(|c| c.visibility.exported());
+            let hidden = component.is_some_and(|c| c.exposed) && !exported;
+            mode.initial = m == 0 || m == default_mode || if declared { exported } else { !self.declared_modes && named[m] && !hidden };
             mode.accumulators = super::accumulators::Applicable::of(effective(&self.mode_decls, m, "use-accumulators")?);
         }
         Ok(modes)
+    }
+
+    /// The named modes as components, each with the visibility an xsl:mode declaration says.
+    pub(super) fn mode_components(&self) -> Result<Vec<Component>, XPathError> {
+        let mut out = Vec::new();
+        for (m, name) in self.mode_names.iter().enumerate() {
+            let Some(name) = name else { continue };
+            let declared = effective(&self.mode_decls, m, "visibility")?.and_then(|v| Visibility::parse(v, false));
+            out.push(Component::new(Kind::Mode, name.clone(), 0, m, declared));
+        }
+        Ok(out)
+    }
+
+    /// Whether an xsl:mode declares mode m.
+    pub(super) fn mode_declared(&self, m: usize) -> bool {
+        self.mode_decls.iter().any(|d| d.mode == m)
     }
 
     /// The mode named name, registered when first named.
@@ -348,17 +376,25 @@ impl Compiler {
     pub(super) fn default_mode(&mut self, e: u32) -> Result<usize, XPathError> {
         let mut x = e;
         while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
-            let found = if self.name(x).0 == XSLT_NAMESPACE { self.attribute(x, "default-mode") } else { self.xsl_attribute(x, "default-mode") };
-            if let Some(v) = found.map(|v| v.trim().to_owned()) {
-                if v == "#unnamed" {
-                    return Ok(0);
-                }
-                let name = self.qname(x, &v)?;
-                return Ok(self.mode_index(name));
+            if let Some(mode) = self.own_default_mode(x)? {
+                return Ok(mode);
             }
             x = self.doc.parent_of(x);
         }
         Ok(0)
+    }
+
+    /// The mode that element e's own [xsl:]default-mode attribute names.
+    pub(super) fn own_default_mode(&mut self, e: u32) -> Result<Option<usize>, XPathError> {
+        let found = if self.name(e).0 == XSLT_NAMESPACE { self.attribute(e, "default-mode") } else { self.xsl_attribute(e, "default-mode") };
+        let Some(v) = found.map(|v| v.trim().to_owned()) else {
+            return Ok(None);
+        };
+        if v == "#unnamed" {
+            return Ok(Some(0));
+        }
+        let name = self.qname(e, &v)?;
+        Ok(Some(self.mode_index(name)))
     }
 
     /// The modes xsl:template's mode attribute names (section 6.6.1): #all, or a list of #default, #unnamed and names
@@ -460,6 +496,10 @@ impl Compiler {
         let mut global_names: Vec<(QNameValue, usize, u32)> = Vec::new();
         // Each function: its name, arity, precedence, parameter and result types.
         let mut functions: Vec<(QNameValue, u32, Vec<SeqTypeC>, SeqTypeC)> = Vec::new();
+        // By global and by function: the visibility its declaration says, and for a global whether it is a
+        // parameter that is not static.
+        let mut global_facts: Vec<(Option<Visibility>, bool)> = Vec::new();
+        let mut function_visibility: Vec<Option<Visibility>> = Vec::new();
         for d in decls {
             self.enter(d.module);
             let child = d.element;
@@ -470,6 +510,14 @@ impl Compiler {
                 "variable" | "param" => {
                     let name = self.required_name(child)?;
                     global_names.push((name.clone(), self.globals.len(), d.precedence));
+                    let param = self.name(child).1 == "param";
+                    global_facts.push(if self.is_static_declaration(child)? {
+                        (Some(Visibility::Private), false)
+                    } else if param {
+                        (None, true)
+                    } else {
+                        (self.declared_visibility(child)?, false)
+                    });
                     self.globals.push(name);
                 }
                 "function" => {
@@ -493,6 +541,7 @@ impl Compiler {
                         Some(text) => parse_resolved_sequence_type(&text, &self.static_context(child)?)?,
                         None => any()?,
                     };
+                    function_visibility.push(self.declared_visibility(child)?);
                     functions.push((name, d.precedence, types, result));
                 }
                 _ => {}
@@ -500,6 +549,10 @@ impl Compiler {
         }
         let wins = super::compile::winners(&global_names, "XTSE0630", "two global variables or parameters are named")?;
         self.global_wins = (0..self.globals.len()).map(|g| wins.iter().any(|(_, i)| *i == g)).collect();
+        for (name, g) in &wins {
+            let (declared, param) = global_facts[*g];
+            self.components.push(Component { param, ..Component::new(Kind::Variable, name.clone(), 0, *g, declared) });
+        }
         // A function's identity is its name and arity: the arity goes into the name for the choice of the winners.
         let keyed: Vec<(QNameValue, usize, u32)> = functions
             .iter()
@@ -508,6 +561,7 @@ impl Compiler {
             .collect();
         for (_, index) in super::compile::winners(&keyed, "XTSE0770", "two functions have the name and arity")? {
             let (name, _, types, result) = functions[index].clone();
+            self.components.push(Component::new(Kind::Function, name.clone(), types.len(), index, function_visibility[index]));
             library.add(FunctionDef {
                 uri: name.uri,
                 local: name.local,
@@ -549,6 +603,10 @@ impl Compiler {
         let value = self.value(e);
         self.declaring_name = None;
         let value = value?;
+        // Section 9.1: an abstract variable has no select attribute and no content.
+        if !param && (value.select.is_some() || !value.body.is_empty()) && self.declared_visibility(e)? == Some(Visibility::Abstract) {
+            return Err(static_error("XTSE0010", "an abstract xsl:variable has no select attribute and no content"));
+        }
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
         }
@@ -615,7 +673,11 @@ impl Compiler {
             None => None,
         };
         let body = self.body_of(e, &nodes[rest..])?;
-        Ok(Function { name, params, as_type, body, frame_size: self.frame_size, deterministic })
+        // Section 10.3.4: an abstract function has no body.
+        if !body.is_empty() && self.declared_visibility(e)? == Some(Visibility::Abstract) {
+            return Err(static_error("XTSE0010", "an abstract xsl:function has no content but its parameters"));
+        }
+        Ok(Function { name, params, as_type, body, frame_size: self.frame_size, deterministic, initial: true })
     }
 
     /// The variables an expression at e sees beyond its local ones: the global ones in scope (of each name the one
@@ -642,6 +704,11 @@ impl Compiler {
             let vars = self.global_variables(&mut sc);
             let alternatives = compile_pattern(&text, &sc, &vars)?;
             let modes = self.template_modes(e)?;
+            if let RuleModes::Some(list) = &modes {
+                for &m in list {
+                    self.refer_to_mode(m);
+                }
+            }
             match self.owned(e, "priority") {
                 Some(p) => {
                     let priority = priority(&p)?;
@@ -686,6 +753,10 @@ impl Compiler {
             }
         }
         let body = self.body_of(e, &nodes[rest..])?;
+        // Section 10.1: an abstract template has no body and no match pattern.
+        if name.is_some() && self.declared_visibility(e)? == Some(Visibility::Abstract) && (!body.is_empty() || self.attribute(e, "match").is_some()) {
+            return Err(static_error("XTSE0010", "an abstract xsl:template has no content but its parameters, and no match attribute"));
+        }
         Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size })
     }
 

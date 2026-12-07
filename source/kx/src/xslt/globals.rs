@@ -42,13 +42,17 @@ impl Transformer {
                     return self.invoke(&s.templates[t], normal, tunnel, ctx, out);
                 }
                 let Some(item) = self.global_context_item.clone() else {
+                    if s.private_initial_template {
+                        return Err(XPathError::new("XTDE0040", "the template named xsl:initial-template is not public"));
+                    }
                     return Err(XPathError::new("XTDE0044", "templates are to be applied, and there is no global context item to apply them to"));
                 };
                 super::accumulators::set_applicable(&ctx.state, std::slice::from_ref(&item), &s.modes[s.default_mode].accumulators);
                 self.apply(vec![item], s.default_mode, normal, &tunnel, ctx, out)
             }
-            Initial::Mode { name, select } => {
+            Initial::Mode { unnamed, name, select } => {
                 let mode = match name {
+                    None if *unnamed => 0,
                     None => s.default_mode,
                     // Section 2.3.3: a mode that is not public and that no template rule names is not an initial mode.
                     Some(n) => s
@@ -70,7 +74,7 @@ impl Transformer {
                 let f = s
                     .functions
                     .iter()
-                    .position(|f| same_name(&f.name, name) && f.params.len() == args.len())
+                    .position(|f| f.initial && same_name(&f.name, name) && f.params.len() == args.len())
                     .ok_or_else(|| XPathError::new("XTDE0041", format!("the stylesheet has no function {}#{}", name.local, args.len())))?;
                 let mut converted = Vec::with_capacity(args.len());
                 // The function conversion rules, as for a function call (section 2.3.5): their errors as they are.

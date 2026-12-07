@@ -12,6 +12,7 @@ use super::attribute_table::ATTRIBUTES;
 use super::declarations::{RuleModes, alias_winners};
 use super::instructions::{Avt, AvtPart, Body, Content, ContextUse, Expr, Instr, Mode, ModeRef, OutName, Rule, Stylesheet, Template, UnescapedText, Value, VarRef};
 use super::output::OutputDecl;
+use super::packages::{Component, Kind, Selection, Visibility};
 use super::patterns::{Pattern, compile_pattern};
 use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
 use crate::core::error::XPathError;
@@ -41,7 +42,7 @@ pub const MAX_NESTING: usize = 512;
 
 /// Declarations this version reads later (KXNI0001 until then).
 const DECLARATIONS_TO_COME: &[&str] = &[
-    "expose", "import-schema",
+    "import-schema",
     "use-package",
 ];
 
@@ -89,12 +90,12 @@ const NAMED_IN_NO_RESERVED_NAMESPACE: &[&str] = &["template", "mode", "attribute
 /// The declarations this version reads.
 const DECLARATIONS: &[&str] = &[
     "template", "output", "variable", "param", "function", "global-context-item", "include", "import", "mode", "strip-space", "preserve-space",
-    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map", "accumulator",
+    "namespace-alias", "attribute-set", "key", "decimal-format", "character-map", "accumulator", "expose",
 ];
 
 /// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "example-element", "override", "package",
+    "accept", "example-element", "override",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
@@ -186,6 +187,17 @@ pub(super) struct Compiler {
     /// The import precedence of each stylesheet level, once the walk has left it (None while it is walked): a level
     /// left has a lower precedence than every level still being walked, and of those the outer one is the higher.
     pub(super) level_precedence: Vec<Option<u32>>,
+    /// Whether the outermost element is xsl:package (an explicit package, section 3.5), and whether the modes the
+    /// package refers to are to be declared (declared-modes, section 3.5.4.1).
+    pub(super) explicit: bool,
+    pub(super) declared_modes: bool,
+    /// The components declared so far (super::packages), and the xsl:expose declarations of the package manifest.
+    pub(super) components: Vec<Component>,
+    pub(super) exposes: Vec<Selection>,
+    /// The modes the package refers to (section 3.5.4.1): each once.
+    pub(super) mode_refs: Vec<usize>,
+    /// By attribute set (its place in set_names): the visibility its declarations say (the outer None: none read yet).
+    pub(super) set_visibility: Vec<Option<Option<Visibility>>>,
 }
 
 pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
@@ -278,6 +290,12 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         shadows: vec![HashMap::new()],
         extensions: vec![false],
         level_precedence: vec![None],
+        explicit: false,
+        declared_modes: false,
+        components: Vec::new(),
+        exposes: Vec::new(),
+        mode_refs: Vec::new(),
+        set_visibility: Vec::new(),
     };
     c.static_dc.resources = options.resources.clone();
     c.static_dc.begin_outer()?;
@@ -289,17 +307,16 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
     if uri == XSLT_NAMESPACE {
         if local != "stylesheet" && local != "transform" {
             // Its attributes and those of its content first, as for a stylesheet (section 3.5 and those of each element).
-            if local == "package" {
-                // Read as a stylesheet module is, so that its static errors are reported; running a package waits for
-                // packages (section 3.5).
-                let decls = c.collect(root, &options.resources)?;
-                c.stylesheet(root, &decls)?;
-                return Err(not_yet("xsl:package"));
+            if local != "package" {
+                c.check_attributes(root)?;
+                return Err(static_error("XTSE0010", format!("xsl:{local} cannot be the outermost element of a stylesheet")));
             }
-            c.check_attributes(root)?;
-            return Err(static_error("XTSE0010", format!("xsl:{local} cannot be the outermost element of a stylesheet")));
+            c.explicit = true;
         }
         let decls = c.collect(root, &options.resources)?;
+        if c.explicit {
+            c.package_attributes(root)?;
+        }
         return c.stylesheet(root, &decls).map(Arc::new);
     }
     c.check_attributes(root)?;
@@ -315,6 +332,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
     Ok(Arc::new(Stylesheet {
         templates: vec![template],
         template_names: Vec::new(),
+        private_initial_template: false,
         simplified: Some(0),
         named_outputs: Vec::new(),
         output: xslt_output_defaults(),
@@ -455,6 +473,8 @@ impl Compiler {
         let mut decimal_formats = Vec::new();
         let mut character_maps = Vec::new();
         let mut accumulators_named: Vec<(QNameValue, usize, u32)> = Vec::new();
+        // Each named template's visibility attribute, by the template's index.
+        let mut named_visibility: Vec<(usize, Option<Visibility>)> = Vec::new();
         let mut index = 0;
         for d in decls {
             self.enter(d.module);
@@ -468,10 +488,25 @@ impl Compiler {
             let local = self.name(d.element).1.to_owned();
             match local.as_str() {
                 "template" => {
-                    if let Some(name) = self.attribute(d.element, "name") {
-                        named.push((self.qname(d.element, name)?, index, d.precedence));
+                    match self.attribute(d.element, "name") {
+                        Some(name) => {
+                            named.push((self.qname(d.element, name)?, index, d.precedence));
+                            named_visibility.push((index, self.declared_visibility(d.element)?));
+                        }
+                        None if self.attribute(d.element, "visibility").is_some() => {
+                            return Err(static_error("XTSE0500", "an xsl:template without a name has no visibility"));
+                        }
+                        None => {}
                     }
                     index += 1;
+                }
+                // Only in the package manifest (section 3.5).
+                "expose" => {
+                    if !self.explicit || d.module != 0 || self.doc.parent_of(d.element) != root {
+                        return Err(static_error("XTSE0010", "xsl:expose is a child of xsl:package only"));
+                    }
+                    let selection = self.selection(d.element, false, "XTSE3022")?;
+                    self.exposes.push(selection);
                 }
                 // Known before any literal result element is compiled.
                 "namespace-alias" => aliases.push((self.namespace_alias(d.element)?, d.precedence)),
@@ -492,6 +527,10 @@ impl Compiler {
             }
         }
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
+        for (name, index) in &self.template_names {
+            let declared = named_visibility.iter().find(|(i, _)| i == index).and_then(|(_, v)| *v);
+            self.components.push(Component::new(Kind::Template, name.clone(), 0, *index, declared));
+        }
         self.accumulator_names = winners(&accumulators_named, "XTSE3350", "two accumulators are named")?;
         self.aliases = alias_winners(aliases)?;
         if !decimal_formats.is_empty() {
@@ -499,6 +538,7 @@ impl Compiler {
         }
         self.character_maps = self.character_maps_of(&character_maps)?;
         self.set_parts = self.set_names.iter().map(|_| Vec::new()).collect();
+        self.set_visibility = self.set_names.iter().map(|_| None).collect();
         self.declare_globals_and_functions(decls)?;
         self.enter(0);
         let default_mode = self.default_mode(root)?;
@@ -550,8 +590,8 @@ impl Compiler {
                             "attribute-set" => self.attribute_set_declaration(child)?,
                             "key" => self.key_declaration(child)?,
                             "accumulator" => accumulators.push(Some(self.accumulator_declaration(child)?)),
-                            // Read before the declarations, with the names (Compiler::character_maps_of).
-                            "decimal-format" | "character-map" => {}
+                            // Read before the declarations, with the names.
+                            "decimal-format" | "character-map" | "expose" => {}
                             d if DECLARATIONS_TO_COME.contains(&d) => return Err(not_yet(&format!("xsl:{d}"))),
                             _ => return Err(static_error("XTSE0010", format!("xsl:{local} is not a declaration"))),
                         }
@@ -578,11 +618,21 @@ impl Compiler {
         for (g, global) in globals.iter_mut().enumerate() {
             global.visible = self.global_wins.get(g).copied().unwrap_or(true);
         }
+        self.visibilities()?;
+        let exported = |kind: Kind, index: usize| self.components.iter().any(|c| c.kind == kind && c.index == index && c.visibility.exported());
+        // An xsl:stylesheet's functions can all be the initial function, as they could before there were packages.
+        for (f, function) in functions.iter_mut().enumerate() {
+            function.initial = !self.explicit || exported(Kind::Function, f);
+        }
+        let template_names: Vec<(QNameValue, usize)> = self.template_names.iter().filter(|(_, t)| exported(Kind::Template, *t)).cloned().collect();
+        let is_initial = |n: &QNameValue| n.uri == XSLT_NAMESPACE && n.local == "initial-template";
+        let private_initial_template = self.template_names.iter().any(|(n, _)| is_initial(n)) && !template_names.iter().any(|(n, _)| is_initial(n));
         let modes = self.modes(default_mode)?;
         let rules = std::mem::take(&mut self.rules).into_iter().map(|(r, _)| r).collect();
         Ok(Stylesheet {
             templates,
-            template_names: self.template_names.clone(),
+            template_names,
+            private_initial_template,
             simplified: None,
             named_outputs,
             output,
@@ -1360,6 +1410,9 @@ impl Compiler {
                         ModeRef::Mode(self.mode_index(name))
                     }
                 };
+                if let ModeRef::Mode(m) = mode {
+                    self.refer_to_mode(m);
+                }
                 let params = self.with_params(e)?;
                 let sorts: Vec<u32> = self.children(e).into_iter().filter(|&c| self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "sort")).collect();
                 let sort = self.sort_keys(&sorts)?;
