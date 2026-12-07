@@ -45,6 +45,9 @@ pub struct StaticContext {
     /// The default collation (an absolute URI): what comparisons of strings and the functions called without a
     /// collation use. Whether it is supported is found when it is used (F&O 3.1 section 5.3.5).
     pub default_collation: String,
+    /// XPath 1.0 compatibility mode (section 2.1.1): the conversions of XPath 1.0 for the arguments of static
+    /// function calls, the operands of arithmetic and general comparisons (xpath::compat).
+    pub compatibility: bool,
 }
 
 /// The statically known decimal formats (XPath 3.1 section 2.1.1): the unnamed one, and the named ones by
@@ -78,6 +81,7 @@ impl Default for StaticContext {
             functions: None,
             decimal_formats: None,
             default_collation: CODEPOINT_COLLATION.to_owned(),
+            compatibility: false,
         }
     }
 }

@@ -38,6 +38,8 @@ pub(crate) struct EvalSetup {
     pub default_collation: String,
     /// The collations the evaluation can name (None: the default ones, no UCA implementation).
     pub collations: Option<Arc<Collations>>,
+    /// XPath 1.0 compatibility mode.
+    pub compatibility: bool,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -52,6 +54,7 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     if !setup.default_collation.is_empty() {
         sc.default_collation.clone_from(&setup.default_collation);
     }
+    sc.compatibility = setup.compatibility;
     let compiled = compile_xpath(expression, &sc)?;
     let mut dc = DynamicContext::default();
     if !setup.xml.is_empty() {

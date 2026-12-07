@@ -294,7 +294,7 @@ struct ValueComparison {
 
 /// The collation a comparison of strings uses: looked up only when strings are compared, so that an unsupported
 /// default collation is an error only where it is used (F&O 3.1 section 5.3.5).
-fn comparison_collation(uri: &Option<Arc<str>>, dc: &mut DynamicContext) -> Result<Arc<Collation>, XPathError> {
+pub(super) fn comparison_collation(uri: &Option<Arc<str>>, dc: &mut DynamicContext) -> Result<Arc<Collation>, XPathError> {
     match uri {
         None => Ok(Collation::codepoint()),
         Some(uri) => dc.collation(uri),

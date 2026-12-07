@@ -16,7 +16,7 @@ use crate::core::error::{Place, XPathError};
 use crate::xdm::item::{QNameValue, Sequence};
 
 /// def called with values, each converted to its parameter's type.
-fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+pub(super) fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
     for (i, value) in values.iter_mut().enumerate() {
         let ty = def.parameter(i).ok_or_else(|| XPathError::new("XPTY0004", "a function was given an argument it has no parameter for"))?;
         *value = coerce_argument(std::mem::take(value), ty)?;
@@ -54,8 +54,8 @@ pub fn make_function_call(def: Arc<FunctionDef>, args: Vec<ExprPtr>, site: CallS
 /// One step of an arrow chain: the function and the arguments that follow the value so far (a placeholder is
 /// None).
 pub enum ArrowStep {
-    /// A function of the library, by name.
-    Static { def: Arc<FunctionDef>, name: QNameValue, args: Vec<Option<ExprPtr>>, site: CallSite },
+    /// A function of the library, by name; compatible: the call is in XPath 1.0 compatibility mode.
+    Static { def: Arc<FunctionDef>, name: QNameValue, args: Vec<Option<ExprPtr>>, site: CallSite, compatible: bool },
     /// The function a variable reference or a parenthesized expression gives.
     Dynamic { function: ExprPtr, args: Vec<Option<ExprPtr>>, at: Place },
 }
@@ -70,12 +70,14 @@ impl Expr for ArrowChain {
         let mut value = self.operand.evaluate(dc, focus)?;
         for step in &self.steps {
             value = match step {
-                ArrowStep::Static { def, name, args, site } => {
+                ArrowStep::Static { def, name, args, site, compatible } => {
                     let values = evaluate_arguments(args, Some(value), dc, focus)?;
                     let result = if values.iter().any(Option::is_none) {
                         partial_application(builtin_item(def, name, values.len(), site, focus), values).map(|f| vec![f])
                     } else {
-                        invoke(def, values.into_iter().flatten().collect(), site, dc, focus)
+                        let mut values: Vec<Sequence> = values.into_iter().flatten().collect();
+                        let converted = if *compatible { super::compat::convert_arguments(def, &mut values) } else { Ok(()) };
+                        converted.and_then(|()| invoke(def, values, site, dc, focus))
                     };
                     result.map_err(|e| e.placed(site.at))?
                 }

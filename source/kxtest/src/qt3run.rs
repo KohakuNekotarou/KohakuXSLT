@@ -101,7 +101,8 @@ pub(crate) fn collations() -> Arc<Collations> {
 fn has(kind: &str, value: &str) -> bool {
     match kind {
         "feature" => {
-            matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation")
+            // xpath-1.0-compatibility: a case that depends on it is evaluated in that mode (compatibility_wanted).
+            matches!(value, "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation" | "xpath-1.0-compatibility")
                 || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
         }
         "xsd-version" => value == "1.1",
@@ -113,6 +114,11 @@ fn has(kind: &str, value: &str) -> bool {
         "unicode-normalization-form" => matches!(value, "NFC" | "NFD" | "NFKC" | "NFKD" | "FULLY-NORMALIZED"),
         _ => false,
     }
+}
+
+/// Whether the dependencies ask for XPath 1.0 compatibility mode.
+fn compatibility_wanted(dependencies: &[NodeRef]) -> bool {
+    dependencies.iter().any(|d| attribute(d, "type") == "feature" && trim(&attribute(d, "value")) == "xpath-1.0-compatibility" && trim(&attribute(d, "satisfied")) != "false")
 }
 
 /// None when the dependency is satisfied, else what is missing.
@@ -230,7 +236,13 @@ fn read_decimal_format(element: &NodeRef, formats: &mut DecimalFormats) -> Resul
 /// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
 /// $result.
 fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>) -> Result<Sequence, XPathError> {
+    evaluate_in_mode(env, text, options, result, query_base, false)
+}
+
+/// evaluate_in, in XPath 1.0 compatibility mode when compatibility.
+fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>, compatibility: bool) -> Result<Sequence, XPathError> {
     let mut sc = static_context_of(env);
+    sc.compatibility = compatibility;
     sc.base_uri = match query_base {
         Some(base) if !env.static_base_given => base.to_owned(),
         _ => env.base_uri.clone(),
@@ -439,8 +451,8 @@ impl Outcome {
     }
 }
 
-fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str) -> Outcome {
-    match evaluate_in(env, expression, options, None, Some(query_base)) {
+fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str, compatibility: bool) -> Outcome {
+    match evaluate_in_mode(env, expression, options, None, Some(query_base), compatibility) {
         Ok(value) => Outcome { value, ..Outcome::default() },
         Err(e) => Outcome {
             error: true,
@@ -970,6 +982,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
             }
             let expression = test.as_ref().map(NodeRef::string_value).unwrap_or_default();
             let mut verdict = dependencies.iter().find_map(unsatisfied).map(|missing| Verdict::new("n/a", missing));
+            let compatibility = compatibility_wanted(&dependencies);
             let mut env = None;
             if verdict.is_none() {
                 env = match &environment {
@@ -1006,7 +1019,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                 (None, Some(result), Some(env)) => match child_elements(result).first() {
                     None => Verdict::new("n/a", "no assertion"),
                     Some(assertion) => run_with_stack(CASE_STACK, || {
-                        let outcome = run_case(env, &expression, options, &set_base);
+                        let outcome = run_case(env, &expression, options, &set_base, compatibility);
                         judge_case(env, &outcome, assertion, options, &set_folder)
                     })
                     .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
@@ -1182,6 +1195,8 @@ mod tests {
   <test-case name="any-of"><test>1</test><result><any-of><assert-eq>2</assert-eq><assert-eq>1</assert-eq></any-of></result></test-case>
   <test-case name="all-of"><test>1</test><result><all-of><assert-eq>1</assert-eq><assert-type>xs:string</assert-type></all-of></result></test-case>
   <test-case name="not"><test>1</test><result><not><assert-eq>2</assert-eq></not></result></test-case>
+  <test-case name="compatibility"><dependency type="feature" value="xpath-1.0-compatibility"/><test>'3' + 1</test><result><assert-eq>4</assert-eq></result></test-case>
+  <test-case name="no-compatibility"><test>'3' + 1</test><result><error code="XPTY0004"/></result></test-case>
   <test-case name="dependency"><dependency type="feature" value="schemaImport"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="dependency-absent"><dependency type="feature" value="staticTyping" satisfied="false"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
   <test-case name="serialization"><test>1</test><result><serialization-matches>1</serialization-matches></result></test-case>
@@ -1252,6 +1267,8 @@ mod tests {
             ("any-of", "pass"),
             ("all-of", "fail"),
             ("not", "pass"),
+            ("compatibility", "pass"),
+            ("no-compatibility", "pass"),
             ("dependency", "n/a"),
             ("dependency-absent", "pass"),
             ("serialization", "n/a"),

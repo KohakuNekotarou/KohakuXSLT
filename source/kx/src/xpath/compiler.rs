@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
+use super::compat::{make_compat_arithmetic, make_compat_function_call, make_compat_general_compare, make_compat_unary};
 use super::context::{CODEPOINT_COLLATION, DynamicContext, Focus, StaticContext};
 use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
 use super::expr_call::{ArrowStep, make_arrow_chain, make_function_call};
@@ -362,6 +363,9 @@ impl<'a> Compiler<'a> {
         if ast.kind == AstKind::ValueCompare {
             return Ok(make_value_compare(op, left, right, collation, place_of(ast)));
         }
+        if self.sc.compatibility {
+            return Ok(make_compat_general_compare(op, left, right, self.namespaces.clone(), collation, place_of(ast)));
+        }
         Ok(make_general_compare(op, left, right, self.namespaces.clone(), collation, place_of(ast)))
     }
 
@@ -375,12 +379,14 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn arithmetic(&mut self, ast: &Ast) -> C {
         let ops = ast.ops.iter().map(|op| arith_op_of(op)).collect();
-        Ok(make_arithmetic(self.compile_all(&ast.children)?, ops, place_of(ast)))
+        let operands = self.compile_all(&ast.children)?;
+        Ok(if self.sc.compatibility { make_compat_arithmetic(operands, ops, place_of(ast)) } else { make_arithmetic(operands, ops, place_of(ast)) })
     }
 
     #[inline(never)]
     fn unary(&mut self, ast: &Ast) -> C {
-        Ok(make_unary(ast.text == "-", self.compile(&ast.children[0])?, place_of(ast)))
+        let operand = self.compile(&ast.children[0])?;
+        Ok(if self.sc.compatibility { make_compat_unary(ast.text == "-", operand, place_of(ast)) } else { make_unary(ast.text == "-", operand, place_of(ast)) })
     }
 
     /// A primary followed by predicates, lookups and argument lists (dynamic calls), one node applying them in turn.
@@ -459,7 +465,8 @@ impl<'a> Compiler<'a> {
         if args.iter().any(Option::is_none) {
             return Ok(make_partial_static_call(def, name, args, site, place_of(call)));
         }
-        Ok(make_function_call(def, args.into_iter().flatten().collect(), site, place_of(call)))
+        let args = args.into_iter().flatten().collect();
+        Ok(if self.sc.compatibility { make_compat_function_call(def, args, site, place_of(call)) } else { make_function_call(def, args, site, place_of(call)) })
     }
 
     /// The function name names with arity arguments (the name as the specification's prefix writes it, for a
@@ -498,7 +505,7 @@ impl<'a> Compiler<'a> {
             if call.kind == AstKind::FunctionCall {
                 let args = self.arguments(&call.children)?;
                 let (def, name, site) = self.find_function(call, args.len() + 1)?;
-                steps.push(ArrowStep::Static { def, name, args, site });
+                steps.push(ArrowStep::Static { def, name, args, site, compatible: self.sc.compatibility });
             } else {
                 // DynamicCall: the function expression, then the arguments.
                 let function = self.compile(&call.children[0])?;

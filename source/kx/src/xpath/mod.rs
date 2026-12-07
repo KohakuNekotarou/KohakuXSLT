@@ -2,6 +2,7 @@
 //! evaluator.
 
 pub mod ast;
+pub mod compat;
 pub mod compiler;
 pub mod context;
 pub mod describe;
@@ -43,6 +44,8 @@ pub mod subtype;
 pub mod text_decode;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod tests_compat;
 #[cfg(test)]
 mod tests_eval_binary;
 #[cfg(test)]
