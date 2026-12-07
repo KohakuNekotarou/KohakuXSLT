@@ -350,6 +350,8 @@ impl Compiler {
                 _ => OnNoMatch::TextOnlyCopy,
             };
             mode.fail_on_multiple = effective(&self.mode_decls, m, "on-multiple-match")? == Some("fail");
+            mode.warn_on_no_match = effective(&self.mode_decls, m, "warning-on-no-match")? == Some("yes");
+            mode.warn_on_multiple = effective(&self.mode_decls, m, "warning-on-multiple-match")? == Some("yes");
             let typed = effective(&self.mode_decls, m, "typed")?;
             mode.typed = matches!(typed, Some("yes" | "strict" | "lax"));
             if typed == Some("strict") && element_first[m] {

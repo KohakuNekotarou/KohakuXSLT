@@ -165,6 +165,12 @@ pub(crate) struct Mode {
     /// on-multiple-match="fail": XTDE0540 when rules of two templates with the same import precedence and priority
     /// match an item (section 6.4).
     pub fail_on_multiple: bool,
+    /// warning-on-no-match="yes" (section 6.6.1): a warning when templates are applied to an item no template rule
+    /// of the mode matches. "no" by default.
+    pub warn_on_no_match: bool,
+    /// warning-on-multiple-match="yes": a warning when rules of two templates with the same import precedence and
+    /// priority match an item. "no" by default.
+    pub warn_on_multiple: bool,
     /// typed="yes", "strict" or "lax" (section 6.6.3): the elements and attributes xsl:apply-templates selects in it
     /// are to be typed, and this processor's are all untyped (XTTE3100).
     pub typed: bool,

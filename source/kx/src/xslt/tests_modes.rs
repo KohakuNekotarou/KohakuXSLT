@@ -2,7 +2,7 @@
 //! expectations are the specification's and xslt30-test's (mode, match, built-in-templates, error).
 
 use super::eval::Initial;
-use super::test_helpers::{XSL, run_modules, run_xsl, run_xsl_configured, run_xsl_messages};
+use super::test_helpers::{XSL, run_modules, run_options, run_xsl, run_xsl_configured, run_xsl_messages};
 use crate::xdm::item::QNameValue;
 
 fn sheet(body: &str) -> String {
@@ -212,4 +212,53 @@ fn template_mode_tokens() {
     assert_eq!(t("a b a"), "XTSE0550");
     assert_eq!(t("u:a"), "XTSE0280");
     assert_eq!(t("a f:b Q{urn:q}c"), "x");
+}
+
+/// The warnings of a transformation (Results::warnings).
+fn warnings_of(xsl: &str, source: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    run_options(xsl, Some(source), &super::CompileOptions::default(), |results| warnings = results.warnings.clone());
+    warnings
+}
+
+#[test]
+fn a_mode_warns_when_no_rule_matches() {
+    // Section 6.6.1, warning-on-no-match="yes": a warning when templates are applied to an item no template rule
+    // matches. One for the mode, however many items there are; none by default, and none with "no".
+    let xsl = |mode: &str| format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'>{mode}<xsl:template match='/'><out><xsl:apply-templates/></out></xsl:template></xsl:stylesheet>");
+    let source = "<a><b/><b/><b/></a>";
+    let warned = warnings_of(&xsl("<xsl:mode warning-on-no-match='yes'/>"), source);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("no template rule of the unnamed mode"), "{warned:?}");
+    assert!(warnings_of(&xsl(""), source).is_empty());
+    assert!(warnings_of(&xsl("<xsl:mode warning-on-no-match='no'/>"), source).is_empty());
+    // A named mode is named, and each mode warns for itself.
+    let two = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:mode warning-on-no-match='yes'/><xsl:mode name='m' warning-on-no-match='yes'/><xsl:mode name='quiet'/><xsl:template match='/'><out><xsl:apply-templates/><xsl:apply-templates mode='m'/><xsl:apply-templates mode='quiet'/></out></xsl:template></xsl:stylesheet>");
+    let warned = warnings_of(&two, source);
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(warned[1].contains("the mode m"), "{warned:?}");
+    // xsl:next-match that finds no other rule is no xsl:apply-templates.
+    let next = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:mode warning-on-no-match='yes'/><xsl:template match='/'><out><xsl:apply-templates/></out></xsl:template><xsl:template match='a'><xsl:next-match/></xsl:template></xsl:stylesheet>");
+    assert!(warnings_of(&next, "<a/>").is_empty());
+}
+
+#[test]
+fn a_mode_warns_when_two_rules_match() {
+    // Section 6.6.1, warning-on-multiple-match="yes": a warning when rules of two templates with the same import
+    // precedence and priority match an item; the last one is used (section 6.4). One for a rule, not one an item.
+    let xsl = |mode: &str, priority: &str| format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'>{mode}<xsl:template match='/'><out><xsl:apply-templates select='a/b'/></out></xsl:template><xsl:template match='b'>1</xsl:template><xsl:template match='b'{priority}>2</xsl:template></xsl:stylesheet>");
+    let source = "<a><b/><b/><b/></a>";
+    let mut out = String::new();
+    let mut warned = Vec::new();
+    out.push_str(&run_options(&xsl("<xsl:mode warning-on-multiple-match='yes'/>", ""), Some(source), &super::CompileOptions::default(), |results| warned = results.warnings.clone()));
+    assert_eq!(out, "<out>222</out>");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("more than one template rule of the unnamed mode"), "{warned:?}");
+    assert!(warnings_of(&xsl("", ""), source).is_empty());
+    assert!(warnings_of(&xsl("<xsl:mode warning-on-multiple-match='no'/>", ""), source).is_empty());
+    // A higher priority decides: nothing to warn of.
+    assert!(warnings_of(&xsl("<xsl:mode warning-on-multiple-match='yes'/>", " priority='2'"), source).is_empty());
+    // on-multiple-match="fail" is the error, with or without the warning asked for.
+    let failing = xsl("<xsl:mode on-multiple-match='fail' warning-on-multiple-match='yes'/>", "");
+    assert_eq!(run_xsl(&failing, Some(source)), "XTDE0540");
 }

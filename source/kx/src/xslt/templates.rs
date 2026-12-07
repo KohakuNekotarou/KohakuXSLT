@@ -207,10 +207,11 @@ impl Transformer {
             }
         }
         if let Some((place, r)) = chosen
-            && s.modes[mode].fail_on_multiple
+            && (s.modes[mode].fail_on_multiple || s.modes[mode].warn_on_multiple)
         {
             // Section 6.4: on-multiple-match="fail" - another template's rule of the same import precedence and
-            // priority (they come next in the mode's order) matching too is XTDE0540.
+            // priority (they come next in the mode's order) matching too is XTDE0540. Section 6.6.1: with
+            // warning-on-multiple-match="yes" and no such error, it is warned of.
             let chosen_rule = &s.rules[r];
             for &other in &s.modes[mode].rules[place + 1..] {
                 let o = &s.rules[other];
@@ -218,7 +219,11 @@ impl Transformer {
                     break;
                 }
                 if o.template != chosen_rule.template && !imported.as_ref().is_some_and(|range| !range.contains(&o.precedence)) && self.rule_matches(o, &item, ctx)? {
-                    return Err(XPathError::new("XTDE0540", "the rules of two templates with the same import precedence and priority match the item"));
+                    if s.modes[mode].fail_on_multiple {
+                        return Err(XPathError::new("XTDE0540", "the rules of two templates with the same import precedence and priority match the item"));
+                    }
+                    ctx.state.warn((mode, Some(r)), || format!("more than one template rule of {} with the same import precedence and priority matches an item; the last one is used", self.mode_text(mode)));
+                    break;
                 }
             }
         }
@@ -230,12 +235,26 @@ impl Transformer {
                 self.invoke(&s.templates[s.rules[r].template], normal, tunnel.clone(), ctx, out)
             }
             None => {
+                // Section 6.6.1, warning-on-no-match: for templates applied, not for xsl:next-match and
+                // xsl:apply-imports finding no other rule.
+                if s.modes[mode].warn_on_no_match && from == 0 && imported.is_none() {
+                    ctx.state.warn((mode, None), || format!("no template rule of {} matches an item templates are applied to; the built-in rule is used", self.mode_text(mode)));
+                }
                 ctx.rule = None;
                 self.built_in(&item, mode, normal, tunnel, ctx, out)
             }
         };
         (ctx.mode, ctx.rule) = saved;
         result
+    }
+
+    /// A mode as a warning names it.
+    fn mode_text(&self, mode: usize) -> String {
+        match self.stylesheet.mode_names.get(mode).and_then(|name| name.as_ref()) {
+            Some(name) if name.uri.is_empty() => format!("the mode {}", name.local),
+            Some(name) => format!("the mode Q{{{}}}{}", name.uri, name.local),
+            None => "the unnamed mode".to_owned(),
+        }
     }
 
     /// Whether item matches one of the rule's patterns.

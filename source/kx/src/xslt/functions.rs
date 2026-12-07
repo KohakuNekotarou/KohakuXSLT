@@ -23,6 +23,14 @@ pub(crate) enum GlobalSlot {
     Done(Sequence),
 }
 
+/// The warnings given, and what each was given for (a mode, and the rule chosen among several or None for no rule):
+/// one warning for each, however many items it happens with.
+#[derive(Default)]
+struct Warnings {
+    lines: Vec<String>,
+    given: HashSet<(usize, Option<usize>)>,
+}
+
 /// The state of one transformation, which XSLT's functions and the stylesheet functions reach through the dynamic
 /// context: the transformation itself, the global variables' values, the messages written.
 pub(crate) struct XsltState {
@@ -31,6 +39,7 @@ pub(crate) struct XsltState {
     current: Mutex<Vec<Option<Item>>>,
     globals: Mutex<Vec<GlobalSlot>>,
     messages: Mutex<Vec<Message>>,
+    warnings: Mutex<Warnings>,
     selections: Mutex<Selections>,
     /// The attribute sets being evaluated (section 9.11).
     attribute_sets: Mutex<Vec<usize>>,
@@ -80,6 +89,7 @@ impl XsltState {
             current: Mutex::default(),
             globals: Mutex::new(globals),
             messages: Mutex::default(),
+            warnings: Mutex::default(),
             selections: Mutex::default(),
             attribute_sets: Mutex::default(),
             results: Mutex::default(),
@@ -152,6 +162,18 @@ impl XsltState {
 
     pub(crate) fn take_messages(&self) -> Vec<Message> {
         std::mem::take(&mut *lock(&self.messages))
+    }
+
+    /// Gives the warning text makes, unless one was given for the same thing already.
+    pub(crate) fn warn(&self, about: (usize, Option<usize>), text: impl FnOnce() -> String) {
+        let mut warnings = lock(&self.warnings);
+        if warnings.given.insert(about) {
+            warnings.lines.push(text());
+        }
+    }
+
+    pub(crate) fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.warnings).lines)
     }
     /// An XPath expression's evaluation begins with item as its context item.
     pub(crate) fn push_current(&self, item: Option<Item>) {

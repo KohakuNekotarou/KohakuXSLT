@@ -437,6 +437,8 @@ struct Outcome {
     principal: Sequence,
     serialized: Option<Result<String, XPathError>>,
     messages: Vec<Message>,
+    /// The warnings the transformation gave (assert-warning).
+    warnings: Vec<String>,
     /// output/@result-var: the variable an assert has the raw result in.
     result_var: String,
     /// The base output URI the case ran with, against which assert-result-document's uri is resolved.
@@ -604,7 +606,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: &Path) -> Outcome {
         Ok(results) => {
             let serialized = Some(transformer.serialize(&results, &mut dc));
             let secondary = results.secondary.iter().map(|s| Secondary { uri: s.uri.clone(), items: s.items.clone(), serialized: transformer.serialize_secondary(s, &mut dc) }).collect();
-            Outcome { error: None, principal: results.principal, serialized, messages: results.messages, result_var: test.result_var.clone(), base_output_uri: test.base_output_uri.clone(), secondary }
+            Outcome { error: None, principal: results.principal, serialized, messages: results.messages, warnings: results.warnings, result_var: test.result_var.clone(), base_output_uri: test.base_output_uri.clone(), secondary }
         }
         Err(e) => fail(e),
     }
@@ -720,6 +722,7 @@ impl Judge<'_> {
                     t => t,
                 }
             }
+            "assert-warning" if !self.outcome.warnings.is_empty() => Tri::True,
             "assert-warning" => self.note("a warning"),
             "assert-message" => {
                 let messages: Vec<Sequence> = self.outcome.messages.iter().map(|m| m.content.clone()).collect();

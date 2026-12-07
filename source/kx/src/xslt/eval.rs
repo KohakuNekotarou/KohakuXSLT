@@ -84,6 +84,9 @@ pub struct Results {
     /// The secondary results, in the order they were made.
     pub secondary: Vec<SecondaryResult>,
     pub messages: Vec<Message>,
+    /// The warnings a mode was asked to give (section 6.6.1, warning-on-no-match and warning-on-multiple-match):
+    /// one line each, in English.
+    pub warnings: Vec<String>,
 }
 
 /// One transformation of a compiled stylesheet: what it starts with and how.
@@ -149,13 +152,13 @@ impl Transformer {
         dc.extension = saved;
         dc.end_outer();
         let outputs = state.take_outputs();
-        result.and_then(|principal| Self::results(principal, outputs, state.take_messages()))
+        result.and_then(|principal| Self::results(principal, outputs, state.take_messages(), state.take_warnings()))
     }
 
     /// The results: the secondary results, and the principal result - the result document for the base output URI
     /// when there is one and the raw principal result is empty (XTDE1490 when it is not: an initial final result tree
     /// was made implicitly, section 25.2).
-    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>, messages: Vec<Message>) -> Result<Results, XPathError> {
+    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>, messages: Vec<Message>, warnings: Vec<String>) -> Result<Results, XPathError> {
         let mut secondary = Vec::new();
         let mut instead = None;
         for (result, is_principal) in outputs {
@@ -167,8 +170,8 @@ impl Transformer {
         }
         let empty = principal.iter().all(|i| matches!(i, Item::Node(n) if n.kind() == NodeKind::Document && n.doc.first_child_of(n.index) == Document::NONE));
         match instead {
-            None => Ok(Results { principal, principal_format: None, secondary, messages }),
-            Some(r) if empty => Ok(Results { principal: r.items, principal_format: Some(r.format), secondary, messages }),
+            None => Ok(Results { principal, principal_format: None, secondary, messages, warnings }),
+            Some(r) if empty => Ok(Results { principal: r.items, principal_format: Some(r.format), secondary, messages, warnings }),
             Some(r) => Err(XPathError::new("XTDE1490", format!("the principal result and a result document are both written to {}", r.uri))),
         }
     }
