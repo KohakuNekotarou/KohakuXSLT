@@ -106,26 +106,25 @@ pub(super) fn fixed(avt: &Avt) -> Option<String> {
 }
 
 impl Compiler {
-    /// The xsl:sort children of e that come first, before anything else of its content (comments, processing
-    /// instructions and whitespace text among them set aside), and the rest of its children.
+    /// The xsl:sort children of e that come first, before anything else of its content - the comments, processing
+    /// instructions and whitespace text before each set aside (whitespace text right before an xsl:sort goes
+    /// whatever xml:space says, section 4.3) - and the children after the last of them.
     pub(super) fn leading_sorts(&self, e: u32) -> (Vec<u32>, Vec<u32>) {
+        let children = self.children(e);
         let mut sorts = Vec::new();
-        let mut rest = Vec::new();
-        for child in self.children(e) {
-            if rest.is_empty() {
-                match self.doc.kind_of(child) {
-                    NodeKind::Element if self.name(child) == (XSLT_NAMESPACE, "sort") => {
-                        sorts.push(child);
-                        continue;
-                    }
-                    NodeKind::Comment | NodeKind::ProcessingInstruction => continue,
-                    NodeKind::Text if self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => continue,
-                    _ => {}
+        let mut end = 0;
+        for (i, &child) in children.iter().enumerate() {
+            match self.doc.kind_of(child) {
+                NodeKind::Element if self.name(child) == (XSLT_NAMESPACE, "sort") => {
+                    sorts.push(child);
+                    end = i + 1;
                 }
+                NodeKind::Comment | NodeKind::ProcessingInstruction => {}
+                NodeKind::Text if self.doc.text_of(child).chars().all(xmlchars::is_whitespace) => {}
+                _ => break,
             }
-            rest.push(child);
         }
-        (sorts, rest)
+        (sorts, children[end..].to_vec())
     }
 
     /// A sort key specification (section 13.1): the xsl:sort elements sorts, in order. XTSE1015 for select with

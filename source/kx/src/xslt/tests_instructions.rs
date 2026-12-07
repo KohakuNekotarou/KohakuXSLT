@@ -282,3 +282,18 @@ fn message_content_errors() {
     assert_eq!(run("<xsl:message terminate='yes' select='1 div 0'/>"), "XTMM9000");
     assert_eq!(run("<xsl:message terminate='maybe'>x</xsl:message>"), "XTDE0030");
 }
+
+#[test]
+fn a_prefix_bound_to_another_namespace_gets_a_number() {
+    // Section 5.7.3 (namespace fixup): the prefix chosen keeps the one written as its stem.
+    assert_eq!(
+        run("<out xmlns:p='urn:a'><xsl:attribute name='p:x' namespace='urn:b'>v</xsl:attribute></out>"),
+        "<out xmlns:p=\"urn:a\" xmlns:p_1=\"urn:b\" p_1:x=\"v\"/>"
+    );
+    assert_eq!(
+        run("<out xmlns:p='urn:a' xmlns:p_1='urn:c'><xsl:attribute name='p:x' namespace='urn:b'>v</xsl:attribute></out>"),
+        "<out xmlns:p=\"urn:a\" xmlns:p_1=\"urn:c\" xmlns:p_2=\"urn:b\" p_2:x=\"v\"/>"
+    );
+    // No prefix written: ns and a number.
+    assert_eq!(run("<out><xsl:attribute name='x' namespace='urn:b'>v</xsl:attribute></out>"), "<out xmlns:ns0=\"urn:b\" ns0:x=\"v\"/>");
+}

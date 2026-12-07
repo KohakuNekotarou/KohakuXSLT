@@ -985,8 +985,9 @@ impl Parser {
             self.take();
             return Ok(self.make(AstKind::Empty, open));
         }
-        let inner = self.expr()?;
+        let mut inner = self.expr()?;
         self.expect_symbol(")")?;
+        inner.parenthesized = true;
         Ok(inner)
     }
 

@@ -188,6 +188,14 @@ fn patterns_through_their_equivalent_expression() {
     for bad in ["count(b)", "b/..", "following-sibling::b", "root(.)", "doc(concat('a', 'b'))", "f:g()", "'b'", "b/.", "b | .[true()]", ".[true()] | .", "(.[true()])"] {
         assert_eq!(one("", bad, two_b), "XTSE0340", "{bad}");
     }
+    // A call or a variable begins a path; later in one it is a pattern only in parentheses (section 5.5.2).
+    let keyed = |pattern: &str| one("<xsl:key name='k' match='*' use='1'/>", pattern, two_b);
+    for bad in ["/key('k', 1)//b", "doc/key('k', 1)", "doc//id('x')", "b/$v", "/id('x')"] {
+        assert_eq!(keyed(bad), "XTSE0340", "{bad}");
+    }
+    for good in ["key('k', 1)//b", "key('k', 1)[1]/b", "doc/(key('k', 1))", "/(key('k', 1))//b", "(key('k', 1))/b | b"] {
+        assert_ne!(keyed(good), "XTSE0340", "{good}");
+    }
     // key() naming no key: its error (XTDE1260) makes the pattern match nothing.
     assert_eq!(one("", "key('k', 'v')", two_b), "");
 }

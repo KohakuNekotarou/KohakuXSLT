@@ -184,12 +184,14 @@ impl TreeOut {
         making.iter().rev().chain(self.bindings.iter().rev()).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str()).filter(|u| prefix.is_empty() || !u.is_empty())
     }
 
-    /// A prefix for uri that is not bound to another URI.
-    fn free_prefix(&self, uri: &str, making: &[(String, String)]) -> String {
+    /// A prefix for uri that is not bound to another URI: one bound to it already, or a new one - wanted (the
+    /// prefix written, bound to another URI) with a number after it, ns and a number when none was written.
+    fn free_prefix(&self, wanted: &str, uri: &str, making: &[(String, String)]) -> String {
         if let Some((p, _)) = making.iter().chain(self.bindings.iter()).find(|(p, u)| u == uri && !p.is_empty() && self.bound(p, making) == Some(uri)) {
             return p.clone();
         }
-        (0..).map(|n| format!("ns{n}")).find(|p| self.bound(p, making).is_none()).unwrap_or_default()
+        let numbered = |n: u32| if wanted.is_empty() { format!("ns{n}") } else { format!("{wanted}_{}", n + 1) };
+        (0..).map(numbered).find(|p| self.bound(p, making).is_none()).unwrap_or_default()
     }
 
     /// Writes the start tag held: its namespace declarations made complete (section 5.7.3, namespace fixup).
@@ -231,7 +233,7 @@ impl TreeOut {
         if element_bound != name.uri {
             let declared_here = making.iter().any(|(q, u)| *q == name.prefix && !u.is_empty() && !restored.contains(q));
             if declared_here {
-                name.prefix = self.free_prefix(&name.uri, &making);
+                name.prefix = self.free_prefix(&name.prefix, &name.uri, &making);
             }
             if self.bound(&name.prefix, &making) != Some(name.uri.as_str()) {
                 make(&mut making, &mut restored, &name.prefix, &name.uri);
@@ -243,7 +245,7 @@ impl TreeOut {
             if an.uri.is_empty() {
                 an.prefix.clear();
             } else if an.prefix.is_empty() || self.bound(&an.prefix, &making).is_some_and(|u| u != an.uri) {
-                an.prefix = self.free_prefix(&an.uri, &making);
+                an.prefix = self.free_prefix(&an.prefix, &an.uri, &making);
                 if self.bound(&an.prefix, &making).is_none() {
                     make(&mut making, &mut restored, &an.prefix, &an.uri);
                 }

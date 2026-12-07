@@ -186,3 +186,15 @@ fn large_sorts_are_n_log_n() {
         assert!(started.elapsed().as_secs_f64() < 2.0, "{:?}", started.elapsed());
     }
 }
+
+#[test]
+fn whitespace_after_the_sorts_is_content_where_it_is_preserved() {
+    // Section 4.3: whitespace text right before an xsl:sort goes whatever xml:space says; what follows the last
+    // xsl:sort is content, kept under xml:space="preserve".
+    let made = |content: &str| run_xsl(&sheet(&format!("<xsl:template match='/'><o><xsl:for-each select='doc/e' xml:space='preserve'>{content}</xsl:for-each></o></xsl:template>")), Some(SOURCE));
+    assert_eq!(made(" <xsl:sort select='@n'/> <xsl:sort select='@s'/>\t"), "<o>\t\t\t\t</o>");
+    assert_eq!(made(" <xsl:sort select='@n'/><!--c--> <xsl:value-of select='@s'/>"), "<o> a d c b</o>");
+    assert_eq!(made("<!--c--> <xsl:value-of select='@s'/>"), "<o> b a c d</o>");
+    // Without xml:space="preserve" it is stripped.
+    assert_eq!(run_xsl(&sheet("<xsl:template match='/'><o><xsl:for-each select='doc/e'> <xsl:sort select='@n'/> </xsl:for-each></o></xsl:template>"), Some(SOURCE)), "<o/>");
+}

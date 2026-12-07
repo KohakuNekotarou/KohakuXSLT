@@ -308,6 +308,9 @@ pub struct Ast {
     /// A step whose axis is written out (child::x), not implied by the abbreviated syntax (x, @x, ..): XSLT patterns
     /// tell them apart (section 5.5.3).
     pub explicit_axis: bool,
+    /// Written in parentheses, which the tree does not otherwise show: XSLT patterns tell a/(key('k', 1)) from
+    /// a/key('k', 1) (section 5.5.2).
+    pub parenthesized: bool,
     pub test: Option<Box<NodeTest>>,
     pub seq_type: Option<Box<SequenceType>>,
     /// Where it is in the expression: its first token, an operator's own token for an operator node (1-based, the
@@ -318,7 +321,7 @@ pub struct Ast {
 
 impl Ast {
     pub fn new(kind: AstKind) -> Self {
-        Self { kind, text: String::new(), name: QName::default(), children: Vec::new(), ops: Vec::new(), axis: Axis::Child, explicit_axis: false, test: None, seq_type: None, line: 0, column: 0 }
+        Self { kind, text: String::new(), name: QName::default(), children: Vec::new(), ops: Vec::new(), axis: Axis::Child, explicit_axis: false, parenthesized: false, test: None, seq_type: None, line: 0, column: 0 }
     }
 }
 

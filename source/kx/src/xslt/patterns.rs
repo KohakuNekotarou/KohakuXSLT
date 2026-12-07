@@ -79,23 +79,26 @@ const PATTERN_FUNCTIONS: &[&str] = &["doc", "id", "element-with-id", "key", "roo
 /// Checks that a (an alternative of a pattern, its parentheses gone as the parser drops them) is a selection pattern
 /// of section 5.5.2's grammar (XTSE0340): unions, intersections and differences of paths, whose steps are steps on
 /// the forward axes of PATTERN_AXES or parenthesized patterns, a path beginning with '/', a variable or a call of
-/// PATTERN_FUNCTIONS whose arguments are variables and literals. (A variable
-/// or call later in a path is let through: written in parentheses it is a pattern, and the parser keeps no trace of
-/// them.)
+/// PATTERN_FUNCTIONS whose arguments are variables and literals. A variable or call begins a path (RootedPath);
+/// later in one it is a pattern only in parentheses (ParenthesizedExprP).
 fn check_selection(ast: &Ast, text: &str) -> Result<(), XPathError> {
-    let mut pending = vec![ast];
-    while let Some(a) = pending.pop() {
+    // With each part, whether a path begins there.
+    let mut pending = vec![(ast, true)];
+    while let Some((a, begins)) = pending.pop() {
+        let begins = begins || a.parenthesized;
         match a.kind {
-            AstKind::Union | AstKind::IntersectExcept | AstKind::Path => pending.extend(a.children.iter().map(|c| c.as_ref())),
-            AstKind::Root | AstKind::VarRef => {}
+            AstKind::Union | AstKind::IntersectExcept => pending.extend(a.children.iter().map(|c| (c.as_ref(), true))),
+            AstKind::Path => pending.extend(a.children.iter().enumerate().map(|(i, c)| (c.as_ref(), i == 0))),
+            AstKind::Root => {}
+            AstKind::VarRef if begins => {}
             AstKind::Step if PATTERN_AXES.contains(&a.axis) => {}
-            AstKind::FunctionCall if is_fn(&a.name) && PATTERN_FUNCTIONS.contains(&a.name.local.as_str()) => {
+            AstKind::FunctionCall if begins && is_fn(&a.name) && PATTERN_FUNCTIONS.contains(&a.name.local.as_str()) => {
                 let literal = |c: &Ast| matches!(c.kind, AstKind::VarRef | AstKind::String | AstKind::Integer | AstKind::Decimal | AstKind::Double);
                 if !a.children.iter().all(|c| literal(c)) || (a.name.local == "root" && !a.children.is_empty()) {
                     return Err(not_a_pattern(text));
                 }
             }
-            AstKind::Postfix if a.children.len() > 1 && a.children[1..].iter().all(|c| c.kind == AstKind::Predicate) => pending.push(&a.children[0]),
+            AstKind::Postfix if a.children.len() > 1 && a.children[1..].iter().all(|c| c.kind == AstKind::Predicate) => pending.push((&a.children[0], begins)),
             _ => return Err(not_a_pattern(text)),
         }
     }
@@ -185,6 +188,7 @@ fn copy_ast(a: &Ast) -> Ast {
         copy.ops.clone_from(&node.ops);
         copy.axis = node.axis;
         copy.explicit_axis = node.explicit_axis;
+        copy.parenthesized = node.parenthesized;
         copy.test.clone_from(&node.test);
         copy.seq_type.clone_from(&node.seq_type);
         (copy.line, copy.column) = (node.line, node.column);
