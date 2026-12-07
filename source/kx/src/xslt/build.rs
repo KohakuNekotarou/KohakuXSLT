@@ -48,6 +48,9 @@ pub(super) struct Build {
     /// xsl:apply-imports stays within its instance.
     pub precedences: u32,
     pub libraries: Vec<super::instructions::LibraryLocal>,
+    /// The function declarations a lookup by name in a library package is bound to (section 3.5.3.6): where the
+    /// body of each stands among functions - an override moves it.
+    pub function_decls: Vec<usize>,
     /// The packages being compiled, the outermost first: each one's name and version (XTSE3005 for one that would
     /// use itself).
     pub using: Vec<(String, super::package_version::PackageVersion)>,
@@ -112,6 +115,21 @@ impl Build {
 
     /// The stylesheet, when every instance has finished: each mode's rules, the one to choose first first - the
     /// highest import precedence, then priority, then the last declared (section 6.4).
+    /// The number, among function_decls, of the declaration whose body stands at place.
+    pub(super) fn function_decl(&mut self, place: usize) -> usize {
+        self.function_decls.iter().position(|&p| p == place).unwrap_or_else(|| {
+            self.function_decls.push(place);
+            self.function_decls.len() - 1
+        })
+    }
+
+    /// The body of the function at from stands at to from now on.
+    pub(super) fn function_moved(&mut self, from: usize, to: usize) {
+        if let Some(place) = self.function_decls.iter_mut().find(|place| **place == from) {
+            *place = to;
+        }
+    }
+
     pub(super) fn finish(self, top: Top) -> Result<Stylesheet, XPathError> {
         let templates = filled(self.templates, "a template")?;
         for (t, passed) in &self.calls {
@@ -157,6 +175,7 @@ impl Build {
             keys: self.keys,
             accumulators: self.accumulators,
             libraries: self.libraries,
+            function_decls: self.function_decls,
         })
     }
 }

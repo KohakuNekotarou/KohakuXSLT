@@ -57,6 +57,9 @@ pub struct Stylesheet {
     pub(crate) accumulators: Vec<super::accumulators::Accumulator>,
     /// What is local to each library package (section 3.5.5).
     pub(crate) libraries: Vec<LibraryLocal>,
+    /// Where among functions the body of each function declaration that a lookup by name in a library package is
+    /// bound to stands (section 3.5.3.6).
+    pub(crate) function_decls: Vec<usize>,
 }
 
 /// What a library package has for itself (section 3.5.5): its output definitions, and its whitespace stripping for

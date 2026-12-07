@@ -581,6 +581,9 @@ impl Compiler {
             let place = self.bases.functions + index;
             let signature = Some(Arc::new((types.clone(), result.clone())));
             self.components.push(Component { signature, ..Component::new(Kind::Function, name.clone(), types.len(), place, function_visibility[index]) });
+            if self.instance != 0 {
+                super::packages::bind_dynamically(&mut self.build, &mut library, &name, &types, &result, place, function_visibility[index] == Some(Visibility::Abstract));
+            }
             library.add(FunctionDef {
                 uri: name.uri,
                 local: name.local,

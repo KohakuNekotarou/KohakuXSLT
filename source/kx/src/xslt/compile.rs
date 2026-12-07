@@ -212,6 +212,8 @@ pub(super) struct Compiler {
     /// The attribute sets and the modes accepted from used packages, each with its place in the tables.
     pub(super) accepted_sets: Vec<(QNameValue, usize)>,
     pub(super) accepted_modes: Vec<(QNameValue, usize)>,
+    /// Whether the declaration being compiled is a template rule in xsl:override (XTSE3460 for xsl:apply-imports).
+    pub(super) override_rule: bool,
     /// The place in Stylesheet::accumulators of the first accumulator of accumulator_names.
     pub(super) accumulator_base: usize,
     /// The place in the tables of each attribute set of set_names, and for one declared in an xsl:override the
@@ -342,6 +344,7 @@ impl Compiler {
             accepted_sets: Vec::new(),
             accepted_modes: Vec::new(),
             accumulator_base: 0,
+            override_rule: false,
             set_places: Vec::new(),
             set_originals: Vec::new(),
             overriding: Vec::new(),
@@ -415,6 +418,7 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
         keys: Vec::new(),
         accumulators: Vec::new(),
         libraries: Vec::new(),
+        function_decls: Vec::new(),
     }))
 }
 
@@ -1576,6 +1580,9 @@ impl Compiler {
                 Instr::CallTemplate { template, params }
             }
             "next-match" => Instr::NextMatch { params: self.with_params(e)? },
+            "apply-imports" if self.override_rule => {
+                return Err(static_error("XTSE3460", "xsl:apply-imports is in a template rule of xsl:override: xsl:next-match invokes the rule overridden"));
+            }
             "apply-imports" => Instr::ApplyImports { params: self.with_params(e)? },
             "for-each-group" => self.for_each_group(e)?,
             "merge" => self.merge(e)?,

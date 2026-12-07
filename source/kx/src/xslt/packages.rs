@@ -309,6 +309,25 @@ pub(super) fn accept(components: Vec<Component>, accepts: &[Selection]) -> Resul
     Ok(out)
 }
 
+/// In a library package, makes the function at place - of that name, with those types - what a lookup by name finds
+/// there when an expression is evaluated (section 3.5.3.6): the function as the package has it, whatever package
+/// overrides it later; none for an abstract one. (The top-level package needs none of it: nothing overrides what
+/// it has.)
+pub(super) fn bind_dynamically(build: &mut super::build::Build, library: &mut crate::xpath::functions::FunctionLibrary, name: &QNameValue, params: &[SeqTypeC], result: &SeqTypeC, place: usize, abstract_one: bool) {
+    let def = (!abstract_one).then(|| {
+        let decl = build.function_decl(place);
+        FunctionDef {
+            uri: name.uri.clone(),
+            local: name.local.clone(),
+            params: params.to_vec(),
+            result: result.clone(),
+            variadic: false,
+            implementation: Box::new(move |call, args| super::globals::call_declared_function(decl, call, args)),
+        }
+    });
+    library.add_dynamic(&name.uri, &name.local, params.len(), def);
+}
+
 /// A selection of every component of a kind, as xsl:stylesheet exposes its named templates and modes.
 pub(super) fn all_of(kind: Kind, visibility: Visibility) -> Selection {
     Selection { kind: Some(kind), tokens: vec![NameToken::All], visibility }
@@ -414,6 +433,9 @@ impl Compiler {
                 if let Some(signature) = &c.signature {
                     let place = c.index;
                     let mut library = (*self.library).clone();
+                    if self.instance != 0 {
+                        bind_dynamically(&mut self.build, &mut library, &c.name, &signature.0, &signature.1, place, c.visibility == Visibility::Abstract);
+                    }
                     library.add(FunctionDef {
                         uri: c.name.uri.clone(),
                         local: c.name.local.clone(),

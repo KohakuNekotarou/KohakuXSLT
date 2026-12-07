@@ -61,6 +61,38 @@ fn original_escapes_as_item() {
     assert_eq!(overriding(LIB, names, "<xsl:value-of select='f:price(1)'/>"), "26");
     // Outside the overriding declaration the name is unknown.
     assert_eq!(overriding(LIB, "", "<xsl:value-of select='xsl:original(1)'/>"), "XPST0017");
+}
+
+#[test]
+fn a_lookup_by_name_finds_the_function_of_its_package() {
+    // Section 3.5.3.6: in the used package the function it declares, though overridden (and no abstract one, and
+    // none of the using package); in the using package the overriding one.
+    let lib = "<xsl:function name='f:add' visibility='public'><xsl:param name='x'/><xsl:sequence select='$x + 1'/></xsl:function>\
+        <xsl:function name='f:hook' visibility='abstract'><xsl:param name='x'/></xsl:function>\
+        <xsl:function name='f:own' visibility='private'><xsl:param name='x'/><xsl:sequence select='$x'/></xsl:function>\
+        <xsl:function name='f:looks' visibility='public'><xsl:sequence select=\"function-lookup(xs:QName('f:add'), 1)(1), f:add(1), exists(function-lookup(xs:QName('f:hook'), 1)), \
+            function-available('f:hook'), function-available('f:own', 1), function-available('f:top'), f:hook(1)\"/></xsl:function>";
+    let over = "<xsl:function name='f:add' visibility='public'><xsl:param name='x'/><xsl:sequence select='$x + 100'/></xsl:function>\
+        <xsl:function name='f:hook' visibility='public'><xsl:param name='x'/><xsl:sequence select='$x + 7'/></xsl:function>";
+    let top = package("", &format!("<xsl:use-package name='urn:q'><xsl:override>{over}</xsl:override></xsl:use-package>\
+        <xsl:function name='f:top'><xsl:sequence select='0'/></xsl:function>\
+        <xsl:template name='xsl:initial-template' visibility='public'><xsl:value-of select=\"f:looks(), '|', function-lookup(xs:QName('f:add'), 1)(1), function-available('f:hook')\"/></xsl:template>"));
+    assert_eq!(run_packages(&top, &[&package("name='urn:q'", lib)], None), "2 101 false false true false 8 | 101 true");
+    // Through a package between: each package finds the function as it has it.
+    let between = package("name='urn:mid'", "<xsl:use-package name='urn:q'><xsl:accept component='function' names='*' visibility='public'/>\
+            <xsl:override><xsl:function name='f:hook' visibility='public'><xsl:param name='x'/><xsl:sequence select='$x'/></xsl:function></xsl:override></xsl:use-package>\
+        <xsl:function name='f:mid' visibility='public'><xsl:sequence select=\"function-lookup(xs:QName('f:add'), 1)(1)\"/></xsl:function>");
+    let outer = package("", "<xsl:use-package name='urn:mid'><xsl:override><xsl:function name='f:add' visibility='public'><xsl:param name='x'/><xsl:sequence select='$x + 100'/></xsl:function></xsl:override></xsl:use-package>\
+        <xsl:template name='xsl:initial-template' visibility='public'><xsl:value-of select=\"f:mid(), f:add(1), function-lookup(xs:QName('f:add'), 1)(1)\"/></xsl:template>");
+    assert_eq!(run_packages(&outer, &[&between, &package("name='urn:q'", lib)], None), "2 101 101");
+}
+
+#[test]
+fn apply_imports_is_not_in_a_rule_of_an_override() {
+    let lib = "<xsl:mode name='m' visibility='public'/><xsl:template match='a' mode='m'>a</xsl:template>";
+    let rule = |body: &str| format!("<xsl:template match='a' mode='m'>[{body}]</xsl:template>");
+    assert_eq!(overriding(lib, &rule("<xsl:apply-imports/>"), "<xsl:apply-templates select='/a' mode='m'/>"), "XTSE3460");
+    assert_eq!(overriding(lib, &rule("<xsl:next-match/>"), "<xsl:apply-templates select='/a' mode='m'/>"), "[a]");
     assert_eq!(overriding(LIB, "", "<xsl:call-template name='xsl:original'/>"), "XTSE0650");
 }
 

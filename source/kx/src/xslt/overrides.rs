@@ -224,8 +224,14 @@ impl Compiler {
             Kind::Function => {
                 let old = self.build.functions[place].take();
                 self.build.functions.push(old);
+                // What the used package finds by this name when its expressions are evaluated is the function
+                // overridden still (section 3.5.3.6).
+                self.build.function_moved(place, self.build.functions.len() - 1);
                 if let Some(signature) = &signature {
                     let mut library = (*self.library).clone();
+                    if self.instance != 0 {
+                        super::packages::bind_dynamically(&mut self.build, &mut library, &name, &signature.0, &signature.1, place, false);
+                    }
                     library.add(FunctionDef {
                         uri: name.uri.clone(),
                         local: name.local.clone(),
@@ -268,7 +274,9 @@ impl Compiler {
             (self.precedence, self.level_low) = (o.precedence, o.low);
             self.original = o.named.map(|(kind, _, original, abstract_one)| (kind, original, abstract_one));
             self.override_modes = Some(o.modes.clone());
+            self.override_rule = self.name(o.element).1 == "template" && self.attribute(o.element, "match").is_some();
             let done = self.overriding_declaration(&o);
+            self.override_rule = false;
             let abstract_one = self.original.is_some_and(|(_, _, abstract_one)| abstract_one);
             (self.original, self.override_modes) = (None, None);
             done.map_err(|e| {

@@ -21,6 +21,17 @@ pub(crate) fn call_function(index: usize, call: &mut crate::xpath::functions::Ca
     transformer.call_function_in(index, args.iter_mut().map(std::mem::take).collect(), &mut ctx)
 }
 
+/// The stylesheet function of the declaration decl (Stylesheet::function_decls), called from XPath: what a lookup by
+/// name in a library package finds (section 3.5.3.6) - the function as that package has it, whatever package has
+/// overridden it since.
+pub(crate) fn call_declared_function(decl: usize, call: &mut crate::xpath::functions::CallContext<'_>, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let place = call.dynamic.extension.as_deref().and_then(|e| e.downcast_ref::<XsltState>()).and_then(|state| state.transformer.stylesheet.function_decls.get(decl).copied());
+    match place {
+        Some(place) => call_function(place, call, args),
+        None => Err(XPathError::new("XTDE0041", "a stylesheet function is called outside a transformation of its stylesheet")),
+    }
+}
+
 impl Transformer {
     /// How the transformation is entered (section 2.3.3): a named template (xsl:initial-template by default), templates
     /// applied in a mode to the initial match selection, or a stylesheet function. Without xsl:initial-template, a

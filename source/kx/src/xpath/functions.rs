@@ -81,7 +81,13 @@ pub struct FunctionLibrary {
     /// The names that only the static context maps to a function: uri and local name, then the function and the
     /// name it has for itself (XSLT's xsl:original, section 3.5.3.4).
     static_only: Vec<(String, String, Arc<FunctionDef>, QNameValue)>,
+    /// What a lookup by name when the expression is evaluated finds in place of the definition a call names:
+    /// uri -> local name -> by arity, a function or none (XSLT's packages, section 3.5.3.6).
+    dynamic: HashMap<String, HashMap<String, Vec<DynamicBinding>>>,
 }
+
+/// What a lookup by name finds for a name with that many parameters: a function, or none.
+type DynamicBinding = (usize, Option<Arc<FunctionDef>>);
 
 impl fmt::Debug for FunctionLibrary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -111,23 +117,44 @@ impl FunctionLibrary {
         self.static_only.push((uri.to_owned(), local.to_owned(), Arc::new(def), name));
     }
 
+    /// Makes def (none: no function) what a lookup by name when the expression is evaluated finds for uri:local
+    /// with arity parameters, whatever a call of that name names.
+    pub fn add_dynamic(&mut self, uri: &str, local: &str, arity: usize, def: Option<FunctionDef>) {
+        let of_name = self.dynamic.entry(uri.to_owned()).or_default().entry(local.to_owned()).or_default();
+        of_name.retain(|(a, _)| *a != arity);
+        of_name.push((arity, def.map(Arc::new)));
+    }
+
+    fn dynamic_of(&self, uri: &str, local: &str) -> &[DynamicBinding] {
+        self.dynamic.get(uri).and_then(|names| names.get(local)).map_or(&[], Vec::as_slice)
+    }
+
+    fn defined(&self, uri: &str, local: &str, arity: usize) -> Option<&Arc<FunctionDef>> {
+        self.by_name.get(uri)?.get(local)?.iter().find(|def| def.takes(arity))
+    }
+
     /// The function a call or a named function reference of that name and arity names, and the name of its own
     /// where that is another one.
     pub fn find_static(&self, uri: &str, local: &str, arity: usize) -> Option<(&Arc<FunctionDef>, Option<&QNameValue>)> {
         match self.static_only.iter().find(|(u, l, def, _)| u == uri && l == local && def.takes(arity)) {
             Some((_, _, def, name)) => Some((def, Some(name))),
-            None => self.find(uri, local, arity).map(|def| (def, None)),
+            None => self.defined(uri, local, arity).map(|def| (def, None)),
         }
     }
 
-    /// The function of that name and arity.
+    /// The function of that name and arity, as a lookup by name when the expression is evaluated finds it.
     pub fn find(&self, uri: &str, local: &str, arity: usize) -> Option<&Arc<FunctionDef>> {
-        self.by_name.get(uri)?.get(local)?.iter().find(|def| def.takes(arity))
+        match self.dynamic_of(uri, local).iter().find(|(a, _)| *a == arity) {
+            Some((_, def)) => def.as_ref(),
+            None => self.defined(uri, local, arity),
+        }
     }
 
-    /// Whether some arity of that name is here.
+    /// Whether find finds some arity of that name.
     pub fn has_name(&self, uri: &str, local: &str) -> bool {
-        self.by_name.get(uri).is_some_and(|names| names.contains_key(local))
+        let dynamic = self.dynamic_of(uri, local);
+        let hidden = |def: &Arc<FunctionDef>| dynamic.iter().any(|(a, d)| d.is_none() && def.takes(*a));
+        dynamic.iter().any(|(_, def)| def.is_some()) || self.by_name.get(uri).and_then(|names| names.get(local)).is_some_and(|defs| defs.iter().any(|def| !hidden(def)))
     }
 }
 

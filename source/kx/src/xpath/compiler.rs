@@ -520,7 +520,7 @@ impl<'a> Compiler<'a> {
         }
         let uri = self.uri_of(&ast.name, &self.sc.default_function_namespace, ast)?;
         let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
-        if library.find(&uri, &ast.name.local, usize::MAX).is_none() {
+        if library.find_static(&uri, &ast.name.local, usize::MAX).is_none() {
             return Err(static_error("XPST0017", format!("there is no function {}#{}", ast.name, ast.text), ast));
         }
         let error = XPathError::new("FOAR0002", format!("the arity {} of {} is more than this processor can count", ast.text, ast.name));
