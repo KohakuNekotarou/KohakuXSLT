@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use kx::core::error::XPathError;
@@ -14,12 +14,13 @@ use kx::host::{read_file, run_with_stack, write_file};
 use kx::tree::{NodeRef, parse_document};
 use kx::xdm::item::{Item, QNameValue, Sequence, effective_boolean_value, string_value};
 use kx::xml::ParseOptions;
-use kx::xpath::resources::Resources;
+use kx::collation::Collations;
+use kx::xpath::resources::{Resources, TextResource};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::xslt::{CompileOptions, Initial, Message, PackageSource, Transformer, XSLT_NAMESPACE, compile};
 
-use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, collations, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, same_xml_but_whitespace, serialize_result, trim};
-use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, load_source, local_name, print};
+use crate::qt3run::{CASE_STACK, Counts, SLOWEST_SHOWN, Verdict, collapse_space, file_uri, is_own_error, is_true_attribute, percent, reason_of, same_xml, same_xml_but_whitespace, serialize_result, trim};
+use crate::suite_xml::{attribute, attribute_names, child_elements, field, has_attribute, host, load, load_source, local_name, print};
 
 /// How long one case may run.
 const CASE_TIME_LIMIT_MS: u32 = 5_000;
@@ -323,14 +324,109 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                 Ok(package) => env.packages.push(package),
                 Err(e) => env.failed = e,
             },
-            "collation" | "resource" | "collection" | "output" => {
-                env.unusable = format!("environment {}", local_name(&child));
-                return Arc::new(env);
+            "collation" => {
+                let uri = trim(&attribute(&child, "uri")).to_owned();
+                if collations().resolve(&uri).is_err() {
+                    env.unusable = format!("environment collation {uri}");
+                    return Arc::new(env);
+                }
+            }
+            "resource" => {
+                let file = trim(&attribute(&child, "file")).to_owned();
+                if has_scheme(&file) {
+                    env.unusable = "environment resource on the web".into();
+                    return Arc::new(env);
+                }
+                let Ok(bytes) = read_file(&folder.join(&file).to_string_lossy()) else {
+                    env.failed = format!("environment: resource not read: {file}");
+                    return Arc::new(env);
+                };
+                let given = |name: &str| has_attribute(&child, name).then(|| trim(&attribute(&child, name)).to_owned());
+                let resource = TextResource { bytes, encoding: given("encoding"), media_type: given("media-type") };
+                Arc::make_mut(&mut env.resources).texts.insert(absolute(trim(&attribute(&child, "uri")), folder), resource);
+            }
+            "collection" => {
+                let (mut items, mut uris) = (Vec::new(), Vec::new());
+                for source in child_elements(&child).into_iter().filter(|c| local_name(c) == "source") {
+                    match collection_member(&source, folder) {
+                        Ok((item, uri)) => {
+                            items.push(item);
+                            uris.push(uri);
+                        }
+                        Err(e) => {
+                            env.failed = format!("environment: collection: {e}");
+                            return Arc::new(env);
+                        }
+                    }
+                }
+                // "": the default collection.
+                let uri = attribute(&child, "uri");
+                let key = if trim(&uri).is_empty() { String::new() } else { absolute(trim(&uri), folder) };
+                let resources = Arc::make_mut(&mut env.resources);
+                resources.collections.insert(key.clone(), items);
+                resources.uri_collections.insert(key, uris);
+            }
+            // serialize="yes": every result is serialized as well. What else an output says is read on a test's.
+            "output" => {
+                if let Some(other) = attribute_names(&child).into_iter().find(|name| name != "serialize") {
+                    env.unusable = format!("environment output {other}");
+                    return Arc::new(env);
+                }
             }
             _ => {}
         }
     }
     Arc::new(env)
+}
+
+/// xslt30-test's name for a collation that is blind to case (for-each-group's group086).
+const CASEBLIND: &str = "http://www.w3.org/xslts/collation/caseblind";
+
+/// The collations the cases can name: qt3run's, and its caseblind under the name this suite gives it.
+fn collations() -> Arc<Collations> {
+    static COLLATIONS: OnceLock<Arc<Collations>> = OnceLock::new();
+    COLLATIONS
+        .get_or_init(|| {
+            let mut c = (*crate::qt3run::collations()).clone();
+            if let Some(caseblind) = c.named.get(crate::qt3run::CASEBLIND).cloned() {
+                c.named.insert(CASEBLIND.to_owned(), caseblind);
+            }
+            Arc::new(c)
+        })
+        .clone()
+}
+
+/// Whether a catalog's file or uri names something by a scheme (http://...), not a file of the test set's folder.
+fn has_scheme(reference: &str) -> bool {
+    reference.split_once(':').is_some_and(|(scheme, rest)| scheme.len() > 1 && rest.starts_with("//") && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+}
+
+/// The absolute URI a catalog's uri stands for: itself with a scheme, else the file of that name in the folder.
+fn absolute(uri: &str, folder: &Path) -> String {
+    if has_scheme(uri) { uri.to_owned() } else { file_uri(&folder.join(uri)) }
+}
+
+/// A source of a collection: the document in its file, or the element of it a fragment identifier names by its
+/// ID (collection-004's doc15.xml#frag2), with the URI fn:uri-collection gives for it.
+fn collection_member(source: &NodeRef, folder: &Path) -> Result<(Item, String), String> {
+    let file = trim(&attribute(source, "file")).to_owned();
+    let (path, fragment) = match file.split_once('#') {
+        Some((path, fragment)) => (path, Some(fragment)),
+        None => (file.as_str(), None),
+    };
+    let doc = load_source(&folder.join(path).to_string_lossy())?;
+    let root = Item::Node(NodeRef::root(&doc));
+    let uri = file_uri(&folder.join(path));
+    let Some(fragment) = fragment else { return Ok((root, uri)) };
+    let found = compile_xpath(&format!("id('{}')", fragment.replace('\'', "''")), &StaticContext::default()).and_then(|compiled| {
+        let mut dc = DynamicContext::default();
+        dc.set_context_item(root.clone());
+        evaluate(&compiled, &mut dc)
+    });
+    match found.map_err(|e| format!("{} {}", e.code, e.message))?.into_iter().next() {
+        Some(item) => Ok((item, format!("{uri}#{fragment}"))),
+        None => Err(format!("{path} has no element with the ID {fragment}")),
+    }
 }
 
 // --- Running a case ---
@@ -996,6 +1092,54 @@ mod tests {
         assert!(has("feature", "dtd"));
         assert!(has("feature", "XML_1.1"));
         assert!(!has("feature", "streaming"));
+    }
+
+    #[test]
+    fn an_environment_provides_resources_collections_and_collations() {
+        let root = scratch("x30run-environment");
+        let folder = Path::new(&root);
+        write(&format!("{root}/a.xml"), "<a/>");
+        write(&format!("{root}/b.xml"), "<!DOCTYPE b [<!ATTLIST c id ID #IMPLIED>]><b><c id='f'/></b>");
+        write(&format!("{root}/t.txt"), "text");
+        let env = |xml: &str| {
+            let doc = parse_document(xml.as_bytes(), &ParseOptions::default()).unwrap();
+            build_environment(&NodeRef::document_element(&doc), folder, &mut None)
+        };
+        let usable = |e: &Environment| e.unusable.is_empty() && e.failed.is_empty();
+
+        // A resource: its octets under its URI (a relative one is in the test set's folder), with what is known of them.
+        let e = env("<environment><resource file='t.txt' uri='t.txt' media-type='text/plain' encoding='utf-16'/><resource file='t.txt' uri='http://example.com/t'/></environment>");
+        assert!(usable(&e), "{} {}", e.unusable, e.failed);
+        let t = &e.resources.texts[&file_uri(&folder.join("t.txt"))];
+        assert_eq!((t.bytes.as_slice(), t.encoding.as_deref(), t.media_type.as_deref()), (b"text".as_slice(), Some("utf-16"), Some("text/plain")));
+        let t = &e.resources.texts["http://example.com/t"];
+        assert_eq!((t.bytes.as_slice(), t.encoding.as_deref(), t.media_type.as_deref()), (b"text".as_slice(), None, None));
+        // One whose content is on the web is not at hand, and one that is not there fails.
+        assert_eq!(env("<environment><resource file='http://www.w3.org/x' uri='http://www.w3.org/x'/></environment>").unusable, "environment resource on the web");
+        assert!(env("<environment><resource file='none.txt' uri='none.txt'/></environment>").failed.contains("none.txt"));
+
+        // A collection: its documents (or the element a fragment identifies), and their URIs; "" is the default one.
+        let e = env("<environment><collection uri='c'><source file='a.xml' uri='a.xml'/><source file='b.xml#f' uri='b.xml#f'/></collection><collection uri=''/></environment>");
+        assert!(usable(&e), "{} {}", e.unusable, e.failed);
+        let key = file_uri(&folder.join("c"));
+        let names: Vec<String> = e.resources.collections[&key].iter().map(|i| match i {
+            Item::Node(n) if n.parent().is_none() => "/".to_owned(),
+            Item::Node(n) => local_name(n).to_owned(),
+            _ => "?".to_owned(),
+        }).collect();
+        assert_eq!(names, ["/", "c"]);
+        assert_eq!(e.resources.uri_collections[&key], [file_uri(&folder.join("a.xml")), format!("{}#f", file_uri(&folder.join("b.xml")))]);
+        assert!(e.resources.collections[""].is_empty());
+        assert!(env("<environment><collection uri='c'><source file='b.xml#nope' uri='b.xml#nope'/></collection></environment>").failed.contains("nope"));
+
+        // A collation: one this processor has, or the case is not its own.
+        assert!(usable(&env("<environment><collation uri='http://www.w3.org/xslts/collation/caseblind'/></environment>")));
+        assert!(usable(&env("<environment><collation uri='http://www.w3.org/2005/xpath-functions/collation/codepoint'/></environment>")));
+        assert_eq!(env("<environment><collation uri='http://example.com/none'/></environment>").unusable, "environment collation http://example.com/none");
+
+        // An output that asks for serialization asks for what is always done; anything else is not read.
+        assert!(usable(&env("<environment><output serialize='yes'/></environment>")));
+        assert_eq!(env("<environment><output serialize='yes' file='x.xml'/></environment>").unusable, "environment output file");
     }
 
     #[test]

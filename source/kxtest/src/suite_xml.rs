@@ -45,6 +45,11 @@ pub fn has_attribute(element: &NodeRef, local: &str) -> bool {
     find_attribute(element, local).is_some()
 }
 
+/// The local names of an element's attributes.
+pub fn attribute_names(element: &NodeRef) -> Vec<String> {
+    iterate_axis(element, Axis::Attribute).map(|a| local_name(&a).to_owned()).collect()
+}
+
 pub fn child_elements(parent: &NodeRef) -> Vec<NodeRef> {
     iterate_axis(parent, Axis::Child).filter(|n| n.kind() == NodeKind::Element).collect()
 }
