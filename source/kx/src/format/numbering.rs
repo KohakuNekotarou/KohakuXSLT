@@ -5,6 +5,7 @@
 use super::Language;
 use super::integer::DigitPattern;
 use super::words::{english_cardinal, english_ordinal, kanji};
+use super::words_european::{french_cardinal, french_ordinal, german_cardinal, german_ordinal, italian_cardinal, italian_ordinal};
 use crate::core::integer::Integer;
 
 /// How words and names are capitalized: w or n, W or N, Ww or Nn.
@@ -63,6 +64,16 @@ static CIRCLED_IDEOGRAPH: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x
 static CIRCLED_LATIN_CAPITAL: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x24B6, 26)] };
 static CIRCLED_LATIN_SMALL: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x24D0, 26)] };
 static PARENTHESIZED_LATIN_SMALL: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x249C, 26)] };
+// The numbers of scripts whose signs for one to nine - and ten, where the next code point is its sign - stand in a
+// row. Their numbers are additive: past the row the number is written with the token 1.
+static AEGEAN: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x10107, 10)] };
+static COPTIC_EPACT: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x102E1, 10)] };
+static RUMI: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x10E60, 10)] };
+static BRAHMI: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x11052, 10)] };
+static SINHALA_ARCHAIC: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x111E1, 10)] };
+static COUNTING_ROD_UNIT: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x1D360, 9)] };
+static MENDE_KIKAKUI: SymbolTable = SymbolTable { zero: None, runs: &[(1, 0x1E8C7, 9)] };
+static DIGIT_COMMA: SymbolTable = SymbolTable { zero: Some('\u{1F101}'), runs: &[(1, 0x1F102, 9)] };
 
 /// The numbering token names, when this processor has it (each token stands for the number 1 of its sequence).
 pub fn numbering(token: &str) -> Option<Numbering> {
@@ -92,6 +103,14 @@ pub fn numbering(token: &str) -> Option<Numbering> {
         "\u{24B6}" => Symbols(&CIRCLED_LATIN_CAPITAL),
         "\u{24D0}" => Symbols(&CIRCLED_LATIN_SMALL),
         "\u{249C}" => Symbols(&PARENTHESIZED_LATIN_SMALL),
+        "\u{10107}" => Symbols(&AEGEAN),
+        "\u{102E1}" => Symbols(&COPTIC_EPACT),
+        "\u{10E60}" => Symbols(&RUMI),
+        "\u{11052}" => Symbols(&BRAHMI),
+        "\u{111E1}" => Symbols(&SINHALA_ARCHAIC),
+        "\u{1D360}" => Symbols(&COUNTING_ROD_UNIT),
+        "\u{1E8C7}" => Symbols(&MENDE_KIKAKUI),
+        "\u{1F102}" => Symbols(&DIGIT_COMMA),
         _ => return None,
     })
 }
@@ -102,7 +121,8 @@ pub fn supports_numbering(token: &str) -> bool {
     numbering(token).is_some() || matches!(DigitPattern::parse(token), Ok(Some(_)))
 }
 
-/// text in case: Title capitalizes each word and each part of a hyphenated word, but not "and".
+/// text in case: Title capitalizes each word and each part of a hyphenated word, but not "and" nor the French
+/// "et" between hyphens.
 pub fn apply_case(text: &str, case: Case) -> String {
     match case {
         Case::Lower => text.to_lowercase(),
@@ -120,6 +140,10 @@ pub fn apply_case(text: &str, case: Case) -> String {
                 for (j, part) in word.split('-').enumerate() {
                     if j > 0 {
                         out.push('-');
+                    }
+                    if part == "et" {
+                        out.push_str(part);
+                        continue;
                     }
                     let mut chars = part.chars();
                     if let Some(first) = chars.next() {
@@ -198,18 +222,27 @@ fn as_u64(n: &Integer) -> Option<u64> {
     n.to_i128().and_then(|v| u64::try_from(v).ok())
 }
 
-/// n (not negative) in the numbering; None when n is outside its range. Only English words have ordinals here:
-/// for the others an ordinal is written as the cardinal (F&O 3.1 section 4.6.1 allows it).
-pub fn write(n: &Integer, numbering: Numbering, ordinal: bool, language: Language) -> Option<String> {
+/// n (not negative) in the numbering; None when n is outside its range. ordinal is the variation asked of an
+/// ordinal ("" for none), None for a cardinal: only words have ordinals here, the words of the languages that have
+/// them - for the others an ordinal is written as the cardinal (F&O 3.1 section 4.6.1 allows it).
+pub fn write(n: &Integer, numbering: Numbering, ordinal: Option<&str>, language: Language) -> Option<String> {
     match numbering {
         Numbering::Letters(alphabet) => alphabet.write(as_u64(n)?),
         Numbering::Roman { upper } => roman(as_u64(n)?, upper),
         Numbering::Words(case) => {
             let n = as_u64(n)?;
-            match language {
-                Language::En => Some(apply_case(&if ordinal { english_ordinal(n) } else { english_cardinal(n) }, case)),
-                Language::Ja => kanji(u128::from(n)),
-            }
+            let words = match (language, ordinal) {
+                (Language::Ja, _) => return kanji(u128::from(n)),
+                (Language::En, None) => english_cardinal(n),
+                (Language::En, Some(_)) => english_ordinal(n),
+                (Language::De, None) => german_cardinal(n),
+                (Language::De, Some(variation)) => german_ordinal(n, variation),
+                (Language::It, None) => italian_cardinal(n),
+                (Language::It, Some(variation)) => italian_ordinal(n, variation),
+                (Language::Fr, None) => french_cardinal(n),
+                (Language::Fr, Some(variation)) => french_ordinal(n, variation),
+            };
+            Some(apply_case(&words, case))
         }
         Numbering::Kanji => kanji(n.to_i128().and_then(|v| u128::try_from(v).ok())?),
         Numbering::Symbols(table) => table.write(as_u64(n)?).map(String::from),

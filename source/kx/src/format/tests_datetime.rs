@@ -340,7 +340,7 @@ fn date_language_and_calendar_fallbacks() {
     assert_eq!(date_calendar("2006-03-01", "[M01]", CalendarRequest::Other), "[Calendar: AD]03");
     assert_eq!(date_calendar("2006-03-01", "[Y][EN]", CalendarRequest::Designator("CE")), "2006CE");
     assert_eq!(date_calendar("2006-03-01", "[Y][EN]", CalendarRequest::Designator("AD")), "2006AD");
-    let both = format(&value("2006-03-01", Type::Date), DateKind::Date, "[MNn]", Some("de"), CalendarRequest::Designator("OS"));
+    let both = format(&value("2006-03-01", Type::Date), DateKind::Date, "[MNn]", Some("nl"), CalendarRequest::Designator("OS"));
     assert_eq!(both, "[Language: en][Calendar: AD]March");
     // F&O 3.1 section 9.8.4.8: no year zero in the Gregorian calendar; ISO 8601's years are the lexical form's.
     check(date, &[("-0043-03-13", "[D] [MNn] [Y] [EN]", "13 March 44 BC"), ("0000-06-01", "[Y][EN]", "1BC"), ("0001-06-01", "[Y][EN]", "1AD")]);

@@ -372,7 +372,7 @@ fn widened(pattern: &DigitPattern, min: usize) -> DigitPattern {
 /// An integer-valued component: a decimal digit pattern takes the least width as its mandatory digits (a pattern
 /// with grouping separators ignores the width); another sequence is padded with spaces to it, never cut.
 fn number(m: &Marker, value: u64, presentation: &Presentation, language: Language) -> String {
-    let ordinal = m.second == Some('o');
+    let ordinal = (m.second == Some('o')).then_some("");
     let integer = Integer::from(i64::try_from(value).unwrap_or(i64::MAX));
     match presentation {
         Presentation::Token(Token::Digits(pattern)) => {

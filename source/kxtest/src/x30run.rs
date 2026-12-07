@@ -81,6 +81,14 @@ fn numbering_picture(name: &str) -> Option<&'static str> {
         "DOUBLE CIRCLED DIGIT ONE" => "\u{24F5}",
         "PARENTHESIZED IDEOGRAPH ONE" => "\u{3220}",
         "CIRCLED IDEOGRAPH ONE" => "\u{3280}",
+        "AEGEAN NUMBER ONE" => "\u{10107}",
+        "COPTIC EPACT DIGIT ONE" => "\u{102E1}",
+        "RUMI DIGIT ONE" => "\u{10E60}",
+        "BRAHMI NUMBER ONE" => "\u{11052}",
+        "SINHALA ARCHAIC DIGIT ONE" => "\u{111E1}",
+        "COUNTING ROD UNIT DIGIT ONE" => "\u{1D360}",
+        "MENDE KIKAKUI DIGIT ONE" => "\u{1E8C7}",
+        "DIGIT ONE COMMA" => "\u{1F102}",
         _ => return None,
     })
 }
@@ -108,6 +116,8 @@ fn has(kind: &str, value: &str) -> bool {
         "package_version_resolution" => value == "highest_version",
         "combinations_for_numbering" => numbering_picture(value).is_some_and(kx::format::numbering::supports_numbering),
         "languages_for_numbering" => kx::format::language(Some(value)).is_some(),
+        // How the ordinal attribute names a variation: an ending after a hyphen, or one of CLDR's rule sets.
+        "ordinal_scheme_name" => matches!(value, "inflection" | "CLDR"),
         _ => false,
     }
 }

@@ -3,7 +3,7 @@
 //! it does not - written then with the token 1. The date formatting functions use the same tokens.
 
 use super::numbering::{Numbering, numbering, write as write_numbering};
-use super::words::ordinal_suffix;
+use super::words::ordinal_mark;
 use super::{Language, PictureError};
 use crate::core::integer::Integer;
 use crate::regex::charset::{digit_zero, general_category};
@@ -154,11 +154,11 @@ pub enum Token {
     Other,
 }
 
-/// What a format modifier asks for: ordinal numbering or not (the variation in parentheses, and alphabetic or
-/// traditional, are read but have no effect here).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a format modifier asks for: ordinal numbering - with the variation its parentheses give, "" without them -
+/// or not (a cardinal's variation, and alphabetic or traditional, are read but have no effect here).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Modifier {
-    pub ordinal: bool,
+    pub ordinal: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,9 +182,10 @@ pub fn parse_token(token: &str) -> Result<Token, PictureError> {
 fn parse_modifier(modifier: &str) -> Result<Modifier, PictureError> {
     let refused = || PictureError(format!("the format modifier {modifier} is not of the form ([co](\\(.+\\))?)?[at]?"));
     let mut rest = modifier;
-    let mut ordinal = false;
+    let mut ordinal = None;
     if let Some(after) = rest.strip_prefix(['c', 'o']) {
-        ordinal = rest.starts_with('o');
+        let asked = rest.starts_with('o');
+        ordinal = asked.then(String::new);
         rest = after;
         if rest.starts_with('(') {
             let end = if rest.ends_with(')') {
@@ -198,6 +199,7 @@ fn parse_modifier(modifier: &str) -> Result<Modifier, PictureError> {
             if inside.is_empty() || inside.contains(['\n', '\r']) {
                 return Err(refused());
             }
+            ordinal = asked.then(|| inside.to_owned());
             rest = &rest[end..];
         }
     }
@@ -217,18 +219,19 @@ pub fn parse_integer_picture(picture: &str) -> Result<IntegerPicture, PictureErr
     Ok(IntegerPicture { token: parse_token(token)?, modifier })
 }
 
-/// magnitude's digits through pattern, with the English ordinal suffix when asked for (S1 to S5).
-fn with_digits(pattern: &DigitPattern, magnitude: &Integer, ordinal: bool, language: Language) -> String {
+/// magnitude's digits through pattern, with the language's mark of an ordinal when one is asked for (S1 to S5).
+fn with_digits(pattern: &DigitPattern, magnitude: &Integer, ordinal: Option<&str>, language: Language) -> String {
     let digits = magnitude.to_string();
     let mut out = pattern.apply(&digits);
-    if ordinal && language == Language::En {
-        out.push_str(ordinal_suffix(&digits));
+    if let Some(variation) = ordinal {
+        out.push_str(ordinal_mark(&digits, language, variation));
     }
     out
 }
 
-/// value written with token: a negative value as its magnitude's form after a minus sign.
-pub fn format_with_token(value: &Integer, token: &Token, ordinal: bool, language: Language) -> String {
+/// value written with token - as an ordinal with the variation ordinal gives ("" for none), as a cardinal for None:
+/// a negative value as its magnitude's form after a minus sign.
+pub fn format_with_token(value: &Integer, token: &Token, ordinal: Option<&str>, language: Language) -> String {
     let negative = value.sign() < 0;
     let magnitude = if negative { -value } else { value.clone() };
     let body = match token {
@@ -241,5 +244,5 @@ pub fn format_with_token(value: &Integer, token: &Token, ordinal: bool, language
 
 /// fn:format-integer's result for value under picture in language.
 pub fn format_integer(value: &Integer, picture: &IntegerPicture, language: Language) -> String {
-    format_with_token(value, &picture.token, picture.modifier.ordinal, language)
+    format_with_token(value, &picture.token, picture.modifier.ordinal.as_deref(), language)
 }

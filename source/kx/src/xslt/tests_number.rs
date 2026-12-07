@@ -81,6 +81,16 @@ fn format_tokens() {
     assert_eq!(valued("value='1, 2, 3, 4, 11, 12, 13, 21' ordinal='yes'"), "1st.2nd.3rd.4th.11th.12th.13th.21st");
     assert_eq!(valued("value='1' format='Ww' ordinal='yes' lang='en'"), "First");
     assert_eq!(valued("value='1' ordinal='no'"), "1");
+    // The ordinal attribute's other values are the variation asked of the language's ordinals.
+    assert_eq!(valued("value='3' format='w' lang='de' ordinal='-e'"), "dritte");
+    assert_eq!(valued("value='10' format='w' lang='de' ordinal='-er'"), "zehnter");
+    assert_eq!(valued("value='3' format='w' lang='de' ordinal='yes'"), "dritte");
+    assert_eq!(valued("value='3' format='w' lang='de' ordinal=' %spellout-ordinal '"), "dritte");
+    assert_eq!(valued("value='3' format='1' lang='de' ordinal='yes'"), "3.");
+    assert_eq!(valued("value='1 to 4' format='Ww' lang='it' ordinal='-o'"), "Primo.Secondo.Terzo.Quarto");
+    assert_eq!(valued("value='5' format='w' lang='it' ordinal='%spellout-ordinal-feminine'"), "quinta");
+    assert_eq!(valued("value='1 to 4' format='Ww' lang='fr'"), "Un.Deux.Trois.Quatre");
+    assert_eq!(valued("value='3' format='w' lang='de'"), "drei");
     assert_eq!(valued("value='12' format=\"{'0' || '1'}\" letter-value='traditional'"), "12");
 }
 

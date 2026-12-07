@@ -103,7 +103,8 @@ pub fn year_and_era(calendar: Calendar, year: i64, month: u8, day: u8) -> (u64, 
 }
 
 /// A name of a component: in full, and the conventional short form when the language has one (None: shortened by
-/// cutting it); English names take the case asked for, Japanese ones stay as they are.
+/// cutting it); the names of the languages with letter case take the case asked for (they are in lower case here),
+/// Japanese ones and abbreviations stay as they are.
 pub struct Name {
     pub full: &'static str,
     pub short: Option<&'static str>,
@@ -130,6 +131,13 @@ const MONTHS_JA: [&str; 12] = [
 
 const DAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 
+const MONTHS_DE: [&str; 12] = ["januar", "februar", "m\u{E4}rz", "april", "mai", "juni", "juli", "august", "september", "oktober", "november", "dezember"];
+const DAYS_DE: [&str; 7] = ["montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag"];
+const MONTHS_IT: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
+const DAYS_IT: [&str; 7] = ["luned\u{EC}", "marted\u{EC}", "mercoled\u{EC}", "gioved\u{EC}", "venerd\u{EC}", "sabato", "domenica"];
+const MONTHS_FR: [&str; 12] = ["janvier", "f\u{E9}vrier", "mars", "avril", "mai", "juin", "juillet", "ao\u{FB}t", "septembre", "octobre", "novembre", "d\u{E9}cembre"];
+const DAYS_FR: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+
 /// Monday to Sunday, each its one character and U+66DC U+65E5 (weekday).
 const DAYS_JA: [(&str, &str); 7] = [
     ("\u{6708}\u{66DC}\u{65E5}", "\u{6708}"),
@@ -144,11 +152,11 @@ const DAYS_JA: [(&str, &str); 7] = [
 const SEIREKI: &str = "\u{897F}\u{66A6}";
 const KIGENZEN: &str = "\u{7D00}\u{5143}\u{524D}";
 
-fn english(full: &'static str) -> Name {
+fn cased(full: &'static str) -> Name {
     Name { full, short: None, cased: true }
 }
 
-fn japanese(full: &'static str, short: Option<&'static str>) -> Name {
+fn fixed(full: &'static str, short: Option<&'static str>) -> Name {
     Name { full, short, cased: false }
 }
 
@@ -156,8 +164,11 @@ fn japanese(full: &'static str, short: Option<&'static str>) -> Name {
 pub fn month_name(month: u8, language: Language) -> Name {
     let i = usize::from(month.clamp(1, 12)) - 1;
     match language {
-        Language::En => english(MONTHS[i]),
-        Language::Ja => japanese(MONTHS_JA[i], None),
+        Language::En => cased(MONTHS[i]),
+        Language::De => cased(MONTHS_DE[i]),
+        Language::It => cased(MONTHS_IT[i]),
+        Language::Fr => cased(MONTHS_FR[i]),
+        Language::Ja => fixed(MONTHS_JA[i], None),
     }
 }
 
@@ -165,41 +176,58 @@ pub fn month_name(month: u8, language: Language) -> Name {
 pub fn day_name(weekday: u8, language: Language) -> Name {
     let i = usize::from(weekday.clamp(1, 7)) - 1;
     match language {
-        Language::En => english(DAYS[i]),
-        Language::Ja => japanese(DAYS_JA[i].0, Some(DAYS_JA[i].1)),
+        Language::En => cased(DAYS[i]),
+        Language::De => cased(DAYS_DE[i]),
+        Language::It => cased(DAYS_IT[i]),
+        Language::Fr => cased(DAYS_FR[i]),
+        Language::Ja => fixed(DAYS_JA[i].0, Some(DAYS_JA[i].1)),
     }
 }
 
-/// Before noon or after.
+/// Before noon or after: "am" and "pm" where the language has no words of its own here.
 pub fn half_day_name(afternoon: bool, language: Language) -> Name {
     match language {
-        Language::En => english(if afternoon { "pm" } else { "am" }),
-        Language::Ja => japanese(if afternoon { "\u{5348}\u{5F8C}" } else { "\u{5348}\u{524D}" }, None),
+        Language::Ja => fixed(if afternoon { "\u{5348}\u{5F8C}" } else { "\u{5348}\u{524D}" }, None),
+        _ => cased(if afternoon { "pm" } else { "am" }),
     }
 }
 
+/// The era's name: the abbreviation the language writes after a year, for the eras of the Gregorian calendar; the
+/// Japanese eras have their English names outside Japanese.
 pub fn era_name(era: Era, language: Language) -> Name {
     match (era, language) {
-        (Era::Japanese(i), Language::En) => english(JAPANESE_ERAS[i].english),
-        (Era::Japanese(i), Language::Ja) => japanese(JAPANESE_ERAS[i].japanese, Some(JAPANESE_ERAS[i].short)),
-        (Era::Ad | Era::Ce, Language::Ja) => japanese(SEIREKI, None),
-        (Era::Bc | Era::Bce, Language::Ja) => japanese(KIGENZEN, None),
-        (Era::IsoPositive, _) => english(""),
-        (Era::IsoNegative, _) => english("-"),
-        (Era::Ad, Language::En) => english("ad"),
-        (Era::Bc, Language::En) => english("bc"),
-        (Era::Ce, Language::En) => english("ce"),
-        (Era::Bce, Language::En) => english("bce"),
+        (Era::Japanese(i), Language::Ja) => fixed(JAPANESE_ERAS[i].japanese, Some(JAPANESE_ERAS[i].short)),
+        (Era::Japanese(i), _) => cased(JAPANESE_ERAS[i].english),
+        (Era::Ad | Era::Ce, Language::Ja) => fixed(SEIREKI, None),
+        (Era::Bc | Era::Bce, Language::Ja) => fixed(KIGENZEN, None),
+        (Era::IsoPositive, _) => cased(""),
+        (Era::IsoNegative, _) => cased("-"),
+        (Era::Ad, Language::En) => cased("ad"),
+        (Era::Bc, Language::En) => cased("bc"),
+        (Era::Ce, Language::En) => cased("ce"),
+        (Era::Bce, Language::En) => cased("bce"),
+        (Era::Ad, Language::De) => fixed("n. Chr.", None),
+        (Era::Bc, Language::De) => fixed("v. Chr.", None),
+        (Era::Ce, Language::De) => fixed("u. Z.", None),
+        (Era::Bce, Language::De) => fixed("v. u. Z.", None),
+        (Era::Ad, Language::It) => fixed("d.C.", None),
+        (Era::Bc, Language::It) => fixed("a.C.", None),
+        (Era::Ce, Language::It) => fixed("E.V.", None),
+        (Era::Bce, Language::It) => fixed("a.E.V.", None),
+        (Era::Ad, Language::Fr) => fixed("ap. J.-C.", None),
+        (Era::Bc, Language::Fr) => fixed("av. J.-C.", None),
+        (Era::Ce, Language::Fr) => fixed("EC", None),
+        (Era::Bce, Language::Fr) => fixed("AEC", None),
     }
 }
 
 pub fn calendar_name(calendar: Calendar, language: Language) -> Name {
     match (calendar, language) {
-        (Calendar::Ad | Calendar::Ce, Language::En) => english("gregorian"),
-        (Calendar::Iso, Language::En) => english("iso"),
-        (Calendar::Japanese, Language::En) => english("japanese"),
-        (Calendar::Ad | Calendar::Ce, Language::Ja) => japanese(SEIREKI, None),
-        (Calendar::Iso, Language::Ja) => japanese("ISO", None),
-        (Calendar::Japanese, Language::Ja) => japanese("\u{548C}\u{66A6}", None),
+        (Calendar::Ad | Calendar::Ce, Language::Ja) => fixed(SEIREKI, None),
+        (Calendar::Iso, Language::Ja) => fixed("ISO", None),
+        (Calendar::Japanese, Language::Ja) => fixed("\u{548C}\u{66A6}", None),
+        (Calendar::Ad | Calendar::Ce, _) => cased("gregorian"),
+        (Calendar::Iso, _) => cased("iso"),
+        (Calendar::Japanese, _) => cased("japanese"),
     }
 }

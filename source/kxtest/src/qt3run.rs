@@ -103,7 +103,7 @@ fn has(kind: &str, value: &str) -> bool {
     match kind {
         "feature" => {
             // xpath-1.0-compatibility: a case that depends on it is evaluated in that mode (compatibility_wanted).
-            matches!(value, "fn-transform-XSLT" | "fn-transform-XSLT30" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation" | "xpath-1.0-compatibility")
+            matches!(value, "fn-transform-XSLT" | "fn-transform-XSLT30" | "fn-format-integer-CLDR" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation" | "xpath-1.0-compatibility")
                 || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
         }
         "xsd-version" => value == "1.1",

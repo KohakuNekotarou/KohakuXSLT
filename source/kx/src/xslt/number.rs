@@ -17,7 +17,7 @@ use crate::core::integer::Integer;
 use crate::core::xmlchars;
 use crate::format::number::DecimalFormat;
 use crate::format::numbering::{numbering, write as write_numbering};
-use crate::format::words::ordinal_suffix;
+use crate::format::words::ordinal_mark;
 use crate::format::{Language, is_language_tag, language};
 use crate::regex::charset::{digit_zero, general_category};
 use crate::regex::unicode_tables::Gc;
@@ -358,7 +358,12 @@ impl Transformer {
         let format = attribute(self, &n.format, "format", ctx)?.unwrap_or_else(|| "1".to_owned());
         let lang = attribute(self, &n.lang, "lang", ctx)?;
         attribute(self, &n.letter_value, "letter-value", ctx)?;
-        let ordinal = attribute(self, &n.ordinal, "ordinal", ctx)?.is_some_and(|o| !matches!(o.trim_matches(xmlchars::is_whitespace), "" | "no" | "0" | "false"));
+        // The variation asked of the ordinals: none for yes, 1 and true; any other value is one (section 12.4).
+        let ordinal = attribute(self, &n.ordinal, "ordinal", ctx)?.and_then(|o| match o.trim_matches(xmlchars::is_whitespace) {
+            "" | "no" | "0" | "false" => None,
+            "yes" | "1" | "true" => Some(String::new()),
+            variation => Some(variation.to_owned()),
+        });
         let separator = attribute(self, &n.grouping_separator, "grouping-separator", ctx)?;
         let size = attribute(self, &n.grouping_size, "grouping-size", ctx)?;
         let grouping = match (separator, size) {
@@ -375,7 +380,7 @@ impl Transformer {
             let (prefix, suffix) = affixes(&format);
             return out.text(&format!("{prefix}NaN{suffix}"));
         }
-        out.text(&format_place_marker(&numbers, &format, language, ordinal, grouping.as_ref()))
+        out.text(&format_place_marker(&numbers, &format, language, ordinal.as_deref(), grouping.as_ref()))
     }
 
     /// The place marker of node (section 12.3), with no current group, merge group or captured substrings.
@@ -571,7 +576,7 @@ fn affixes(format: &str) -> (&str, &str) {
 /// The place marker written by the format attribute (section 12.4): the nth number written by the nth format token
 /// (the last for the ones after), after the separator before that token ("." before the first), between the prefix
 /// and the suffix.
-pub(crate) fn format_place_marker(numbers: &[Integer], format: &str, language: Language, ordinal: bool, grouping: Option<&(String, usize)>) -> String {
+pub(crate) fn format_place_marker(numbers: &[Integer], format: &str, language: Language, ordinal: Option<&str>, grouping: Option<&(String, usize)>) -> String {
     let (prefix, tokens, suffix) = format_tokens(format);
     let mut out = String::from(prefix);
     for (i, number) in numbers.iter().enumerate() {
@@ -603,7 +608,7 @@ fn decimal_token(token: &str) -> Option<(char, usize)> {
 
 /// number written by token: a decimal digit token, a numbering sequence this processor has (the token 1 outside its
 /// range), or else the token 1; a negative number (start-at makes them) as its magnitude after a minus sign.
-fn format_number_with(number: &Integer, token: &str, language: Language, ordinal: bool, grouping: Option<&(String, usize)>) -> String {
+fn format_number_with(number: &Integer, token: &str, language: Language, ordinal: Option<&str>, grouping: Option<&(String, usize)>) -> String {
     let negative = number.sign() < 0;
     let magnitude = if negative { -number } else { number.clone() };
     let body = match decimal_token(token) {
@@ -616,8 +621,8 @@ fn format_number_with(number: &Integer, token: &str, language: Language, ordinal
 }
 
 /// magnitude in the digits from zero, at least width of them, with the grouping separator before each group of
-/// size digits (counted from the right), and the English ordinal suffix when asked for.
-fn decimal(magnitude: &Integer, zero: char, width: usize, ordinal: bool, language: Language, grouping: Option<&(String, usize)>) -> String {
+/// size digits (counted from the right), and the language's mark of an ordinal when one is asked for.
+fn decimal(magnitude: &Integer, zero: char, width: usize, ordinal: Option<&str>, language: Language, grouping: Option<&(String, usize)>) -> String {
     let digits = magnitude.to_string();
     let count = digits.len().max(width);
     let mut out = String::with_capacity(count * 2);
@@ -630,8 +635,8 @@ fn decimal(magnitude: &Integer, zero: char, width: usize, ordinal: bool, languag
         }
         out.push(char::from_u32(zero as u32 + u32::from(d.wrapping_sub(b'0'))).unwrap_or(zero));
     }
-    if ordinal && language == Language::En {
-        out.push_str(ordinal_suffix(&digits));
+    if let Some(variation) = ordinal {
+        out.push_str(ordinal_mark(&digits, language, variation));
     }
     out
 }

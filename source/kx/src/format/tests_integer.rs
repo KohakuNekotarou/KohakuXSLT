@@ -284,3 +284,27 @@ fn integer_review_focus() {
     assert_eq!(f(123, &format!("{}0", "#,".repeat(50_000))), "1,2,3");
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
 }
+
+/// The numbers and digits of other scripts that stand one code point after another: each from 1 to its last (ten
+/// where the script has a sign for it), zero where there is one, and the digits past the last.
+#[test]
+fn the_number_signs_of_other_scripts() {
+    let sequences = [
+        ("\u{10107}", "0", "\u{10110}", 10), // AEGEAN
+        ("\u{102E1}", "0", "\u{102EA}", 10), // COPTIC EPACT
+        ("\u{10E60}", "0", "\u{10E69}", 10), // RUMI
+        ("\u{11052}", "0", "\u{1105B}", 10), // BRAHMI
+        ("\u{111E1}", "0", "\u{111EA}", 10), // SINHALA ARCHAIC
+        ("\u{1D360}", "0", "\u{1D368}", 9), // COUNTING ROD UNIT
+        ("\u{1E8C7}", "0", "\u{1E8CF}", 9), // MENDE KIKAKUI
+        ("\u{1F102}", "\u{1F101}", "\u{1F10A}", 9), // DIGIT COMMA
+    ];
+    for (one, zero, last, count) in sequences {
+        assert!(supports_numbering(one), "{one}");
+        assert_eq!(f(1, one), one);
+        assert_eq!(f(0, one), zero, "0 as {one}");
+        assert_eq!(f(count, one), last, "{count} as {one}");
+        assert_eq!(f(count + 1, one), (count + 1).to_string(), "{} as {one}", count + 1);
+        assert_eq!(f(-2, one).chars().count(), 2, "-2 as {one}");
+    }
+}

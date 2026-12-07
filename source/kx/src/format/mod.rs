@@ -11,6 +11,7 @@ pub mod integer;
 pub mod number;
 pub mod numbering;
 pub mod words;
+pub mod words_european;
 #[cfg(test)]
 mod tests_datetime;
 #[cfg(test)]
@@ -19,16 +20,21 @@ mod tests_integer;
 mod tests_japanese;
 #[cfg(test)]
 mod tests_number;
+#[cfg(test)]
+mod tests_words_european;
 
 /// Why a picture string is refused (the caller names the error: FODF1310 for numbers, FOFD1340 for dates).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PictureError(pub String);
 
-/// The languages names and words are written in.
+/// The languages names and words are written in: English, Japanese, German, Italian and French.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     En,
     Ja,
+    De,
+    It,
+    Fr,
 }
 
 /// The most characters a width modifier may ask one component to fill (KXLM0006 beyond it): a picture's few
@@ -54,12 +60,12 @@ pub fn language(requested: Option<&str>) -> Option<Language> {
     if !is_language_tag(tag) {
         return None;
     }
-    let primary = tag.split('-').next().unwrap_or_default();
-    if primary.eq_ignore_ascii_case("en") {
-        Some(Language::En)
-    } else if primary.eq_ignore_ascii_case("ja") {
-        Some(Language::Ja)
-    } else {
-        None
+    match tag.split('-').next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "en" => Some(Language::En),
+        "ja" => Some(Language::Ja),
+        "de" => Some(Language::De),
+        "it" => Some(Language::It),
+        "fr" => Some(Language::Fr),
+        _ => None,
     }
 }

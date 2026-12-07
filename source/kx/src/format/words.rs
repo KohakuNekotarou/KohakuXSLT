@@ -1,5 +1,9 @@
 //! Numbers in words: English cardinals and ordinals in British usage ("one hundred and twenty-three", as F&O 3.1
-//! section 4.6.1's example writes), the English ordinal suffixes of digits, and kanji numerals.
+//! section 4.6.1's example writes), what marks digits as an ordinal in each language, and kanji numerals. German,
+//! Italian and French words are in words_european.
+
+use super::Language;
+use super::words_european::{french_feminine, italian_feminine};
 
 const UNITS: [&str; 20] = [
     "zero",
@@ -124,6 +128,23 @@ pub fn ordinal_suffix(digits: &str) -> &'static str {
         2 => "nd",
         3 => "rd",
         _ => "th",
+    }
+}
+
+/// What marks a number written with the ASCII digits digits as an ordinal in language, variation being what was
+/// asked of the ordinal ("" for nothing): the English suffix; a full stop in German; the ordinal indicator in
+/// Italian, U+00BA or the feminine U+00AA; "er" ("re" in the feminine) for the French first and "e" for the others;
+/// nothing in Japanese.
+pub fn ordinal_mark(digits: &str, language: Language, variation: &str) -> &'static str {
+    match language {
+        Language::En => ordinal_suffix(digits),
+        Language::Ja => "",
+        Language::De => ".",
+        Language::It if italian_feminine(variation) => "\u{AA}",
+        Language::It => "\u{BA}",
+        Language::Fr if digits != "1" => "e",
+        Language::Fr if french_feminine(variation) => "re",
+        Language::Fr => "er",
     }
 }
 
