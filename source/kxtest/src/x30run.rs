@@ -88,8 +88,13 @@ fn has(kind: &str, value: &str) -> bool {
     match kind {
         // XSD_1.1: this processor's types are XSD 1.1's (any string an xs:anyURI ...), as qt3run's xsd-version.
         // disabling_output_escaping: XSLT 3.0 section 26.2, for final result trees that are serialized.
-        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping"),
-        "unicode-version" => value.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major <= 16),
+        // dtd: the reader takes the attribute types of a document type declaration (ID attributes have is-id).
+        // XML_1.1: the reader takes version="1.1" documents and the serializer writes them.
+        "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1"),
+        // The two test sets that declare it (unicode-90: 9.0, regex-classes: 6.0, with expected documents by
+        // version in folders 3.1, 5.2 and 6.0) hold results made from that version's character database. This
+        // processor's is Unicode 16: the results of another version are not its own.
+        "unicode-version" => value.split('.').next().is_some_and(|major| !major.is_empty() && Some(major) == kx::unicode::UNICODE_VERSION.split('.').next()),
         "year_component_values" => true,
         "additional_normalization_form" | "unparsed_text_encoding" | "default_output_encoding" | "default_calendar_in_date_formatting_functions" => true,
         "supported_calendars_in_date_formatting_functions" => kx::format::datetime::supports_calendar(value),
@@ -975,6 +980,22 @@ mod tests {
 
     fn initial(body: &str) -> String {
         format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>")
+    }
+
+    #[test]
+    fn unicode_version_is_ours_only() {
+        assert!(has("unicode-version", "16.0"));
+        assert!(!has("unicode-version", "9.0"));
+        assert!(!has("unicode-version", "6.0"));
+        assert!(!has("unicode-version", "17.0"));
+        assert!(!has("unicode-version", ""));
+    }
+
+    #[test]
+    fn a_dtd_and_xml_1_1_are_claimed() {
+        assert!(has("feature", "dtd"));
+        assert!(has("feature", "XML_1.1"));
+        assert!(!has("feature", "streaming"));
     }
 
     #[test]
