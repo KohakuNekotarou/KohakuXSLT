@@ -93,4 +93,8 @@ fn whitespace_stripping_is_local() {
     // The top-level package's: for its own calls, and for the document of the global context item.
     assert_eq!(run(&lib(count), "<xsl:strip-space elements='*'/>"), "2 0 0");
     assert_eq!(run(&lib(&format!("<xsl:strip-space elements='*'/>{count}")), "<xsl:strip-space elements='*'/>"), "0 0 0");
+    // xsl:source-document and fn:collection read as the package they stand in does.
+    let reads = "<xsl:function name='f:count' visibility='public'><xsl:source-document href='http://example.com/m/data.xml'><xsl:sequence select='count(a/text())'/></xsl:source-document></xsl:function>";
+    assert_eq!(run(&lib(&format!("<xsl:strip-space elements='*'/>{reads}")), ""), "0 2 2");
+    assert_eq!(run(&lib(reads), "<xsl:strip-space elements='*'/>"), "2 0 0");
 }

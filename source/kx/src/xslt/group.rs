@@ -120,6 +120,8 @@ enum Anchors {
 
 /// An xsl:merge-source (section 15.3).
 pub(crate) struct MergeSource {
+    /// The package it is in, by its number: for-each-source reads as that package strips whitespace.
+    instance: usize,
     name: Option<String>,
     anchors: Anchors,
     select: Expr,
@@ -260,7 +262,7 @@ impl Compiler {
             return Err(wrong_content(CONTENT));
         }
         let keys = self.key_specification(&key_elements, "XTSE3200")?;
-        Ok(MergeSource { name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable })
+        Ok(MergeSource { instance: self.instance, name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable })
     }
 }
 
@@ -515,7 +517,7 @@ impl Transformer {
                 for uri in &uris {
                     let text = string_value(uri)?;
                     let absolute = if crate::core::uri::is_absolute(&text) || source.base_uri.is_empty() { text.clone() } else { crate::core::uri::resolve_reference(&text, &source.base_uri).unwrap_or(text) };
-                    let doc = self.read_source(ctx, &absolute, &source.base_uri, &source.accumulators, source.streamable)?;
+                    let doc = self.read_source(ctx, &absolute, &source.base_uri, &source.accumulators, source.streamable, source.instance)?;
                     documents.push(Item::Node(NodeRef::root(&doc)));
                 }
                 documents

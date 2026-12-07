@@ -656,10 +656,7 @@ pub(crate) fn library_of(instance: usize) -> Arc<FunctionLibrary> {
             same(
                 def,
                 Box::new(move |call, args| {
-                    let space = state(call.dynamic).and_then(|s| s.transformer.stylesheet.libraries.iter().find(|l| l.instance == instance)).map(|l| l.space.clone());
-                    let filter: Option<crate::xpath::context::DocumentFilter> = space
-                        .filter(|space| space.strips_any())
-                        .map(|space| Arc::new(move |d: Arc<crate::tree::Document>| super::strip::strip(&d, &space).map_or(d, |(stripped, _)| stripped)) as _);
+                    let filter = state(call.dynamic).and_then(|s| super::strip::library_filter(&s.transformer.stylesheet.libraries, instance));
                     let before = call.dynamic.swap_document_filter(instance, filter);
                     let result = (inner.implementation)(call, args);
                     call.dynamic.swap_document_filter(before.0, before.1);

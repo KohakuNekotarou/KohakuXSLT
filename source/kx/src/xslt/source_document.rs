@@ -14,6 +14,8 @@ use crate::xdm::item::Item;
 
 /// A compiled xsl:source-document.
 pub(crate) struct SourceDocumentC {
+    /// The package it is in, by its number: the document is read as that package strips whitespace.
+    instance: usize,
     href: Avt,
     streamable: bool,
     /// The accumulators use-accumulators makes applicable (none without it).
@@ -32,7 +34,7 @@ impl Compiler {
         let streamable = self.yes_no(e, "streamable", false)?;
         let accumulators = self.applicable(e)?;
         let body = self.body(e)?;
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { href, streamable, accumulators, base_uri: self.element_base_uri(e), body })))
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body })))
     }
 }
 
@@ -52,7 +54,7 @@ impl Transformer {
         } else {
             crate::core::uri::resolve_reference(&reference, &sd.base_uri).unwrap_or(reference)
         };
-        let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable)?;
+        let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable, sd.instance)?;
         let node = match fragment {
             None => NodeRef::root(&doc),
             Some(id) => match xmlchars::is_ncname(&id).then(|| doc.id_index().element_with_id(&id)).flatten() {

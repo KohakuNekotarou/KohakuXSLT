@@ -102,3 +102,10 @@ pub(crate) fn strip(doc: &Arc<Document>, rules: &SpaceRules) -> Option<Stripped>
         (Arc::new(copy), place)
     })
 }
+
+/// The whitespace stripping of the documents library package instance reads (section 4.4: the rules are a package's,
+/// for what a call or an instruction that stands in it reads); None where it strips nothing.
+pub(crate) fn library_filter(libraries: &[super::instructions::LibraryLocal], instance: usize) -> Option<crate::xpath::context::DocumentFilter> {
+    let space = libraries.iter().find(|l| l.instance == instance)?.space.clone();
+    space.strips_any().then(|| Arc::new(move |d: Arc<Document>| strip(&d, &space).map_or(d, |(stripped, _)| stripped)) as _)
+}

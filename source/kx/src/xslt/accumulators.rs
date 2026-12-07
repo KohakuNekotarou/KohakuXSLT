@@ -262,10 +262,20 @@ impl Transformer {
     /// it (XTDE1500 for one written, FODC0002 for none), the accumulators use-accumulators gave applicable - streamed,
     /// only those declared streamable, as on a streamed document. Where those are the ones applicable to the document
     /// fn:doc gives, it is that document; else a tree of its own, the same one each time for the same document and
-    /// accumulators, so that what is applicable to one tree does not change for the other.
-    pub(super) fn read_source(&self, ctx: &mut Ctx<'_>, absolute: &str, base: &str, applicable: &Applicable, streamed: bool) -> Result<Arc<Document>, XPathError> {
+    /// accumulators, so that what is applicable to one tree does not change for the other. instance: the package the
+    /// instruction is in.
+    pub(super) fn read_source(&self, ctx: &mut Ctx<'_>, absolute: &str, base: &str, applicable: &Applicable, streamed: bool, instance: usize) -> Result<Arc<Document>, XPathError> {
         ctx.dc.check_readable(absolute)?;
-        let doc = ctx.dc.document(absolute, base).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
+        // A library package reads it with its own whitespace stripping (section 4.4).
+        let doc = if instance == 0 {
+            ctx.dc.document(absolute, base)
+        } else {
+            let before = ctx.dc.swap_document_filter(instance, super::strip::library_filter(&self.stylesheet.libraries, instance));
+            let doc = ctx.dc.document(absolute, base);
+            ctx.dc.swap_document_filter(before.0, before.1);
+            doc
+        };
+        let doc = doc.map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
         let declared = &self.stylesheet.accumulators;
         if declared.is_empty() {
             return Ok(doc);
