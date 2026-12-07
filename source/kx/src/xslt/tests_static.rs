@@ -148,6 +148,9 @@ fn static_functions() {
     // element-available: XSLT elements this processor implements; type-available: the built-in types.
     let elements = "element-available('xsl:for-each'), element-available('xsl:template'), element-available('xsl:merge'), element-available('xsl:evaluate'), element-available('xsl:array'), element-available('xsl:nope'), element-available('for-each')";
     assert_eq!(run_xsl(&initial("", &format!("<out><xsl:value-of select=\"{elements}\"/></out>")), None), "<out>true true true true false false false</out>");
+    // The parts of xsl:use-package are implemented with it.
+    let parts = "element-available('xsl:use-package'), element-available('xsl:accept'), element-available('xsl:override'), element-available('xsl:example-element')";
+    assert_eq!(run_xsl(&initial("", &format!("<out><xsl:value-of select=\"{parts}\"/></out>")), None), "<out>true true true false</out>");
     let types = "type-available('xs:date'), type-available('xs:NMTOKENS'), type-available('xs:anyType'), type-available('xs:nope'), type-available('f:x')";
     assert_eq!(run_xsl(&initial("", &format!("<out><xsl:value-of select=\"{types}\"/></out>")), None), "<out>true true true false false</out>");
     assert_eq!(run_xsl(&initial("", "<out xsl:use-when=\"element-available('xsl:for-each') and type-available('xs:date')\"/>"), None), "<out/>");

@@ -285,7 +285,13 @@ fn message_content_errors() {
 
 #[test]
 fn a_prefix_bound_to_another_namespace_gets_a_number() {
-    // Section 5.7.3 (namespace fixup): the prefix chosen keeps the one written as its stem.
+    // Section 5.7.3 (namespace fixup): the prefix chosen keeps the one written as its stem, numbered from 0 for the
+    // element and from its place for an attribute (the choice is the processor's; xslt30-test expects this one).
+    assert_eq!(run("<p:out xmlns:p='urn:a'><xsl:element name='p:in' namespace='urn:b'><xsl:namespace name='p' select=\"'urn:c'\"/></xsl:element></p:out>"), "<p:out xmlns:p=\"urn:a\"><p_0:in xmlns:p=\"urn:c\" xmlns:p_0=\"urn:b\"/></p:out>");
+    assert_eq!(
+        run("<out xmlns:p='urn:a'><xsl:attribute name='n'>1</xsl:attribute><xsl:attribute name='p:x' namespace='urn:b'>v</xsl:attribute></out>"),
+        "<out xmlns:p=\"urn:a\" xmlns:p_2=\"urn:b\" n=\"1\" p_2:x=\"v\"/>"
+    );
     assert_eq!(
         run("<out xmlns:p='urn:a'><xsl:attribute name='p:x' namespace='urn:b'>v</xsl:attribute></out>"),
         "<out xmlns:p=\"urn:a\" xmlns:p_1=\"urn:b\" p_1:x=\"v\"/>"

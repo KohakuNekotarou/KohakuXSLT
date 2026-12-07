@@ -105,9 +105,9 @@ const DECLARATIONS: &[&str] = &[
     "namespace-alias", "attribute-set", "key", "decimal-format", "character-map", "accumulator", "expose", "use-package",
 ];
 
-/// The other XSLT elements of what this version does later: parts of instructions and declarations to come, packages.
+/// What the table of attributes lists and is no XSLT element: the example of the specification's notation (section 2.2).
 const PARTS_TO_COME: &[&str] = &[
-    "accept", "example-element", "override",
+    "example-element",
 ];
 
 /// Whether local is the name of an XSLT element this version implements (fn:element-available, section 20.2.2).
