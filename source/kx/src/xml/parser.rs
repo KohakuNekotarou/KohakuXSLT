@@ -150,8 +150,12 @@ struct Parser<'a> {
     out: &'a mut dyn Receiver,
     /// The qualified names of the open elements.
     open: Vec<String>,
+    /// For each open element, the positional input its start tag is in.
+    open_entity: Vec<usize>,
     /// Character data not yet delivered.
     text: String,
+    /// A character or predefined-entity reference gave some of it: no white space of the grammar then.
+    text_referenced: bool,
     attributes: Vec<PendingAttribute>,
     /// The namespace declarations in scope (prefix, uri), innermost last.
     bindings: Vec<(String, String)>,
@@ -196,7 +200,9 @@ impl<'a> Parser<'a> {
             opt,
             out,
             open: Vec::new(),
+            open_entity: Vec::new(),
             text: String::new(),
+            text_referenced: false,
             attributes: Vec::new(),
             bindings: Vec::new(),
             scope_starts: Vec::new(),
@@ -702,11 +708,13 @@ impl<'a> Parser<'a> {
         if self.byte_at(self.pos + 1) == Some(b'#') {
             let c = self.take_character_reference()?;
             self.text.push(c);
+            self.text_referenced = true;
             return Ok(());
         }
         let name = self.read_entity_reference_name(at)?;
         if let Some(predefined) = predefined_entity(&name) {
             self.text.push_str(predefined);
+            self.text_referenced = true;
             return Ok(());
         }
         let entity = self.find_general_entity(at, &name)?;
@@ -965,7 +973,9 @@ impl<'a> Parser<'a> {
                 self.parse_entity_declaration()?;
             } else if self.starts_with("<!ATTLIST") {
                 self.parse_attribute_list_declaration()?;
-            } else if self.starts_with("<!ELEMENT") || self.starts_with("<!NOTATION") {
+            } else if self.starts_with("<!ELEMENT") {
+                self.parse_element_declaration()?;
+            } else if self.starts_with("<!NOTATION") {
                 self.skip_declaration()?;
             } else {
                 return Err(self.fail(self.pos, WF, "a markup declaration was expected in the DTD"));
@@ -1226,10 +1236,32 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// An element or notation declaration: read to its '>' (parameter-entity references in it read in place) and
-    /// dropped.
+    /// An element declaration (XML 1.0 section 3.2): its name, and whether its content is children only - what
+    /// follows the '(' that is not #PCDATA. The content model itself is not read.
+    fn parse_element_declaration(&mut self) -> R<()> {
+        self.pos += 9; // "<!ELEMENT"
+        self.require_decl_space("<!ELEMENT")?;
+        let name = self.read_name()?;
+        self.skip_decl_space()?;
+        let mut children = false;
+        if !self.at_end() && self.cur() == b'(' {
+            self.pos += 1;
+            self.skip_decl_space()?;
+            children = !self.starts_with("#PCDATA");
+        }
+        if !self.stop_declarations {
+            self.dtd.elements.entry(name).or_insert(children);
+        }
+        self.skip_to_declaration_end()
+    }
+
+    /// A notation declaration: read to its '>' (parameter-entity references in it read in place) and dropped.
     fn skip_declaration(&mut self) -> R<()> {
         self.pos += 2; // "<!"
+        self.skip_to_declaration_end()
+    }
+
+    fn skip_to_declaration_end(&mut self) -> R<()> {
         loop {
             self.skip_decl_space()?;
             if self.at_end() {
@@ -1321,11 +1353,24 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// The pending character data, delivered: as white space in element content when it is all white space as
+    /// written and the element it is in is declared to hold elements only.
     fn flush_text(&mut self) {
-        if !self.text.is_empty() {
-            self.out.characters(&self.text);
-            self.text.clear();
+        if self.text.is_empty() {
+            return;
         }
+        let in_element_content = !self.dtd.elements.is_empty()
+            && !self.text_referenced
+            && !self.opt.keep_element_content_whitespace
+            && self.open.last().is_some_and(|name| self.dtd.elements.get(name) == Some(&true))
+            && self.text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+        if in_element_content {
+            self.out.element_content_whitespace(&self.text);
+        } else {
+            self.out.characters(&self.text);
+        }
+        self.text.clear();
+        self.text_referenced = false;
     }
 
     /// An attribute value at pos (the opening quote), normalized as CDATA (XML 1.0 section 3.3.3).
@@ -1541,6 +1586,10 @@ impl<'a> Parser<'a> {
         }
         let (prefix, local) = split_qname(&qname);
         self.out.start_element(Name { prefix, uri: &element_uri, local }, &declared);
+        let entity = self.positional_input();
+        if entity != self.open_entity.last().copied().unwrap_or(0) && !self.inputs[entity].uri.is_empty() {
+            self.out.entity_base(&self.inputs[entity].uri);
+        }
         for a in &self.attributes {
             if !a.declaration {
                 let (prefix, local) = split_qname(&a.qname);
@@ -1553,6 +1602,7 @@ impl<'a> Parser<'a> {
             self.bindings.truncate(scope_start);
         } else {
             self.open.push(qname);
+            self.open_entity.push(entity);
             self.scope_starts.push(scope_start);
         }
         Ok(())
@@ -1572,6 +1622,7 @@ impl<'a> Parser<'a> {
             return Err(self.fail(at, WF, format!("the end tag </{name}> does not match <{open}>")));
         }
         self.open.pop();
+        self.open_entity.pop();
         let start = self.scope_starts.pop().unwrap_or(0);
         self.bindings.truncate(start);
         self.out.end_element();

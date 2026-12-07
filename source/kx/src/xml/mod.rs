@@ -57,10 +57,13 @@ pub struct ParseOptions {
     pub load_external_dtd: bool,
     /// The most characters entity references may expand to in one document (XML-LIMIT beyond it).
     pub max_entity_expansion: u64,
+    /// White space in element content (Receiver::element_content_whitespace) is delivered as characters: for a
+    /// copy of the document as it is written, where the data model's tree leaves it out.
+    pub keep_element_content_whitespace: bool,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
-        Self { base_uri: String::new(), decoder: None, resolver: None, load_external_dtd: true, max_entity_expansion: 10_000_000 }
+        Self { base_uri: String::new(), decoder: None, resolver: None, load_external_dtd: true, max_entity_expansion: 10_000_000, keep_element_content_whitespace: false }
     }
 }

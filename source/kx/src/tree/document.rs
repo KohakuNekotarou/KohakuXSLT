@@ -181,6 +181,9 @@ pub struct Document {
     pub(crate) unescaped: Vec<(u32, u32)>,
     /// The IDs and IDREFs, made on first use.
     pub(crate) ids: OnceLock<IdIndex>,
+    /// The elements read from another external entity than their parent's, in document order: the entity's URI,
+    /// the element's base URI but for an xml:base attribute.
+    pub(crate) entity_bases: Vec<(u32, Box<str>)>,
     /// The unparsed entities its document type declaration declared (the unparsed-entities property), the first of
     /// each name; None for a document without one. A copy of the document node shares them.
     pub(crate) unparsed_entities: Option<Arc<Vec<UnparsedEntity>>>,
@@ -201,6 +204,7 @@ impl Document {
             text: String::new(),
             unescaped: Vec::new(),
             ids: OnceLock::new(),
+            entity_bases: Vec::new(),
             unparsed_entities: None,
         }
     }
@@ -251,6 +255,7 @@ impl Document {
         doc.text.clone_from(&self.text);
         doc.unescaped.clone_from(&self.unescaped);
         doc.unparsed_entities.clone_from(&self.unparsed_entities);
+        doc.entity_bases = self.entity_bases.iter().filter(|(i, _)| keep[*i as usize]).map(|(i, uri)| (place[*i as usize], uri.clone())).collect();
         (doc, place)
     }
 
@@ -271,6 +276,13 @@ impl Document {
     }
     pub fn base_uri(&self) -> &str {
         &self.base_uri
+    }
+    /// The URI of the external entity the element was read from, when that is not its parent's.
+    pub fn entity_base_of(&self, element: u32) -> Option<&str> {
+        if self.entity_bases.is_empty() {
+            return None;
+        }
+        self.entity_bases.binary_search_by_key(&element, |(i, _)| *i).ok().map(|k| &*self.entity_bases[k].1)
     }
     /// The unparsed entity of the name, when the document has one.
     pub fn unparsed_entity(&self, name: &str) -> Option<&UnparsedEntity> {

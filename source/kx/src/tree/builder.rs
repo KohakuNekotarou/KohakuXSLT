@@ -18,13 +18,16 @@ pub struct TreeBuilder {
     pending_text: String,
     /// The byte ranges of pending_text whose output escaping is disabled.
     pending_marks: Vec<(u32, u32)>,
+    /// White space in element content that came when no text was pending: the start of a text node if characters
+    /// follow it, and nothing otherwise.
+    held_space: String,
     /// Offsets into the document's text are 32-bit: past 4GB the build fails.
     too_large: bool,
 }
 
 impl Default for TreeBuilder {
     fn default() -> Self {
-        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), too_large: false }
+        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false }
     }
 }
 
@@ -117,12 +120,21 @@ impl TreeBuilder {
         binding.prefix
     }
 
+    /// Whether the tree's first node is an element with an xml:base attribute.
+    pub(crate) fn root_has_xml_base(&self) -> bool {
+        let Some(base) = self.doc.names.find(crate::xml::XML_NAMESPACE, "base") else {
+            return false;
+        };
+        self.doc.nodes.first().is_some_and(|n| n.kind == NodeKind::Element && (n.first_attribute..n.first_attribute + n.attribute_count).any(|a| self.doc.attributes[a as usize].name.fp == base))
+    }
+
     /// The base URI of a tree built without a document node (its root's, the start of its nodes').
     pub(crate) fn set_base_uri(&mut self, base_uri: &str) {
         self.doc.base_uri = base_uri.to_owned();
     }
 
     fn flush_text(&mut self) {
+        self.held_space.clear();
         if self.pending_text.is_empty() {
             return;
         }
@@ -135,6 +147,14 @@ impl TreeBuilder {
                 self.doc.unescaped.extend(self.pending_marks.iter().map(|&(a, b)| (start + a, start + b)));
             }
             self.pending_marks.clear();
+        }
+    }
+
+    /// The white space held becomes the start of the pending text.
+    fn take_held_space(&mut self) {
+        if !self.held_space.is_empty() {
+            self.pending_text.push_str(&self.held_space);
+            self.held_space.clear();
         }
     }
 
@@ -171,6 +191,12 @@ impl Receiver for TreeBuilder {
         self.open.push(Open { index, last_child: Document::NONE });
     }
 
+    fn entity_base(&mut self, uri: &str) {
+        if let Some(o) = self.open.last() {
+            self.doc.entity_bases.push((o.index, uri.into()));
+        }
+    }
+
     fn attribute(&mut self, name: Name<'_>, value: &str, flags: u8) {
         let element = self.open.last().map_or(0, |o| o.index);
         let name = self.intern(name);
@@ -187,13 +213,25 @@ impl Receiver for TreeBuilder {
     }
 
     fn characters(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.take_held_space();
+        }
         self.pending_text.push_str(text);
+    }
+
+    fn element_content_whitespace(&mut self, text: &str) {
+        if self.pending_text.is_empty() {
+            self.held_space.push_str(text);
+        } else {
+            self.pending_text.push_str(text);
+        }
     }
 
     fn characters_unescaped(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
+        self.take_held_space();
         let start = self.pending_text.len();
         self.pending_text.push_str(text);
         // Offsets past 4GB fail the build (store), so the ones kept here are only read below that.

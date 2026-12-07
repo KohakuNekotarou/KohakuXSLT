@@ -161,10 +161,17 @@ fn with_xml_base(value: &str, parent: Option<String>) -> String {
     }
 }
 
+/// dm:base-uri (node_base_uri), each step up the tree counted.
+pub(crate) fn base_uri_of(call: &mut CallContext<'_>, node: &NodeRef) -> Result<Option<String>, XPathError> {
+    node_base_uri(node, &mut || call.dynamic.tick())
+}
+
 /// dm:base-uri (XDM 3.1 section 5.2): a namespace node has none; an attribute, a text node, a comment and a
 /// processing instruction have their parent's; an element has its xml:base attribute resolved against its parent's
-/// base URI, or its parent's; the document node has the URI it was read from, when it has one.
-pub(crate) fn base_uri_of(call: &mut CallContext<'_>, node: &NodeRef) -> Result<Option<String>, XPathError> {
+/// base URI, or its parent's - for an element read from another external entity than its parent, that entity's URI
+/// stands for its parent's; the document node has the URI it was read from, when it has one. tick is called for the
+/// node and each of its ancestors.
+pub(crate) fn node_base_uri(node: &NodeRef, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<Option<String>, XPathError> {
     if node.kind() == NodeKind::Namespace {
         return Ok(None);
     }
@@ -172,9 +179,10 @@ pub(crate) fn base_uri_of(call: &mut CallContext<'_>, node: &NodeRef) -> Result<
     let xml_base = doc.find_name(XML_NAMESPACE, "base");
     // The xml:base values on the element (an attribute's: its element) and its ancestors, innermost first.
     let mut values = Vec::new();
+    let mut outermost = doc.base_uri();
     let mut e = if node.is_tree_node() && doc.kind_of(node.index) != NodeKind::Element { doc.parent_of(node.index) } else { node.index };
     while e != Document::NONE {
-        call.dynamic.tick()?;
+        tick()?;
         if let Some(name) = xml_base
             && doc.kind_of(e) == NodeKind::Element
         {
@@ -186,9 +194,13 @@ pub(crate) fn base_uri_of(call: &mut CallContext<'_>, node: &NodeRef) -> Result<
                 }
             }
         }
+        if let Some(entity) = doc.entity_base_of(e) {
+            outermost = entity;
+            break;
+        }
         e = doc.parent_of(e);
     }
-    let mut base = (!doc.base_uri().is_empty()).then(|| doc.base_uri().to_owned());
+    let mut base = (!outermost.is_empty()).then(|| outermost.to_owned());
     for value in values.into_iter().rev() {
         base = Some(with_xml_base(value, base));
     }

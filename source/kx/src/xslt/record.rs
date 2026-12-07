@@ -5,7 +5,7 @@
 //! (xsl:where-populated).
 
 use super::instructions::OutName;
-use super::out::{Out, TreeOut};
+use super::out::{CopyBases, Out, TreeOut};
 use crate::core::error::XPathError;
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::item::Item;
@@ -15,7 +15,8 @@ type R = Result<(), XPathError>;
 
 /// One call on an Out.
 enum Call {
-    StartElement(OutName, Vec<NamespaceDecl>),
+    /// With the Out::copy_bases said before it.
+    StartElement(OutName, Vec<NamespaceDecl>, Option<Box<CopyBases>>),
     Attribute(OutName, String),
     EndElement,
     Text(String),
@@ -25,7 +26,8 @@ enum Call {
     Namespace(String, String),
     NoInherit,
     Item(Item),
-    Copy(NodeRef, bool),
+    /// With the Out::copy_bases said before it.
+    Copy(NodeRef, bool, Option<Box<CopyBases>>),
 }
 
 /// An item at the top level of a recording: where its calls begin, and for an element built whether it has
@@ -46,6 +48,8 @@ pub(crate) struct RecordingOut {
     tree: Option<TreeOut>,
     /// Whether it is written where disabled output escaping keeps its mark (Out::keeps_marks).
     marks: bool,
+    /// Out::copy_bases, for the call that comes next at the top level.
+    bases: Option<Box<CopyBases>>,
 }
 
 impl RecordingOut {
@@ -99,9 +103,17 @@ impl RecordingOut {
 }
 
 fn replay_calls(calls: &[Call], out: &mut dyn Out) -> R {
+    let say = |bases: &Option<Box<CopyBases>>, out: &mut dyn Out| {
+        if let Some(bases) = bases {
+            out.copy_bases(&|| Some(bases.0.clone()), &bases.1);
+        }
+    };
     for call in calls {
         match call {
-            Call::StartElement(name, namespaces) => out.start_element(name, namespaces)?,
+            Call::StartElement(name, namespaces, bases) => {
+                say(bases, out);
+                out.start_element(name, namespaces)?;
+            }
             Call::Attribute(name, value) => out.attribute(name, value)?,
             Call::EndElement => out.end_element()?,
             Call::Text(text) => out.text(text)?,
@@ -111,7 +123,10 @@ fn replay_calls(calls: &[Call], out: &mut dyn Out) -> R {
             Call::Namespace(prefix, uri) => out.namespace(prefix, uri)?,
             Call::NoInherit => out.no_inherit(),
             Call::Item(item) => out.item(item)?,
-            Call::Copy(node, copy_namespaces) => out.copy(node, *copy_namespaces)?,
+            Call::Copy(node, copy_namespaces, bases) => {
+                say(bases, out);
+                out.copy(node, *copy_namespaces)?;
+            }
         }
     }
     Ok(())
@@ -150,7 +165,7 @@ fn vacuous(call: &Call) -> bool {
             Item::Node(n) => node(n),
             _ => false,
         }),
-        Call::Copy(n, _) => node(n),
+        Call::Copy(n, ..) => node(n),
         _ => false,
     }
 }
@@ -174,7 +189,7 @@ fn deemed_empty(top: &Top, call: &Call) -> bool {
             Item::Map(m) => m.size() == 0,
             _ => false,
         }),
-        Call::Copy(n, _) => node(n),
+        Call::Copy(n, ..) => node(n),
         Call::EndElement | Call::NoInherit => false,
     }
 }
@@ -189,7 +204,8 @@ impl Out for RecordingOut {
             t.start_element(name, namespaces)?;
         }
         self.depth += 1;
-        self.calls.push(Call::StartElement(name.clone(), namespaces.to_vec()));
+        let bases = self.bases.take();
+        self.calls.push(Call::StartElement(name.clone(), namespaces.to_vec(), bases));
         Ok(())
     }
 
@@ -290,7 +306,14 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.copy(node, copy_namespaces)?;
         }
-        self.calls.push(Call::Copy(node.clone(), copy_namespaces));
+        let bases = self.bases.take();
+        self.calls.push(Call::Copy(node.clone(), copy_namespaces, bases));
         Ok(())
+    }
+
+    fn copy_bases(&mut self, of: &dyn Fn() -> Option<String>, instruction: &str) {
+        if self.depth == 0 {
+            self.bases = Some(Box::new((of().unwrap_or_default(), instruction.to_owned())));
+        }
     }
 }

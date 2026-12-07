@@ -1162,6 +1162,8 @@ impl Compiler {
     /// ancestors resolved against it, outermost first.
     pub(super) fn element_base_uri(&self, e: u32) -> String {
         let mut values = Vec::new();
+        // An element of a module read from another external entity than its parent has that entity's URI.
+        let mut outermost = self.base_uri.as_str();
         let mut x = e;
         while x != Document::NONE && self.doc.kind_of(x) == NodeKind::Element {
             if let Some(v) = self.attribute_in(x, XML_NAMESPACE, "base") {
@@ -1170,9 +1172,13 @@ impl Compiler {
                     break;
                 }
             }
+            if let Some(entity) = self.doc.entity_base_of(x) {
+                outermost = entity;
+                break;
+            }
             x = self.doc.parent_of(x);
         }
-        let mut base = self.base_uri.clone();
+        let mut base = outermost.to_owned();
         for v in values.into_iter().rev() {
             base = if crate::core::uri::is_absolute(v) || base.is_empty() { v.to_owned() } else { crate::core::uri::resolve_reference(v, &base).unwrap_or_else(|| v.to_owned()) };
         }
@@ -1501,14 +1507,14 @@ impl Compiler {
             "variable" => self.variable(e)?,
             "copy-of" => {
                 let select = self.required_xpath(e, "select")?;
-                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)?, accumulators: self.yes_no(e, "copy-accumulators", false)? }
+                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)?, accumulators: self.yes_no(e, "copy-accumulators", false)?, base: self.element_base_uri(e).into() }
             }
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;
                 let copy_namespaces = self.yes_no(e, "copy-namespaces", true)?;
                 let inherit = self.yes_no(e, "inherit-namespaces", true)?;
                 let sets = self.used_attribute_sets(e, self.attribute(e, "use-attribute-sets"))?;
-                Instr::Copy { select, copy_namespaces, inherit, sets, body: self.body(e)? }
+                Instr::Copy { select, copy_namespaces, inherit, sets, body: self.body(e)?, base: self.element_base_uri(e).into() }
             }
             "element" => {
                 let name = self.required_avt(e, "name")?;

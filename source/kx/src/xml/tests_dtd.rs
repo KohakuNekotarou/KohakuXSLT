@@ -129,3 +129,32 @@ fn dtd_parameter_entity_inside_a_declaration_rejected() {
     // WFC "PEs in Internal Subset": not inside a markup declaration in the internal subset.
     assert!(rejection("<!DOCTYPE a [<!ENTITY % p \"x\"><!ENTITY e \"%p;\">]><a/>").starts_with("XML-WF"));
 }
+
+#[test]
+fn dtd_white_space_in_element_content_is_told_apart() {
+    // XML 1.0 section 2.10: white space in the content of an element declared to hold elements only.
+    let dtd = "<!DOCTYPE r [<!ELEMENT r (a | m | e | y)*><!ELEMENT a (r?)><!ELEMENT m (#PCDATA | a)*><!ELEMENT e EMPTY><!ELEMENT y ANY>]>";
+    let content = |xml: &str| events(format!("{dtd}{xml}")).replace("startdoc|", "").replace("|enddoc", "");
+    assert_eq!(content("<r>\n <a> </a>\t<a/>\n</r>"), "<r|>|s:2|<a|>|s:1|</|s:1|<a|>|</|s:1|</");
+    // Mixed content, ANY, an element not declared: characters.
+    assert_eq!(content("<r><m> <a/> </m><y> </y><u> </u></r>"), "<r|>|<m|>|t: |<a|>|</|t: |</|<y|>|t: |</|<u|>|t: |</|</");
+    // Around a comment and a processing instruction: each run by itself.
+    assert_eq!(content("<r> <!--c--> <?p?> </r>"), "<r|>|s:1|c:c|s:1|pi:p |s:1|</");
+    // A character reference is no white space of the grammar, nor is other text: characters, the whole run.
+    assert_eq!(content("<r> &#x20; <a/></r>"), "<r|>|t:   |<a|>|</|</");
+    assert_eq!(content("<r> x <a/></r>"), "<r|>|t: x |<a|>|</|</");
+    // An entity's replacement text is content like any other.
+    assert_eq!(events("<!DOCTYPE r [<!ELEMENT r (a*)><!ENTITY s ' '>]><r>&s;<a/></r>"), "startdoc|<r|>|s:1|<a|>|</|</|enddoc");
+    // The first declaration of an element binds.
+    assert_eq!(events("<!DOCTYPE r [<!ELEMENT r (a*)><!ELEMENT r (#PCDATA)>]><r> </r>"), "startdoc|<r|>|s:1|</|enddoc");
+    assert_eq!(events("<!DOCTYPE r [<!ELEMENT r (#PCDATA)><!ELEMENT r (a*)>]><r> </r>"), "startdoc|<r|>|t: |</|enddoc");
+    // White space inside the declaration, a prefixed name.
+    assert_eq!(events("<!DOCTYPE p:r [<!ELEMENT p:r\n(\n a , b )\n>]><p:r xmlns:p='u'> </p:r>"), "startdoc|<{u}p:r xmlns:p=u|>|s:1|</|enddoc");
+    // Kept as characters when asked.
+    let mut r = RecordingReceiver::default();
+    parse_xml("<!DOCTYPE r [<!ELEMENT r (a*)>]><r> </r>", &ParseOptions { keep_element_content_whitespace: true, ..ParseOptions::default() }, &mut r).expect("parses");
+    assert_eq!(r.joined(), "startdoc|<r|>|t: |</|enddoc");
+    // A declaration that is not one.
+    assert!(rejection("<!DOCTYPE r [<!ELEMENT >]><r/>").starts_with("XML-WF"));
+    assert!(rejection("<!DOCTYPE r [<!ELEMENT r (a*)]><r/>").starts_with("XML-WF"));
+}

@@ -62,6 +62,9 @@ impl Receiver for RecordingReceiver {
     fn end_element(&mut self) {
         self.events.push("</".into());
     }
+    fn element_content_whitespace(&mut self, text: &str) {
+        self.events.push(format!("s:{}", text.len()));
+    }
     fn characters(&mut self, text: &str) {
         self.events.push(format!("t:{text}"));
     }

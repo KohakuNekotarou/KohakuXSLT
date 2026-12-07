@@ -272,3 +272,40 @@ fn axis_descendant_on_100k_deep_is_iterative() {
     assert_eq!(iterate_axis(&deepest, Axis::Ancestor).count(), depth); // the other elements and the document node
     assert_eq!(iterate_axis(&deepest, Axis::Preceding).count(), 0);
 }
+
+/// The children of the root element: an element's local name, a text node's text in brackets, "!" for a comment.
+fn children(xml: &str) -> String {
+    let doc = parse(xml);
+    iterate_axis(&element(&doc), Axis::Child)
+        .map(|n| match n.kind() {
+            NodeKind::Text => format!("[{}]", n.string_value()),
+            NodeKind::Element => n.local_name().to_owned(),
+            _ => "!".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn tree_white_space_in_element_content_makes_no_text_node() {
+    // XDM 3.1 section 6.7.3: a text node that would be white space in element content is not made.
+    let dtd = "<!DOCTYPE r [<!ELEMENT r (a | m)*><!ELEMENT a EMPTY><!ELEMENT m (#PCDATA | a)*>]>";
+    assert_eq!(children(&format!("{dtd}<r>\n  <a/>\n  <m> <a/> </m>\n</r>")), "a,m");
+    assert_eq!(children(&format!("{dtd}<r> <!--c--> <a/> </r>")), "!,a");
+    // What is not white space in element content joins the white space around it.
+    assert_eq!(children(&format!("{dtd}<r> <![CDATA[x]]> <a/> </r>")), "[ x ],a");
+    assert_eq!(children(&format!("{dtd}<r> <![CDATA[ ]]> </r>")), "[   ]");
+    assert_eq!(children(&format!("{dtd}<r> &#x20; <a/></r>")), "[   ],a");
+    assert_eq!(children(&format!("{dtd}<r><m> <a/> </m></r>")), "m");
+    assert_eq!(string_value_of(&format!("{dtd}<r><m> <a/> </m></r>")), "  ");
+    // Without a declaration read, the white space is text.
+    assert_eq!(children("<r> <a/> </r>"), "[ ],a,[ ]");
+    assert_eq!(children("<!DOCTYPE r SYSTEM 'not-read.dtd'><r> <a/> </r>"), "[ ],a,[ ]");
+    // Kept when asked.
+    let kept = parse_document(format!("{dtd}<r> <a/> </r>").as_bytes(), &ParseOptions { keep_element_content_whitespace: true, ..ParseOptions::default() }).unwrap();
+    assert_eq!(element(&kept).string_value(), "  ");
+}
+
+fn string_value_of(xml: &str) -> String {
+    element(&parse(xml)).string_value()
+}

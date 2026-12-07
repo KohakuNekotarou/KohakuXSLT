@@ -221,8 +221,12 @@ impl EntityResolver for FileEntityResolver {
         if metadata.len() > self.max_bytes {
             return Fetched::Failed(format!("{resolved} is larger than {} bytes", self.max_bytes));
         }
+        // Where it was read from, written as the document says where it is itself: a file: URI for a document named
+        // by one (the base URI of the elements read from the entity), a path for one named by a path.
+        let is_file_uri = |text: &str| text.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+        let resolved_uri = if is_file_uri(base_uri) || is_file_uri(system_id) { file_uri_of(Path::new(&resolved)) } else { resolved.clone() };
         match std::fs::read(&resolved) {
-            Ok(bytes) => Fetched::Read { bytes, resolved_uri: resolved },
+            Ok(bytes) => Fetched::Read { bytes, resolved_uri },
             Err(e) => Fetched::Failed(format!("cannot read {resolved}: {e}")),
         }
     }

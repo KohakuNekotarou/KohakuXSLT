@@ -237,8 +237,10 @@ pub(crate) enum Instr {
     /// xsl:variable: its value goes to a slot of the frame.
     Variable { slot: usize, value: Value },
     /// accumulators: copy-accumulators="yes" (section 18.2.10).
-    CopyOf { select: Expr, copy_namespaces: bool, accumulators: bool },
-    Copy { select: Option<Expr>, copy_namespaces: bool, inherit: bool, sets: Vec<usize>, body: Body },
+    /// base: the instruction's base URI (xsl:copy's too), which an xml:base attribute of a copy without a parent
+    /// is resolved against.
+    CopyOf { select: Expr, copy_namespaces: bool, accumulators: bool, base: Box<str> },
+    Copy { select: Option<Expr>, copy_namespaces: bool, inherit: bool, sets: Vec<usize>, body: Body, base: Box<str> },
     /// xsl:element: the name (and namespace) value templates, and the namespaces in scope to resolve a prefix by.
     ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, sets: Vec<usize>, inherit: bool, body: Body },
     ComputedAttribute { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, value: Content },

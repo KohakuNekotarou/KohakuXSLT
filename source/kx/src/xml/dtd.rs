@@ -45,6 +45,9 @@ pub struct DtdModel {
     pub parameter_entities: HashMap<String, EntityDecl>,
     /// By element name.
     pub attribute_lists: HashMap<String, Vec<AttributeDecl>>,
+    /// The elements declared, by name: whether the first declaration gives element content (children only - not
+    /// EMPTY, ANY or mixed content).
+    pub elements: HashMap<String, bool>,
 }
 
 impl DtdModel {

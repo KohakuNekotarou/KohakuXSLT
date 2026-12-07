@@ -16,11 +16,14 @@ pub struct Host {
     pub decoder: Option<DecodeHook>,
 }
 
-fn options(base_uri: &str, host: &Host) -> ParseOptions {
+/// as_written: the document as it is written, white space in element content kept (a copy of it); otherwise the
+/// data model's tree, a transformation's source.
+fn options(base_uri: &str, host: &Host, as_written: bool) -> ParseOptions {
     ParseOptions {
         base_uri: base_uri.to_owned(),
         decoder: host.decoder.clone(),
         resolver: Some(Arc::new(FileEntityResolver::default())),
+        keep_element_content_whitespace: as_written,
         ..ParseOptions::default()
     }
 }
@@ -29,7 +32,7 @@ fn options(base_uri: &str, host: &Host) -> ParseOptions {
 /// error as copy_xml_file gives it.
 pub fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
     let bytes = read_file(path)?;
-    parse_document(&bytes, &options(path, host)).map_err(|e| e.describe())
+    parse_document(&bytes, &options(path, host, true)).map_err(|e| e.describe())
 }
 
 /// The document in an XML file as a transformation's source: read_document's, with the file's file: URI as its base
@@ -39,13 +42,13 @@ pub fn read_source_document(path: &str, host: &Host) -> Result<Arc<Document>, St
     let bytes = read_file(path)?;
     let path = std::path::Path::new(path);
     let uri = crate::host::file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-    parse_document(&bytes, &options(&uri, host)).map_err(|e| e.describe())
+    parse_document(&bytes, &options(&uri, host, false)).map_err(|e| e.describe())
 }
 
 /// read_source_document for a document in memory: bytes (any encoding the parser knows) with base_uri as its base
 /// URI, the base for its relative external identifiers too (with none, relative ones are not read).
 pub fn parse_source_document(bytes: &[u8], base_uri: &str, host: &Host) -> Result<Arc<Document>, String> {
-    parse_document(bytes, &options(base_uri, host)).map_err(|e| e.describe())
+    parse_document(bytes, &options(base_uri, host, false)).map_err(|e| e.describe())
 }
 
 /// Reads an XML file (any encoding the parser knows) and writes it back out as UTF-8 XML. Paths are UTF-8. The
@@ -64,7 +67,7 @@ pub fn check_xml_file(path: &str, host: &Host) -> Result<(), String> {
 /// the document in error messages and is the base for relative external identifiers (with none, relative ones are
 /// not read).
 pub fn copy_xml(bytes: &[u8], base_uri: &str, host: &Host) -> Result<String, String> {
-    let doc = parse_document(bytes, &options(base_uri, host)).map_err(|e| e.describe())?;
+    let doc = parse_document(bytes, &options(base_uri, host, true)).map_err(|e| e.describe())?;
     Ok(serialize_node(&NodeRef::root(&doc), &SerializeOptions::default()))
 }
 

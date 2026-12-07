@@ -256,6 +256,15 @@ fn run_jobs(jobs: &[Job], folder: &Path) -> Vec<(Verdict, u128)> {
 /// (unicode-90's reach 54 MB), so the next case that names it takes the tree read already.
 type LastDocument = Option<(PathBuf, Arc<kx::tree::Document>)>;
 
+/// A source's item where its role says: "." the context item, "$name" a stylesheet parameter.
+fn place_source(env: &mut Environment, role: &str, item: Item) {
+    if role == "." {
+        env.context = Some(item);
+    } else if let Some(name) = role.strip_prefix('$') {
+        env.params.push((QNameValue { prefix: String::new(), uri: String::new(), local: name.to_owned() }, vec![item]));
+    }
+}
+
 fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) -> Arc<Environment> {
     let mut env = Environment { resources: Arc::new(Resources { decoder: host().decoder, ..Resources::files() }), ..Environment::default() };
     for child in child_elements(element) {
@@ -264,6 +273,10 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                 let role = trim(&attribute(&child, "role")).to_owned();
                 if has_attribute(&child, "validation") && !matches!(trim(&attribute(&child, "validation")), "skip" | "strip") {
                     env.unusable = "source validation".into();
+                    return Arc::new(env);
+                }
+                if trim(&attribute(&child, "xinclude")) == "true" {
+                    env.unusable = "source xinclude".into();
                     return Arc::new(env);
                 }
                 let doc = if has_attribute(&child, "file") {
@@ -278,6 +291,20 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                     let own = content.doc.base_uri().rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).unwrap_or("_content.xml");
                     let base = file_uri(&folder.join(own));
                     kx::api::parse_source_document(content.string_value().as_bytes(), &base, &host())
+                } else if has_attribute(&child, "select") {
+                    // No document: select gives the item by itself (id-043).
+                    match param_value(&child, None) {
+                        Ok(v) if v.len() == 1 => place_source(&mut env, &role, v.into_iter().next().expect("one item")),
+                        Ok(v) => {
+                            env.failed = format!("environment: source select gives {} items", v.len());
+                            return Arc::new(env);
+                        }
+                        Err(e) => {
+                            env.failed = format!("environment: source select: {} {}", e.code, e.message);
+                            return Arc::new(env);
+                        }
+                    }
+                    continue;
                 } else {
                     continue;
                 };
@@ -303,11 +330,7 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                         }
                     }
                 }
-                if role == "." {
-                    env.context = Some(item);
-                } else if let Some(name) = role.strip_prefix('$') {
-                    env.params.push((QNameValue { prefix: String::new(), uri: String::new(), local: name.to_owned() }, vec![item]));
-                }
+                place_source(&mut env, &role, item);
             }
             "param" => {
                 let statics = trim(&attribute(&child, "static")) == "yes";

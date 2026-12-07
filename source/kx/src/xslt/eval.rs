@@ -465,7 +465,8 @@ impl Transformer {
 
     /// The node xsl:copy copies (section 11.9.1): the context item, or select's one item; [copy-namespaces,
     /// inherit-namespaces].
-    fn copy(&self, select: &Option<Expr>, [copy_namespaces, inherit]: [bool; 2], sets: &[usize], body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+    #[allow(clippy::too_many_arguments)]
+    fn copy(&self, select: &Option<Expr>, [copy_namespaces, inherit]: [bool; 2], sets: &[usize], body: &Body, base: &str, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let item = match select {
             Some(s) => match self.eval(s, ctx)?.as_slice() {
                 [item] => item.clone(),
@@ -485,7 +486,7 @@ impl Transformer {
             s.body(body, ctx, out)
         };
         let focus = select.is_some().then(|| item.clone());
-        self.copy_item(&item, copy_namespaces, ctx, out, |s, ctx, out| match focus {
+        self.copy_item(&item, copy_namespaces, base, ctx, out, |s, ctx, out| match focus {
             Some(focus) => s.with_focus(focus, ctx, |s, ctx| content(s, ctx, out)),
             None => content(s, ctx, out),
         })
@@ -521,11 +522,12 @@ impl Transformer {
     }
 
     /// A copy of item (section 11.9.1): an element or document node with content as its content, any other node
-    /// copied, any other item itself.
+    /// copied, any other item itself. base: the base URI of the instruction that copies.
     pub(super) fn copy_item(
         &self,
         item: &Item,
         copy_namespaces: bool,
+        base: &str,
         ctx: &mut Ctx<'_>,
         out: &mut dyn Out,
         content: impl FnOnce(&Self, &mut Ctx<'_>, &mut dyn Out) -> Result<(), XPathError>,
@@ -546,6 +548,7 @@ impl Transformer {
                 } else {
                     Vec::new()
                 };
+                say_copy_bases(node, base, out);
                 out.start_element(&name, &namespaces)?;
                 content(self, ctx, out)?;
                 out.end_element()
@@ -556,7 +559,10 @@ impl Transformer {
                 content(self, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))
             }
-            _ => out.copy(node, copy_namespaces),
+            _ => {
+                say_copy_bases(node, base, out);
+                out.copy(node, copy_namespaces)
+            }
         }
     }
 
@@ -762,13 +768,14 @@ impl Transformer {
     /// it).
     fn other_instruction(&self, instruction: &Instr, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         match instruction {
-            Instr::CopyOf { select, copy_namespaces, accumulators } => {
+            Instr::CopyOf { select, copy_namespaces, accumulators, base } => {
                 for item in self.eval(select, ctx)? {
                     match &item {
                         // copy-accumulators="yes": the copy a raw sequence would hold, its nodes noted as copies; in a
                         // tree, its nodes become the tree's (section 18.2.10).
                         Item::Node(n) if *accumulators && n.is_tree_node() => {
                             let mut copied = SequenceOut::default();
+                            say_copy_bases(n, base, &mut copied);
                             copied.copy(n, *copy_namespaces)?;
                             for c in copied.items {
                                 if let Item::Node(c) = &c {
@@ -777,18 +784,21 @@ impl Transformer {
                                 out.item(&c)?;
                             }
                         }
-                        Item::Node(n) => out.copy(n, *copy_namespaces)?,
+                        Item::Node(n) => {
+                            say_copy_bases(n, base, out);
+                            out.copy(n, *copy_namespaces)?;
+                        }
                         _ => out.item(&item)?,
                     }
                 }
             }
-            Instr::Copy { select, copy_namespaces, inherit, sets, body } => {
+            Instr::Copy { select, copy_namespaces, inherit, sets, body, base } => {
                 // With select, the focus changes: there is no current template rule inside (section 6.8).
                 let rule = ctx.rule;
                 if select.is_some() {
                     ctx.rule = None;
                 }
-                let result = self.copy(select, [*copy_namespaces, *inherit], sets, body, ctx, out);
+                let result = self.copy(select, [*copy_namespaces, *inherit], sets, body, base, ctx, out);
                 ctx.rule = rule;
                 result?;
             }
@@ -929,5 +939,13 @@ impl Transformer {
             | Instr::Element { .. } => self.body(std::slice::from_ref(instruction), ctx, out)?,
         }
         Ok(())
+    }
+}
+
+/// Tells out the base URIs of the copy of node it is given next (Out::copy_bases): for a node that has one of its
+/// own in a tree without a document node.
+pub(super) fn say_copy_bases(node: &NodeRef, instruction: &str, out: &mut dyn Out) {
+    if matches!(node.kind(), NodeKind::Element | NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction) {
+        out.copy_bases(&|| crate::xpath::fn_doc::node_base_uri(node, &mut || Ok(())).ok().flatten(), instruction);
     }
 }

@@ -45,6 +45,8 @@ mod tests_character_maps;
 #[cfg(test)]
 mod tests_backwards;
 #[cfg(test)]
+mod tests_base_uri;
+#[cfg(test)]
 mod tests_compile;
 #[cfg(test)]
 mod tests_evaluate;

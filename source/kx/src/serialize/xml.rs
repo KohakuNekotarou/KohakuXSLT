@@ -42,6 +42,12 @@ pub fn emit_subtree_ticked(doc: &Document, root: u32, out: &mut dyn Receiver, ti
                     bindings.iter().map(|b| NamespaceDecl { prefix: names.prefix(b.prefix).to_owned(), uri: names.uri_text(b.uri).to_owned() }).collect();
                 let n = doc.name_of(j);
                 out.start_element(Name { prefix: names.prefix(n.prefix), uri: names.uri(n.fp), local: names.local(n.fp) }, &declared);
+                // The root's base URI is the business of where it goes.
+                if j != root
+                    && let Some(uri) = doc.entity_base_of(j)
+                {
+                    out.entity_base(uri);
+                }
                 let a0 = doc.first_attribute_of(j);
                 for a in a0..a0 + doc.attribute_count_of(j) {
                     let an = doc.attribute_name(a);

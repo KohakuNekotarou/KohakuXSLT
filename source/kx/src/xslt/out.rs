@@ -50,13 +50,23 @@ pub(crate) trait Out {
     /// A copy of a node (xsl:copy-of): a new node, its namespaces copied unless copy_namespaces is false (then only
     /// the ones its names use).
     fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R;
+    /// Said before a copy is written - an element started, or copy called: the base URIs of the copy should it be
+    /// a node without a parent (sections 11.9.1, 11.9.2). It keeps the base URI of the node copied, which of gives;
+    /// an xml:base attribute it has is resolved against instruction, the base URI of the xsl:copy or xsl:copy-of.
+    /// Only an output whose next node has no parent asks of.
+    fn copy_bases(&mut self, _of: &dyn Fn() -> Option<String>, _instruction: &str) {}
 }
+
+/// The base URIs Out::copy_bases is told: the base URI of the node copied, and the instruction's.
+pub(crate) type CopyBases = (String, String);
 
 struct Pending {
     name: OutName,
     namespaces: Vec<NamespaceDecl>,
     attributes: Vec<(OutName, String)>,
     inherit: bool,
+    /// Receiver::entity_base, for an element copied from a tree that has it.
+    entity_base: Option<String>,
 }
 
 pub(crate) struct TreeOut {
@@ -76,6 +86,8 @@ pub(crate) struct TreeOut {
     /// Whether text_unescaped marks its text (section 26.2): in a final result tree, and in the trees of a raw result
     /// that final output state writes.
     marks: bool,
+    /// For a tree without a document node whose root is a copy: Out::copy_bases.
+    copy_bases: Option<CopyBases>,
 }
 
 fn is_xml_id(n: &OutName) -> bool {
@@ -96,7 +108,7 @@ impl TreeOut {
     pub(crate) fn document(base_uri: &str) -> Self {
         let mut builder = TreeBuilder::default();
         builder.start_document(base_uri);
-        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false }
+        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false, copy_bases: None }
     }
 
     /// A tree under a document node that is a copy of another: of's base URI, and its unparsed entities (sections
@@ -114,7 +126,7 @@ impl TreeOut {
 
     /// A tree whose root is the first node written (an element, a text node ...), without a parent.
     pub(crate) fn parentless() -> Self {
-        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false }
+        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false, copy_bases: None }
     }
 
     /// The same tree, its text_unescaped marking its text when marks: a tree written where final output state writes
@@ -155,6 +167,9 @@ impl TreeOut {
         self.flush()?;
         if let Some(e) = self.error.take() {
             return Err(e);
+        }
+        if let Some((of, instruction)) = self.copy_bases.take() {
+            self.builder.set_base_uri(if self.builder.root_has_xml_base() { &instruction } else { &of });
         }
         self.builder.end_document();
         self.builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))
@@ -239,6 +254,9 @@ impl TreeOut {
         }
         let declared: Vec<NamespaceDecl> = making.iter().map(|(p, u)| NamespaceDecl { prefix: p.clone(), uri: u.clone() }).collect();
         self.builder.start_element(name_of(&name), &declared);
+        if let Some(uri) = &p.entity_base {
+            self.builder.entity_base(uri);
+        }
         for (an, v) in &attributes {
             self.builder.attribute(name_of(an), v, if is_xml_id(an) { ATTR_IS_ID } else { 0 });
         }
@@ -293,6 +311,11 @@ impl Receiver for Copier<'_> {
             self.out.no_inherit();
         }
     }
+    fn entity_base(&mut self, uri: &str) {
+        if let Some(p) = self.out.pending.as_mut() {
+            p.entity_base = Some(uri.to_owned());
+        }
+    }
     fn attribute(&mut self, name: Name<'_>, value: &str, _flags: u8) {
         let r = self.out.attribute(&out_name(name), value);
         self.keep(r);
@@ -324,7 +347,7 @@ impl Out for TreeOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         self.flush()?;
         self.last_atomic = false;
-        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new(), inherit: true });
+        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new(), inherit: true, entity_base: None });
         Ok(())
     }
 
@@ -475,6 +498,8 @@ pub(crate) struct SequenceOut {
     depth: usize,
     /// Whether its text keeps the mark of disabled output escaping (final output state, section 26.2).
     marks: bool,
+    /// Out::copy_bases, for the node about to be written at the top level.
+    bases: Option<CopyBases>,
 }
 
 impl SequenceOut {
@@ -485,7 +510,7 @@ impl SequenceOut {
 
     /// A node of its own: one text, comment or processing instruction.
     fn lone(&mut self, write: impl FnOnce(&mut TreeOut) -> R) -> R {
-        let mut tree = TreeOut { marks: self.marks, ..TreeOut::parentless() };
+        let mut tree = TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless() };
         write(&mut tree)?;
         let doc = tree.finish()?;
         if doc.node_count() > 0 {
@@ -498,7 +523,7 @@ impl SequenceOut {
 impl Out for SequenceOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         if self.depth == 0 {
-            self.tree = Some(TreeOut { marks: self.marks, ..TreeOut::parentless() });
+            self.tree = Some(TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless() });
         }
         self.depth += 1;
         self.tree.as_mut().map_or(Ok(()), |t| t.start_element(name, namespaces))
@@ -614,6 +639,12 @@ impl Out for SequenceOut {
                 Ok(())
             }
             _ => self.lone(|t| t.copy_into(node, copy_namespaces)),
+        }
+    }
+
+    fn copy_bases(&mut self, of: &dyn Fn() -> Option<String>, instruction: &str) {
+        if self.tree.is_none() {
+            self.bases = Some((of().unwrap_or_default(), instruction.to_owned()));
         }
     }
 }

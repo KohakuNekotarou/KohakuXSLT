@@ -314,10 +314,13 @@ impl Transformer {
                 },
             },
             OnNoMatch::DeepCopy => match node {
-                Some(n) => out.copy(n, true),
+                Some(n) => {
+                    super::eval::say_copy_bases(n, &self.stylesheet.base_uri, out);
+                    out.copy(n, true)
+                }
                 None => out.item(item),
             },
-            OnNoMatch::ShallowCopy => self.copy_item(item, true, ctx, out, |_, ctx, out| match node {
+            OnNoMatch::ShallowCopy => self.copy_item(item, true, &self.stylesheet.base_uri, ctx, out, |_, ctx, out| match node {
                 Some(n) => {
                     apply(attributes(n), ctx, out)?;
                     apply(children(n), ctx, out)
