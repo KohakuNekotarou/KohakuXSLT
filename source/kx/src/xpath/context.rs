@@ -17,6 +17,7 @@ use crate::regex::Regex;
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::datetime::{DateTimeValue, REFERENCE_YEAR, civil_from_days};
 use crate::xdm::item::{Item, QNameValue, Sequence, sequence_bytes};
+use crate::xdm::map::MapItem;
 use crate::xdm::types::XS_NAMESPACE;
 use crate::xml::XML_NAMESPACE;
 
@@ -225,6 +226,34 @@ pub struct DynamicContext {
     /// What a host language keeps for its own functions to reach (XSLT's transformation: current(), the global
     /// variables, the stylesheet functions' bodies).
     pub extension: Option<Arc<dyn Any + Send + Sync>>,
+    /// What runs the transformations fn:transform asks for; without it the function is disabled (FOXT0004).
+    pub transform_host: Option<Arc<dyn TransformHost>>,
+    /// Transformations fn:transform runs under way, one inside another.
+    transform_depth: u32,
+}
+
+/// What runs fn:transform's transformations (F&O 3.1 section 16.3.2): a host that has an XSLT processor.
+pub trait TransformHost: Send + Sync {
+    /// The map fn:transform returns for options. static_base is the static base URI of the call ("" when absent):
+    /// the relative URIs among the options are resolved against it. The transformation runs in dc, inside the
+    /// evaluation that called the function: its limits go on counting.
+    fn transform(&self, options: &MapItem, static_base: &str, dc: &mut DynamicContext) -> Result<Sequence, XPathError>;
+}
+
+/// How deeply the transformations fn:transform runs may stand inside one another (KXLM0004 beyond it): each one
+/// reads a stylesheet and runs it inside the call that asked for it.
+pub const MAX_TRANSFORM_DEPTH: u32 = 16;
+
+/// What one run of a host language keeps in the dynamic context for itself (DynamicContext::set_aside_scope).
+pub(crate) struct OuterScope {
+    unreadable: HashMap<String, (&'static str, String)>,
+    document_filter: Option<DocumentFilter>,
+    document_filter_id: usize,
+    filtered_documents: HashMap<usize, HashMap<String, Arc<Document>>>,
+    filtered_collections: HashMap<usize, HashMap<String, Sequence>>,
+    item_calls: u32,
+    current: Option<DateTimeValue>,
+    implicit_seed: Option<u64>,
 }
 
 /// A document as a host language wants the documents fn:doc and fn:collection give (DynamicContext::document_filter).
@@ -344,6 +373,48 @@ impl DynamicContext {
     /// Counts a call of a function item ending.
     pub(crate) fn leave_call(&mut self) {
         self.call_depth = self.call_depth.saturating_sub(1);
+    }
+
+    /// Counts a transformation fn:transform runs beginning: KXLM0004 past MAX_TRANSFORM_DEPTH.
+    pub(crate) fn enter_transform(&mut self) -> Result<(), XPathError> {
+        if self.transform_depth >= MAX_TRANSFORM_DEPTH {
+            return Err(XPathError::new("KXLM0004", format!("fn:transform runs transformations inside one another deeper than the limit of {MAX_TRANSFORM_DEPTH}")));
+        }
+        self.transform_depth += 1;
+        Ok(())
+    }
+
+    /// Counts a transformation fn:transform runs ending.
+    pub(crate) fn leave_transform(&mut self) {
+        self.transform_depth = self.transform_depth.saturating_sub(1);
+    }
+
+    /// Takes out what the host language's run under way keeps here for itself - the resources it has written, its
+    /// document filter and the documents that made, the function item calls it is inside, its current dateTime and
+    /// implicit seed - so that another run (a transformation fn:transform asks for) starts without them, an
+    /// execution scope of its own; restore_scope puts them back. The limits go on counting.
+    pub(crate) fn set_aside_scope(&mut self) -> OuterScope {
+        OuterScope {
+            unreadable: std::mem::take(&mut self.unreadable),
+            document_filter: self.document_filter.take(),
+            document_filter_id: std::mem::take(&mut self.document_filter_id),
+            filtered_documents: std::mem::take(&mut self.filtered_documents),
+            filtered_collections: std::mem::take(&mut self.filtered_collections),
+            item_calls: std::mem::take(&mut self.item_calls),
+            current: self.current.take(),
+            implicit_seed: self.implicit_seed.take(),
+        }
+    }
+
+    pub(crate) fn restore_scope(&mut self, scope: OuterScope) {
+        self.unreadable = scope.unreadable;
+        self.document_filter = scope.document_filter;
+        self.document_filter_id = scope.document_filter_id;
+        self.filtered_documents = scope.filtered_documents;
+        self.filtered_collections = scope.filtered_collections;
+        self.item_calls = scope.item_calls;
+        self.current = scope.current;
+        self.implicit_seed = scope.implicit_seed;
     }
 
     pub(crate) fn enter_item_call(&mut self) {
@@ -532,6 +603,7 @@ impl DynamicContext {
             *self.made.get_mut() = 0;
             self.call_depth = 0;
             self.item_calls = 0;
+            self.transform_depth = 0;
             self.implicit_seed = None;
             self.current = None;
             self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));

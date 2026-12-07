@@ -30,6 +30,7 @@ pub mod fn_qname;
 pub mod fn_regex;
 pub mod fn_serialize;
 pub mod fn_string;
+pub mod fn_transform;
 pub mod fn_uri;
 pub mod function_item;
 pub mod functions;
@@ -101,6 +102,8 @@ mod tests_fn_string;
 #[cfg(test)]
 mod tests_fn_text;
 #[cfg(test)]
+mod tests_fn_transform;
+#[cfg(test)]
 mod tests_fn_uri;
 #[cfg(test)]
 mod tests_lexer;
@@ -114,6 +117,6 @@ mod tests_parser_expr;
 mod tests_parser_path;
 
 pub use compiler::{CompiledXPath, compile_xpath, evaluate, evaluate_with_focus};
-pub use context::{DynamicContext, Focus, Limits, StaticContext};
+pub use context::{DynamicContext, Focus, Limits, StaticContext, TransformHost};
 pub use functions::{FunctionLibrary, core_functions};
 pub use describe::describe_sequence;
