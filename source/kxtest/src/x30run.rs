@@ -743,7 +743,7 @@ impl Judge<'_> {
         let mut dc = DynamicContext::default();
         for (name, value) in extra {
             sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: (*name).to_owned() });
-            dc.variables.push(value.clone());
+            dc.variables.push(value.clone().into());
         }
         let compiled = compile_xpath(text, &sc)?;
         if let [item] = context {

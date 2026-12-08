@@ -70,7 +70,7 @@ impl Compiler {
     pub(super) fn static_value(&mut self, e: u32, text: &str) -> Result<Sequence, XPathError> {
         let (sc, values) = self.static_context_at(e)?;
         let compiled = compile_xpath(text, &sc)?;
-        let saved = std::mem::replace(&mut self.static_dc.variables, values);
+        let saved = std::mem::replace(&mut self.static_dc.variables, values.into_iter().map(Into::into).collect());
         let result = crate::xpath::evaluate(&compiled, &mut self.static_dc);
         self.static_dc.variables = saved;
         result

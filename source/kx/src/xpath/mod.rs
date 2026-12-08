@@ -13,6 +13,7 @@ pub mod expr_functions;
 pub mod expr_maps;
 pub mod expr_path;
 pub mod expr_types;
+pub mod focus;
 pub mod fn_array;
 pub mod fn_constructors;
 pub mod fn_core;
@@ -115,6 +116,8 @@ mod tests_made_bytes;
 mod tests_parser_expr;
 #[cfg(test)]
 mod tests_parser_path;
+#[cfg(test)]
+mod tests_predicates;
 
 pub use compiler::{CompiledXPath, compile_xpath, evaluate, evaluate_with_focus};
 pub use context::{DynamicContext, Focus, Limits, Meter, StaticContext, TransformHost};

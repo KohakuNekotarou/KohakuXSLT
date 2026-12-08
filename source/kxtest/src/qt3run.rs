@@ -274,13 +274,13 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
     if mode.xml11 {
         dc.xml_version = XmlVersion::V1_1;
     }
-    dc.variables.clone_from(&env.variable_values);
+    dc.variables = env.variable_values.iter().cloned().map(Into::into).collect();
     dc.resources = env.resources.clone();
     dc.transform_host = Some(Arc::new(kx::xslt::TransformFn::default()));
     dc.collations = collations();
     if let Some(result) = result {
         sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: "result".into() });
-        dc.variables.push(result.clone());
+        dc.variables.push(result.clone().into());
     }
     if let Some(item) = &env.context_item {
         dc.set_context_item(item.clone());

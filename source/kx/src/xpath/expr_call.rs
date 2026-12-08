@@ -6,14 +6,14 @@
 
 use std::sync::Arc;
 
-use super::context::{DynamicContext, Focus};
+use super::context::{DynamicContext, FN_NAMESPACE, Focus};
 use super::expr::{Expr, ExprPtr, placed};
 use super::expr_functions::{builtin_item, dynamic_call, evaluate_arguments};
 use super::function_item::partial_application;
-use super::functions::{CallContext, CallSite, FunctionDef};
+use super::functions::{CallContext, CallSite, FunctionDef, boolean_value, integer_value};
 use super::sequence_types::coerce_argument;
 use crate::core::error::{Place, XPathError};
-use crate::xdm::item::{QNameValue, Sequence};
+use crate::xdm::item::{Item, QNameValue, Sequence};
 
 /// def called with values, each converted to its parameter's type.
 pub(super) fn invoke(def: &FunctionDef, mut values: Vec<Sequence>, site: &CallSite, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
@@ -46,9 +46,63 @@ impl Expr for FunctionCall {
     }
 }
 
+/// The functions that only look at their argument: fn:count, fn:exists, fn:empty and fn:head.
+#[derive(Clone, Copy)]
+enum Glance {
+    Count,
+    Exists,
+    Empty,
+    Head,
+}
+
+impl Glance {
+    fn of(def: &FunctionDef) -> Option<Self> {
+        if def.uri != FN_NAMESPACE || def.params.len() != 1 || def.variadic {
+            return None;
+        }
+        match def.local.as_str() {
+            "count" => Some(Self::Count),
+            "exists" => Some(Self::Exists),
+            "empty" => Some(Self::Empty),
+            "head" => Some(Self::Head),
+            _ => None,
+        }
+    }
+
+    /// What the function gives for items.
+    fn at(self, items: &[Item]) -> Sequence {
+        match self {
+            Self::Count => integer_value(items.len() as i64),
+            Self::Exists => boolean_value(!items.is_empty()),
+            Self::Empty => boolean_value(items.is_empty()),
+            Self::Head => items.first().cloned().into_iter().collect(),
+        }
+    }
+}
+
+/// A call of such a function: a variable's value is looked at where it is kept ("count($s)" takes no copy of $s);
+/// any other argument is the call's as ever.
+struct GlanceCall {
+    glance: Glance,
+    call: FunctionCall,
+}
+
+impl Expr for GlanceCall {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        let Some(result) = self.call.args[0].kept(dc).map(|items| self.glance.at(items)) else {
+            return self.call.evaluate(dc, focus);
+        };
+        dc.charge_items(&result)?;
+        Ok(result)
+    }
+}
+
 /// A call of def with args, each converted to its parameter's type.
 pub fn make_function_call(def: Arc<FunctionDef>, args: Vec<ExprPtr>, site: CallSite, at: Place) -> ExprPtr {
-    placed(at, FunctionCall { def, args, site })
+    match Glance::of(&def) {
+        Some(glance) if args.len() == 1 => placed(at, GlanceCall { glance, call: FunctionCall { def, args, site } }),
+        _ => placed(at, FunctionCall { def, args, site }),
+    }
 }
 
 /// One step of an arrow chain: the function and the arguments that follow the value so far (a placeholder is

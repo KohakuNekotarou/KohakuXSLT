@@ -20,7 +20,7 @@ pub(crate) enum GlobalSlot {
     Unevaluated,
     /// Being evaluated: a use now is a circularity (XTDE0640).
     Evaluating,
-    Done(Sequence),
+    Done(Arc<Sequence>),
 }
 
 /// The warnings given, and what each was given for (a mode, and the rule chosen among several or None for no rule):
@@ -139,7 +139,7 @@ impl XsltState {
     }
 
     /// The value of global g if it has one; else it is marked as being evaluated (XTDE0640 when it already is).
-    pub(crate) fn begin_global(&self, g: usize) -> Result<Option<Sequence>, XPathError> {
+    pub(crate) fn begin_global(&self, g: usize) -> Result<Option<Arc<Sequence>>, XPathError> {
         let mut globals = lock(&self.globals);
         match &globals[g] {
             GlobalSlot::Done(v) => Ok(Some(v.clone())),
@@ -152,7 +152,7 @@ impl XsltState {
     }
 
     /// Global g's evaluation has ended with value (None: with an error).
-    pub(crate) fn end_global(&self, g: usize, value: Option<Sequence>) {
+    pub(crate) fn end_global(&self, g: usize, value: Option<Arc<Sequence>>) {
         lock(&self.globals)[g] = value.map_or(GlobalSlot::Unevaluated, GlobalSlot::Done);
     }
 

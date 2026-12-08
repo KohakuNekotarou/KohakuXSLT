@@ -33,7 +33,7 @@ impl Expr for InlineFunction {
         for &(slot, source) in &self.captures {
             let value = match source {
                 CaptureSource::Slot(s) => dc.slot_value(s).clone(),
-                CaptureSource::External(i) => dc.variables.get(i).cloned().ok_or_else(|| XPathError::new("XPDY0002", "an external variable has no value"))?,
+                CaptureSource::External(i) => dc.variables.get(i).map(|v| v.items().clone()).ok_or_else(|| XPathError::new("XPDY0002", "an external variable has no value"))?,
             };
             captured.push((slot, value));
         }

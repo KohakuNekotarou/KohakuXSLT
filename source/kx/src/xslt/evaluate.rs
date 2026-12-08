@@ -289,7 +289,7 @@ impl Transformer {
         };
         let key = Key { text, variables: params.iter().map(|(name, _)| (name.uri.clone(), name.local.clone())).collect(), base_uri, namespaces };
         let compiled = c.remembered.get(key, |key| c.compile(key))?;
-        let values: Vec<Sequence> = params.into_iter().map(|(_, value)| value).collect();
+        let values = params.into_iter().map(|(_, value)| value.into()).collect();
         let saved = std::mem::replace(&mut ctx.dc.variables, values);
         let focus = match &context {
             Some(item) => Focus::of(item, 1, 1),

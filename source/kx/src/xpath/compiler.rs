@@ -7,13 +7,14 @@ use std::sync::Arc;
 use super::ast::{Ast, AstKind, NodeTestKind, SequenceType};
 use super::compat::{converts, make_compat_arithmetic, make_compat_function_call, make_compat_general_compare, make_compat_range, make_compat_unary};
 use super::context::{CODEPOINT_COLLATION, DynamicContext, FN_NAMESPACE, Focus, StaticContext};
-use super::expr::{ExprPtr, NamespacesPtr, StaticNamespaces};
+use super::expr::{ExprPtr, NamespacesPtr, Predicate, PredicateKind, StaticNamespaces};
 use super::expr_call::{ArrowStep, make_arrow_chain, make_function_call};
 use super::expr_core::*;
 use super::expr_functions::{CaptureSource, make_inline_function, make_named_function_ref, make_partial_static_call, make_raise};
 use super::expr_maps::{KeySpec, PostfixOp, make_curly_array, make_map_constructor, make_postfix, make_square_array, make_unary_lookup};
 use super::expr_path::{NodeOp, SetOp, make_axis_step, make_intersect_except, make_node_compare, make_path, make_root, make_union};
 use super::expr_types::{CastTarget, CastTargetKind, make_cast, make_instance_of, make_treat_as};
+use super::focus::reads_focus;
 use super::function_item::{FunctionSignature, InlineBody};
 use super::functions::{CallSite, FunctionDef, core_functions, function_item_name, is_not_built_yet};
 use super::node_test::{NodeTestC, resolve_node_test, resolve_uri};
@@ -409,13 +410,29 @@ impl<'a> Compiler<'a> {
         let mut ops = Vec::with_capacity(ast.children.len() - 1);
         for part in &ast.children[1..] {
             ops.push(match part.kind {
-                AstKind::Predicate => PostfixOp::Predicate(self.compile(&part.children[0])?),
+                AstKind::Predicate => PostfixOp::Predicate(self.predicate(part)?),
                 AstKind::Lookup => PostfixOp::Lookup(self.key_spec(part)?),
                 AstKind::Arguments => PostfixOp::Call(self.arguments(&part.children)?),
                 _ => return Err(Self::not_yet_kind(part)),
             });
         }
         Ok(make_postfix(base, ops, place_of(ast)))
+    }
+
+    /// A predicate and how it is asked: of every item, unless it is "[last()]" or its value cannot depend on the
+    /// focus.
+    fn predicate(&mut self, predicate: &Ast) -> Result<Predicate, XPathError> {
+        let asked = &predicate.children[0];
+        let expr = self.compile(asked)?;
+        let is_last = asked.kind == AstKind::FunctionCall && asked.children.is_empty() && asked.name.local == "last" && self.uri_of(&asked.name, &self.sc.default_function_namespace, asked)? == FN_NAMESPACE;
+        let kind = if is_last {
+            PredicateKind::Last
+        } else if reads_focus(asked) {
+            PredicateKind::EachItem
+        } else {
+            PredicateKind::Once
+        };
+        Ok(Predicate { expr, kind })
     }
 
     /// The arguments of a call, compiled; a placeholder ("?") is None.
@@ -621,7 +638,7 @@ impl<'a> Compiler<'a> {
         });
         let mut predicates = Vec::with_capacity(ast.children.len());
         for predicate in ast.children.iter().skip(usize::from(nth.is_some())) {
-            predicates.push(self.compile(&predicate.children[0])?);
+            predicates.push(self.predicate(predicate)?);
         }
         Ok(make_axis_step(axis, test, nth, predicates, at))
     }

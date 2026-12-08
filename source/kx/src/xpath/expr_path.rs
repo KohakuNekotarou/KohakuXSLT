@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::context::{DynamicContext, Focus};
-use super::expr::{Expr, ExprPtr, append_to, filter_by_predicate, placed};
+use super::expr::{Expr, ExprPtr, Predicate, append_to, filter, placed};
 use super::node_test::{NameMode, NodeTestC, NodeTestCKind, matches_node};
 use crate::core::error::{Place, XPathError};
 use crate::tree::{Axis, Document, Fingerprint, NodeKind, NodeRef, compare_order, iterate_axis, iterate_axis_nearest};
@@ -96,7 +96,7 @@ struct AxisStep {
     /// The position a first predicate that is a whole number written out asks for ("[1]"): the step takes that
     /// node and walks no further. Such a predicate is not among predicates.
     nth: Option<usize>,
-    predicates: Vec<ExprPtr>,
+    predicates: Vec<Predicate>,
 }
 
 impl AxisStep {
@@ -158,7 +158,7 @@ impl Expr for AxisStep {
             None => self.select(origin, dc, None)?,
         };
         for predicate in &self.predicates {
-            nodes = filter_by_predicate(nodes, predicate.as_ref(), dc)?;
+            nodes = filter(nodes, predicate, dc)?;
         }
         if is_reverse(self.axis) {
             nodes.reverse();
@@ -331,7 +331,7 @@ pub fn make_root(at: Place) -> ExprPtr {
 
 /// A step along axis: test (resolved for the axis's principal node kind) and the predicates in order. nth stands for
 /// a first predicate "[N]", N a whole number of 1 or more written out, which predicates then leaves out.
-pub fn make_axis_step(axis: Axis, test: NodeTestC, nth: Option<usize>, predicates: Vec<ExprPtr>, at: Place) -> ExprPtr {
+pub fn make_axis_step(axis: Axis, test: NodeTestC, nth: Option<usize>, predicates: Vec<Predicate>, at: Place) -> ExprPtr {
     let principal = match axis {
         Axis::Attribute | Axis::AttributeTop => NodeKind::Attribute,
         Axis::Namespace | Axis::NamespaceTop => NodeKind::Namespace,

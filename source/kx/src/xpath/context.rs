@@ -168,12 +168,49 @@ const TICKS_PER_CHECK: u32 = 1024;
 pub use crate::core::meter::Meter;
 pub(crate) use crate::core::meter::bytes_limit_error;
 
+/// The value of an external variable: the evaluation's own, or one it shares with whoever keeps it (a stylesheet's
+/// global variable, which every expression that names it would else take a copy of).
+#[derive(Clone)]
+pub enum VariableValue {
+    Own(Sequence),
+    Shared(Arc<Sequence>),
+}
+
+impl VariableValue {
+    pub fn items(&self) -> &Sequence {
+        match self {
+            Self::Own(items) => items,
+            Self::Shared(items) => items,
+        }
+    }
+
+    /// The items, taken out where they are its own.
+    pub fn into_items(self) -> Sequence {
+        match self {
+            Self::Own(items) => items,
+            Self::Shared(items) => Arc::unwrap_or_clone(items),
+        }
+    }
+}
+
+impl Default for VariableValue {
+    fn default() -> Self {
+        Self::Own(Sequence::new())
+    }
+}
+
+impl From<Sequence> for VariableValue {
+    fn from(items: Sequence) -> Self {
+        Self::Own(items)
+    }
+}
+
 #[derive(Default)]
 pub struct DynamicContext {
     /// The initial context item, at position 1 of 1; without it the context item is absent.
     initial: Option<Item>,
     /// The values of StaticContext::variables, in the same order.
-    pub variables: Vec<Sequence>,
+    pub variables: Vec<VariableValue>,
     pub limits: Limits,
     /// Where fn:trace writes; nothing is written without it.
     pub trace: Option<TraceSink>,

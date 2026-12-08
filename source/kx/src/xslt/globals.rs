@@ -138,8 +138,9 @@ impl Transformer {
     }
 
     /// Global g's value (section 9.5): evaluated when first used, in the global context (the global context item as
-    /// the focus, no current template rule, the default mode), and kept.
-    pub(super) fn global(&self, g: usize, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+    /// the focus, no current template rule, the default mode), and kept: the expressions that name it share the
+    /// value, they take no copy of it.
+    pub(super) fn global(&self, g: usize, ctx: &mut Ctx<'_>) -> Result<Arc<Sequence>, XPathError> {
         if let Some(v) = ctx.state.begin_global(g)? {
             return Ok(v);
         }
@@ -153,7 +154,7 @@ impl Transformer {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
         // Section 8.3: an error here is not caught by an xsl:try around the reference.
-        let result = self.outside(ctx, |s, ctx| s.global_value(decl, ctx)).map_err(|mut e| {
+        let result = self.outside(ctx, |s, ctx| s.global_value(decl, ctx)).map(Arc::new).map_err(|mut e| {
             e.from_global = true;
             e
         });

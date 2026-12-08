@@ -17,6 +17,7 @@ use crate::core::xmlchars;
 use crate::xml::XMLNS_NAMESPACE;
 use crate::xdm::item::{Item, QNameValue, Sequence, atomize, effective_boolean_value, string_value};
 use crate::xpath::sequence_types::coerce_argument;
+use crate::xpath::context::VariableValue;
 use crate::xpath::{DynamicContext, Focus, evaluate_with_focus};
 
 const ERR_NAMESPACE: &str = "http://www.w3.org/2005/xqt-errors";
@@ -346,12 +347,28 @@ impl Transformer {
     /// The value of expr with current as current() (section 20.4.1: the context item where the expression's
     /// evaluation begins, but the item being matched in a pattern).
     pub(super) fn eval_with_current(&self, expr: &Expr, ctx: &mut Ctx<'_>, current: Option<Item>) -> Result<Sequence, XPathError> {
-        let mut values = vec![Sequence::new(); expr.vars.len()];
-        for &i in expr.xpath.used_externals() {
-            values[i] = match expr.vars[i] {
-                VarRef::Local(slot) => ctx.frame[slot].clone(),
-                VarRef::Global(g) => self.global(g, ctx)?,
-            };
+        let used = expr.xpath.used_externals();
+        let mut values = Vec::new();
+        values.resize_with(expr.vars.len(), VariableValue::default);
+        // The global variables first: evaluating one runs code of its own, and may fail.
+        for &i in used {
+            if let VarRef::Global(g) = expr.vars[i] {
+                values[i] = VariableValue::Shared(self.global(g, ctx)?);
+            }
+        }
+        // A local variable's value is lent, not copied: the frame is out of the expression's reach while it is
+        // evaluated, and has the value back after. (Two names of one slot: the second gets a copy.)
+        let mut lent: Vec<(usize, usize)> = Vec::new();
+        for &i in used {
+            if let VarRef::Local(slot) = expr.vars[i] {
+                values[i] = match lent.iter().find(|(s, _)| *s == slot) {
+                    Some(&(_, first)) => values[first].clone(),
+                    None => {
+                        lent.push((slot, i));
+                        VariableValue::Own(std::mem::take(&mut ctx.frame[slot]))
+                    }
+                };
+            }
         }
         let saved = std::mem::replace(&mut ctx.dc.variables, values);
         let focus = match &ctx.item {
@@ -361,7 +378,10 @@ impl Transformer {
         ctx.state.push_current(current);
         let result = evaluate_with_focus(&expr.xpath, ctx.dc, focus);
         ctx.state.pop_current();
-        ctx.dc.variables = saved;
+        let mut values = std::mem::replace(&mut ctx.dc.variables, saved);
+        for (slot, i) in lent {
+            ctx.frame[slot] = std::mem::take(&mut values[i]).into_items();
+        }
         result
     }
 

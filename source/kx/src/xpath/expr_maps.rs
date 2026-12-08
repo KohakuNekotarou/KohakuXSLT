@@ -5,7 +5,7 @@
 use std::sync::{Arc, LazyLock};
 
 use super::context::{DynamicContext, Focus};
-use super::expr::{Expr, ExprPtr, atomize_into, atomize_optional, filter_by_predicate, placed};
+use super::expr::{Expr, ExprPtr, Predicate, atomize_into, atomize_optional, filter, filter_kept, placed};
 use super::expr_functions::{dynamic_call, evaluate_arguments};
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::core::error::{Place, XPathError};
@@ -165,7 +165,7 @@ impl Expr for UnaryLookup {
 
 /// What may follow a primary expression in a postfix expression.
 pub enum PostfixOp {
-    Predicate(ExprPtr),
+    Predicate(Predicate),
     Lookup(KeySpec),
     /// An argument list: a dynamic call of the function so far (a placeholder is None).
     Call(Vec<Option<ExprPtr>>),
@@ -179,10 +179,22 @@ struct Postfix {
 
 impl Expr for Postfix {
     fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
-        let mut current = self.base.evaluate(dc, focus)?;
-        for op in &self.ops {
+        let mut ops = self.ops.as_slice();
+        // A variable's value is filtered where it is kept: "$s[$i]" takes one item, not a copy of them all.
+        let kept = match ops.first() {
+            Some(PostfixOp::Predicate(predicate)) => filter_kept(self.base.as_ref(), predicate, dc)?,
+            _ => None,
+        };
+        let mut current = match kept {
+            Some(filtered) => {
+                ops = &ops[1..];
+                filtered
+            }
+            None => self.base.evaluate(dc, focus)?,
+        };
+        for op in ops {
             current = match op {
-                PostfixOp::Predicate(predicate) => filter_by_predicate(current, predicate.as_ref(), dc)?,
+                PostfixOp::Predicate(predicate) => filter(current, predicate, dc)?,
                 PostfixOp::Lookup(key) => {
                     // E?K: K is evaluated with the lookup's focus, once; then each item of E is looked up in turn.
                     let keys = keys_of(key, dc, focus)?;

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use super::context::{DynamicContext, Focus};
+use super::context::{DynamicContext, Focus, VariableValue};
 use super::expr::{Expr, ExprPtr, NamespacesPtr, append_to, atomize_into, atomize_optional, placed};
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::collation::Collation;
@@ -52,13 +52,21 @@ impl Expr for LocalVariable {
     fn evaluate(&self, dc: &mut DynamicContext, _: Focus<'_>) -> Result<Sequence, XPathError> {
         Ok(dc.slot_value(self.0).clone())
     }
+
+    fn kept<'a>(&self, dc: &'a DynamicContext) -> Option<&'a Sequence> {
+        Some(dc.slot_value(self.0))
+    }
 }
 
 struct ExternalVariable(usize);
 
 impl Expr for ExternalVariable {
     fn evaluate(&self, dc: &mut DynamicContext, _: Focus<'_>) -> Result<Sequence, XPathError> {
-        dc.variables.get(self.0).cloned().ok_or_else(|| XPathError::new("XPDY0002", "an external variable has no value"))
+        dc.variables.get(self.0).map(|v| v.items().clone()).ok_or_else(|| XPathError::new("XPDY0002", "an external variable has no value"))
+    }
+
+    fn kept<'a>(&self, dc: &'a DynamicContext) -> Option<&'a Sequence> {
+        dc.variables.get(self.0).map(VariableValue::items)
     }
 }
 

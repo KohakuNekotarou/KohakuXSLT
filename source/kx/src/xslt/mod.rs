@@ -84,6 +84,8 @@ mod tests_unparsed_entities;
 #[cfg(test)]
 mod tests_use_package;
 #[cfg(test)]
+mod tests_variable_picks;
+#[cfg(test)]
 mod tests_parentless;
 #[cfg(test)]
 mod tests_regex_iterate;

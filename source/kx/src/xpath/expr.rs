@@ -21,6 +21,12 @@ pub trait Expr: Send + Sync {
     fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         effective_boolean_value(&self.evaluate(dc, focus)?)
     }
+
+    /// The value where the evaluation keeps it, for an expression that only names one (a variable): the items
+    /// evaluate would give a copy of. None by default.
+    fn kept<'a>(&self, _dc: &'a DynamicContext) -> Option<&'a Sequence> {
+        None
+    }
 }
 
 pub type ExprPtr = Box<dyn Expr>;
@@ -38,6 +44,10 @@ impl<E: Expr> Expr for Placed<E> {
 
     fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         self.expr.truth(dc, focus).map_err(|e| e.placed(self.at))
+    }
+
+    fn kept<'a>(&self, dc: &'a DynamicContext) -> Option<&'a Sequence> {
+        self.expr.kept(dc)
     }
 }
 
@@ -121,7 +131,7 @@ fn predicate_truth(value: &[Item], position: usize) -> Result<bool, XPathError> 
 }
 
 /// The items of input for which predicate holds, the focus moving along input.
-pub fn filter_by_predicate(input: Sequence, predicate: &dyn Expr, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+fn filter_by_predicate(input: Sequence, predicate: &dyn Expr, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
     let size = input.len();
     let mut keep = Vec::with_capacity(size);
     for (i, item) in input.iter().enumerate() {
@@ -130,4 +140,109 @@ pub fn filter_by_predicate(input: Sequence, predicate: &dyn Expr, dc: &mut Dynam
         dc.tick()?;
     }
     Ok(input.into_iter().zip(keep).filter_map(|(item, k)| k.then_some(item)).collect())
+}
+
+/// How a predicate is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredicateKind {
+    /// Of every item, the item its focus.
+    EachItem,
+    /// Once: the compiler saw that its value cannot depend on the focus (focus::reads_focus).
+    Once,
+    /// "[last()]": the last item, whatever there is.
+    Last,
+}
+
+pub struct Predicate {
+    pub expr: ExprPtr,
+    pub kind: PredicateKind,
+}
+
+/// What a predicate keeps of the items it is asked of.
+enum Asked {
+    /// The item at that position (1 or more), where there is one.
+    Nth(usize),
+    All,
+    None,
+    /// Whatever every item's turn leaves.
+    EachItem,
+}
+
+/// The only position a number can be equal to: the whole number nearest to it.
+fn nearest_position(a: &Atomic) -> Option<usize> {
+    let d = if let Some(i) = a.as_integer() {
+        i.to_f64()
+    } else if let Some(d) = a.as_decimal() {
+        d.to_f64()
+    } else if let Some(d) = a.as_double() {
+        d
+    } else {
+        f64::from(a.as_float()?)
+    };
+    // No sequence is as long as the whole numbers a double tells apart; NaN is in no range.
+    (1.0..=9.0e15).contains(&d).then(|| d.round() as usize)
+}
+
+/// What predicate keeps of size items (1 or more), where one answer says it. A predicate asked once is evaluated
+/// without a focus, since it reads none. An error of that evaluation is left to the items' turns, which raise it as
+/// they always did - but a limit's is the evaluation's own.
+fn ask(predicate: &Predicate, size: usize, dc: &mut DynamicContext) -> Result<Asked, XPathError> {
+    match predicate.kind {
+        PredicateKind::EachItem => return Ok(Asked::EachItem),
+        PredicateKind::Last => return Ok(Asked::Nth(size)),
+        PredicateKind::Once => {}
+    }
+    let value = match predicate.expr.evaluate(dc, Focus::ABSENT) {
+        Ok(value) => value,
+        Err(e) if e.code.starts_with("KX") => return Err(e),
+        Err(_) => return Ok(Asked::EachItem),
+    };
+    if let [Item::Atomic(a)] = value.as_slice()
+        && a.ty().is_numeric()
+    {
+        return Ok(match nearest_position(a) {
+            Some(k) if predicate_truth(&value, k)? => Asked::Nth(k),
+            _ => Asked::None,
+        });
+    }
+    Ok(if effective_boolean_value(&value)? { Asked::All } else { Asked::None })
+}
+
+/// The items of input predicate leaves (XPath 3.1 section 3.2.1): what every item's turn would leave. No item asks
+/// the predicate nothing.
+pub fn filter(mut input: Sequence, predicate: &Predicate, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+    if input.is_empty() {
+        return Ok(input);
+    }
+    Ok(match ask(predicate, input.len(), dc)? {
+        Asked::EachItem => filter_by_predicate(input, predicate.expr.as_ref(), dc)?,
+        Asked::Nth(k) if k <= input.len() => vec![input.swap_remove(k - 1)],
+        Asked::Nth(_) | Asked::None => Sequence::new(),
+        Asked::All => input,
+    })
+}
+
+/// filter's answer for the value base keeps (a variable's), with no copy of the items predicate leaves out. None:
+/// base keeps no value.
+pub fn filter_kept(base: &dyn Expr, predicate: &Predicate, dc: &mut DynamicContext) -> Result<Option<Sequence>, XPathError> {
+    let Some(size) = base.kept(dc).map(Vec::len) else {
+        return Ok(None);
+    };
+    if size == 0 {
+        return Ok(Some(Sequence::new()));
+    }
+    let asked = ask(predicate, size, dc)?;
+    // Asking leaves the variable as it was.
+    let Some(kept) = base.kept(dc) else {
+        return Ok(None);
+    };
+    Ok(Some(match asked {
+        Asked::EachItem => {
+            let all = kept.clone();
+            filter_by_predicate(all, predicate.expr.as_ref(), dc)?
+        }
+        Asked::Nth(k) => kept.get(k - 1).cloned().into_iter().collect(),
+        Asked::None => Sequence::new(),
+        Asked::All => kept.clone(),
+    }))
 }
