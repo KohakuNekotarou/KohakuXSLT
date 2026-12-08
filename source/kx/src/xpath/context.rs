@@ -170,6 +170,34 @@ pub(crate) fn bytes_limit_error(max_bytes: u64) -> XPathError {
     XPathError::new("KXLM0003", format!("the evaluation would make more than the limit of {max_bytes} bytes"))
 }
 
+/// A handle on an evaluation's count of the bytes it makes (Limits::max_bytes), for what builds without the dynamic
+/// context at hand: what it counts, DynamicContext::charge has counted, and the other way round.
+#[derive(Clone, Debug)]
+pub struct Meter {
+    made: Arc<AtomicU64>,
+    max_bytes: u64,
+}
+
+impl Meter {
+    /// A meter that counts nothing.
+    pub fn none() -> Self {
+        Self { made: Arc::default(), max_bytes: 0 }
+    }
+
+    /// Counts bytes made: KXLM0003, counting nothing, when they would pass the limit (0: nothing is counted).
+    pub fn charge(&self, bytes: u64) -> Result<(), XPathError> {
+        if self.max_bytes == 0 {
+            return Ok(());
+        }
+        let made = self.made.load(Ordering::Relaxed);
+        if bytes > self.max_bytes.saturating_sub(made) {
+            return Err(bytes_limit_error(self.max_bytes));
+        }
+        self.made.store(made + bytes, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct DynamicContext {
     /// The initial context item, at position 1 of 1; without it the context item is absent.
@@ -187,8 +215,8 @@ pub struct DynamicContext {
     /// The local variables (for, let, some and every bind them), one evaluation's.
     slots: Vec<Sequence>,
     ticks: u32,
-    /// The bytes the evaluation has made so far (Limits::max_bytes).
-    made: AtomicU64,
+    /// The bytes the evaluation has made so far (Limits::max_bytes); its meters count into it.
+    made: Arc<AtomicU64>,
     deadline: Option<Instant>,
     /// Evaluations under way (one may start another).
     evaluations: u32,
@@ -394,13 +422,13 @@ impl DynamicContext {
 
     /// Makes this context part of outer's execution scope, for evaluations that happen inside one of outer's (the
     /// static expressions of a stylesheet that fn:transform compiles): outer's limits and deadline, and its counts
-    /// of transformations and calls under way and of bytes made, to go on from.
+    /// of transformations and calls under way, to go on from; the bytes made are counted in outer's one count.
     pub(crate) fn within(&mut self, outer: &DynamicContext) {
         self.limits = outer.limits.clone();
         self.deadline = outer.deadline;
         self.transform_depth = outer.transform_depth;
         self.call_depth = outer.call_depth;
-        *self.made.get_mut() = outer.made.load(Ordering::Relaxed);
+        self.made = outer.made.clone();
     }
 
     /// Counts a transformation fn:transform runs beginning: KXLM0004 past MAX_TRANSFORM_DEPTH.
@@ -581,12 +609,12 @@ impl DynamicContext {
         if self.limits.max_bytes == 0 {
             return Ok(());
         }
-        let made = self.made.load(Ordering::Relaxed);
-        if bytes > self.limits.max_bytes.saturating_sub(made) {
-            return Err(bytes_limit_error(self.limits.max_bytes));
-        }
-        self.made.store(made + bytes, Ordering::Relaxed);
-        Ok(())
+        self.meter().charge(bytes)
+    }
+
+    /// A handle on this count, as the limit is now.
+    pub fn meter(&self) -> Meter {
+        Meter { made: self.made.clone(), max_bytes: self.limits.max_bytes }
     }
 
     /// Counts the bytes of items made (sequence_bytes); when nothing is counted, not even what they come to.
@@ -644,7 +672,7 @@ impl DynamicContext {
         }
         if self.evaluations == 0 {
             self.ticks = 0;
-            *self.made.get_mut() = 0;
+            self.made.store(0, Ordering::Relaxed);
             self.call_depth = 0;
             self.item_calls = 0;
             self.transform_depth = 0;

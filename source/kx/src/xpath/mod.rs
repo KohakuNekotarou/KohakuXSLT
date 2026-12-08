@@ -117,6 +117,6 @@ mod tests_parser_expr;
 mod tests_parser_path;
 
 pub use compiler::{CompiledXPath, compile_xpath, evaluate, evaluate_with_focus};
-pub use context::{DynamicContext, Focus, Limits, StaticContext, TransformHost};
+pub use context::{DynamicContext, Focus, Limits, Meter, StaticContext, TransformHost};
 pub use functions::{FunctionLibrary, core_functions};
 pub use describe::describe_sequence;
