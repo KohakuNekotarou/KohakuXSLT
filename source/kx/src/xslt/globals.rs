@@ -127,7 +127,7 @@ impl Transformer {
         }
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take(), ctx.mode, std::mem::replace(&mut ctx.frame, frame), std::mem::replace(&mut ctx.tunnel, Arc::new(Vec::new())));
         ctx.mode = self.stylesheet.default_mode;
-        let mut items = SequenceOut::default();
+        let mut items = SequenceOut::new(&ctx.dc.meter());
         let result = self.outside(ctx, |s, ctx| s.body(&f.body, ctx, &mut items)).and_then(|()| match &f.as_type {
             Some(t) => coerce_argument(std::mem::take(&mut items.items), t).map_err(|e| retyped(e, "XTTE0780")),
             None => Ok(std::mem::take(&mut items.items)),

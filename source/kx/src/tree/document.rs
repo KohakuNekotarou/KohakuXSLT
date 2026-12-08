@@ -43,7 +43,12 @@ pub struct NameTable {
     names: Vec<(UriCode, String)>,
     /// For each URI code, its local names' fingerprints (looked up by &str, with no key built).
     name_codes: Vec<HashMap<String, Fingerprint>>,
+    /// The bytes the table holds, roughly: each entry and its characters, kept twice.
+    bytes: u64,
 }
+
+/// What an entry of a NameTable takes beside its characters, roughly.
+const NAME_ENTRY_BYTES: u64 = 64;
 
 impl Default for NameTable {
     fn default() -> Self {
@@ -54,6 +59,7 @@ impl Default for NameTable {
             prefix_codes: HashMap::new(),
             names: Vec::new(),
             name_codes: Vec::new(),
+            bytes: 0,
         };
         t.allocate_uri("");
         t.allocate_prefix("");
@@ -70,6 +76,7 @@ impl NameTable {
             return code;
         }
         let code = self.uris.len() as UriCode;
+        self.bytes += NAME_ENTRY_BYTES + 2 * uri.len() as u64;
         self.uris.push(uri.to_owned());
         self.uri_codes.insert(uri.to_owned(), code);
         self.name_codes.push(HashMap::new());
@@ -81,6 +88,7 @@ impl NameTable {
             return code;
         }
         let code = self.prefixes.len() as PrefixCode;
+        self.bytes += NAME_ENTRY_BYTES + 2 * prefix.len() as u64;
         self.prefixes.push(prefix.to_owned());
         self.prefix_codes.insert(prefix.to_owned(), code);
         code
@@ -92,6 +100,7 @@ impl NameTable {
             return fp;
         }
         let fp = self.names.len() as Fingerprint;
+        self.bytes += NAME_ENTRY_BYTES + 2 * local.len() as u64;
         self.names.push((uri, local.to_owned()));
         self.name_codes[uri as usize].insert(local.to_owned(), fp);
         fp
@@ -209,12 +218,12 @@ impl Document {
         }
     }
 
-    /// The bytes the document holds, roughly: its characters, nodes, attributes and namespace bindings.
+    /// The bytes the document holds, roughly: its characters, nodes, attributes and namespace bindings, and its names.
     pub fn bytes(&self) -> u64 {
         let nodes = self.nodes.len() * std::mem::size_of::<TreeNode>();
         let attributes = self.attributes.len() * std::mem::size_of::<AttributeEntry>();
         let namespaces = self.namespaces.len() * std::mem::size_of::<NamespaceBinding>();
-        (self.text.len() + nodes + attributes + namespaces) as u64
+        (self.text.len() + nodes + attributes + namespaces) as u64 + self.names.bytes
     }
 
     /// A copy of the document without the nodes keep (one entry a node) leaves out, which have no children (XSLT's

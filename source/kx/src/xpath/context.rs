@@ -184,6 +184,11 @@ impl Meter {
         Self { made: Arc::default(), max_bytes: 0 }
     }
 
+    /// Whether anything is counted.
+    pub fn counts(&self) -> bool {
+        self.max_bytes != 0
+    }
+
     /// Counts bytes made: KXLM0003, counting nothing, when they would pass the limit (0: nothing is counted).
     pub fn charge(&self, bytes: u64) -> Result<(), XPathError> {
         if self.max_bytes == 0 {

@@ -42,7 +42,7 @@ impl Transformer {
     /// xsl:map: the maps the content gives, merged - XTTE3375 for an item that is no map, XTDE3365 for a key in two
     /// of them.
     pub(super) fn xsl_map(&self, body: &[Instr], ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
-        let mut items = SequenceOut::default();
+        let mut items = SequenceOut::new(&ctx.dc.meter());
         self.body(body, ctx, &mut items)?;
         let mut merged = MapItem::new();
         for item in &items.items {
@@ -73,7 +73,7 @@ impl Transformer {
         let value = match &m.value.select {
             Some(select) => self.eval(select, ctx)?,
             None => {
-                let mut items = SequenceOut::default();
+                let mut items = SequenceOut::new(&ctx.dc.meter());
                 self.body(&m.value.body, ctx, &mut items)?;
                 items.items
             }

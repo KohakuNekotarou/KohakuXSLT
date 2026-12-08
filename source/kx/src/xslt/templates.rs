@@ -134,7 +134,7 @@ impl Transformer {
             None => self.body(&template.body, ctx, out),
             Some(t) => {
                 // The caller's output state (section 25.2): disabled output escaping keeps its mark where it would.
-                let mut items = SequenceOut::marking(out.keeps_marks());
+                let mut items = SequenceOut::marking(out.keeps_marks(), &ctx.dc.meter());
                 self.body(&template.body, ctx, &mut items)?;
                 for item in &coerce_argument(items.items, t).map_err(|e| retyped(e, "XTTE0505"))? {
                     out.item(item)?;

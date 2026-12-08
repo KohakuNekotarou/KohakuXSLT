@@ -10,10 +10,17 @@ use super::instructions::OutName;
 use crate::core::error::XPathError;
 use crate::serialize::emit_subtree;
 use crate::tree::{Document, NodeKind, NodeRef, TreeBuilder};
-use crate::xdm::item::Item;
+use crate::xpath::Meter;
+use crate::xdm::item::{Item, sequence_bytes};
 use crate::xml::{ATTR_IS_ID, Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
 type R = Result<(), XPathError>;
+
+/// What a tree takes beside what is written into it, roughly (Limits::max_bytes).
+pub(crate) const TREE_BYTES: u64 = 256;
+
+/// What an attribute or a namespace node held for a start tag takes beside its characters, roughly.
+const HELD_BYTES: usize = 64;
 
 /// An attribute or namespace node with no element to go on (section 5.7.1): in a document node's content (top: no
 /// element is open) XTDE0420, else after an element's children XTDE0410.
@@ -67,6 +74,8 @@ struct Pending {
     inherit: bool,
     /// Receiver::entity_base, for an element copied from a tree that has it.
     entity_base: Option<String>,
+    /// The bytes the attributes and namespace nodes held take, roughly.
+    bytes: u64,
 }
 
 pub(crate) struct TreeOut {
@@ -88,6 +97,9 @@ pub(crate) struct TreeOut {
     marks: bool,
     /// For a tree without a document node whose root is a copy: Out::copy_bases.
     copy_bases: Option<CopyBases>,
+    /// Where the bytes the tree takes are counted (KXLM0003), and how many of them have been.
+    meter: Meter,
+    counted: u64,
 }
 
 fn is_xml_id(n: &OutName) -> bool {
@@ -105,28 +117,55 @@ fn name_of(n: &OutName) -> Name<'_> {
 
 impl TreeOut {
     /// A tree under a document node.
-    pub(crate) fn document(base_uri: &str) -> Self {
-        let mut builder = TreeBuilder::default();
-        builder.start_document(base_uri);
-        Self { builder, pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false, copy_bases: None }
+    pub(crate) fn document(base_uri: &str, meter: &Meter) -> Self {
+        let mut tree = Self::parentless(meter);
+        tree.builder.start_document(base_uri);
+        tree
     }
 
     /// A tree under a document node that is a copy of another: of's base URI, and its unparsed entities (sections
     /// 11.9.1, 11.9.2).
-    pub(crate) fn document_copy(of: &crate::tree::Document) -> Self {
-        let mut tree = Self::document(of.base_uri());
+    pub(crate) fn document_copy(of: &crate::tree::Document, meter: &Meter) -> Self {
+        let mut tree = Self::document(of.base_uri(), meter);
         tree.builder.set_unparsed_entities(of.unparsed_entities.clone());
         tree
     }
 
     /// The final result tree under a document node (section 2.3.6).
-    pub(crate) fn final_result(base_uri: &str) -> Self {
-        Self { final_result: true, marks: true, ..Self::document(base_uri) }
+    pub(crate) fn final_result(base_uri: &str, meter: &Meter) -> Self {
+        Self { final_result: true, marks: true, ..Self::document(base_uri, meter) }
     }
 
-    /// A tree whose root is the first node written (an element, a text node ...), without a parent.
-    pub(crate) fn parentless() -> Self {
-        Self { builder: TreeBuilder::default(), pending: None, bindings: Vec::new(), scopes: Vec::new(), inherits: Vec::new(), last_atomic: false, error: None, final_result: false, marks: false, copy_bases: None }
+    /// A tree whose root is the first node written (an element, a text node ...), without a parent. What it takes
+    /// is counted on meter as it is written.
+    pub(crate) fn parentless(meter: &Meter) -> Self {
+        Self {
+            builder: TreeBuilder::default(),
+            pending: None,
+            bindings: Vec::new(),
+            scopes: Vec::new(),
+            inherits: Vec::new(),
+            last_atomic: false,
+            error: None,
+            final_result: false,
+            marks: false,
+            copy_bases: None,
+            meter: meter.clone(),
+            counted: 0,
+        }
+    }
+
+    /// Counts what the tree has come to take since it was last counted: KXLM0003 past the limit.
+    fn count(&mut self) -> R {
+        if !self.meter.counts() {
+            return Ok(());
+        }
+        let now = TREE_BYTES + self.builder.bytes() + self.pending.as_ref().map_or(0, |p| p.bytes);
+        if now > self.counted {
+            self.meter.charge(now - self.counted)?;
+            self.counted = now;
+        }
+        Ok(())
     }
 
     /// The same tree, its text_unescaped marking its text when marks: a tree written where final output state writes
@@ -137,15 +176,16 @@ impl TreeOut {
     }
 
     /// A tree like parentless's, its base URI base_uri.
-    pub(crate) fn parentless_with_base(base_uri: &str) -> Self {
-        let mut tree = Self::parentless();
+    pub(crate) fn parentless_with_base(base_uri: &str, meter: &Meter) -> Self {
+        let mut tree = Self::parentless(meter);
         tree.builder.set_base_uri(base_uri);
         tree
     }
 
     /// An attribute node without a parent (section 11.3): a document of its own that holds no tree node. A name in a
     /// namespace is given a prefix when it has none.
-    pub(crate) fn parentless_attribute(name: &OutName, value: &str) -> Result<NodeRef, XPathError> {
+    pub(crate) fn parentless_attribute(name: &OutName, value: &str, meter: &Meter) -> Result<NodeRef, XPathError> {
+        meter.charge(TREE_BYTES + (HELD_BYTES + name.uri.len() + name.local.len() + value.len()) as u64)?;
         let mut builder = TreeBuilder::default();
         let prefix = if name.prefix.is_empty() && !name.uri.is_empty() { "ns0" } else { name.prefix.as_str() };
         let (value, flags) = if is_xml_id(name) { (id_value(value), ATTR_IS_ID) } else { (value.to_owned(), 0) };
@@ -155,7 +195,8 @@ impl TreeOut {
     }
 
     /// A namespace node without a parent (section 11.7): a document of its own that holds no tree node.
-    pub(crate) fn parentless_namespace(prefix: &str, uri: &str) -> Result<NodeRef, XPathError> {
+    pub(crate) fn parentless_namespace(prefix: &str, uri: &str, meter: &Meter) -> Result<NodeRef, XPathError> {
+        meter.charge(TREE_BYTES + (HELD_BYTES + prefix.len() + uri.len()) as u64)?;
         let mut builder = TreeBuilder::default();
         let code = builder.parentless_namespace(prefix, uri);
         let doc = builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))?;
@@ -165,6 +206,7 @@ impl TreeOut {
     /// The tree built.
     pub(crate) fn finish(mut self) -> Result<Arc<Document>, XPathError> {
         self.flush()?;
+        self.count()?;
         if let Some(e) = self.error.take() {
             return Err(e);
         }
@@ -195,8 +237,10 @@ impl TreeOut {
         (0..).map(numbered).find(|p| self.bound(p, making).is_none()).unwrap_or_default()
     }
 
-    /// Writes the start tag held: its namespace declarations made complete (section 5.7.3, namespace fixup).
+    /// Writes the start tag held: its namespace declarations made complete (section 5.7.3, namespace fixup). What
+    /// was written before it is counted.
     fn flush(&mut self) -> R {
+        self.count()?;
         let Some(p) = self.pending.take() else { return Ok(()) };
         let mut making: Vec<(String, String)> = Vec::new();
         // The child of an element that does not pass on its namespace nodes (inherit-namespaces="no", sections
@@ -289,6 +333,11 @@ struct Copier<'a> {
 }
 
 impl Copier<'_> {
+    /// Whether a call has failed: nothing more is written then.
+    fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+
     fn keep(&mut self, r: R) {
         if let Err(e) = r
             && self.error.is_none()
@@ -306,6 +355,9 @@ impl Receiver for Copier<'_> {
     fn start_document(&mut self, _base_uri: &str) {}
     fn end_document(&mut self) {}
     fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.start_element(&out_name(name), if self.copy_namespaces { declared_here } else { &[] });
         self.keep(r);
         // copy-namespaces="no" holds for every element copied (section 11.9.2): the namespace nodes fixup gives
@@ -320,27 +372,45 @@ impl Receiver for Copier<'_> {
         }
     }
     fn attribute(&mut self, name: Name<'_>, value: &str, _flags: u8) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.attribute(&out_name(name), value);
         self.keep(r);
     }
     fn end_start_tag(&mut self) {}
     fn end_element(&mut self) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.end_element();
         self.keep(r);
     }
     fn characters(&mut self, text: &str) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.text(text);
         self.keep(r);
     }
     fn characters_unescaped(&mut self, text: &str) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.text_unescaped(text);
         self.keep(r);
     }
     fn comment(&mut self, text: &str) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.comment(text);
         self.keep(r);
     }
     fn processing_instruction(&mut self, target: &str, data: &str) {
+        if self.failed() {
+            return;
+        }
         let r = self.out.processing_instruction(target, data);
         self.keep(r);
     }
@@ -350,7 +420,7 @@ impl Out for TreeOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         self.flush()?;
         self.last_atomic = false;
-        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new(), inherit: true, entity_base: None });
+        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new(), inherit: true, entity_base: None, bytes: 0 });
         Ok(())
     }
 
@@ -362,8 +432,9 @@ impl Out for TreeOut {
         p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
         // An xml:id attribute is space-normalized (sections 11.1.2, 11.3); it is an ID (flush).
         let value = if is_xml_id(name) { id_value(value) } else { value.to_owned() };
+        p.bytes += (HELD_BYTES + name.uri.len() + name.local.len() + value.len()) as u64;
         p.attributes.push((name.clone(), value));
-        Ok(())
+        self.count()
     }
 
     fn end_element(&mut self) -> R {
@@ -435,9 +506,10 @@ impl Out for TreeOut {
             return Err(XPathError::new("XTDE0430", format!("two namespace nodes bind the prefix {prefix}")));
         }
         if !p.namespaces.iter().any(|d| d.prefix == prefix) {
+            p.bytes += (HELD_BYTES + prefix.len() + uri.len()) as u64;
             p.namespaces.push(NamespaceDecl { prefix: prefix.to_owned(), uri: uri.to_owned() });
         }
-        Ok(())
+        self.count()
     }
 
     fn no_inherit(&mut self) {
@@ -494,7 +566,6 @@ impl Out for TreeOut {
 }
 
 /// The items a sequence constructor produces, a node built at the top level without a parent.
-#[derive(Default)]
 pub(crate) struct SequenceOut {
     pub(crate) items: Vec<Item>,
     tree: Option<TreeOut>,
@@ -503,21 +574,37 @@ pub(crate) struct SequenceOut {
     marks: bool,
     /// Out::copy_bases, for the node about to be written at the top level.
     bases: Option<CopyBases>,
+    /// Where the bytes the items and their trees take are counted (KXLM0003).
+    meter: Meter,
 }
 
 impl SequenceOut {
+    /// The items of a sequence constructor, what they take counted on meter.
+    pub(crate) fn new(meter: &Meter) -> Self {
+        Self::marking(false, meter)
+    }
+
     /// The items of a sequence constructor, its text keeping the mark of disabled output escaping when marks.
-    pub(crate) fn marking(marks: bool) -> Self {
-        Self { marks, ..Self::default() }
+    pub(crate) fn marking(marks: bool, meter: &Meter) -> Self {
+        Self { items: Vec::new(), tree: None, depth: 0, marks, bases: None, meter: meter.clone() }
+    }
+
+    /// Adds an item, counted.
+    fn push(&mut self, item: Item) -> R {
+        if self.meter.counts() {
+            self.meter.charge(sequence_bytes(std::slice::from_ref(&item)))?;
+        }
+        self.items.push(item);
+        Ok(())
     }
 
     /// A node of its own: one text, comment or processing instruction.
     fn lone(&mut self, write: impl FnOnce(&mut TreeOut) -> R) -> R {
-        let mut tree = TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless() };
+        let mut tree = TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless(&self.meter) };
         write(&mut tree)?;
         let doc = tree.finish()?;
         if doc.node_count() > 0 {
-            self.items.push(Item::Node(NodeRef::node(&doc, 0)));
+            self.push(Item::Node(NodeRef::node(&doc, 0)))?;
         }
         Ok(())
     }
@@ -526,7 +613,7 @@ impl SequenceOut {
 impl Out for SequenceOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         if self.depth == 0 {
-            self.tree = Some(TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless() });
+            self.tree = Some(TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless(&self.meter) });
         }
         self.depth += 1;
         self.tree.as_mut().map_or(Ok(()), |t| t.start_element(name, namespaces))
@@ -536,7 +623,7 @@ impl Out for SequenceOut {
         match self.tree.as_mut() {
             Some(t) => t.attribute(name, value),
             None => {
-                self.items.push(Item::Node(TreeOut::parentless_attribute(name, value)?));
+                self.push(Item::Node(TreeOut::parentless_attribute(name, value, &self.meter)?))?;
                 Ok(())
             }
         }
@@ -551,7 +638,7 @@ impl Out for SequenceOut {
             && let Some(t) = self.tree.take()
         {
             let doc = t.finish()?;
-            self.items.push(Item::Node(NodeRef::node(&doc, 0)));
+            self.push(Item::Node(NodeRef::node(&doc, 0)))?;
         }
         Ok(())
     }
@@ -598,7 +685,7 @@ impl Out for SequenceOut {
         match self.tree.as_mut() {
             Some(t) => t.namespace(prefix, uri),
             None => {
-                self.items.push(Item::Node(TreeOut::parentless_namespace(prefix, uri)?));
+                self.push(Item::Node(TreeOut::parentless_namespace(prefix, uri, &self.meter)?))?;
                 Ok(())
             }
         }
@@ -614,7 +701,7 @@ impl Out for SequenceOut {
         match self.tree.as_mut() {
             Some(t) => t.item(item),
             None => {
-                self.items.push(item.clone());
+                self.push(item.clone())?;
                 Ok(())
             }
         }
@@ -627,18 +714,18 @@ impl Out for SequenceOut {
         match node.kind() {
             NodeKind::Attribute => {
                 let name = OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() };
-                self.items.push(Item::Node(TreeOut::parentless_attribute(&name, &node.string_value())?));
+                self.push(Item::Node(TreeOut::parentless_attribute(&name, &node.string_value(), &self.meter)?))?;
                 Ok(())
             }
             NodeKind::Namespace => {
-                self.items.push(Item::Node(TreeOut::parentless_namespace(node.local_name(), &node.string_value())?));
+                self.push(Item::Node(TreeOut::parentless_namespace(node.local_name(), &node.string_value(), &self.meter)?))?;
                 Ok(())
             }
             NodeKind::Document => {
-                let mut tree = TreeOut::document_copy(&node.doc);
+                let mut tree = TreeOut::document_copy(&node.doc, &self.meter);
                 tree.copy_into(node, copy_namespaces)?;
                 let doc = tree.finish()?;
-                self.items.push(Item::Node(NodeRef::root(&doc)));
+                self.push(Item::Node(NodeRef::root(&doc)))?;
                 Ok(())
             }
             _ => self.lone(|t| t.copy_into(node, copy_namespaces)),

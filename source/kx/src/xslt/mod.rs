@@ -64,6 +64,8 @@ mod tests_instructions;
 #[cfg(test)]
 mod tests_keys;
 #[cfg(test)]
+mod tests_made_bytes;
+#[cfg(test)]
 mod tests_number;
 #[cfg(test)]
 mod tests_copying;

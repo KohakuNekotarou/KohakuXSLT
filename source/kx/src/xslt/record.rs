@@ -8,8 +8,9 @@ use super::instructions::OutName;
 use super::out::{CopyBases, Out, TreeOut};
 use crate::core::error::XPathError;
 use crate::tree::{Document, NodeKind, NodeRef};
-use crate::xdm::item::Item;
+use crate::xdm::item::{Item, sequence_bytes};
 use crate::xml::NamespaceDecl;
+use crate::xpath::Meter;
 
 type R = Result<(), XPathError>;
 
@@ -37,7 +38,20 @@ struct Top {
     children: bool,
 }
 
-#[derive(Default)]
+/// The bytes a call recorded takes, roughly: the call and the characters it holds.
+fn call_bytes(call: &Call) -> u64 {
+    let name = |n: &OutName| n.prefix.len() + n.uri.len() + n.local.len();
+    let held = match call {
+        Call::StartElement(n, namespaces, _) => name(n) + namespaces.iter().map(|d| d.prefix.len() + d.uri.len()).sum::<usize>(),
+        Call::Attribute(n, value) => name(n) + value.len(),
+        Call::Text(text) | Call::TextUnescaped(text) | Call::Comment(text) => text.len(),
+        Call::ProcessingInstruction(a, b) | Call::Namespace(a, b) => a.len() + b.len(),
+        Call::Item(item) => return std::mem::size_of::<Call>() as u64 + sequence_bytes(std::slice::from_ref(item)),
+        Call::EndElement | Call::NoInherit | Call::Copy(..) => 0,
+    };
+    (std::mem::size_of::<Call>() + held) as u64
+}
+
 pub(crate) struct RecordingOut {
     calls: Vec<Call>,
     tops: Vec<Top>,
@@ -50,17 +64,28 @@ pub(crate) struct RecordingOut {
     marks: bool,
     /// Out::copy_bases, for the call that comes next at the top level.
     bases: Option<Box<CopyBases>>,
+    /// Where the bytes the calls recorded and the elements built take are counted (KXLM0003).
+    meter: Meter,
 }
 
 impl RecordingOut {
     /// A recording to be made again where disabled output escaping keeps its mark when marks.
-    pub(crate) fn marking(marks: bool) -> Self {
-        Self { marks, ..Self::default() }
+    pub(crate) fn marking(marks: bool, meter: &Meter) -> Self {
+        Self { calls: Vec::new(), tops: Vec::new(), depth: 0, building: false, tree: None, marks, bases: None, meter: meter.clone() }
     }
 
     /// A recording that builds the elements at its top level as well.
-    pub(crate) fn building(marks: bool) -> Self {
-        Self { building: true, marks, ..Self::default() }
+    pub(crate) fn building(marks: bool, meter: &Meter) -> Self {
+        Self { building: true, ..Self::marking(marks, meter) }
+    }
+
+    /// Records a call, counted.
+    fn record(&mut self, call: Call) -> R {
+        if self.meter.counts() {
+            self.meter.charge(call_bytes(&call))?;
+        }
+        self.calls.push(call);
+        Ok(())
     }
 
     /// A call at the top level begins an item there.
@@ -198,15 +223,14 @@ impl Out for RecordingOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
         self.begin_top();
         if self.depth == 0 && self.building {
-            self.tree = Some(TreeOut::parentless());
+            self.tree = Some(TreeOut::parentless(&self.meter));
         }
         if let Some(t) = self.tree.as_mut() {
             t.start_element(name, namespaces)?;
         }
         self.depth += 1;
         let bases = self.bases.take();
-        self.calls.push(Call::StartElement(name.clone(), namespaces.to_vec(), bases));
-        Ok(())
+        self.record(Call::StartElement(name.clone(), namespaces.to_vec(), bases))
     }
 
     fn attribute(&mut self, name: &OutName, value: &str) -> R {
@@ -214,8 +238,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.attribute(name, value)?;
         }
-        self.calls.push(Call::Attribute(name.clone(), value.to_owned()));
-        Ok(())
+        self.record(Call::Attribute(name.clone(), value.to_owned()))
     }
 
     fn end_element(&mut self) -> R {
@@ -241,8 +264,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.text(text)?;
         }
-        self.calls.push(Call::Text(text.to_owned()));
-        Ok(())
+        self.record(Call::Text(text.to_owned()))
     }
 
     fn text_unescaped(&mut self, text: &str) -> R {
@@ -250,8 +272,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.text_unescaped(text)?;
         }
-        self.calls.push(Call::TextUnescaped(text.to_owned()));
-        Ok(())
+        self.record(Call::TextUnescaped(text.to_owned()))
     }
 
     fn keeps_marks(&self) -> bool {
@@ -263,8 +284,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.comment(text)?;
         }
-        self.calls.push(Call::Comment(text.to_owned()));
-        Ok(())
+        self.record(Call::Comment(text.to_owned()))
     }
 
     fn processing_instruction(&mut self, target: &str, data: &str) -> R {
@@ -272,8 +292,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.processing_instruction(target, data)?;
         }
-        self.calls.push(Call::ProcessingInstruction(target.to_owned(), data.to_owned()));
-        Ok(())
+        self.record(Call::ProcessingInstruction(target.to_owned(), data.to_owned()))
     }
 
     fn namespace(&mut self, prefix: &str, uri: &str) -> R {
@@ -281,8 +300,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.namespace(prefix, uri)?;
         }
-        self.calls.push(Call::Namespace(prefix.to_owned(), uri.to_owned()));
-        Ok(())
+        self.record(Call::Namespace(prefix.to_owned(), uri.to_owned()))
     }
 
     fn no_inherit(&mut self) {
@@ -297,8 +315,7 @@ impl Out for RecordingOut {
         if let Some(t) = self.inside() {
             t.item(item)?;
         }
-        self.calls.push(Call::Item(item.clone()));
-        Ok(())
+        self.record(Call::Item(item.clone()))
     }
 
     fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
@@ -307,8 +324,7 @@ impl Out for RecordingOut {
             t.copy(node, copy_namespaces)?;
         }
         let bases = self.bases.take();
-        self.calls.push(Call::Copy(node.clone(), copy_namespaces, bases));
-        Ok(())
+        self.record(Call::Copy(node.clone(), copy_namespaces, bases))
     }
 
     fn copy_bases(&mut self, of: &dyn Fn() -> Option<String>, instruction: &str) {

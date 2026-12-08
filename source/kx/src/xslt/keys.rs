@@ -221,7 +221,7 @@ impl Transformer {
         let value = self.with_focus(node, ctx, |s, ctx| match &part.use_expr {
             Some(e) => s.eval(e, ctx),
             None => {
-                let mut items = SequenceOut::default();
+                let mut items = SequenceOut::new(&ctx.dc.meter());
                 s.body(&part.body, ctx, &mut items)?;
                 Ok(items.items)
             }

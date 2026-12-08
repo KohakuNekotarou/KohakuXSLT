@@ -447,12 +447,12 @@ impl Transformer {
             (None, None) if value.body.is_empty() => vec![Item::Atomic(crate::xdm::item::Atomic::string(""))],
             // The content is evaluated in temporary output state (section 25.2).
             (None, None) => self.temporary(ctx, |s, ctx| {
-                let mut tree = TreeOut::document(&value.base_uri);
+                let mut tree = TreeOut::document(&value.base_uri, &ctx.dc.meter());
                 s.body(&value.body, ctx, &mut tree)?;
                 Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))])
             })?,
             (None, Some(_)) => self.temporary(ctx, |s, ctx| {
-                let mut items = SequenceOut::default();
+                let mut items = SequenceOut::new(&ctx.dc.meter());
                 s.body(&value.body, ctx, &mut items)?;
                 Ok(items.items)
             })?,
@@ -590,7 +590,7 @@ impl Transformer {
             }
             NodeKind::Document => {
                 // Its content is in the caller's output state (section 25.2).
-                let mut tree = TreeOut::document_copy(&node.doc).marking(out.keeps_marks());
+                let mut tree = TreeOut::document_copy(&node.doc, &ctx.dc.meter()).marking(out.keeps_marks());
                 content(self, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))
             }
@@ -637,7 +637,7 @@ impl Transformer {
         let document = match self.message_document(value, ctx) {
             Ok(document) => document,
             Err(e) if !e.code.starts_with("KX") => {
-                let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+                let mut tree = TreeOut::document(&self.stylesheet.base_uri, &ctx.dc.meter());
                 tree.item(&Item::Atomic(crate::xdm::item::Atomic::string(format!("xsl:message could not be evaluated: {}: {}", e.code, e.message))))?;
                 tree.finish()?
             }
@@ -672,7 +672,7 @@ impl Transformer {
 
     /// The document xsl:message makes (section 23.1): select's value copied, then the content.
     fn message_document(&self, value: &Content, ctx: &mut Ctx<'_>) -> Result<std::sync::Arc<Document>, XPathError> {
-        let mut tree = TreeOut::document(&self.stylesheet.base_uri);
+        let mut tree = TreeOut::document(&self.stylesheet.base_uri, &ctx.dc.meter());
         if let Some(select) = &value.select {
             for item in self.eval(select, ctx)? {
                 tree.item(&item)?;
@@ -689,7 +689,7 @@ impl Transformer {
             let value = self.eval(select, ctx)?;
             return Self::simple_strings(&value);
         }
-        let mut items = SequenceOut::default();
+        let mut items = SequenceOut::new(&ctx.dc.meter());
         self.body(body, ctx, &mut items)?;
         Self::simple_strings(&items.items)
     }
@@ -812,7 +812,7 @@ impl Transformer {
                         // copy-accumulators="yes": the copy a raw sequence would hold, its nodes noted as copies; in a
                         // tree, its nodes become the tree's (section 18.2.10).
                         Item::Node(n) if *accumulators && n.is_tree_node() => {
-                            let mut copied = SequenceOut::default();
+                            let mut copied = SequenceOut::new(&ctx.dc.meter());
                             say_copy_bases(n, base, &mut copied);
                             copied.copy(n, *copy_namespaces)?;
                             for c in copied.items {
@@ -933,7 +933,7 @@ impl Transformer {
                 let items = match select {
                     Some(select) => self.eval(select, ctx)?,
                     None => {
-                        let mut items = SequenceOut::marking(out.keeps_marks());
+                        let mut items = SequenceOut::marking(out.keeps_marks(), &ctx.dc.meter());
                         self.body(body, ctx, &mut items)?;
                         items.items
                     }
@@ -946,7 +946,7 @@ impl Transformer {
             Instr::Fail { code, message } => return Err(XPathError::new(*code, message.clone())),
             Instr::Document(body) => {
                 // Its content is in the caller's output state (section 25.2).
-                let mut tree = TreeOut::document(&self.stylesheet.base_uri).marking(out.keeps_marks());
+                let mut tree = TreeOut::document(&self.stylesheet.base_uri, &ctx.dc.meter()).marking(out.keeps_marks());
                 self.body(body, ctx, &mut tree)?;
                 out.item(&Item::Node(NodeRef::root(&tree.finish()?)))?;
             }

@@ -323,7 +323,7 @@ impl Transformer {
                 Some(select) => self.eval(select, ctx)?,
                 // The content is evaluated in temporary output state (section 25.2).
                 None => self.temporary(ctx, |s, ctx| {
-                    let mut items = SequenceOut::default();
+                    let mut items = SequenceOut::new(&ctx.dc.meter());
                     s.body(&key.body, ctx, &mut items)?;
                     Ok(items.items)
                 })?,

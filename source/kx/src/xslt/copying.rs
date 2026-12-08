@@ -49,10 +49,10 @@ fn out_name(node: &NodeRef) -> OutName {
 /// xml:base comes with it).
 fn copy_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, XPathError> {
     match node.kind() {
-        NodeKind::Attribute => TreeOut::parentless_attribute(&out_name(node), &node.string_value()),
-        NodeKind::Namespace => TreeOut::parentless_namespace(node.local_name(), &node.string_value()),
+        NodeKind::Attribute => TreeOut::parentless_attribute(&out_name(node), &node.string_value(), &call.dynamic.meter()),
+        NodeKind::Namespace => TreeOut::parentless_namespace(node.local_name(), &node.string_value(), &call.dynamic.meter()),
         NodeKind::Document => {
-            let mut tree = TreeOut::document_copy(&node.doc);
+            let mut tree = TreeOut::document_copy(&node.doc, &call.dynamic.meter());
             tree.copy_into(node, true)?;
             Ok(NodeRef::root(&noted(call, tree.finish()?, node)))
         }
@@ -61,7 +61,7 @@ fn copy_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, XPat
                 Some(p) => base_uri_of(call, &p)?.unwrap_or_default(),
                 None => node.doc.base_uri().to_owned(),
             };
-            let mut tree = TreeOut::parentless_with_base(&base);
+            let mut tree = TreeOut::parentless_with_base(&base, &call.dynamic.meter());
             tree.copy_into(node, true)?;
             Ok(NodeRef::node(&noted(call, tree.finish()?, node), 0))
         }
@@ -84,7 +84,8 @@ fn snapshot_node(call: &mut CallContext<'_>, node: &NodeRef) -> Result<NodeRef, 
     };
     ancestors.reverse();
     // The root's base URI is its tree's; each element below keeps its own xml:base, an attribute copied.
-    let mut tree = if root.kind() == NodeKind::Document { TreeOut::document_copy(&root.doc) } else { TreeOut::parentless_with_base(root.doc.base_uri()) };
+    let meter = &call.dynamic.meter();
+    let mut tree = if root.kind() == NodeKind::Document { TreeOut::document_copy(&root.doc, meter) } else { TreeOut::parentless_with_base(root.doc.base_uri(), meter) };
     let doc = &node.doc;
     let names = doc.names();
     let mut open = 0;

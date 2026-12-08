@@ -58,6 +58,11 @@ impl TreeBuilder {
         Ok(Arc::new(self.doc))
     }
 
+    /// The bytes the document holds so far (Document::bytes), with the characters that are not in a node yet.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.doc.bytes() + (self.pending_text.len() + self.held_space.len()) as u64
+    }
+
     /// Appends text to the document's characters: (start, length).
     fn store(&mut self, text: &str) -> (u32, u32) {
         let start = self.doc.text.len();

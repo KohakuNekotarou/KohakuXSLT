@@ -151,10 +151,10 @@ impl Transformer {
         write: impl FnOnce(&Self, &mut Ctx<'_>, &mut dyn Out) -> Result<(), XPathError>,
     ) -> Result<Sequence, XPathError> {
         if build_tree && let Some(separator) = separator {
-            let mut items = SequenceOut::marking(true);
+            let mut items = SequenceOut::marking(true, &ctx.dc.meter());
             write(self, ctx, &mut items)?;
             let normal = crate::serialize::normalize::normalize(&items.items, Some(separator), &mut || ctx.dc.tick())?;
-            let mut tree = TreeOut::final_result(base_uri);
+            let mut tree = TreeOut::final_result(base_uri, &ctx.dc.meter());
             for n in &normal {
                 match n {
                     crate::serialize::normalize::Normal::Text(t) => tree.text(t)?,
@@ -165,11 +165,11 @@ impl Transformer {
             return Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))]);
         }
         if build_tree {
-            let mut tree = TreeOut::final_result(base_uri);
+            let mut tree = TreeOut::final_result(base_uri, &ctx.dc.meter());
             write(self, ctx, &mut tree)?;
             return Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))]);
         }
-        let mut items = SequenceOut::marking(true);
+        let mut items = SequenceOut::marking(true, &ctx.dc.meter());
         write(self, ctx, &mut items)?;
         Ok(items.items)
     }
