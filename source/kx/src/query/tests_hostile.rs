@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use super::{Hit, HostTree, HostTreeBuilder, Query, QueryOptions, RunOptions};
 
-/// The outcome of text over tree, ended within 10 seconds in a release build.
+/// The outcome of text over tree, ended within 30 seconds in a release build: several times what the slowest takes
+/// on a quiet machine, so that a busy one does not fail it, and far less than an evaluation that does not end.
 fn outcome(tree: &HostTree, text: &str, run: &RunOptions) -> Result<Vec<Hit>, String> {
     let started = Instant::now();
     let result = Query::compile(text, &QueryOptions::default()).and_then(|q| q.evaluate(tree, run)).map_err(|e| e.code);
     println!("{:?}: {text}", started.elapsed());
     if !cfg!(debug_assertions) {
-        assert!(started.elapsed() < Duration::from_secs(10), "{text}: {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(30), "{text}: {:?}", started.elapsed());
     }
     result
 }

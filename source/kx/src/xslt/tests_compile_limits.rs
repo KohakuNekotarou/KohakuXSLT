@@ -104,3 +104,17 @@ fn the_default_compiles_as_before() {
     let limits = CompileOptions::default().limits;
     assert_eq!((limits.time_limit_ms, limits.max_bytes, limits.cancel.is_none()), (0, 0, true));
 }
+
+#[test]
+fn forwards_compatibility_sets_no_limit_aside() {
+    // An unknown XSLT element's use-when may fail unseen where forwards compatible behavior holds (section 3.10):
+    // an error of the expression, not the compilation's limits.
+    let unknown = |use_when: &str, options: &CompileOptions| {
+        let text = format!(r#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:frobnicate use-when="{use_when}"/><xsl:template name="xsl:initial-template"><r/></xsl:template></xsl:stylesheet>"#);
+        let doc = parse_document(text.as_bytes(), &ParseOptions::default()).expect("the stylesheet parses");
+        compile(&doc, options).map_or_else(|e| e.code, |_| "ok".to_owned())
+    };
+    assert_eq!(unknown("1 div 0", &CompileOptions::default()), "ok");
+    assert_eq!(unknown(LARGE, &CompileOptions::default()), "ok");
+    assert_eq!(unknown(LARGE, &bytes(1 << 20)), "KXLM0003");
+}

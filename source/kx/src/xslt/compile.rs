@@ -1024,11 +1024,12 @@ impl Compiler {
         }
         let use_when = if xslt { self.attribute(e, "use-when") } else { self.xsl_attribute(e, "use-when") }.map(str::to_owned);
         // Where forwards compatible behavior is in effect, an XSLT element this version does not define is set
-        // aside or falls back whatever its attributes are (section 3.10): an error in its use-when is not one.
+        // aside or falls back whatever its attributes are (section 3.10): an error in its use-when is not one. A limit
+        // of the compilation is no error of the expression's.
         let unknown = xslt && own.is_none() && outer;
         if let Some(text) = use_when
             && !match self.use_when(e, &text) {
-                Err(_) if unknown => true,
+                Err(e) if unknown && !e.code.starts_with("KX") => true,
                 kept => kept?,
             }
         {

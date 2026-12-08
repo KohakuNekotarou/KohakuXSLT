@@ -6,5 +6,5 @@ pub mod resolver;
 pub mod thread;
 
 pub use files::{files_under, read_file, write_file, xml_files_under};
-pub use resolver::{FileEntityResolver, MAX_ENTITY_FILE_BYTES, file_uri_of, file_uri_path, lexically_normal, may_read_entity_file};
+pub use resolver::{FileEntityResolver, MAX_ENTITY_FILE_BYTES, file_uri_of, file_uri_path, lexically_normal, may_read_entity_file, may_read_named_file};
 pub use thread::run_with_stack;

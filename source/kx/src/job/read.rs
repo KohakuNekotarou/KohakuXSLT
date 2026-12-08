@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{JobError, SourceInput};
 use crate::api::{Host, options};
 use crate::core::meter::bytes_limit_error;
-use crate::host::{file_uri_of, read_file};
+use crate::host::{file_uri_of, may_read_named_file, read_file};
 use crate::tree::{Document, parse_document, parse_document_at};
 use crate::xpath::DynamicContext;
 
@@ -45,6 +45,8 @@ fn parsed(dc: &mut DynamicContext, host: &Host, bytes: &[u8], uri: &str, reading
 
 /// The document in the file at path, and the file's URI.
 pub(super) fn file(dc: &mut DynamicContext, host: &Host, path: &str, reading: Reading) -> Result<(Arc<Document>, String), JobError> {
+    // Before anything touches the path: asking a device its size opens it.
+    may_read_named_file(path).map_err(JobError::input)?;
     // A file whose size cannot be asked is read, and the reading says what is wrong with it.
     if let Ok(about) = std::fs::metadata(path) {
         room_for(dc, about.len())?;

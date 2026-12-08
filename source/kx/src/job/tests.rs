@@ -86,6 +86,26 @@ fn a_job_gives_what_the_transformer_gives() {
 }
 
 #[test]
+fn a_device_is_no_input() {
+    // What the host names is read as a file or not at all: a device could keep the job's thread for good.
+    let dir = folder("device", &[("a.xsl", stylesheet("", "<r/>").as_bytes())]);
+    let refused = |request: &TransformRequest, device: &str| {
+        let e = transform(request).err().unwrap_or_else(|| panic!("{device} was read"));
+        assert_eq!(e.code, "KXIO0001", "{device}: {}", e.text);
+        assert!(e.text.contains("names a device"), "{device}: {}", e.text);
+    };
+    for device in ["NUL", r"\\.\pipe\kx-no-such-pipe", "con.xsl"] {
+        refused(&TransformRequest::new(StylesheetSource::File(device.into())), device);
+        let mut with_source = request(&dir, false);
+        with_source.source = Some(SourceInput::File(device.into()));
+        refused(&with_source, device);
+        let mut with_package = request(&dir, false);
+        with_package.packages = vec![device.into()];
+        refused(&with_package, device);
+    }
+}
+
+#[test]
 fn inputs_are_counted() {
     let limits = || Limits { max_bytes: 64 << 10, ..Limits::default() };
     // Larger than what is left: not read. (Read, it would be an error of its own - it is not well-formed.)

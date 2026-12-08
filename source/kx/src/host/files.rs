@@ -3,8 +3,12 @@
 use std::fs::ReadDir;
 use std::path::{Path, PathBuf};
 
-/// The bytes of the file at `path`, or why they could not be read.
+use super::resolver::may_read_named_file;
+
+/// The bytes of the file at `path`, or why they could not be read. A path that names a device is not opened
+/// (may_read_named_file).
 pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    may_read_named_file(path)?;
     std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
 }
 
@@ -42,4 +46,17 @@ pub fn xml_files_under(root: &Path) -> Vec<PathBuf> {
             matches!(extension.as_str(), "xml" | "xsl" | "xslt" | "xsd")
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_file;
+
+    #[test]
+    fn a_device_is_not_opened() {
+        for device in ["NUL", "nul.xml", r"\\.\pipe\kx-no-such-pipe", "con.xml"] {
+            let why = read_file(device).expect_err(device);
+            assert!(why.contains("names a device"), "{why}");
+        }
+    }
 }

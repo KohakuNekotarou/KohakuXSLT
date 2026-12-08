@@ -114,9 +114,9 @@ fn server_of(p: &str) -> String {
     p.chars().skip(2).take_while(|c| !is_separator(*c)).collect::<String>().to_lowercase()
 }
 
-/// A name Windows takes for a device in every folder, whatever extension follows it.
+/// A name Windows takes for a device in every folder, whatever extension or colon follows it.
 fn is_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_lowercase();
+    let stem = name.split(['.', ':']).next().unwrap_or("").trim_end_matches(' ').to_ascii_lowercase();
     if matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") {
         return true;
     }
@@ -140,6 +140,15 @@ pub fn may_read_entity_file(target: &str, base: &str) -> Result<(), String> {
     let name = target.rsplit(is_separator).next().unwrap_or(target);
     if is_reserved_device_name(name) {
         return Err(format!("{target} names a device, not a file"));
+    }
+    Ok(())
+}
+
+/// Whether a file the host names itself (a stylesheet, a source, a package) may be read; why not for a device, as
+/// may_read_entity_file has them: reading one could wait for good. Another machine's share is the host's to name.
+pub fn may_read_named_file(path: &str) -> Result<(), String> {
+    if is_device_path(path) || is_reserved_device_name(path.rsplit(is_separator).next().unwrap_or(path)) {
+        return Err(format!("{path} names a device, not a file"));
     }
     Ok(())
 }
@@ -234,7 +243,7 @@ impl EntityResolver for FileEntityResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_uri_of, file_uri_to_path};
+    use super::{file_uri_of, file_uri_to_path, may_read_named_file};
     use std::path::Path;
 
     #[test]
@@ -247,6 +256,16 @@ mod tests {
         ] {
             assert_eq!(file_uri_of(Path::new(path)), uri, "{path}");
             assert_eq!(file_uri_to_path(uri), back, "{uri}");
+        }
+    }
+
+    #[test]
+    fn files_the_host_names() {
+        for device in ["NUL", "nul", "nul.xsl", "NUL:", r"C:\x\con.xsl", "C:/x/aux", r"\\.\pipe\x", r"\\?\C:\x\a.xsl", "COM1", "lpt9.txt", "conin$"] {
+            assert!(may_read_named_file(device).is_err(), "{device}");
+        }
+        for file in ["a.xsl", r"C:\x\a.xsl", r"\\server\share\a.xsl", "C:/x/null.xsl", "C:/x/com10.xsl", "C:/x/a.nul", "x.xsl:stream", "C:"] {
+            assert!(may_read_named_file(file).is_ok(), "{file}");
         }
     }
 }

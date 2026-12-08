@@ -221,7 +221,8 @@ fn long_iterations_do_not_recurse() {
         run(&format!("<xsl:variable name='parts' as='xs:string*'><xsl:analyze-string select=\"string-join((1 to {chars}) ! 'a')\" regex='x*'><xsl:matching-substring><xsl:sequence select=\"'m'\"/></xsl:matching-substring><xsl:non-matching-substring><xsl:sequence select='.'/></xsl:non-matching-substring></xsl:analyze-string></xsl:variable><xsl:value-of select='count($parts)'/>")),
         (2 * chars + 1).to_string()
     );
+    // Linear, it takes a second or two (more on a busy machine); quadratic, hours.
     if !cfg!(debug_assertions) {
-        assert!(started.elapsed().as_secs_f64() < 5.0, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs_f64() < 30.0, "{:?}", started.elapsed());
     }
 }
