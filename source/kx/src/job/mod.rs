@@ -1,11 +1,13 @@
 //! One piece of work for a host, start to end in one execution scope: a transformation that reads its stylesheet
 //! and its source, compiles, runs and serializes under one deadline and one count of bytes made.
 
+mod events;
 mod read;
 mod running;
 mod transform;
 mod xpath;
 
+pub use events::{Shape, emit, shape};
 pub use running::{Finished, JOB_STACK, Job};
 pub use transform::transform;
 pub use xpath::{XPathOutcome, XPathRequest, xpath};
@@ -21,6 +23,8 @@ use crate::xslt::Initial;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_events;
 
 /// Where a transformation's stylesheet is.
 #[derive(Clone, Debug)]
