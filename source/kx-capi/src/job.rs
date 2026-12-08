@@ -24,7 +24,9 @@ use crate::{give, guarded, host, reported, text_arg};
 
 /// What a request that says 0 for a limit gets.
 const DEFAULT_TIME_MS: u32 = 120_000;
-const DEFAULT_BYTES: u64 = 1 << 30;
+/// The bytes a job may make when its request names none. Sized for a machine with 8 GB that runs InDesign beside the
+/// job, which at its most may hold about three times as many; 1 GiB (1 << 30) suits a machine with more memory.
+const DEFAULT_BYTES: u64 = 512 << 20;
 
 const EMPTY: &CStr = c"";
 
@@ -766,4 +768,18 @@ pub unsafe extern "C" fn kx_stylesheet_version(path: *const c_char, error: *mut 
         });
     }
     version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::limits;
+
+    #[test]
+    fn a_request_that_names_no_limit_has_the_defaults() {
+        let unnamed = limits(0, 0);
+        assert_eq!((unnamed.time_limit_ms, unnamed.max_bytes), (120_000, 512 << 20));
+        assert!(unnamed.held.is_some());
+        let named = limits(5, 7);
+        assert_eq!((named.time_limit_ms, named.max_bytes), (5, 7));
+    }
 }

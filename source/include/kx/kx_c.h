@@ -65,7 +65,7 @@ typedef struct kx_transform_request {
     const char* initial_mode;       /* a name, "#unnamed" or "#default"; NULL: the default. Not with a template. */
     unsigned int time_limit_ms;     /* how long the whole job may take; 0: 120000 */
     unsigned long long max_bytes;   /* how many bytes the whole job may make, roughly, and half of what its thread
-                                       may hold at once; 0: 1 GiB */
+                                       may hold at once; 0: 512 MiB */
     int forbid_evaluate;            /* not 0: xsl:evaluate is not there */
     int forbid_transform;           /* not 0: fn:transform is not there */
     const char* base_output_uri;    /* the principal result's URI, which xsl:result-document resolves against */
@@ -79,7 +79,7 @@ typedef struct kx_xpath_request {
     size_t source_length;
     const char* source_base_uri;
     unsigned int time_limit_ms;     /* 0: 120000 */
-    unsigned long long max_bytes;   /* 0: 1 GiB */
+    unsigned long long max_bytes;   /* 0: 512 MiB */
 } kx_xpath_request;
 
 /* Starts the job and returns at once. Never NULL: a request that cannot be honoured (NULL, a size of nothing, a
