@@ -1,12 +1,14 @@
 # Kohaku XSLT: the Rust workspace. The crates are under source/:
 #   kx       the processor (no unsafe code, no other crates)
+#   kx-alloc the allocator of the programs below, which counts the bytes each thread holds (the limit on a job's
+#            bytes is measured against it)
 #   kx-win   the only code that calls the Windows API (legacy encodings, the timezone, InDesign's ICU)
 #   kx-capi  the C entry points the InDesign plug-ins call (kohaku_xslt.lib, include/kx/kx_c.h)
 #   kxtest   the W3C test-suite runner
 #   kxrun    the command-line tool
 [workspace]
 resolver = "3"
-members = ["source/kx", "source/kx-win", "source/kx-capi", "source/kxtest", "source/kxrun"]
+members = ["source/kx", "source/kx-alloc", "source/kx-win", "source/kx-capi", "source/kxtest", "source/kxrun"]
 
 [workspace.package]
 version = "0.1.0"

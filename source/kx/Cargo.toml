@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 
 [dev-dependencies]
+kx-alloc = { path = "../kx-alloc" }
 kx-win = { path = "../kx-win" }

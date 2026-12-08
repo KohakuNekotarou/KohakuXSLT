@@ -119,14 +119,29 @@ pub struct Limits {
     /// The most bytes one evaluation may make - its sequences, maps, arrays and strings, roughly - counted from the
     /// start of its execution scope (KXLM0003 beyond it); 0 counts nothing.
     pub max_bytes: u64,
+    /// The program's count of the bytes the calling thread holds, when it keeps one: with it, an evaluation that
+    /// comes to hold HELD_TIMES times max_bytes more than its thread held when its execution scope began stops
+    /// (KXLM0003) - whatever holds them (copies of values in variables and arguments, a tree being built, work in
+    /// progress) and whether or not they were counted as made. The scope must stay on the thread it began on.
+    pub held: Option<HeldBytes>,
     /// The most frames a regular expression's search may hold to come back to (KXLM0005 beyond it): a few tens
     /// of bytes each. A repetition of one character holds one; a repetition of a group, a few an iteration.
     pub max_regex_states: usize,
 }
 
+impl Limits {
+    /// The program's count of what the calling thread holds, and the reading of it past which the thread holds too
+    /// much, from what it holds now; None when nothing is counted.
+    fn held_most(&self) -> Option<(HeldBytes, i64)> {
+        let held = self.held.filter(|_| self.max_bytes != 0)?;
+        let room = i64::try_from(self.max_bytes.saturating_mul(HELD_TIMES)).unwrap_or(i64::MAX);
+        Some((held, held().saturating_add(room)))
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000, max_regex_states: 2_000_000, max_bytes: 0 }
+        Self { max_sequence_length: 2_000_000, time_limit_ms: 0, cancel: None, max_call_depth: 1_000, max_regex_states: 2_000_000, max_bytes: 0, held: None }
     }
 }
 
@@ -165,8 +180,8 @@ pub type TraceSink = Box<dyn FnMut(&str) + Send>;
 /// Steps of work between looks at the clock and the cancel flag.
 const TICKS_PER_CHECK: u32 = 1024;
 
-pub use crate::core::meter::Meter;
-pub(crate) use crate::core::meter::bytes_limit_error;
+pub use crate::core::meter::{HELD_TIMES, HeldBytes, Meter};
+pub(crate) use crate::core::meter::{bytes_limit_error, held_limit_error};
 
 /// The value of an external variable: the evaluation's own, or one it shares with whoever keeps it (a stylesheet's
 /// global variable, which every expression that names it would else take a copy of).
@@ -224,6 +239,11 @@ pub struct DynamicContext {
     ticks: u32,
     /// The bytes the evaluation has made so far (Limits::max_bytes); its meters count into it.
     made: Arc<AtomicU64>,
+    /// The count of what the scope's thread holds, and the reading of it past which the scope holds too much
+    /// (Limits::held), from when the scope began; None when nothing is counted.
+    held_most: Option<(HeldBytes, i64)>,
+    /// Set by a reader of documents that stop_hook stopped for what the thread held.
+    held_stopped: Arc<AtomicBool>,
     /// A limit passed where no error could be returned (charge_late): what the next tick returns.
     over: Option<XPathError>,
     deadline: Option<Instant>,
@@ -327,7 +347,8 @@ impl DynamicContext {
                     self.charge_late(doc.bytes());
                 }
                 // A reading that was stopped is no answer about the document.
-                if answer.is_ok() || !stop.is_some_and(|stop| stop()) {
+                let stopped = self.held_stop_noted() || stop.is_some_and(|stop| stop());
+                if answer.is_ok() || !stopped {
                     self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
                 }
                 answer
@@ -430,11 +451,13 @@ impl DynamicContext {
         std::mem::replace(&mut self.slots, frame)
     }
 
-    /// Counts a call of a function item beginning: KXLM0004 past Limits::max_call_depth.
+    /// Counts a call of a function item beginning: KXLM0004 past Limits::max_call_depth. A call is a step of work:
+    /// calls that call each other with no loop among them are stopped as a loop is.
     pub(crate) fn enter_call(&mut self) -> Result<(), XPathError> {
         if self.call_depth >= self.limits.max_call_depth {
             return Err(XPathError::new("KXLM0004", format!("function calls nest deeper than the limit of {}", self.limits.max_call_depth)));
         }
+        self.tick()?;
         self.call_depth += 1;
         Ok(())
     }
@@ -453,6 +476,8 @@ impl DynamicContext {
         self.transform_depth = outer.transform_depth;
         self.call_depth = outer.call_depth;
         self.made = outer.made.clone();
+        self.held_most = outer.held_most;
+        self.held_stopped = outer.held_stopped.clone();
     }
 
     /// Counts a transformation fn:transform runs beginning: KXLM0004 past MAX_TRANSFORM_DEPTH.
@@ -595,6 +620,7 @@ impl DynamicContext {
         if let Some(e) = &self.over {
             return Err(e.clone());
         }
+        self.check_held()?;
         self.ticks += 1;
         if self.ticks >= TICKS_PER_CHECK { self.check_time() } else { Ok(()) }
     }
@@ -696,25 +722,61 @@ impl DynamicContext {
     }
 
     /// document for fn:doc and its kin: FODC0002 for one that cannot be read - KXLM0002 when what stopped the
-    /// reading was the scope's cancel flag or its deadline.
+    /// reading was the scope's cancel flag or its deadline, KXLM0003 when it was what the thread held.
     pub fn document_read(&mut self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, XPathError> {
         match self.document(absolute_uri, static_base) {
             Ok(doc) => Ok(doc),
             Err(why) => {
-                self.check_time()?;
+                self.check_stopped()?;
                 Err(XPathError::new("FODC0002", format!("cannot read {absolute_uri}: {why}")))
             }
         }
     }
 
-    /// What a reader of documents asks while it reads (ParseOptions::stop): whether the scope's cancel flag is set
-    /// or its deadline has passed. None for a scope with neither.
+    /// KXLM0003 when the scope's thread holds more than it may (Limits::held; nothing when the program keeps no
+    /// count). One call: looked at with every step of work and every call, and wherever a value is read from
+    /// where it is kept - the copy is what nothing counts as made.
+    #[inline]
+    pub fn check_held(&self) -> Result<(), XPathError> {
+        match self.held_most {
+            Some((held, most)) if held() > most => Err(held_limit_error(self.limits.max_bytes)),
+            _ => Ok(()),
+        }
+    }
+
+    /// What a reader of documents asks while it reads (ParseOptions::stop): whether the scope's cancel flag is set,
+    /// its deadline has passed, or its thread holds more than it may - which a reader on that thread finds, and
+    /// check_stopped says afterwards. None for a scope with none of the three.
     pub fn stop_hook(&self) -> Option<crate::xml::StopHook> {
-        let (cancel, deadline) = (self.limits.cancel.clone(), self.deadline);
-        if cancel.is_none() && deadline.is_none() {
+        let (cancel, deadline, held, held_stopped) = (self.limits.cancel.clone(), self.deadline, self.held_most, self.held_stopped.clone());
+        if cancel.is_none() && deadline.is_none() && held.is_none() {
             return None;
         }
-        Some(Arc::new(move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) || deadline.is_some_and(|d| Instant::now() > d)))
+        Some(Arc::new(move || {
+            if held.is_some_and(|(held, most)| held() > most) {
+                held_stopped.store(true, Ordering::Relaxed);
+                return true;
+            }
+            cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) || deadline.is_some_and(|d| Instant::now() > d)
+        }))
+    }
+
+    /// Whether a reader was stopped for what the thread held: the evaluation ends with that at its next step, also
+    /// where the failed reading is no error to its caller.
+    fn held_stop_noted(&mut self) -> bool {
+        let stopped = self.held_stopped.swap(false, Ordering::Relaxed);
+        if stopped && self.over.is_none() {
+            self.over = Some(held_limit_error(self.limits.max_bytes));
+        }
+        stopped
+    }
+
+    /// After a reading that asked stop_hook failed: why the scope stopped it, when it did - KXLM0003 for what its
+    /// thread held, KXLM0002 for the cancel flag or the deadline.
+    pub fn check_stopped(&mut self) -> Result<(), XPathError> {
+        self.held_stop_noted();
+        self.late()?;
+        self.check_time()
     }
 
     /// Looks at the clock and the cancel flag now.
@@ -738,6 +800,8 @@ impl DynamicContext {
         if self.evaluations == 0 {
             self.ticks = 0;
             self.made.store(0, Ordering::Relaxed);
+            self.held_most = self.limits.held_most();
+            self.held_stopped.store(false, Ordering::Relaxed);
             self.over = None;
             self.call_depth = 0;
             self.item_calls = 0;

@@ -19,11 +19,19 @@ fn text(arg: &[Item]) -> Option<&str> {
 
 fn options(call: &CallContext<'_>) -> ParseOptions {
     let resources = &call.dynamic.resources;
-    ParseOptions { base_uri: call.site.base_uri.clone(), decoder: resources.decoder.clone(), resolver: resources.resolver.clone(), ..ParseOptions::default() }
+    ParseOptions { base_uri: call.site.base_uri.clone(), decoder: resources.decoder.clone(), resolver: resources.resolver.clone(), stop: call.dynamic.stop_hook(), ..ParseOptions::default() }
 }
 
 fn not_well_formed(e: &XmlError) -> XPathError {
     XPathError::new("FODC0006", e.describe())
+}
+
+/// The error of a reading that failed: why the scope stopped it when it did (KXLM0002, KXLM0003), else FODC0006.
+fn failed(call: &mut CallContext<'_>, e: &XmlError) -> XPathError {
+    match call.dynamic.check_stopped() {
+        Err(stopped) => stopped,
+        Ok(()) => not_well_formed(e),
+    }
 }
 
 /// The tree built, counted as made (KXLM0003).
@@ -38,7 +46,7 @@ fn parse_xml_value(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPa
         return Ok(Sequence::new());
     };
     let mut builder = TreeBuilder::default();
-    let info = parse_xml(xml, &options(call), &mut builder).map_err(|e| not_well_formed(&e))?;
+    let info = parse_xml(xml, &options(call), &mut builder).map_err(|e| failed(call, &e))?;
     builder.set_dtd_info(info);
     document_of(call, builder)
 }
@@ -151,7 +159,7 @@ fn parse_xml_fragment_value(call: &mut CallContext<'_>, a: &Args) -> Result<Sequ
     let wrapped = format!("<{WRAPPER}>{content}</{WRAPPER}>");
     let mut builder = TreeBuilder::default();
     let mut unwrapped = Unwrapped { inner: &mut builder, depth: 0 };
-    parse_xml(&wrapped, &options(call), &mut unwrapped).map_err(|e| not_well_formed(&e))?;
+    parse_xml(&wrapped, &options(call), &mut unwrapped).map_err(|e| failed(call, &e))?;
     document_of(call, builder)
 }
 

@@ -2,6 +2,9 @@
 //! are UTF-8. A panic inside the library is caught at the entry point and reported as a failure: nothing unwinds
 //! into the caller, and the default panic message (written to a console the plug-in does not have) is switched off.
 //! The unsafe code is the boundary itself: reading the caller's pointers and handing strings back.
+//!
+//! The library's Rust code allocates through kx-alloc, which counts what each thread holds: a job is stopped for
+//! what it holds as well as for what it makes (kx::xpath::Limits::held).
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::panic::{self, AssertUnwindSafe};

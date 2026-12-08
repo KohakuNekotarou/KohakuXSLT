@@ -399,6 +399,10 @@ fn the_version_of_a_stylesheet() {
     assert_eq!(version("template.xsl"), Err("XTSE0165".to_owned()));
     assert_eq!(version("no such.xsl"), Err("KXIO0001".to_owned()));
     assert_eq!(super::stylesheet_version("NUL", &Host::default()).map_err(|e| e.code), Err("KXIO0001".to_owned()));
+    // What follows the first start tag is not read: a module that is broken far on says its version all the same.
+    let far = format!("<xsl:stylesheet version=\" 3.0 \" {XSL}>{}<broken", "<a/>".repeat(100_000));
+    std::fs::write(dir.join("far.xsl"), &far).expect("the file is written");
+    assert_eq!(version("far.xsl"), Ok("3.0".to_owned()));
     let broken = super::stylesheet_version(&path(&dir, "broken.xsl"), &Host::default()).expect_err("it is not well-formed");
     assert_eq!((broken.file.as_str(), broken.line), (uri(&dir, "broken.xsl").as_str(), 2));
 }
@@ -467,4 +471,126 @@ fn a_job_reading_a_large_source_can_be_stopped() {
     let started = Instant::now();
     assert_eq!(text(transform(&limited(request(&dir, false), Limits { time_limit_ms: 100, ..Limits::default() }))), "KXLM0002");
     assert!(started.elapsed() < Duration::from_secs(1), "{:?} under a limit of 100 ms, in fn:doc", started.elapsed());
+}
+
+/// What the request gives, on a thread with an evaluation's stack, and the most megabytes that thread held at once
+/// over what it held when it began (rounded up).
+fn most_held(request: TransformRequest) -> (String, u64) {
+    crate::host::run_with_stack(crate::query::EVALUATION_STACK, move || {
+        kx_alloc::start_most();
+        let before = kx_alloc::held();
+        let outcome = text(transform(&request));
+        (outcome, u64::try_from(kx_alloc::most() - before).unwrap_or(0).div_ceil(1 << 20))
+    })
+    .expect("the thread runs")
+}
+
+/// A limit of megabytes on the bytes made, with the program's count of what the thread holds.
+fn holding(megabytes: u64) -> Limits {
+    Limits { max_bytes: megabytes << 20, held: Some(kx_alloc::held), ..Limits::default() }
+}
+
+/// What a stylesheet of declarations and body gives under holding(megabytes), and the most megabytes it held.
+fn held_under(megabytes: u64, name: &str, declarations: &str, body: &str) -> (String, u64) {
+    let dir = folder(name, &[("a.xsl", stylesheet(declarations, body).as_bytes())]);
+    most_held(limited(request(&dir, false), holding(megabytes)))
+}
+
+/// The stylesheet is stopped for what it holds under a limit of 4 MB, before it holds three times that.
+#[track_caller]
+fn assert_holds_too_much(name: &str, declarations: &str, body: &str) {
+    let (outcome, most) = held_under(4, name, declarations, body);
+    assert!(outcome == "KXLM0003" && most <= 12, "{name}: {}, having held {most} MB", outcome.chars().take(60).collect::<String>());
+}
+
+const BIG: &str = r#"<xsl:variable name="big" select="1 to 20000"/>"#;
+
+#[test]
+fn what_calls_hold_is_counted() {
+    // 20,000 integers handed down 300 calls stand in every one of them: 190 MB that nothing counted as made.
+    let template = r#"<xsl:template name="a"><xsl:param name="s"/><xsl:param name="d"/><xsl:if test="$d lt 300"><xsl:call-template name="a"><xsl:with-param name="s" select="$s"/><xsl:with-param name="d" select="$d + 1"/></xsl:call-template></xsl:if></xsl:template>"#;
+    let start = r#"<xsl:call-template name="a"><xsl:with-param name="s" select="1 to 20000"/><xsl:with-param name="d" select="1"/></xsl:call-template>"#;
+    assert_holds_too_much("a template's parameter", template, start);
+    let tunnel = r#"<xsl:template name="a"><xsl:param name="s" tunnel="yes"/><xsl:param name="d"/><xsl:if test="$d lt 300"><xsl:call-template name="a"><xsl:with-param name="s" select="$s" tunnel="yes"/><xsl:with-param name="d" select="$d + 1"/></xsl:call-template></xsl:if></xsl:template>"#;
+    let start_tunnel = r#"<xsl:call-template name="a"><xsl:with-param name="s" select="1 to 20000" tunnel="yes"/><xsl:with-param name="d" select="1"/></xsl:call-template>"#;
+    assert_holds_too_much("a tunnel parameter", tunnel, start_tunnel);
+    let function = r#"<xsl:function xmlns:f="urn:f" name="f:down"><xsl:param name="s"/><xsl:param name="d"/><xsl:sequence select="if ($d lt 300) then f:down($s, $d + 1) else count($s)"/></xsl:function>"#;
+    assert_holds_too_much("a function's argument", function, r#"<xsl:value-of xmlns:f="urn:f" select="f:down(1 to 20000, 1)"/>"#);
+    let inline = r#"<xsl:variable name="g" select="function($g, $s, $d) { if ($d lt 300) then $g($g, $s, $d + 1) else count($s) }"/><xsl:value-of select="$g($g, 1 to 20000, 1)"/>"#;
+    assert_holds_too_much("an inline function's argument", "", inline);
+    let closed = r#"<xsl:variable name="g" select="let $s := 1 to 20000 return function($g, $d) { if ($d lt 300) then $g($g, $d + 1) else count($s) }"/><xsl:value-of select="$g($g, 1)"/>"#;
+    assert_holds_too_much("what an inline function closes over", "", closed);
+    // A copy in a local variable of each call, of XSLT and of XPath.
+    let local = format!(r#"{BIG}<xsl:template name="a"><xsl:param name="d"/><xsl:variable name="t" select="$big"/><xsl:if test="$d lt 300"><xsl:call-template name="a"><xsl:with-param name="d" select="$d + 1"/></xsl:call-template></xsl:if><xsl:if test="count($t) eq 0"><no/></xsl:if></xsl:template>"#);
+    assert_holds_too_much("a local variable", &local, r#"<xsl:call-template name="a"><xsl:with-param name="d" select="1"/></xsl:call-template>"#);
+    let bound = format!(r#"{BIG}<xsl:function xmlns:f="urn:f" name="f:down"><xsl:param name="d"/><xsl:sequence select="let $t := $big return if ($d lt 300) then f:down($d + 1) + count($t) else 0"/></xsl:function>"#);
+    assert_holds_too_much("a let", &bound, r#"<xsl:value-of xmlns:f="urn:f" select="f:down(1)"/>"#);
+    // Function items that each hold a copy.
+    assert_holds_too_much("closures", BIG, r#"<xsl:value-of select="count(for $i in 1 to 300 return (let $s := $big return function() { $s }))"/>"#);
+    assert_holds_too_much("partial applications", BIG, r#"<xsl:value-of select="count(for $i in 1 to 300 return subsequence($big, ?))"/>"#);
+}
+
+#[test]
+fn what_a_call_held_is_counted_no_more() {
+    // 2,000 calls one after another, each handed the 20,000 integers: more than a gigabyte, were every copy still
+    // counted.
+    let declarations = format!(
+        r#"{BIG}<xsl:template name="a"><xsl:param name="s"/><xsl:variable name="t" select="$s"/><xsl:if test="count($t) ne 20000"><no/></xsl:if></xsl:template>
+<xsl:function xmlns:f="urn:f" name="f:n"><xsl:param name="s"/><xsl:sequence select="let $t := $s return count($t)"/></xsl:function>"#
+    );
+    let body = r#"<r><xsl:for-each select="1 to 2000"><xsl:call-template name="a"><xsl:with-param name="s" select="$big"/></xsl:call-template></xsl:for-each><xsl:value-of xmlns:f="urn:f" select="sum(for $i in 1 to 2000 return f:n($big)), sum(for $i in 1 to 2000 return (function($s) { count($s) })($big))"/></r>"#;
+    assert_eq!(held_under(4, "calls one after another", &declarations, body).0, "<r>40000000 40000000</r>");
+    let again = r#"<r><xsl:iterate select="1 to 2000"><xsl:param name="s" select="()"/><xsl:on-completion><xsl:value-of select="count($s)"/></xsl:on-completion><xsl:variable name="t" select="$big"/><xsl:next-iteration><xsl:with-param name="s" select="$t"/></xsl:next-iteration></xsl:iterate></r>"#;
+    assert_eq!(held_under(4, "set again", BIG, again).0, "<r>20000</r>");
+}
+
+#[test]
+fn what_xsl_value_of_gathers_is_counted_while_it_is_held() {
+    // Each call gathers 10,000 integers for its xsl:value-of - counted apart, as they are gone when it has joined
+    // them - and calls the next before it joins them: 40 calls hold them all.
+    let some = r#"<xsl:variable name="some" select="1 to 10000"/>"#;
+    let nested = format!(r#"{some}<xsl:template name="a"><xsl:param name="d"/><xsl:variable name="v"><xsl:value-of><xsl:sequence select="$some"/><xsl:if test="$d lt 40"><xsl:call-template name="a"><xsl:with-param name="d" select="$d + 1"/></xsl:call-template></xsl:if></xsl:value-of></xsl:variable><xsl:if test="empty($v)"><no/></xsl:if></xsl:template>"#);
+    let start = r#"<r><xsl:call-template name="a"><xsl:with-param name="d" select="1"/></xsl:call-template></r>"#;
+    assert_holds_too_much("value-of inside value-of", &nested, start);
+    // It is what the thread holds that stops it: with no count kept, it runs, holding more than three times the
+    // limit.
+    let dir = folder("value-of uncounted", &[("a.xsl", stylesheet(&nested, start).as_bytes())]);
+    let (outcome, most) = most_held(limited(request(&dir, false), Limits { max_bytes: 4 << 20, ..Limits::default() }));
+    assert!(outcome == "<r/>" && most > 12, "uncounted: {outcome}, having held {most} MB");
+    // One after another, each is gone when its strings are joined.
+    let after = r#"<r><xsl:for-each select="1 to 20"><xsl:value-of><xsl:sequence select="$some"/></xsl:value-of></xsl:for-each></r>"#;
+    // The separator of a sequence constructor's items is the zero-length string.
+    let one = (1..=10000).map(|i| i.to_string().len()).sum::<usize>();
+    assert_eq!(held_under(4, "value-of after value-of", some, after).0.len(), 20 * one + 7);
+}
+
+#[test]
+fn a_document_is_counted_while_its_tree_is_built() {
+    // 2 MB of empty elements make a tree of many times that: the reading stops when the job holds too much, not
+    // after the tree is built.
+    let flat = format!("<r>{}</r>", "<a/>".repeat(500_000));
+    let counting = r#"<n><xsl:value-of select="count(//a)"/></n>"#;
+    let dir = folder("a flat source", &[("a.xsl", stylesheet("", counting).as_bytes()), ("a.xml", flat.as_bytes())]);
+    let (outcome, most) = most_held(limited(request(&dir, true), holding(4)));
+    assert!(outcome == "KXLM0003" && most <= 12, "the source: {outcome}, having held {most} MB");
+    // The same text given to fn:parse-xml, as a parameter (which nothing counts as made).
+    let parsing = r#"<n><xsl:value-of select="count(parse-xml($p)//a)"/></n>"#;
+    let dir = folder("a flat text", &[("a.xsl", stylesheet(r#"<xsl:param name="p"/>"#, parsing).as_bytes())]);
+    let mut request = limited(request(&dir, false), holding(4));
+    request.params.push((crate::xdm::item::QNameValue { prefix: String::new(), uri: String::new(), local: "p".to_owned() }, vec![crate::xdm::item::Item::Atomic(crate::xdm::item::Atomic::string(flat.as_str()))]));
+    let (outcome, most) = most_held(request);
+    assert!(outcome == "KXLM0003" && most <= 12, "fn:parse-xml: {outcome}, having held {most} MB");
+}
+
+#[test]
+fn an_error_in_a_stylesheet_given_as_text_is_where_it_was_run() {
+    let inner = "<xsl:stylesheet version=\"3.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">\n<xsl:template name=\"xsl:initial-template\">\n<r><xsl:value-of select=\"1 div 0\"/></r></xsl:template></xsl:stylesheet>";
+    let declarations = format!("<xsl:variable name=\"t\"><![CDATA[{inner}]]></xsl:variable>");
+    let body = r#"<xsl:sequence select="transform(map { 'stylesheet-text': string($t), 'initial-template': QName('http://www.w3.org/1999/XSL/Transform', 'initial-template') })?output"/>"#;
+    let dir = folder("stylesheet text", &[("a.xsl", stylesheet(&declarations, body).as_bytes())]);
+    let e = transform(&request(&dir, false)).err().expect("it divides by zero");
+    // Not line 3 of no file: the place of the call, and the line of the text in the message.
+    assert_eq!(e.code, "FOAR0001");
+    assert!(e.file.ends_with("a.xsl") && e.line != 0, "{:?} {}", e.file, e.line);
+    assert!(e.text.contains("(line 3 of the stylesheet given to fn:transform, 1:"), "{}", e.text);
 }

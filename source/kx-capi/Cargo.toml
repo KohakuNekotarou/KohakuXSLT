@@ -11,4 +11,5 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 kx = { path = "../kx" }
+kx-alloc = { path = "../kx-alloc" }
 kx-win = { path = "../kx-win" }

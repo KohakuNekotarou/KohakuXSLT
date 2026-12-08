@@ -139,7 +139,8 @@ struct XsltOptions {
     packages: Vec<PathBuf>,
     /// --associated: the stylesheet is the one the document names for itself.
     associated: bool,
-    /// --limit-mb: the megabytes the run may make (KXLM0003 beyond them); without it nothing is counted.
+    /// --limit-mb: the megabytes the run may make, and half of what it may hold at once (KXLM0003 beyond them);
+    /// without it nothing is counted.
     limit_mb: Option<u64>,
     /// --limit-seconds: how long the run may take (KXLM0002 after it); without it, 60.
     limit_seconds: Option<u32>,
@@ -214,6 +215,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         request.limits = kx::xpath::Limits {
             time_limit_ms: options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000)),
             max_bytes: options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20)),
+            held: Some(kx_alloc::held),
             ..kx::xpath::Limits::default()
         };
         request.host = host();

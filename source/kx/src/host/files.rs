@@ -1,6 +1,7 @@
-//! Reading and writing whole files by UTF-8 path, and finding the XML files under a folder.
+//! Reading and writing files by UTF-8 path, and finding the XML files under a folder.
 
 use std::fs::ReadDir;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::resolver::may_read_named_file;
@@ -10,6 +11,18 @@ use super::resolver::may_read_named_file;
 pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
     may_read_named_file(path)?;
     std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
+}
+
+/// The first most bytes of the file at path, and whether they are all of it; why not, when it cannot be read.
+pub fn read_file_start(path: &str, most: u64) -> Result<(Vec<u8>, bool), String> {
+    may_read_named_file(path)?;
+    let failed = |e: std::io::Error| format!("cannot read {path}: {e}");
+    let mut bytes = Vec::new();
+    // One byte more than asked for: whether the file ends here.
+    std::fs::File::open(path).map_err(failed)?.take(most.saturating_add(1)).read_to_end(&mut bytes).map_err(failed)?;
+    let whole = bytes.len() as u64 <= most;
+    bytes.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+    Ok((bytes, whole))
 }
 
 /// Writes `bytes` to the file at `path` (replacing it), or says why it could not.

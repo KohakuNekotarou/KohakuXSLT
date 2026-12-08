@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 kx = { path = "../kx" }
+kx-alloc = { path = "../kx-alloc" }
 kx-win = { path = "../kx-win" }

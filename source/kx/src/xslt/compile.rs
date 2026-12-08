@@ -1381,7 +1381,13 @@ impl Compiler {
                     if text.is_empty() || (text.chars().all(xmlchars::is_whitespace) && (!self.preserves_space(parent) || self.stripped_regardless(parent, start.checked_sub(1).map(|k| nodes[k]), run))) {
                         continue;
                     }
-                    out.push(self.text_instruction(parent, &text)?);
+                    // A text value template is evaluated, and can fail: its place is the element the text is in.
+                    let (module, line) = self.place_of(parent);
+                    let instruction = self.text_instruction(parent, &text).map_err(|e| e.in_module(&module, line))?;
+                    if line != 0 && matches!(instruction, Instr::TextTemplate(_)) {
+                        out.push(Instr::At(module, line));
+                    }
+                    out.push(instruction);
                 }
                 NodeKind::Element => {
                     // Its place first: for an error in what it compiles to, and here for one in compiling it.

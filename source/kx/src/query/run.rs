@@ -33,6 +33,8 @@ pub struct RunOptions {
     pub max_sequence_length: usize,
     pub max_call_depth: u32,
     pub max_bytes: u64,
+    /// The program's count of the bytes the calling thread holds (xpath::Limits::held), when it keeps one.
+    pub held: Option<crate::xpath::HeldBytes>,
 }
 
 impl Default for RunOptions {
@@ -44,6 +46,7 @@ impl Default for RunOptions {
             max_sequence_length: 2_000_000,
             max_call_depth: 1_000,
             max_bytes: 1 << 30,
+            held: None,
         }
     }
 }
@@ -110,6 +113,7 @@ pub(crate) fn run_here(query: &Query, tree: &HostTree, options: &RunOptions, can
         cancel: Some(cancel),
         max_call_depth: options.max_call_depth,
         max_bytes: options.max_bytes,
+        held: options.held,
         ..Limits::default()
     };
     dc.set_context_item(Item::Node(tree.root()));

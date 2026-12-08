@@ -55,7 +55,8 @@ typedef struct kx_transform_request {
     size_t size;                    /* sizeof(kx_transform_request) */
     const char* stylesheet_path;    /* NULL: the stylesheet the source names for itself (xml-stylesheet) */
     const char* source_path;        /* the source document's file; or */
-    const char* source_bytes;       /* the source document in memory, source_length bytes in any encoding the */
+    const char* source_bytes;       /* the source document in memory, source_length bytes (no more than twice
+                                       max_bytes, or the job ends with KXLM0003) in any encoding the */
     size_t source_length;           /*   parser knows, with source_base_uri (NULL for none) its URI. */
     const char* source_base_uri;    /*   Neither: no source. Both: the request is refused. */
     const kx_param* params;         /* param_count stylesheet parameters */
@@ -63,7 +64,8 @@ typedef struct kx_transform_request {
     const char* initial_template;   /* a name as kx_param's; NULL: xsl:initial-template, or the template rules */
     const char* initial_mode;       /* a name, "#unnamed" or "#default"; NULL: the default. Not with a template. */
     unsigned int time_limit_ms;     /* how long the whole job may take; 0: 120000 */
-    unsigned long long max_bytes;   /* how many bytes the whole job may make, roughly; 0: 1 GiB */
+    unsigned long long max_bytes;   /* how many bytes the whole job may make, roughly, and half of what its thread
+                                       may hold at once; 0: 1 GiB */
     int forbid_evaluate;            /* not 0: xsl:evaluate is not there */
     int forbid_transform;           /* not 0: fn:transform is not there */
     const char* base_output_uri;    /* the principal result's URI, which xsl:result-document resolves against */

@@ -270,6 +270,16 @@ impl<'a> Parser<'a> {
 
     // ---- errors and positions
 
+    /// Inside a text, a comment, a CDATA section or a processing instruction read from since on: a long one counts
+    /// as the elements its bytes would hold.
+    fn long_text(&mut self, since: &mut usize) -> R<()> {
+        if self.pos.saturating_sub(*since) >= TEXT_BYTES_A_STEP * STOP_STEPS as usize {
+            *since = self.pos;
+            self.step(STOP_STEPS)?;
+        }
+        Ok(())
+    }
+
     fn fail(&self, at: usize, code: &'static str, message: impl Into<String>) -> XmlError {
         let mut message = message.into();
         // Out from the current input to the nearest one with positions of its own.
@@ -993,6 +1003,8 @@ impl<'a> Parser<'a> {
             if self.skip_whitespace() {
                 continue;
             }
+            // A declaration of the DTD is a step of the reading.
+            self.step(1)?;
             let c = self.cur();
             if c == b']' {
                 if self.include_depth > 0 && self.starts_with("]]>") {
@@ -1329,12 +1341,15 @@ impl<'a> Parser<'a> {
     // ---- markup
 
     fn parse_comment(&mut self, report: bool) -> R<()> {
+        self.step(1)?;
         self.pos += 4; // "<!--"
         let mut text = String::new();
+        let mut since = self.pos;
         loop {
             if self.at_end() {
                 return Err(self.fail(self.pos, WF, "the comment is not closed"));
             }
+            self.long_text(&mut since)?;
             if self.starts_with("--") {
                 if self.byte_at(self.pos + 2) == Some(b'>') {
                     self.pos += 3;
@@ -1352,6 +1367,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_processing_instruction(&mut self, report: bool) -> R<()> {
+        self.step(1)?;
         let at = self.pos;
         let entity = self.positional_input();
         self.pos += 2; // "<?"
@@ -1364,10 +1380,12 @@ impl<'a> Parser<'a> {
             if !self.skip_whitespace() {
                 return Err(self.fail(self.pos, WF, "white space must follow the processing-instruction target"));
             }
+            let mut since = self.pos;
             loop {
                 if self.at_end() {
                     return Err(self.fail(at, WF, "the processing instruction is not closed"));
                 }
+                self.long_text(&mut since)?;
                 if self.starts_with("?>") {
                     break;
                 }
@@ -1386,12 +1404,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cdata(&mut self) -> R<()> {
+        self.step(1)?;
         self.pos += 9; // "<![CDATA["
         let mut text = String::new();
+        let mut since = self.pos;
         loop {
             if self.at_end() {
                 return Err(self.fail(self.pos, WF, "the CDATA section is not closed"));
             }
+            self.long_text(&mut since)?;
             if self.starts_with("]]>") {
                 self.pos += 3;
                 break;
@@ -1692,11 +1713,7 @@ impl<'a> Parser<'a> {
             if c == b'<' || c == b'&' {
                 return Ok(());
             }
-            // A long text counts as the elements its bytes would hold.
-            if self.pos - since >= TEXT_BYTES_A_STEP * STOP_STEPS as usize {
-                since = self.pos;
-                self.step(STOP_STEPS)?;
-            }
+            self.long_text(&mut since)?;
             if c == b']' && self.starts_with("]]>") {
                 return Err(self.fail(self.pos, WF, "']]>' is not allowed in content"));
             }

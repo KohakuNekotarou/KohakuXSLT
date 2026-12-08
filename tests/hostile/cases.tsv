@@ -31,3 +31,5 @@ accumulator-huge	KXLM0003|KXLM0001|KXLM0002	10	256	-
 memo-function	KXLM0003|KXLM0002	10	256	-
 memo-number	KXLM0003|KXLM0002	10	256	-
 memo-pattern	KXLM0003|KXLM0002	10	256	-
+param-copies	KXLM0003	10	16	-
+value-of-nested	KXLM0003	10	16	-

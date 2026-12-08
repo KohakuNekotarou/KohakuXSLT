@@ -41,7 +41,8 @@ impl Expr for Empty {
 struct ContextItem;
 
 impl Expr for ContextItem {
-    fn evaluate(&self, _: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        dc.check_held()?;
         Ok(vec![focus.context_item()?.clone()])
     }
 }
@@ -50,6 +51,7 @@ struct LocalVariable(u32);
 
 impl Expr for LocalVariable {
     fn evaluate(&self, dc: &mut DynamicContext, _: Focus<'_>) -> Result<Sequence, XPathError> {
+        dc.check_held()?;
         Ok(dc.slot_value(self.0).clone())
     }
 
@@ -62,6 +64,7 @@ struct ExternalVariable(usize);
 
 impl Expr for ExternalVariable {
     fn evaluate(&self, dc: &mut DynamicContext, _: Focus<'_>) -> Result<Sequence, XPathError> {
+        dc.check_held()?;
         dc.variables.get(self.0).map(|v| v.items().clone()).ok_or_else(|| XPathError::new("XPDY0002", "an external variable has no value"))
     }
 

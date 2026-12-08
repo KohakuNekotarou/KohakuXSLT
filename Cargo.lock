@@ -6,14 +6,20 @@ version = 4
 name = "kx"
 version = "0.1.0"
 dependencies = [
+ "kx-alloc",
  "kx-win",
 ]
+
+[[package]]
+name = "kx-alloc"
+version = "0.1.0"
 
 [[package]]
 name = "kx-capi"
 version = "0.1.0"
 dependencies = [
  "kx",
+ "kx-alloc",
  "kx-win",
 ]
 
@@ -29,6 +35,7 @@ name = "kxrun"
 version = "0.1.0"
 dependencies = [
  "kx",
+ "kx-alloc",
  "kx-win",
 ]
 

@@ -202,3 +202,12 @@ fn host_tree_timings() {
         }
     }
 }
+
+#[test]
+fn what_an_expression_holds_is_counted_when_the_program_counts_it() {
+    // A copy of 20,000 integers in each of 300 function items: little is made, much is held.
+    let closures = "let $s := 1 to 20000 return count(for $i in 1 to 300 return function() { $s })";
+    let run = RunOptions { max_bytes: 4 << 20, held: Some(kx_alloc::held), ..RunOptions::default() };
+    assert_eq!(code_with(&empty(), closures, &run), "KXLM0003");
+    assert_eq!(code_with(&empty(), closures, &RunOptions { held: None, ..run }), "1 hits");
+}

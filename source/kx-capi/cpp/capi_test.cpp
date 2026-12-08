@@ -276,6 +276,17 @@ void Failures(const std::string& folder)
 		small.max_bytes = 1 << 20;
 		const std::string huge = "<r><xsl:for-each select=\"1 to 1000000\"><xsl:for-each select=\"1 to 1000000\"><e a=\"1\">text text text text text text text text</e></xsl:for-each></xsl:for-each></r>";
 		Check(Ran(folder, "huge.xsl", Sheet("", huge), small).ErrorCodeView() == "KXLM0003", "a megabyte is not enough for a huge result");
+		// What a job holds counts too, though nothing counts it as made: 300 calls, each with its copy of 20,000 integers.
+		const std::string handed = "<xsl:template name=\"a\"><xsl:param name=\"s\"/><xsl:param name=\"d\"/><xsl:if test=\"$d lt 300\"><xsl:call-template name=\"a\"><xsl:with-param name=\"s\" select=\"$s\"/><xsl:with-param name=\"d\" select=\"$d + 1\"/></xsl:call-template></xsl:if></xsl:template>";
+		const std::string down = "<xsl:call-template name=\"a\"><xsl:with-param name=\"s\" select=\"1 to 20000\"/><xsl:with-param name=\"d\" select=\"1\"/></xsl:call-template>";
+		small.max_bytes = 4 << 20;
+		Check(Ran(folder, "held.xsl", Sheet(handed, down), small).ErrorCodeView() == "KXLM0003", "nor four megabytes for what 300 calls hold");
+		// A source in memory that is more than the job may hold is not copied: the job has ended before it began.
+		const std::string long_source = "<a>" + std::string(9 << 20, 'x') + "</a>";
+		small.source_bytes = long_source.data();
+		small.source_length = long_source.size();
+		kx::Job refused = Ran(folder, "long.xsl", Sheet("", "<r/>"), small);
+		Check(refused.ErrorCodeView() == "KXLM0003" && Contains(refused.Error(), "KXLM0003: the source document is "), "nor for a source of nine");
 		kx::TransformRequest brief;
 		brief.time_limit_ms = 300;
 		const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();

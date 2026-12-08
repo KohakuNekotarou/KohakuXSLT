@@ -107,3 +107,13 @@ fn a_body_of_nothing_evaluated_stays_empty() {
     let unused = format!("{START}\n<r>\n<xsl:on-empty select=\"'e'\">\n<xsl:variable name=\"u\" select=\"2\"/>\n</xsl:on-empty>\n</r>\n</xsl:template>");
     assert_eq!(run(&unused, &[]).expect("it runs"), "<r>e</r>");
 }
+
+#[test]
+fn an_error_in_text_names_the_element_the_text_is_in() {
+    // A text value template in the fifth line, after an element in the fourth: the element that holds the text
+    // begins in the third.
+    let failing = format!("{START}\n<r xsl:expand-text=\"yes\">\n<a/>\n{{1 div 0}}\n</r>\n</xsl:template>");
+    assert_eq!(place(&failing, &[]), at("FOAR0001", MAIN_URI, 3));
+    let wrong = format!("{START}\n<r xsl:expand-text=\"yes\">\n<a/>\n{{1 +}}\n</r>\n</xsl:template>");
+    assert_eq!(place(&wrong, &[]), at("XPST0003", MAIN_URI, 3));
+}

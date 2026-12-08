@@ -14,12 +14,21 @@ namespace kx
 namespace detail
 {
 
+// A string the library returned, given back to it when this goes - also when a copy of it cannot be made.
+struct Returned
+{
+	explicit Returned(char* s) noexcept : fText(s) {}
+	~Returned() { kx_free_string(fText); }
+	Returned(const Returned&) = delete;
+	Returned& operator=(const Returned&) = delete;
+	std::string Text() const { return fText != nullptr ? std::string(fText) : std::string(); }
+	char* fText;
+};
+
 // The string the library returned, given back to it.
 inline std::string Take(char* s)
 {
-	std::string out = s != nullptr ? std::string(s) : std::string();
-	kx_free_string(s);
-	return out;
+	return Returned(s).Text();
 }
 
 }	// namespace detail
@@ -271,15 +280,16 @@ private:
 };
 
 // The version the stylesheet in the file says it is written for ("1.0", "3.0" ...) into version; false with error
-// set for a file that cannot be read or is no stylesheet. Reads the file on the calling thread.
+// set for a file that cannot be read or is no stylesheet. Reads the start of the file on the calling thread: as far
+// as the start tag of its outermost element, whatever the size of the file.
 inline bool StylesheetVersion(const std::string& utf8Path, std::string& version, std::string& error)
 {
 	char* e = nullptr;
-	char* v = kx_stylesheet_version(utf8Path.c_str(), &e);
-	const bool ok = v != nullptr;
-	version = detail::Take(v);
-	error = detail::Take(e);
-	return ok;
+	const detail::Returned v(kx_stylesheet_version(utf8Path.c_str(), &e));
+	const detail::Returned failed(e);
+	version = v.Text();
+	error = failed.Text();
+	return v.fText != nullptr;
 }
 
 }	// namespace kx

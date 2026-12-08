@@ -422,3 +422,19 @@ fn parsing_stops_when_it_is_told_to() {
     // A small document is read whatever the answer would be: nobody asks.
     assert!(parse_xml_bytes(b"<r><e/></r>", &stopping, &mut RecordingReceiver::default()).is_ok());
 }
+
+#[test]
+fn parsing_stops_among_what_is_no_element() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Comments, processing instructions, CDATA sections and the declarations of a DTD are steps of the reading too.
+    let within = |piece: &str| format!("<r>{}</r>", piece.repeat(100_000));
+    let declared: String = std::iter::once("<!DOCTYPE r [".to_owned()).chain((0..100_000).map(|i| format!("<!ELEMENT e{i} EMPTY>"))).chain(std::iter::once("]><r/>".to_owned())).collect();
+    let before = format!("{}<r/>", "<!--c-->".repeat(100_000));
+    for document in [within("<!--c-->"), within("<?p d?>"), within("<![CDATA[c]]>"), declared, before] {
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let options = ParseOptions { stop: Some(Arc::new(move || counter.fetch_add(1, Ordering::Relaxed) >= 3)), ..ParseOptions::default() };
+        let read = parse_xml_bytes(document.as_bytes(), &options, &mut RecordingReceiver::default());
+        assert_eq!(read.map(|_| ()).map_err(|e| e.code), Err("KXLM0002"), "{}", &document[..40]);
+    }
+}

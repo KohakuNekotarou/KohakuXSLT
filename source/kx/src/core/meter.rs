@@ -6,6 +6,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::error::XPathError;
 
+/// A count of the bytes the calling thread holds - what it has allocated less what it has freed - that the program
+/// around keeps (the kx-alloc crate's `held`).
+pub type HeldBytes = fn() -> i64;
+
+/// How many times Limits::max_bytes the thread of an evaluation may come to hold over what it held when the scope
+/// began, where the program counts what its threads hold (Limits::held). More than once: what is counted as made
+/// is counted at what its values take, and the memory that holds them has more to it - the room a growing sequence
+/// has not filled yet, the indexes of a tree, what was made on the way to a value and is not let go yet.
+pub const HELD_TIMES: u64 = 2;
+
+/// The KXLM0003 error: the thread of an evaluation holds more than HELD_TIMES times its limit of max_bytes.
+pub(crate) fn held_limit_error(max_bytes: u64) -> XPathError {
+    XPathError::new("KXLM0003", format!("the evaluation holds more than {HELD_TIMES} times the limit of {max_bytes} bytes"))
+}
+
 /// The KXLM0003 error: what an evaluation would make passes its limit of max_bytes.
 pub(crate) fn bytes_limit_error(max_bytes: u64) -> XPathError {
     XPathError::new("KXLM0003", format!("the evaluation would make more than the limit of {max_bytes} bytes"))
@@ -31,7 +46,9 @@ impl Meter {
     }
 
     /// A meter that starts at this one's count and counts apart from it: for what is made and thrown away before
-    /// anything else is kept. It may not pass the limit, and it adds nothing to the count.
+    /// anything else is kept. It may not pass the limit, and it adds nothing to the count - so what several of
+    /// them count at once, one begun inside another, no count of bytes made bounds: the look at what the thread
+    /// holds does (Limits::held).
     pub fn apart(&self) -> Self {
         Self { made: Arc::new(AtomicU64::new(self.made.load(Ordering::Relaxed))), max_bytes: self.max_bytes }
     }

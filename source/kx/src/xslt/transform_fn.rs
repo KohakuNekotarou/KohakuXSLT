@@ -201,7 +201,7 @@ impl TransformFn {
     /// The stylesheet the options supply, and the base URI it is compiled with ("": its document's):
     /// stylesheet-base-uri when that is supplied, else the location it was read from, or what its package's source
     /// gives.
-    fn stylesheet(&self, options: &MapItem, static_base: &str, dc: &DynamicContext) -> Result<(Arc<Document>, String), XPathError> {
+    fn stylesheet(&self, options: &MapItem, static_base: &str, dc: &mut DynamicContext) -> Result<(Arc<Document>, String), XPathError> {
         let given: Vec<&str> = STYLESHEET_OPTIONS.iter().copied().filter(|name| options.contains(&Atomic::string(*name))).collect();
         let [option] = given.as_slice() else {
             return Err(bad_options(if given.is_empty() { "no stylesheet is supplied: one of stylesheet-location, stylesheet-node, stylesheet-text, package-location, package-node, package-text and package-name is needed".to_owned() } else { format!("{} are supplied: a stylesheet is supplied by one option only", given.join(" and ")) }));
@@ -221,8 +221,15 @@ impl TransformFn {
             },
             "stylesheet-text" | "package-text" => {
                 let text = string_option(options, option)?.unwrap_or_default();
-                let parsed = parse_document(text.as_bytes(), &ParseOptions { base_uri: given_base.clone().unwrap_or_default(), element_lines: true, ..ParseOptions::default() });
-                (parsed.map_err(|e| XPathError::new("FOXT0003", format!("{option} is not a well-formed XML document: {}", e.describe())))?, String::new())
+                let parsed = parse_document(text.as_bytes(), &ParseOptions { base_uri: given_base.clone().unwrap_or_default(), element_lines: true, stop: dc.stop_hook(), ..ParseOptions::default() });
+                let parsed = match parsed {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        dc.check_stopped()?;
+                        return Err(XPathError::new("FOXT0003", format!("{option} is not a well-formed XML document: {}", e.describe())));
+                    }
+                };
+                (parsed, String::new())
             }
             _ => self.package(options)?,
         };
@@ -287,6 +294,18 @@ impl TransformFn {
     }
 }
 
+/// An error of a stylesheet that has no URI to be named by - one given as text, or as a node of a tree that has
+/// none: its line goes into the message, and its place is left to the instruction that called fn:transform, which
+/// is in a module that can be opened.
+fn unnamed_place(mut e: XPathError) -> XPathError {
+    if let Some(place) = e.source.take_if(|place| place.module.is_empty()) {
+        let within = if e.line == 0 { String::new() } else { format!(", {}:{} in the expression", e.line, e.column) };
+        e.message = format!("{} (line {} of the stylesheet given to fn:transform{within})", e.message, place.line);
+        (e.line, e.column) = (0, 0);
+    }
+    e
+}
+
 impl TransformHost for TransformFn {
     fn transform(&self, options: &MapItem, static_base: &str, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
         let (doc, base_uri) = self.stylesheet(options, static_base, dc)?;
@@ -341,7 +360,7 @@ impl TransformHost for TransformFn {
             other => other,
         };
         let options_of_it = CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?)?, packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true, limits: dc.limits.clone() };
-        let compiled = compile_within(&doc, &options_of_it, Some(&*dc))?;
+        let compiled = compile_within(&doc, &options_of_it, Some(&*dc)).map_err(unnamed_place)?;
         let stylesheet_base = compiled.base_uri.clone();
         let mut transformer = Transformer::new(compiled);
         transformer.global_context_item = match item(options, "global-context-item", "item()")? {
@@ -370,7 +389,7 @@ impl TransformHost for TransformFn {
             dc.trace = trace;
         }
         dc.restore_scope(scope);
-        let (mut results, home) = outcome?;
+        let (mut results, home) = outcome.map_err(unnamed_place)?;
         // Its messages are the calling transformation's, when a transformation called.
         if let Some(caller) = state(dc) {
             for message in std::mem::take(&mut results.messages) {

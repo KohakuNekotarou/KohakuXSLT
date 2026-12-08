@@ -120,6 +120,6 @@ mod tests_parser_path;
 mod tests_predicates;
 
 pub use compiler::{CompiledXPath, compile_xpath, evaluate, evaluate_with_focus};
-pub use context::{DynamicContext, Focus, Limits, Meter, StaticContext, TransformHost};
+pub use context::{DynamicContext, Focus, HELD_TIMES, HeldBytes, Limits, Meter, StaticContext, TransformHost};
 pub use functions::{FunctionLibrary, core_functions};
 pub use describe::describe_sequence;

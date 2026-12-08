@@ -43,8 +43,8 @@ fn parsed(dc: &mut DynamicContext, host: &Host, bytes: &[u8], uri: &str, reading
     let doc = match read {
         Ok(doc) => doc,
         Err(e) => {
-            // A reading that was stopped: the scope says why (cancelled, or past its time limit).
-            dc.check_time()?;
+            // A reading that was stopped: the scope says why (cancelled, past its time limit, or holding too much).
+            dc.check_stopped()?;
             return Err(e.into());
         }
     };

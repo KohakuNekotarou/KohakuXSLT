@@ -153,3 +153,11 @@ fn hof_limits() {
     assert_eq!(run_with("for-each(1 to 10, function($i) { 1 to 200 })", &length), "KXLM0001");
     assert_eq!(run_with("for-each-pair(1 to 10, 1 to 10, function($i, $j) { 1 to 200 })", &length), "KXLM0001");
 }
+
+#[test]
+fn calls_of_function_items_are_steps_of_work() {
+    // Two million calls with no loop among them: the time limit ends them all the same.
+    let setup = super::test_helpers::EvalSetup { limits: super::context::Limits { time_limit_ms: 50, ..super::context::Limits::default() }, ..super::test_helpers::EvalSetup::default() };
+    let doubling = "let $g := function($g, $d) { if ($d eq 0) then 1 else $g($g, $d - 1) + $g($g, $d - 1) } return $g($g, 20)";
+    assert_eq!(super::test_helpers::run_with(doubling, &setup), "KXLM0002");
+}

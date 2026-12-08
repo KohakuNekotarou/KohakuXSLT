@@ -17,7 +17,7 @@ use kx::serialize::encoding::encoded;
 use kx::xdm::item::{Atomic, Item, QNameValue};
 use kx::xdm::types::Type;
 use kx::xml::{Name, NamespaceDecl, Receiver};
-use kx::xpath::Limits;
+use kx::xpath::{HELD_TIMES, Limits};
 use kx::xslt::Initial;
 
 use crate::{give, guarded, host, reported, text_arg};
@@ -129,20 +129,38 @@ fn name(written: &str, what: &str) -> Result<QNameValue, String> {
     if is_ncname(local) && !uri.contains('{') { Ok(QNameValue { prefix: String::new(), uri: uri.to_owned(), local: local.to_owned() }) } else { Err(format!("{what} {written:?} is no name")) }
 }
 
-/// The source document a request names: a file, or bytes in memory (copied).
+/// Why a request is no job.
+enum Refused {
+    /// It is no request, with what is wrong with it: KXIO0002.
+    Request(String),
+    /// Its source in memory is length bytes, more than a job with the limit of max_bytes may hold: KXLM0003.
+    Source { length: usize, max_bytes: u64 },
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused::Request(why)
+    }
+}
+
+/// The source document a request names: a file, or bytes in memory (copied), which a job with the limit of max_bytes
+/// may hold - more are refused before they are copied, as the job would be stopped for reading as many from a file.
 ///
 /// # Safety
 /// path and base_uri must be null or NUL-terminated; bytes must be null or point to length readable bytes.
-unsafe fn source(path: *const c_char, bytes: *const c_char, length: usize, base_uri: *const c_char) -> Result<Option<SourceInput>, String> {
+unsafe fn source(path: *const c_char, bytes: *const c_char, length: usize, base_uri: *const c_char, max_bytes: u64) -> Result<Option<SourceInput>, Refused> {
     // SAFETY: passed on from the caller's contract.
     let path = unsafe { optional(path, "the source path") }?;
     match (path, bytes.is_null()) {
-        (Some(_), false) => Err("the source is given both as a path and as bytes".to_owned()),
+        (Some(_), false) => Err("the source is given both as a path and as bytes".to_owned().into()),
         (Some(path), true) => Ok(Some(SourceInput::File(path.to_owned()))),
         (None, true) => Ok(None),
         (None, false) => {
             if isize::try_from(length).is_err() {
-                return Err("the source's length is more than memory holds".to_owned());
+                return Err("the source's length is more than memory holds".to_owned().into());
+            }
+            if u64::try_from(length).unwrap_or(u64::MAX) > max_bytes.saturating_mul(HELD_TIMES) {
+                return Err(Refused::Source { length, max_bytes });
             }
             // SAFETY: passed on from the caller's contract.
             let base_uri = unsafe { optional(base_uri, "the source's base URI") }?.unwrap_or_default().to_owned();
@@ -153,10 +171,12 @@ unsafe fn source(path: *const c_char, bytes: *const c_char, length: usize, base_
     }
 }
 
+/// The limits of a job: what the thread it runs on holds is counted by the library's allocator (kx-alloc).
 fn limits(time_limit_ms: c_uint, max_bytes: c_ulonglong) -> Limits {
     Limits {
         time_limit_ms: if time_limit_ms == 0 { DEFAULT_TIME_MS } else { time_limit_ms },
         max_bytes: if max_bytes == 0 { DEFAULT_BYTES } else { max_bytes },
+        held: Some(kx_alloc::held),
         ..Limits::default()
     }
 }
@@ -170,13 +190,14 @@ fn collations() -> Arc<Collations> {
 ///
 /// # Safety
 /// Every pointer of r must be null or point to what kx_c.h says it points to.
-unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, String> {
+unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, Refused> {
     // SAFETY: passed on from the caller's contract, here and below.
     let stylesheet = unsafe { optional(r.stylesheet_path, "the stylesheet path") }?;
     let mut request = TransformRequest::new(stylesheet.map_or(StylesheetSource::Associated, |path| StylesheetSource::File(path.to_owned())));
-    request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri) }?;
+    request.limits = limits(r.time_limit_ms, r.max_bytes);
+    request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri, request.limits.max_bytes) }?;
     if r.params.is_null() && r.param_count != 0 {
-        return Err("parameters are counted but not given".to_owned());
+        return Err("parameters are counted but not given".to_owned().into());
     }
     for i in 0..r.param_count {
         // SAFETY: params points to param_count parameters, by the contract above.
@@ -188,7 +209,7 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
     let template = unsafe { optional(r.initial_template, "the initial template") }?;
     let mode = unsafe { optional(r.initial_mode, "the initial mode") }?;
     request.initial = match (template, mode) {
-        (Some(_), Some(_)) => return Err("an initial template and an initial mode are both given".to_owned()),
+        (Some(_), Some(_)) => return Err("an initial template and an initial mode are both given".to_owned().into()),
         (Some(template), None) => Initial::Template(name(template, "the initial template")?),
         (None, Some("#unnamed")) => Initial::Mode { unnamed: true, name: None, select: None },
         (None, Some("#default")) => Initial::Mode { unnamed: false, name: None, select: None },
@@ -198,7 +219,6 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
     request.base_output_uri = unsafe { optional(r.base_output_uri, "the base output URI") }?.unwrap_or_default().to_owned();
     request.dynamic_evaluation = r.forbid_evaluate == 0;
     request.allow_transform = r.forbid_transform == 0;
-    request.limits = limits(r.time_limit_ms, r.max_bytes);
     request.host = host();
     request.collations = collations();
     request.implicit_timezone = kx_win::local_timezone_minutes();
@@ -209,11 +229,11 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
 ///
 /// # Safety
 /// Every pointer of r must be null or point to what kx_c.h says it points to.
-unsafe fn xpath_request(r: &KxXPathRequest) -> Result<XPathRequest, String> {
+unsafe fn xpath_request(r: &KxXPathRequest) -> Result<XPathRequest, Refused> {
     // SAFETY: passed on from the caller's contract, here and below.
     let mut request = XPathRequest::new(unsafe { text_arg(r.expression, "the expression") }?);
-    request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri) }?;
     request.limits = limits(r.time_limit_ms, r.max_bytes);
+    request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri, request.limits.max_bytes) }?;
     request.host = host();
     request.collations = collations();
     request.implicit_timezone = kx_win::local_timezone_minutes();
@@ -330,8 +350,18 @@ pub struct KxJob {
 }
 
 impl KxJob {
-    fn refused(why: &str) -> Self {
-        KxJob { job: None, report: Some(Report::failed(&JobError::request(why))) }
+    fn refused(why: &Refused) -> Self {
+        let error = match why {
+            Refused::Request(why) => JobError::request(why),
+            Refused::Source { length, max_bytes } => JobError {
+                code: "KXLM0003".to_owned(),
+                text: format!("KXLM0003: the source document is {length} bytes, more than {HELD_TIMES} times the limit of {max_bytes} bytes"),
+                file: String::new(),
+                line: 0,
+                messages: Vec::new(),
+            },
+        };
+        KxJob { job: None, report: Some(Report::failed(&error)) }
     }
 
     /// What the job gave, once it has ended and its results could be put in their encodings.
@@ -378,7 +408,7 @@ fn started(job: KxJob) -> *mut KxJob {
 pub unsafe extern "C" fn kx_transform_start(request: *const KxTransformRequest) -> *mut KxJob {
     let job = guarded(None, || {
         // SAFETY: passed on from the caller's contract.
-        let asked = unsafe { sized(request) }.ok_or_else(|| "there is no request, or it says no size".to_owned()).and_then(|r| unsafe { transform_request(&r) });
+        let asked = unsafe { sized(request) }.ok_or_else(|| Refused::Request("there is no request, or it says no size".to_owned())).and_then(|r| unsafe { transform_request(&r) });
         Some(match asked {
             Ok(request) => KxJob { job: Some(Job::start_transform(request)), report: None },
             Err(why) => KxJob::refused(&why),
@@ -395,7 +425,7 @@ pub unsafe extern "C" fn kx_transform_start(request: *const KxTransformRequest) 
 pub unsafe extern "C" fn kx_xpath_start(request: *const KxXPathRequest) -> *mut KxJob {
     let job = guarded(None, || {
         // SAFETY: passed on from the caller's contract.
-        let asked = unsafe { sized(request) }.ok_or_else(|| "there is no request, or it says no size".to_owned()).and_then(|r| unsafe { xpath_request(&r) });
+        let asked = unsafe { sized(request) }.ok_or_else(|| Refused::Request("there is no request, or it says no size".to_owned())).and_then(|r| unsafe { xpath_request(&r) });
         Some(match asked {
             Ok(request) => KxJob { job: Some(Job::start_xpath(request)), report: None },
             Err(why) => KxJob::refused(&why),
