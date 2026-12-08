@@ -161,12 +161,17 @@ impl Transformer {
 
     /// Runs the transformation in dc.
     pub fn run(&self, dc: &mut DynamicContext) -> Result<Results, XPathError> {
-        self.run_homed(dc).map(|(results, _)| results)
+        self.run_homed(dc, None).map(|(results, _)| results)
+    }
+
+    /// run; when it fails, the messages written before it did (the terminating one among them) are put in written.
+    pub fn run_telling(&self, dc: &mut DynamicContext, written: &mut Vec<Message>) -> Result<Results, XPathError> {
+        self.run_homed(dc, Some(written)).map(|(results, _)| results)
     }
 
     /// run, and what the transformation had in dc for its functions: a function item among its results is called
-    /// with it after the transformation has ended.
-    pub(super) fn run_homed(&self, dc: &mut DynamicContext) -> Result<(Results, crate::xpath::context::Home), XPathError> {
+    /// with it after the transformation has ended. The messages of a run that fails go to written, when it is given.
+    pub(super) fn run_homed(&self, dc: &mut DynamicContext, written: Option<&mut Vec<Message>>) -> Result<(Results, crate::xpath::context::Home), XPathError> {
         let (primed, stripped) = self.primed()?;
         dc.begin_outer()?;
         // The copies of the documents handed over that whitespace stripping made.
@@ -204,14 +209,27 @@ impl Transformer {
         dc.extension = saved;
         dc.end_outer();
         let outputs = state.take_outputs();
-        let results = result.and_then(|principal| Self::results(principal, outputs, state.take_messages(), state.take_warnings()))?;
-        Ok((results, home))
+        let messages = state.take_messages();
+        match result.and_then(|principal| Self::results(principal, outputs)) {
+            Ok(mut results) => {
+                results.messages = messages;
+                results.warnings = state.take_warnings();
+                Ok((results, home))
+            }
+            Err(e) => {
+                if let Some(written) = written {
+                    *written = messages;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// The results: the secondary results, and the principal result - the result document for the base output URI
     /// when there is one and the raw principal result is empty (XTDE1490 when it is not: an initial final result tree
-    /// was made implicitly, section 25.2).
-    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>, messages: Vec<Message>, warnings: Vec<String>) -> Result<Results, XPathError> {
+    /// was made implicitly, section 25.2). Its messages and warnings are the caller's to put in.
+    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>) -> Result<Results, XPathError> {
+        let (messages, warnings) = (Vec::new(), Vec::new());
         let mut secondary = Vec::new();
         let mut instead = None;
         for (result, is_principal) in outputs {

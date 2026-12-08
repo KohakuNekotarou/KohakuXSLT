@@ -143,7 +143,7 @@ fn document(call: &mut CallContext<'_>, uri: &str) -> Result<Arc<Document>, XPat
     }
     let base = call.site.base_uri.clone();
     call.dynamic.check_readable(&absolute)?;
-    call.dynamic.document(&absolute, &base).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))
+    call.dynamic.document_read(&absolute, &base)
 }
 
 fn doc(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {

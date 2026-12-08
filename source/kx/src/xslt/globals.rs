@@ -32,6 +32,9 @@ pub(crate) fn call_declared_function(decl: usize, call: &mut crate::xpath::funct
     }
 }
 
+/// What an entry of the table of kept results takes beside its key and its items, roughly.
+const KEPT_RESULT_BYTES: usize = 64;
+
 impl Transformer {
     /// How the transformation is entered (section 2.3.3): a named template (xsl:initial-template by default), templates
     /// applied in a mode to the initial match selection, or a stylesheet function. Without xsl:initial-template, a
@@ -114,6 +117,10 @@ impl Transformer {
         }
         let result = self.run_function(f, args, ctx);
         if let (Some(k), Ok(value)) = (key, &result) {
+            // The table lasts as long as the transformation: what it holds - the key, a copy of the arguments'
+            // strings, and the result - is counted as made, or calls with ever new arguments grow it past any limit.
+            let key_bytes: usize = k.1.iter().map(|part| part.capacity() + size_of::<String>()).sum();
+            ctx.dc.charge((key_bytes + value.len() * size_of::<Item>() + KEPT_RESULT_BYTES) as u64)?;
             ctx.state.keep_result(k, value.clone());
         }
         result

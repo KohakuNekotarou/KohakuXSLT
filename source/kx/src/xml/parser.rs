@@ -143,6 +143,11 @@ struct Input {
     bad: Option<Rc<BadBytes>>,
 }
 
+/// How many steps of reading pass between two askings of ParseOptions::stop, and how many bytes of one text count
+/// as a step.
+const STOP_STEPS: u32 = 4096;
+const TEXT_BYTES_A_STEP: usize = 16;
+
 struct Parser<'a> {
     s: Rc<str>,
     pos: usize,
@@ -180,6 +185,8 @@ struct Parser<'a> {
     expanded: u64,
     /// How far the document's lines are counted, and the line there (ParseOptions::element_lines).
     counted: (usize, u32),
+    /// The steps of reading since ParseOptions::stop was last asked.
+    steps: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -220,6 +227,7 @@ impl<'a> Parser<'a> {
             expanding: Vec::new(),
             expanded: 0,
             counted: (0, 1),
+            steps: 0,
         }
     }
 
@@ -245,6 +253,19 @@ impl<'a> Parser<'a> {
         }
         self.out.end_document();
         Ok(std::mem::take(&mut self.info))
+    }
+
+    /// Counts steps of reading - an element is one - and, every STOP_STEPS of them, asks ParseOptions::stop
+    /// whether to go on: KXLM0002 when not.
+    fn step(&mut self, steps: u32) -> R<()> {
+        self.steps += steps;
+        if self.steps >= STOP_STEPS {
+            self.steps = 0;
+            if self.opt.stop.as_ref().is_some_and(|stop| stop()) {
+                return Err(self.fail(self.pos, "KXLM0002", "reading the document was stopped"));
+            }
+        }
+        Ok(())
     }
 
     // ---- errors and positions
@@ -1562,6 +1583,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_start_tag(&mut self) -> R<()> {
+        self.step(1)?;
         self.pos += 1; // '<'
         let element_at = self.pos;
         let qname = self.read_name()?;
@@ -1664,10 +1686,16 @@ impl<'a> Parser<'a> {
 
     /// Character data up to the next '<' or '&'.
     fn parse_char_data(&mut self) -> R<()> {
+        let mut since = self.pos;
         while !self.at_end() {
             let c = self.cur();
             if c == b'<' || c == b'&' {
                 return Ok(());
+            }
+            // A long text counts as the elements its bytes would hold.
+            if self.pos - since >= TEXT_BYTES_A_STEP * STOP_STEPS as usize {
+                since = self.pos;
+                self.step(STOP_STEPS)?;
             }
             if c == b']' && self.starts_with("]]>") {
                 return Err(self.fail(self.pos, WF, "']]>' is not allowed in content"));

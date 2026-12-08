@@ -365,7 +365,7 @@ impl TransformHost for TransformFn {
         // The transformation is an execution scope of its own in the caller's dynamic context.
         let scope = dc.set_aside_scope();
         let trace = if tracing { None } else { Some(dc.trace.take()) };
-        let outcome = transformer.run_homed(dc);
+        let outcome = transformer.run_homed(dc, None);
         if let Some(trace) = trace {
             dc.trace = trace;
         }

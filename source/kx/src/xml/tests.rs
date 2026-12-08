@@ -398,3 +398,27 @@ fn xml11_prefix_undeclaration() {
     );
     assert_eq!(code11("<a xmlns:p='u'><b xmlns:p=''/></a>"), "XML-NS"); // still an error in 1.0
 }
+
+#[test]
+fn parsing_stops_when_it_is_told_to() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Asked now and then: not for every element, and soon enough.
+    let many: String = std::iter::once("<r>".to_owned()).chain((0..100_000).map(|i| format!("<e a=\"{i}\"/>"))).chain(std::iter::once("</r>".to_owned())).collect();
+    let asked = Arc::new(AtomicU32::new(0));
+    let counter = asked.clone();
+    let never = ParseOptions { stop: Some(Arc::new(move || counter.fetch_add(1, Ordering::Relaxed) == u32::MAX)), ..ParseOptions::default() };
+    let mut all = RecordingReceiver::default();
+    parse_xml_bytes(many.as_bytes(), &never, &mut all).expect("nothing stops it");
+    let times = asked.load(Ordering::Relaxed);
+    assert!((10..=100).contains(&times), "asked {times} times for 100,000 elements");
+    let stopping = ParseOptions { stop: Some(Arc::new(|| true)), base_uri: "many.xml".to_owned(), ..ParseOptions::default() };
+    let mut some = RecordingReceiver::default();
+    let stopped = parse_xml_bytes(many.as_bytes(), &stopping, &mut some).expect_err("it is stopped");
+    assert_eq!((stopped.code, stopped.uri.as_str()), ("KXLM0002", "many.xml"));
+    assert!(some.events.len() < all.events.len() / 10, "{} of {} events", some.events.len(), all.events.len());
+    // A document that is one long text is asked about too.
+    let long = format!("<r>{}</r>", "text ".repeat(200_000));
+    assert_eq!(parse_xml_bytes(long.as_bytes(), &stopping, &mut RecordingReceiver::default()).expect_err("it is stopped").code, "KXLM0002");
+    // A small document is read whatever the answer would be: nobody asks.
+    assert!(parse_xml_bytes(b"<r><e/></r>", &stopping, &mut RecordingReceiver::default()).is_ok());
+}

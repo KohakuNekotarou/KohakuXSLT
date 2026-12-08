@@ -321,11 +321,15 @@ impl DynamicContext {
         let answer = match self.loaded_documents.get(absolute_uri) {
             Some(answer) => answer.clone(),
             None => {
-                let answer = self.resources.load_document(absolute_uri, static_base);
+                let stop = self.stop_hook();
+                let answer = self.resources.load_document_within(absolute_uri, static_base, stop.clone());
                 if let Ok(doc) = &answer {
                     self.charge_late(doc.bytes());
                 }
-                self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
+                // A reading that was stopped is no answer about the document.
+                if answer.is_ok() || !stop.is_some_and(|stop| stop()) {
+                    self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
+                }
                 answer
             }
         };
@@ -689,6 +693,28 @@ impl DynamicContext {
 
     fn cancelled(&self) -> bool {
         self.limits.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// document for fn:doc and its kin: FODC0002 for one that cannot be read - KXLM0002 when what stopped the
+    /// reading was the scope's cancel flag or its deadline.
+    pub fn document_read(&mut self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, XPathError> {
+        match self.document(absolute_uri, static_base) {
+            Ok(doc) => Ok(doc),
+            Err(why) => {
+                self.check_time()?;
+                Err(XPathError::new("FODC0002", format!("cannot read {absolute_uri}: {why}")))
+            }
+        }
+    }
+
+    /// What a reader of documents asks while it reads (ParseOptions::stop): whether the scope's cancel flag is set
+    /// or its deadline has passed. None for a scope with neither.
+    pub fn stop_hook(&self) -> Option<crate::xml::StopHook> {
+        let (cancel, deadline) = (self.limits.cancel.clone(), self.deadline);
+        if cancel.is_none() && deadline.is_none() {
+            return None;
+        }
+        Some(Arc::new(move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) || deadline.is_some_and(|d| Instant::now() > d)))
     }
 
     /// Looks at the clock and the cancel flag now.

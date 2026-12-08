@@ -379,7 +379,7 @@ fn document_function(call: &mut crate::xpath::functions::CallContext<'_>, args: 
             crate::core::uri::resolve_reference(reference, base).ok_or_else(unresolved)?
         };
         call.dynamic.check_readable(&absolute)?;
-        let doc = call.dynamic.document(&absolute, &call.site.base_uri).map_err(|why| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}")))?;
+        let doc = call.dynamic.document_read(&absolute, &call.site.base_uri)?;
         match fragment {
             None => nodes.push(Item::Node(crate::tree::NodeRef::root(&doc))),
             Some(id) if crate::core::xmlchars::is_ncname(id) => {

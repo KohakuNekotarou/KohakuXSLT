@@ -43,6 +43,7 @@ const TEXT_BYTES: usize = 1 << 20;
 /// Evaluates the expression on the calling thread, which needs the stack an evaluation needs
 /// (query::EVALUATION_STACK): the document read and the expression evaluated in one execution scope.
 pub fn xpath(request: &XPathRequest) -> Result<XPathOutcome, JobError> {
+    JobError::timezone_checked(request.implicit_timezone)?;
     let mut dc = DynamicContext::default();
     dc.resources = Arc::new(Resources { decoder: request.host.decoder.clone(), ..Resources::files() });
     dc.limits = request.limits.clone();

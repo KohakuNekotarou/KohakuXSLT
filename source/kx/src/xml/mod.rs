@@ -45,6 +45,9 @@ pub trait EntityResolver: Send + Sync {
     fn fetch(&self, system_id: &str, base_uri: &str) -> Fetched;
 }
 
+/// ParseOptions::stop.
+pub type StopHook = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ParseOptions {
     pub base_uri: String,
@@ -63,10 +66,14 @@ pub struct ParseOptions {
     /// Each element's line in the document is given before it (Receiver::element_line): for a document whose errors
     /// are to name their lines, a stylesheet module.
     pub element_lines: bool,
+    /// Asked now and then while a document is read (every few thousand elements, every few tens of thousands of
+    /// characters of one text): when it answers true the reading ends with the error KXLM0002. For a host's
+    /// cancel flag and time limit.
+    pub stop: Option<StopHook>,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
-        Self { base_uri: String::new(), decoder: None, resolver: None, load_external_dtd: true, max_entity_expansion: 10_000_000, keep_element_content_whitespace: false, element_lines: false }
+        Self { base_uri: String::new(), decoder: None, resolver: None, load_external_dtd: true, max_entity_expansion: 10_000_000, keep_element_content_whitespace: false, element_lines: false, stop: None }
     }
 }

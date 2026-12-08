@@ -7,7 +7,7 @@ use crate::xdm::item::Item;
 
 /// A document that is not well-formed XML, or that the parser refuses to read. `code`: "XML-WF" (well-formedness),
 /// "XML-NS" (namespaces), "XML-ENC" (encoding), "XML-LIMIT" (a limit was reached), "XML-IO" (an external entity or
-/// DTD could not be read). `line` and `column` are 1-based, the column counting code points; they name the first
+/// DTD could not be read), "KXLM0002" (ParseOptions::stop ended the reading). `line` and `column` are 1-based, the column counting code points; they name the first
 /// character of what is wrong, in the document or the external entity `uri` names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XmlError {

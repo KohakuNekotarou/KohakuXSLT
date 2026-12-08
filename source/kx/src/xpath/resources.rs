@@ -10,7 +10,7 @@ use crate::host::FileEntityResolver;
 use crate::tree::{Document, parse_document_at};
 use crate::xml::{Name, NamespaceDecl, Receiver, parse_xml_bytes};
 use crate::xdm::item::Sequence;
-use crate::xml::{DecodeHook, EntityResolver, Fetched, ParseOptions};
+use crate::xml::{DecodeHook, EntityResolver, Fetched, ParseOptions, StopHook};
 
 /// A text resource the host has at hand: its octets, and what it knows of them.
 #[derive(Clone, Debug, Default)]
@@ -70,10 +70,15 @@ impl Resources {
     /// The document at absolute_uri: one the host prepared, or read through the resolver and parsed (its base URI
     /// and document URI absolute_uri; its external DTD and entities read through the same resolver). Why not.
     pub fn load_document(&self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, String> {
+        self.load_document_within(absolute_uri, static_base, None)
+    }
+
+    /// load_document, the reading asking stop now and then whether to go on (ParseOptions::stop).
+    pub fn load_document_within(&self, absolute_uri: &str, static_base: &str, stop: Option<StopHook>) -> Result<Arc<Document>, String> {
         if let Some(doc) = self.documents.get(absolute_uri) {
             return Ok(doc.clone());
         }
-        self.read_document(absolute_uri, static_base, absolute_uri)
+        self.read(absolute_uri, static_base, absolute_uri, false, stop)
     }
 
     /// load_document for a stylesheet module: one that is read is read with the lines of its elements, which its
@@ -82,7 +87,7 @@ impl Resources {
         if let Some(doc) = self.documents.get(absolute_uri) {
             return Ok(doc.clone());
         }
-        self.read(absolute_uri, static_base, absolute_uri, true)
+        self.read(absolute_uri, static_base, absolute_uri, true, None)
     }
 
     /// The text resource at absolute_uri: one the host prepared, or the octets read through the resolver. Why not.
@@ -117,10 +122,10 @@ impl Resources {
     /// The document at location (an absolute URI) read through the resolver and parsed - its base URI location -
     /// with document_uri as its document URI (a host preparing a document to be found under another URI). Why not.
     pub fn read_document(&self, location: &str, static_base: &str, document_uri: &str) -> Result<Arc<Document>, String> {
-        self.read(location, static_base, document_uri, false)
+        self.read(location, static_base, document_uri, false, None)
     }
 
-    fn read(&self, location: &str, static_base: &str, document_uri: &str, element_lines: bool) -> Result<Arc<Document>, String> {
+    fn read(&self, location: &str, static_base: &str, document_uri: &str, element_lines: bool, stop: Option<StopHook>) -> Result<Arc<Document>, String> {
         let Some(resolver) = &self.resolver else {
             return Err(format!("{location} is not among the documents available"));
         };
@@ -128,7 +133,7 @@ impl Resources {
             Fetched::Read { bytes, .. } => bytes,
             Fetched::Refused(why) | Fetched::Failed(why) => return Err(why),
         };
-        let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), element_lines, ..ParseOptions::default() };
+        let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), element_lines, stop, ..ParseOptions::default() };
         parse_document_at(&bytes, &options, document_uri).map_err(|e| e.describe())
     }
 }

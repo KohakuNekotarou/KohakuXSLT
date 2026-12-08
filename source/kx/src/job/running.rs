@@ -81,6 +81,11 @@ impl Job {
         self.outcome.as_ref()
     }
 
+    /// How the job ended, once a wait has seen it end; None before.
+    pub fn ended(&self) -> Option<&Finished> {
+        self.outcome.as_ref()
+    }
+
     /// Asks the job to stop: it ends with KXLM0002 soon after (nothing changes once it has ended).
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -88,7 +93,7 @@ impl Job {
 }
 
 fn internal(code: &str, message: &str) -> JobError {
-    JobError { code: code.to_owned(), text: format!("{code}: {message}"), file: String::new(), line: 0 }
+    JobError { code: code.to_owned(), text: format!("{code}: {message}"), file: String::new(), line: 0, messages: Vec::new() }
 }
 
 impl Drop for Job {

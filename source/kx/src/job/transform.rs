@@ -9,11 +9,12 @@ use crate::tree::{Document, NodeRef};
 use crate::xdm::item::{Item, string_value};
 use crate::xpath::DynamicContext;
 use crate::xpath::resources::Resources;
-use crate::xslt::{CompileOptions, PackageSource, TransformFn, Transformer, associated_module, compile_within};
+use crate::xslt::{CompileOptions, Message, PackageSource, TransformFn, Transformer, associated_module, compile_within};
 
 /// Runs the transformation on the calling thread, which needs the stack an evaluation needs
 /// (query::EVALUATION_STACK).
 pub fn transform(request: &TransformRequest) -> Result<TransformOutcome, JobError> {
+    JobError::timezone_checked(request.implicit_timezone)?;
     let resources = Arc::new(Resources { decoder: request.host.decoder.clone(), ..Resources::files() });
     let mut dc = DynamicContext::default();
     dc.resources = resources.clone();
@@ -21,9 +22,14 @@ pub fn transform(request: &TransformRequest) -> Result<TransformOutcome, JobErro
     dc.implicit_timezone = request.implicit_timezone;
     dc.collations = request.collations.clone();
     dc.begin_outer()?;
-    let outcome = Work { request, resources, dc: &mut dc }.run();
+    let mut work = Work { request, resources, dc: &mut dc, messages: Vec::new() };
+    let outcome = work.run();
+    let messages = work.messages;
     dc.end_outer();
-    outcome
+    match outcome {
+        Ok(outcome) => Ok(TransformOutcome { messages, ..outcome }),
+        Err(e) => Err(JobError { messages, ..e }),
+    }
 }
 
 struct Work<'a> {
@@ -31,6 +37,13 @@ struct Work<'a> {
     resources: Arc<Resources>,
     /// The scope all of it runs in.
     dc: &'a mut DynamicContext,
+    /// What xsl:message wrote, each as its string value, and whether it was a terminating one: kept here so that
+    /// an error after them does not lose them.
+    messages: Vec<(String, bool)>,
+}
+
+fn told(messages: &[Message]) -> Vec<(String, bool)> {
+    messages.iter().map(|m| (m.content.iter().map(|item| string_value(item).unwrap_or_default()).collect(), m.terminate)).collect()
 }
 
 impl Work<'_> {
@@ -42,7 +55,7 @@ impl Work<'_> {
         read::source(self.dc, &self.request.host, input)
     }
 
-    fn run(mut self) -> Result<TransformOutcome, JobError> {
+    fn run(&mut self) -> Result<TransformOutcome, JobError> {
         let request = self.request;
         let mut source = None;
         let (module, base_uri) = match &request.stylesheet {
@@ -86,14 +99,16 @@ impl Work<'_> {
         }
         // fn:transform may name the packages given (package-name).
         self.dc.transform_host = Some(Arc::new(TransformFn { packages: compile_options.packages.clone(), dynamic_evaluation: request.dynamic_evaluation }));
-        let results = transformer.run(self.dc)?;
+        let mut written = Vec::new();
+        let ran = transformer.run_telling(self.dc, &mut written);
+        self.messages = told(ran.as_ref().map_or(&written, |results| &results.messages));
+        let results = ran?;
         let format = results.principal_format.clone().unwrap_or_else(|| transformer.output_format());
         let principal_text = Serialized { uri: request.base_output_uri.clone(), encoding: format.params.encoding, text: transformer.serialize(&results, self.dc)? };
         let mut secondary = Vec::with_capacity(results.secondary.len());
         for s in &results.secondary {
             secondary.push(Serialized { uri: s.uri.clone(), encoding: s.format.params.encoding.clone(), text: transformer.serialize_secondary(s, self.dc)? });
         }
-        let messages = results.messages.iter().map(|m| (m.content.iter().map(|item| string_value(item).unwrap_or_default()).collect(), m.terminate)).collect();
-        Ok(TransformOutcome { principal: results.principal, principal_text, secondary, messages, warnings: results.warnings, bytes_made: self.dc.bytes_made() })
+        Ok(TransformOutcome { principal: results.principal, principal_text, secondary, messages: Vec::new(), warnings: results.warnings, bytes_made: self.dc.bytes_made() })
     }
 }

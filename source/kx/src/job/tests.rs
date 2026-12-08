@@ -266,7 +266,10 @@ fn spinning() -> TransformRequest {
 fn a_job_ends_with_its_outcome() {
     let dir = folder("job", &[("a.xsl", stylesheet("", r#"<r n="{count(//e)}"/>"#).as_bytes()), ("a.xml", b"<d><e/><e/></d>")]);
     let mut job = Job::start_transform(request(&dir, true));
+    // Until a wait has seen the end, the job has not ended for its holder.
+    assert!(job.ended().is_none());
     assert_eq!(ended(&mut job), r#"<r n="2"/>"#);
+    assert!(matches!(job.ended(), Some(Finished::Transform(Ok(_)))));
     // The same every time it is asked.
     assert_eq!(ended(&mut job), r#"<r n="2"/>"#);
     assert!(matches!(job.wait(Duration::ZERO), Some(Finished::Transform(Ok(_)))));
@@ -353,4 +356,115 @@ fn xpath_over_a_document() {
     let mut spinning = XPathRequest::new(ENDLESS);
     spinning.limits = Limits { time_limit_ms: 200, ..Limits::default() };
     assert_eq!(ended(&mut Job::start_xpath(spinning)), "KXLM0002");
+}
+
+#[test]
+fn a_timezone_out_of_range_is_refused() {
+    let dir = folder("timezone", &[("a.xsl", stylesheet("", "<r/>").as_bytes())]);
+    for (minutes, expected) in [(840, "<r/>"), (-840, "<r/>"), (841, "KXIO0002"), (-841, "KXIO0002"), (i16::MIN, "KXIO0002")] {
+        let mut asked = request(&dir, false);
+        asked.implicit_timezone = minutes;
+        assert_eq!(text(transform(&asked)), expected, "{minutes} minutes");
+    }
+    let mut asked = XPathRequest::new("1");
+    asked.implicit_timezone = 900;
+    assert_eq!(super::xpath(&asked).map(|o| o.text).unwrap_or_else(|e| e.code), "KXIO0002");
+    asked.implicit_timezone = -300;
+    assert_eq!(super::xpath(&asked).map(|o| o.text).unwrap_or_else(|e| e.code), "integer 1");
+}
+
+#[test]
+fn the_version_of_a_stylesheet() {
+    const XSL: &str = r#"xmlns:xsl="http://www.w3.org/1999/XSL/Transform""#;
+    let dir = folder(
+        "version 日本",
+        &[
+            ("one.xsl", format!(r#"<xsl:stylesheet version="1.0" {XSL}/>"#).as_bytes()),
+            ("three.xsl", format!("<?xml version=\"1.0\"?>\n<!-- first -->\n<xsl:transform version=\" 3.0 \" {XSL}/>").as_bytes()),
+            ("simplified.xsl", format!(r#"<html xsl:version="2.0" version="5" {XSL}/>"#).as_bytes()),
+            ("package.xsl", format!(r#"<xsl:package version="3.0" package-version="1.2" name="urn:p" {XSL}/>"#).as_bytes()),
+            ("unsaid.xsl", format!(r#"<xsl:stylesheet {XSL}/>"#).as_bytes()),
+            ("other.xml", b"<a version='1.0'/>"),
+            ("template.xsl", format!(r#"<xsl:template version="1.0" {XSL}/>"#).as_bytes()),
+            ("broken.xsl", b"<xsl:stylesheet\n  version='1.0'"),
+        ],
+    );
+    let version = |file: &str| super::stylesheet_version(&path(&dir, file), &Host::default()).map_err(|e| e.code);
+    assert_eq!(version("one.xsl"), Ok("1.0".to_owned()));
+    assert_eq!(version("three.xsl"), Ok("3.0".to_owned()));
+    assert_eq!(version("simplified.xsl"), Ok("2.0".to_owned()));
+    assert_eq!(version("package.xsl"), Ok("3.0".to_owned()));
+    assert_eq!(version("unsaid.xsl"), Err("XTSE0010".to_owned()));
+    assert_eq!(version("other.xml"), Err("XTSE0165".to_owned()));
+    assert_eq!(version("template.xsl"), Err("XTSE0165".to_owned()));
+    assert_eq!(version("no such.xsl"), Err("KXIO0001".to_owned()));
+    assert_eq!(super::stylesheet_version("NUL", &Host::default()).map_err(|e| e.code), Err("KXIO0001".to_owned()));
+    let broken = super::stylesheet_version(&path(&dir, "broken.xsl"), &Host::default()).expect_err("it is not well-formed");
+    assert_eq!((broken.file.as_str(), broken.line), (uri(&dir, "broken.xsl").as_str(), 2));
+}
+
+#[test]
+fn a_failed_transformation_keeps_its_messages() {
+    let told_with = |declarations: &str, body: &str| {
+        let dir = folder("messages", &[("a.xsl", stylesheet(declarations, body).as_bytes())]);
+        match transform(&request(&dir, false)) {
+            Ok(outcome) => ("ok".to_owned(), outcome.messages),
+            Err(e) => (e.code, e.messages),
+        }
+    };
+    let told = |body: &str| told_with("", body);
+    let (one, two, before) = (("one".to_owned(), false), ("two".to_owned(), true), ("before".to_owned(), false));
+    assert_eq!(told("<xsl:message>one</xsl:message><r/>"), ("ok".to_owned(), vec![one.clone()]));
+    // The terminating message is the last of them.
+    assert_eq!(told(r#"<xsl:message>one</xsl:message><xsl:message terminate="yes">two</xsl:message><r/>"#), ("XTMM9000".to_owned(), vec![one.clone(), two]));
+    assert_eq!(told(r#"<xsl:message>before</xsl:message><r><xsl:sequence select="1 div 0"/></r>"#), ("FOAR0001".to_owned(), vec![before.clone()]));
+    // An error after the transformation has run: in serializing its result.
+    let apart = r#"<xsl:output build-tree="no"/>"#;
+    assert_eq!(told_with(apart, r#"<xsl:message>before</xsl:message><xsl:attribute name="a" select="1"/>"#), ("SENR0001".to_owned(), vec![before]));
+    // One that never ran has none.
+    assert_eq!(told(r#"<xsl:message>one</xsl:message><xsl:no-such/>"#), ("XTSE0010".to_owned(), Vec::new()));
+}
+
+#[test]
+fn the_results_a_deterministic_function_keeps_are_counted() {
+    // A call makes little; what grows is the table of the results kept, whose key holds the arguments: here a
+    // string of 200,000 characters, made once, with a number that differs.
+    let declarations = r#"<xsl:variable name="long" select="string-join((1 to 20000) ! 'xxxxxxxxxx')"/>
+<xsl:function name="f:m" as="xs:integer" new-each-time="no" xmlns:f="urn:f" xmlns:xs="http://www.w3.org/2001/XMLSchema"><xsl:param name="s" as="xs:string"/><xsl:param name="i" as="xs:integer"/><xsl:sequence select="$i"/></xsl:function>"#;
+    let run = |calls: u32| {
+        let body = format!(r#"<r><xsl:value-of select="count(for $i in 1 to {calls} return f:m($long, $i)[. = 0])" xmlns:f="urn:f"/></r>"#);
+        let dir = folder("kept results", &[("a.xsl", stylesheet(declarations, &body).as_bytes())]);
+        text(transform(&limited(request(&dir, false), Limits { max_bytes: 8 << 20, time_limit_ms: 60_000, ..Limits::default() })))
+    };
+    assert_eq!(run(10), "<r>0</r>");
+    // 500 keys of 200,000 bytes are 100 MB.
+    assert_eq!(run(500), "KXLM0003");
+}
+
+#[test]
+fn a_job_reading_a_large_source_can_be_stopped() {
+    // About 30 MB: reading it takes seconds, and the job is asked to stop while it reads.
+    let mut source = String::from("<rows>");
+    for i in 0..300_000 {
+        source += &format!("<row id=\"{i}\"><name>name of the row {i}</name><v a=\"x\" b=\"y\">123.45</v><note>plain text of some length</note></row>\n");
+    }
+    source += "</rows>";
+    let dir = folder("large source", &[("a.xsl", stylesheet("", r#"<r n="{count(/*/*)}"/>"#).as_bytes())]);
+    let mut asked = request(&dir, false);
+    asked.source = Some(SourceInput::Bytes { bytes: Arc::from(source.as_bytes()), base_uri: "mem:large.xml".to_owned() });
+    let mut job = Job::start_transform(asked.clone());
+    std::thread::sleep(Duration::from_millis(100));
+    let told = Instant::now();
+    job.cancel();
+    assert_eq!(ended(&mut job), "KXLM0002");
+    assert!(told.elapsed() < Duration::from_secs(1), "{:?} after it was told to stop", told.elapsed());
+    // So does its time limit end it.
+    let started = Instant::now();
+    assert_eq!(text(transform(&limited(asked, Limits { time_limit_ms: 100, ..Limits::default() }))), "KXLM0002");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?} under a limit of 100 ms", started.elapsed());
+    // And the reading of a document fn:doc asks for.
+    let dir = folder("large doc", &[("a.xsl", stylesheet("", r#"<r n="{count(doc('large.xml')/*/*)}"/>"#).as_bytes()), ("large.xml", source.as_bytes())]);
+    let started = Instant::now();
+    assert_eq!(text(transform(&limited(request(&dir, false), Limits { time_limit_ms: 100, ..Limits::default() }))), "KXLM0002");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?} under a limit of 100 ms, in fn:doc", started.elapsed());
 }

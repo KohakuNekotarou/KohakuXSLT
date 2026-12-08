@@ -9,6 +9,7 @@ use crate::api::{Host, options, stylesheet_options};
 use crate::core::meter::bytes_limit_error;
 use crate::host::{file_uri_of, may_read_named_file, read_file};
 use crate::tree::{Document, parse_document, parse_document_at};
+use crate::xml::ParseOptions;
 use crate::xpath::DynamicContext;
 
 /// The file: URI of path, made absolute against the current folder.
@@ -34,10 +35,18 @@ fn room_for(dc: &DynamicContext, bytes: u64) -> Result<(), JobError> {
 /// The document bytes hold, read from uri: counted.
 fn parsed(dc: &mut DynamicContext, host: &Host, bytes: &[u8], uri: &str, reading: Reading) -> Result<Arc<Document>, JobError> {
     room_for(dc, bytes.len() as u64)?;
-    let doc = match reading {
-        Reading::Stylesheet => parse_document(bytes, &stylesheet_options(uri, host))?,
-        Reading::Source if uri.is_empty() => parse_document(bytes, &options(uri, host, false))?,
-        Reading::Source => parse_document_at(bytes, &options(uri, host, false), uri)?,
+    let options = ParseOptions { stop: dc.stop_hook(), ..if reading == Reading::Stylesheet { stylesheet_options(uri, host) } else { options(uri, host, false) } };
+    let read = match reading {
+        Reading::Source if !uri.is_empty() => parse_document_at(bytes, &options, uri),
+        _ => parse_document(bytes, &options),
+    };
+    let doc = match read {
+        Ok(doc) => doc,
+        Err(e) => {
+            // A reading that was stopped: the scope says why (cancelled, or past its time limit).
+            dc.check_time()?;
+            return Err(e.into());
+        }
     };
     dc.charge(doc.bytes())?;
     Ok(doc)

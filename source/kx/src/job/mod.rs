@@ -5,11 +5,13 @@ mod events;
 mod read;
 mod running;
 mod transform;
+mod version;
 mod xpath;
 
 pub use events::{Shape, emit, shape};
 pub use running::{Finished, JOB_STACK, Job};
 pub use transform::transform;
+pub use version::stylesheet_version;
 pub use xpath::{XPathOutcome, XPathRequest, xpath};
 
 use std::sync::Arc;
@@ -115,7 +117,7 @@ pub struct TransformOutcome {
 }
 
 /// Why a piece of work failed. code: the error's name ("XTSE0010", "KXLM0003", "XML-WF" ...; "KXIO0001" when a
-/// file could not be read). text: the error as a line for a person - "<uri>:<line>:<column>: <message>" for a
+/// file could not be read, "KXIO0002" for a request that cannot be honoured). text: the error as a line for a person - "<uri>:<line>:<column>: <message>" for a
 /// document that is not well-formed; "<module>:<line>: <code>: <message>" for an error with a place in the
 /// stylesheet (XPathError::describe); "<code>: <message>" for one with none.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,24 +128,37 @@ pub struct JobError {
     /// well-formed, and the line in it (1-based); "" and 0 otherwise.
     pub file: String,
     pub line: u32,
+    /// The messages xsl:message wrote before a transformation failed (TransformOutcome::messages for one that did
+    /// not), the terminating one among them.
+    pub messages: Vec<(String, bool)>,
 }
 
 impl JobError {
     /// A file that could not be read, or an input that is not there.
     pub(crate) fn input(text: impl Into<String>) -> Self {
-        Self { code: "KXIO0001".to_owned(), text: text.into(), file: String::new(), line: 0 }
+        Self { code: "KXIO0001".to_owned(), text: text.into(), file: String::new(), line: 0, messages: Vec::new() }
+    }
+
+    /// A request that says something no job can do.
+    pub fn request(message: &str) -> Self {
+        Self { code: "KXIO0002".to_owned(), text: format!("KXIO0002: {message}"), file: String::new(), line: 0, messages: Vec::new() }
+    }
+
+    /// KXIO0002 for an implicit timezone that is none (XPath 3.1 allows -14:00 to +14:00).
+    pub(crate) fn timezone_checked(minutes: i16) -> Result<(), Self> {
+        if (-840..=840).contains(&minutes) { Ok(()) } else { Err(Self::request(&format!("the implicit timezone is {minutes} minutes from UTC: it is at most 840 either way"))) }
     }
 }
 
 impl From<XPathError> for JobError {
     fn from(e: XPathError) -> Self {
         let (file, line) = e.source.as_deref().map(|s| (s.module.to_string(), s.line)).unwrap_or_default();
-        Self { text: e.describe(), code: e.code, file, line }
+        Self { text: e.describe(), code: e.code, file, line, messages: Vec::new() }
     }
 }
 
 impl From<XmlError> for JobError {
     fn from(e: XmlError) -> Self {
-        Self { text: e.describe(), code: e.code.to_owned(), file: e.uri.clone(), line: e.line }
+        Self { text: e.describe(), code: e.code.to_owned(), file: e.uri.clone(), line: e.line, messages: Vec::new() }
     }
 }
