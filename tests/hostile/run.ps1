@@ -1,0 +1,57 @@
+# Runs each hostile stylesheet of cases.tsv through kxrun under its limits, watching the process from outside:
+# a case passes when kxrun ends by itself within its seconds (and 5 more) with one of the expected error codes, its
+# peak working set never past three times its megabytes and 100 more. A process past either is killed, and the case
+# fails. One line a case goes to the console and to <OutDir>\summary.txt:  name|verdict|seconds|peak MB|peak / limit
+# Exit code 1 when a case failed.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests/hostile/run.ps1 -Exe <kxrun.exe> [-Only <name>] [-OutDir <folder>]
+param(
+    [Parameter(Mandatory = $true)][string]$Exe,
+    [string]$Only = "",
+    [string]$OutDir = (Join-Path $env:TEMP "kx-hostile")
+)
+$ErrorActionPreference = "Stop"
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$lines = @()
+$failed = 0
+foreach ($row in Get-Content -LiteralPath (Join-Path $here "cases.tsv") -Encoding UTF8) {
+    if ($row.StartsWith("#") -or $row.Trim() -eq "") { continue }
+    $name, $expected, $seconds, $mb, $source = $row.Split([char]9)
+    if ($Only -ne "" -and $name -ne $Only) { continue }
+    $arguments = @("xslt", "--limit-mb", $mb, "--limit-seconds", $seconds, ('"' + (Join-Path $here "$name.xsl") + '"'))
+    if ($source -ne "-") { $arguments += ('"' + (Join-Path $here $source) + '"') }
+    $log = Join-Path $OutDir "$name.out"
+    $err = Join-Path $OutDir "$name.err"
+    $p = Start-Process -FilePath $Exe -ArgumentList $arguments -RedirectStandardOutput $log -RedirectStandardError $err -PassThru -WindowStyle Hidden
+    # Without its handle read now, the process forgets its exit code.
+    $null = $p.Handle
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $peak = 0L
+    $killed = ""
+    $most = ([long]$mb * 3 + 100) * 1MB
+    while (-not $p.HasExited) {
+        Start-Sleep -Milliseconds 100
+        try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 } } catch {}
+        if ($peak -gt $most) { $killed = "memory"; try { $p.Kill() } catch {}; break }
+        if ($watch.Elapsed.TotalSeconds -gt ([int]$seconds + 5)) { $killed = "time"; try { $p.Kill() } catch {}; break }
+    }
+    $p.WaitForExit()
+    $took = $watch.Elapsed.TotalSeconds
+    $code = $p.ExitCode
+    $text = ""
+    foreach ($f in @($log, $err)) { if (Test-Path -LiteralPath $f) { $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8; if ($t) { $text += $t } } }
+    $codes = $expected.Split("|")
+    $found = $codes | Where-Object { $_ -ne "OK" -and $text.Contains($_) } | Select-Object -First 1
+    if ($killed -ne "") { $verdict = "FAIL killed:$killed" }
+    elseif ($code -eq 0) { if ($codes -contains "OK") { $verdict = "pass OK" } else { $verdict = "FAIL ended without an error" } }
+    elseif ($code -ne 1) { $verdict = "FAIL crashed with exit code $code" }
+    elseif ($found) { $verdict = "pass $found" }
+    else { $verdict = "FAIL another error: " + $text.Substring(0, [Math]::Min(120, $text.Length)).Replace([string][char]10, " ").Replace([string][char]13, "") }
+    if ($verdict.StartsWith("FAIL")) { $failed += 1 }
+    $line = "{0}|{1}|{2:n1}s|{3:n0} MB|{4:n2}" -f $name, $verdict, $took, ($peak / 1MB), ($peak / ([long]$mb * 1MB))
+    Write-Host $line
+    $lines += $line
+}
+$lines | Set-Content -LiteralPath (Join-Path $OutDir "summary.txt") -Encoding UTF8
+if ($failed -gt 0) { Write-Host "$failed case(s) failed"; exit 1 }
+exit 0

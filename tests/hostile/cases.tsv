@@ -1,0 +1,30 @@
+# name	expected error codes (| between them; OK: may succeed)	seconds	MB	source document (- for none)
+apply-self	KXLM0004	10	256	-
+call-self	KXLM0004	10	256	-
+function-self	KXLM0004	10	256	-
+foreach-huge	KXLM0001|KXLM0003	10	256	-
+iterate-forever	KXLM0001|KXLM0003	10	256	-
+messages-forever	KXLM0001|KXLM0003	10	256	-
+result-docs-forever	KXLM0001|KXLM0003	10	256	-
+spin-quiet	KXLM0002	10	256	-
+string-huge	KXLM0003	10	256	-
+messages-huge	KXLM0003	10	256	-
+output-huge	KXLM0003	10	256	-
+result-docs-huge	KXLM0003	10	256	-
+variable-documents	KXLM0003	10	256	-
+variable-trees	KXLM0003	10	256	-
+entity-bomb	entity references expand	10	256	entity-bomb.xml
+regex-catastrophic	KXLM0005|KXLM0002	10	256	-
+sort-huge	KXLM0003	10	256	-
+group-huge	KXLM0003	10	256	-
+key-huge	KXLM0003	10	256	-
+copy-huge	KXLM0003	10	256	-
+attribute-huge	KXLM0003	10	256	-
+separator-huge	KXLM0003	10	256	-
+character-map-huge	KXLM0003	10	256	-
+deep-tree	OK|KXLM0004	10	256	-
+transform-self	KXLM0004	10	256	-
+transform-self-static	KXLM0004	10	256	-
+static-spin	KXLM0002	10	256	-
+static-string-huge	KXLM0003	10	256	-
+accumulator-huge	KXLM0003|KXLM0001|KXLM0002	10	256	-

@@ -4,14 +4,16 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt [--assertions] [--out <file>] [--package <file>]... (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
 //!                                 Q{uri}local or local) and prints the result; with --out, writes the principal
 //!                                 result to file and the secondary results to the files their URIs name under
 //!                                 its folder, and prints the paths written; each --package file holds a
 //!                                 package the stylesheet's xsl:use-package can name; --associated runs the
-//!                                 stylesheet the document names with an xml-stylesheet processing instruction
+//!                                 stylesheet the document names with an xml-stylesheet processing instruction;
+//!                                 --limit-mb stops a run that makes more megabytes than n (without it nothing is
+//!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it)
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -41,7 +43,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]...");
     ExitCode::from(2)
 }
 
@@ -135,6 +137,29 @@ struct XsltOptions {
     packages: Vec<PathBuf>,
     /// --associated: the stylesheet is the one the document names for itself.
     associated: bool,
+    /// --limit-mb: the megabytes the run may make (KXLM0003 beyond them); without it nothing is counted.
+    limit_mb: Option<u64>,
+    /// --limit-seconds: how long the run may take (KXLM0002 after it); without it, 60.
+    limit_seconds: Option<u32>,
+}
+
+/// kxrun xslt's options before the stylesheet, and the arguments after them; None when a limit is not a number.
+fn xslt_options<'a, 'b>(mut rest: &'a [&'b str]) -> Option<(XsltOptions, &'a [&'b str])> {
+    let mut options = XsltOptions::default();
+    loop {
+        match rest {
+            ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
+            ["--associated", more @ ..] => (options.associated, rest) = (true, more),
+            ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
+            ["--package", file, more @ ..] => {
+                options.packages.push(PathBuf::from(*file));
+                rest = more;
+            }
+            ["--limit-mb", megabytes, more @ ..] => (options.limit_mb, rest) = (Some(megabytes.parse().ok()?), more),
+            ["--limit-seconds", seconds, more @ ..] => (options.limit_seconds, rest) = (Some(seconds.parse().ok()?), more),
+            _ => return Some((options, rest)),
+        }
+    }
 }
 
 /// stylesheet None: the one the document at xml_path names for itself.
@@ -212,7 +237,8 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         dc.resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
         // fn:transform may name the packages given (package-name).
         dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: compile_options.packages.clone(), ..kx::xslt::TransformFn::default() }));
-        dc.limits.time_limit_ms = 60_000;
+        dc.limits.time_limit_ms = options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000));
+        dc.limits.max_bytes = options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20));
         dc.implicit_timezone = kx_win::local_timezone_minutes();
         dc.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
         let results = transformer.run(&mut dc).map_err(|e| e.describe())?;
@@ -296,19 +322,9 @@ fn main() -> ExitCode {
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
         ["xslt", rest @ ..] => {
-            let (mut options, mut rest) = (XsltOptions::default(), rest);
-            loop {
-                match rest {
-                    ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
-                    ["--associated", more @ ..] => (options.associated, rest) = (true, more),
-                    ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
-                    ["--package", file, more @ ..] => {
-                        options.packages.push(PathBuf::from(*file));
-                        rest = more;
-                    }
-                    _ => break,
-                }
-            }
+            let Some((options, rest)) = xslt_options(rest) else {
+                return usage();
+            };
             match rest {
                 [first, more @ ..] => match xslt_arguments(more) {
                     Some((xml, params, static_params)) if !options.associated => xslt(Some(first), xml, params, static_params, options),
@@ -325,6 +341,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_flags_are_read() {
+        let (options, rest) = xslt_options(&["--limit-mb", "256", "--limit-seconds", "10", "a.xsl"]).unwrap();
+        assert_eq!((options.limit_mb, options.limit_seconds, rest), (Some(256), Some(10), &["a.xsl"][..]));
+        let (options, rest) = xslt_options(&["--assertions", "a.xsl", "b.xml"]).unwrap();
+        assert_eq!((options.limit_mb, options.limit_seconds, options.assertions, rest.len()), (None, None, true, 2));
+        assert!(xslt_options(&["--limit-mb", "many", "a.xsl"]).is_none());
+        assert!(xslt_options(&["--limit-seconds", "-1", "a.xsl"]).is_none());
+    }
 
     #[test]
     fn secondary_results_are_written_only_under_the_principal_results_folder() {
