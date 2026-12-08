@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{JobError, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, transform};
+use super::{Finished, Job, JobError, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, XPathRequest, transform};
 use crate::api::Host;
 use crate::xml::DecodeHook;
 use crate::xpath::Limits;
@@ -207,4 +207,116 @@ fn a_missing_stylesheet_is_an_error_not_a_panic() {
     let mut request = request(&dir, false);
     request.packages = vec![path(&dir, "none.xsl")];
     assert_eq!(text(transform(&request)), "KXIO0001");
+}
+
+/// How the job ended, as text gives it; "running" when it has not within ten seconds.
+fn ended(job: &mut Job) -> String {
+    match job.wait(Duration::from_secs(10)) {
+        None => "running".to_owned(),
+        Some(Finished::Transform(Ok(outcome))) => outcome.principal_text.text.clone(),
+        Some(Finished::XPath(Ok(outcome))) => outcome.text.clone(),
+        Some(Finished::Transform(Err(e)) | Finished::XPath(Err(e))) => e.code.clone(),
+    }
+}
+
+/// An expression that would take days.
+const ENDLESS: &str = "count(for $i in 1 to 1000000, $j in 1 to 1000000 return 1[$i = -1])";
+
+/// A request that spins while it compiles, with a time limit of a minute.
+fn spinning() -> TransformRequest {
+    let dir = folder("spinning", &[("a.xsl", stylesheet(&format!(r#"<xsl:variable name="v" static="yes" select="{ENDLESS}"/>"#), "<r/>").as_bytes())]);
+    limited(request(&dir, false), Limits { time_limit_ms: 60_000, ..Limits::default() })
+}
+
+#[test]
+fn a_job_ends_with_its_outcome() {
+    let dir = folder("job", &[("a.xsl", stylesheet("", r#"<r n="{count(//e)}"/>"#).as_bytes()), ("a.xml", b"<d><e/><e/></d>")]);
+    let mut job = Job::start_transform(request(&dir, true));
+    assert_eq!(ended(&mut job), r#"<r n="2"/>"#);
+    // The same every time it is asked.
+    assert_eq!(ended(&mut job), r#"<r n="2"/>"#);
+    assert!(matches!(job.wait(Duration::ZERO), Some(Finished::Transform(Ok(_)))));
+    // An error is an outcome too.
+    let dir = folder("job error", &[("a.xsl", b"<r>")]);
+    assert_eq!(ended(&mut Job::start_transform(request(&dir, false))), "XML-WF");
+}
+
+#[test]
+fn wait_zero_only_looks() {
+    let mut job = Job::start_transform(spinning());
+    let started = Instant::now();
+    assert!(job.wait(Duration::ZERO).is_none());
+    assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+    assert!(job.wait(Duration::from_millis(50)).is_none());
+    job.cancel();
+    assert_eq!(ended(&mut job), "KXLM0002");
+    assert!(job.wait(Duration::ZERO).is_some());
+}
+
+#[test]
+fn cancel_stops_a_spinning_job_within_a_second() {
+    // Compiling, running, and serializing: a thousand million numbers written as JSON.
+    let running = folder("running", &[("a.xsl", stylesheet("", &format!(r#"<r><xsl:value-of select="{ENDLESS}"/></r>"#)).as_bytes())]);
+    let nested = r#"<xsl:variable name="a" select="array {1 to 1000}"/><xsl:variable name="b" select="array {(1 to 1000) ! $a}"/><xsl:output method="json"/>"#;
+    let serializing = folder("serializing", &[("a.xsl", stylesheet(nested, r#"<xsl:sequence select="array {(1 to 1000) ! $b}"/>"#).as_bytes())]);
+    let limits = || Limits { time_limit_ms: 60_000, max_bytes: 1 << 30, ..Limits::default() };
+    for (what, request) in [("compiling", spinning()), ("running", limited(request(&running, false), limits())), ("serializing", limited(request(&serializing, false), limits()))] {
+        let mut job = Job::start_transform(request);
+        assert!(job.wait(Duration::from_millis(300)).is_none(), "{what}");
+        let asked = Instant::now();
+        job.cancel();
+        assert_eq!(ended(&mut job), "KXLM0002", "{what}");
+        assert!(asked.elapsed() < Duration::from_secs(1), "{what}: {:?}", asked.elapsed());
+    }
+}
+
+#[test]
+fn dropping_a_running_job_joins_it() {
+    let mut job = Job::start_transform(spinning());
+    assert!(job.wait(Duration::from_millis(200)).is_none());
+    let dropped = Instant::now();
+    drop(job);
+    assert!(dropped.elapsed() < Duration::from_secs(2), "{:?}", dropped.elapsed());
+    // One that has ended, and one never waited for.
+    let dir = folder("dropped", &[("a.xsl", stylesheet("", "<r/>").as_bytes())]);
+    let mut job = Job::start_transform(request(&dir, false));
+    assert_eq!(ended(&mut job), "<r/>");
+    drop(job);
+    drop(Job::start_transform(request(&dir, false)));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the stack a level costs is measured in the release build")]
+fn deep_recursion_is_an_error_on_the_jobs_stack() {
+    let function = r#"<xsl:function name="f:f" xmlns:f="urn:f"><xsl:param name="n"/><xsl:sequence select="f:f($n + 1) + 1"/></xsl:function>"#;
+    let dir = folder("function", &[("a.xsl", stylesheet(function, r#"<r xmlns:f="urn:f"><xsl:value-of select="f:f(1)"/></r>"#).as_bytes())]);
+    assert_eq!(ended(&mut Job::start_transform(request(&dir, false))), "KXLM0004");
+    let template = r#"<xsl:template name="t"><xsl:param name="n"/><e><xsl:call-template name="t"><xsl:with-param name="n" select="$n + 1"/></xsl:call-template></e></xsl:template>"#;
+    let dir = folder("template", &[("a.xsl", stylesheet(template, r#"<r><xsl:call-template name="t"><xsl:with-param name="n" select="1"/></xsl:call-template></r>"#).as_bytes())]);
+    assert_eq!(ended(&mut Job::start_transform(request(&dir, false))), "KXLM0004");
+    // An expression of its own depth.
+    let mut job = Job::start_xpath(XPathRequest::new("let $f := function($f, $n) { $f($f, $n + 1) + 1 } return $f($f, 1)"));
+    assert_eq!(ended(&mut job), "KXLM0004");
+}
+
+#[test]
+fn xpath_over_a_document() {
+    let dir = folder("xpath \u{65E5}", &[("a.xml", b"<d><e>1</e><e>2</e></d>"), ("b.xml", b"<b/>")]);
+    let mut request = XPathRequest::new("count(//e), string(/d/e[2]), name(doc('b.xml')/*)");
+    request.source = Some(SourceInput::File(path(&dir, "a.xml")));
+    let mut job = Job::start_xpath(request.clone());
+    let Some(Finished::XPath(Ok(outcome))) = job.wait(Duration::from_secs(10)) else { panic!("{}", ended(&mut job)) };
+    assert_eq!((outcome.value.len(), outcome.text.as_str()), (3, r#"integer 2, string "2", string "b""#));
+    // The same from bytes; no document at all; an error; a limit.
+    request.source = Some(SourceInput::Bytes { bytes: std::fs::read(dir.join("a.xml")).expect("it is read").into(), base_uri: uri(&dir, "a.xml") });
+    assert_eq!(ended(&mut Job::start_xpath(request.clone())), r#"integer 2, string "2", string "b""#);
+    assert_eq!(ended(&mut Job::start_xpath(XPathRequest::new("1 + 1"))), "integer 2");
+    assert_eq!(ended(&mut Job::start_xpath(XPathRequest::new("1 +"))), "XPST0003");
+    assert_eq!(ended(&mut Job::start_xpath(XPathRequest::new("//e"))), "XPDY0002");
+    request.expression = "count(//e)".to_owned();
+    request.limits = Limits { max_bytes: 100, ..Limits::default() };
+    assert_eq!(ended(&mut Job::start_xpath(request)), "KXLM0003");
+    let mut spinning = XPathRequest::new(ENDLESS);
+    spinning.limits = Limits { time_limit_ms: 200, ..Limits::default() };
+    assert_eq!(ended(&mut Job::start_xpath(spinning)), "KXLM0002");
 }

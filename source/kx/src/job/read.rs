@@ -1,0 +1,63 @@
+//! What a job reads: a file or bytes made a document inside the job's scope, checked against what the scope may
+//! still make before it is read, and counted once it is.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::{JobError, SourceInput};
+use crate::api::{Host, options};
+use crate::core::meter::bytes_limit_error;
+use crate::host::{file_uri_of, read_file};
+use crate::tree::{Document, parse_document, parse_document_at};
+use crate::xpath::DynamicContext;
+
+/// The file: URI of path, made absolute against the current folder.
+pub(super) fn file_uri(path: &str) -> String {
+    let path = Path::new(path);
+    file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// How a document read is to be parsed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// A stylesheet module: as it is written, white space in element content kept.
+    Stylesheet,
+    /// A source: the data model's tree, with the URI it was read from as its document URI.
+    Source,
+}
+
+/// KXLM0003 when a file or a text of bytes is more than the scope may still make: it is not read then.
+fn room_for(dc: &DynamicContext, bytes: u64) -> Result<(), JobError> {
+    if bytes > dc.bytes_left() { Err(bytes_limit_error(dc.limits.max_bytes).into()) } else { Ok(()) }
+}
+
+/// The document bytes hold, read from uri: counted.
+fn parsed(dc: &mut DynamicContext, host: &Host, bytes: &[u8], uri: &str, reading: Reading) -> Result<Arc<Document>, JobError> {
+    room_for(dc, bytes.len() as u64)?;
+    let doc = match reading {
+        Reading::Stylesheet => parse_document(bytes, &options(uri, host, true))?,
+        Reading::Source if uri.is_empty() => parse_document(bytes, &options(uri, host, false))?,
+        Reading::Source => parse_document_at(bytes, &options(uri, host, false), uri)?,
+    };
+    dc.charge(doc.bytes())?;
+    Ok(doc)
+}
+
+/// The document in the file at path, and the file's URI.
+pub(super) fn file(dc: &mut DynamicContext, host: &Host, path: &str, reading: Reading) -> Result<(Arc<Document>, String), JobError> {
+    // A file whose size cannot be asked is read, and the reading says what is wrong with it.
+    if let Ok(about) = std::fs::metadata(path) {
+        room_for(dc, about.len())?;
+    }
+    let bytes = read_file(path).map_err(JobError::input)?;
+    let uri = file_uri(path);
+    Ok((parsed(dc, host, &bytes, &uri, reading)?, uri))
+}
+
+/// A source document.
+pub(super) fn source(dc: &mut DynamicContext, host: &Host, input: &SourceInput) -> Result<Arc<Document>, JobError> {
+    match input {
+        SourceInput::File(path) => Ok(file(dc, host, path, Reading::Source)?.0),
+        SourceInput::Bytes { bytes, base_uri } => parsed(dc, host, bytes, base_uri, Reading::Source),
+    }
+}

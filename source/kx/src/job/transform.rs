@@ -1,14 +1,11 @@
 //! A transformation as one piece of work: its stylesheet and its source read, the stylesheet compiled and run, the
 //! results serialized - in one execution scope, so that one deadline and one count of bytes made hold for all of it.
 
-use std::path::Path;
 use std::sync::Arc;
 
+use super::read::{self, Reading};
 use super::{JobError, Serialized, SourceInput, StylesheetSource, TransformOutcome, TransformRequest};
-use crate::api::options;
-use crate::core::meter::bytes_limit_error;
-use crate::host::{file_uri_of, read_file};
-use crate::tree::{Document, NodeRef, parse_document, parse_document_at};
+use crate::tree::{Document, NodeRef};
 use crate::xdm::item::{Item, string_value};
 use crate::xpath::DynamicContext;
 use crate::xpath::resources::Resources;
@@ -29,21 +26,6 @@ pub fn transform(request: &TransformRequest) -> Result<TransformOutcome, JobErro
     outcome
 }
 
-/// The file: URI of path, made absolute against the current folder.
-fn file_uri(path: &str) -> String {
-    let path = Path::new(path);
-    file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
-}
-
-/// How a document read is to be parsed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    /// A stylesheet module: as it is written, white space in element content kept.
-    Stylesheet,
-    /// A source: the data model's tree, with the URI it was read from as its document URI.
-    Source,
-}
-
 struct Work<'a> {
     request: &'a TransformRequest,
     resources: Arc<Resources>,
@@ -52,46 +34,19 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// KXLM0003 when a file or a text of bytes is more than the scope may still make: it is not read then.
-    fn room_for(&self, bytes: u64) -> Result<(), JobError> {
-        if bytes > self.dc.bytes_left() { Err(bytes_limit_error(self.dc.limits.max_bytes).into()) } else { Ok(()) }
-    }
-
-    /// The document bytes hold, read from uri: counted.
-    fn parsed(&mut self, bytes: &[u8], uri: &str, reading: Reading) -> Result<Arc<Document>, JobError> {
-        self.room_for(bytes.len() as u64)?;
-        let doc = match reading {
-            Reading::Stylesheet => parse_document(bytes, &options(uri, &self.request.host, true))?,
-            Reading::Source if uri.is_empty() => parse_document(bytes, &options(uri, &self.request.host, false))?,
-            Reading::Source => parse_document_at(bytes, &options(uri, &self.request.host, false), uri)?,
-        };
-        self.dc.charge(doc.bytes())?;
-        Ok(doc)
-    }
-
-    /// The document in the file at path, and the file's URI.
-    fn file(&mut self, path: &str, reading: Reading) -> Result<(Arc<Document>, String), JobError> {
-        // A file whose size cannot be asked is read, and the reading says what is wrong with it.
-        if let Ok(about) = std::fs::metadata(path) {
-            self.room_for(about.len())?;
-        }
-        let bytes = read_file(path).map_err(JobError::input)?;
-        let uri = file_uri(path);
-        Ok((self.parsed(&bytes, &uri, reading)?, uri))
+    fn file(&mut self, path: &str) -> Result<(Arc<Document>, String), JobError> {
+        read::file(self.dc, &self.request.host, path, Reading::Stylesheet)
     }
 
     fn source(&mut self, input: &SourceInput) -> Result<Arc<Document>, JobError> {
-        match input {
-            SourceInput::File(path) => Ok(self.file(path, Reading::Source)?.0),
-            SourceInput::Bytes { bytes, base_uri } => self.parsed(bytes, base_uri, Reading::Source),
-        }
+        read::source(self.dc, &self.request.host, input)
     }
 
     fn run(mut self) -> Result<TransformOutcome, JobError> {
         let request = self.request;
         let mut source = None;
         let (module, base_uri) = match &request.stylesheet {
-            StylesheetSource::File(path) => self.file(path, Reading::Stylesheet)?,
+            StylesheetSource::File(path) => self.file(path)?,
             StylesheetSource::Associated => {
                 let document = self.source(request.source.as_ref().ok_or_else(|| JobError::input("no document"))?)?;
                 let module = associated_module(&document, &self.resources)?;
@@ -104,7 +59,7 @@ impl Work<'_> {
         };
         let mut packages = Vec::new();
         for path in &request.packages {
-            let (doc, base_uri) = self.file(path, Reading::Stylesheet)?;
+            let (doc, base_uri) = self.file(path)?;
             packages.push(PackageSource { doc, base_uri, name: None, version: None });
         }
         let compile_options = CompileOptions {
