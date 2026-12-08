@@ -9,19 +9,23 @@ use std::sync::{Arc, Once, OnceLock};
 
 use kx::api::Host;
 
+mod job;
+
+pub use job::*;
+
 fn quiet_panics() {
     static QUIET: Once = Once::new();
     QUIET.call_once(|| panic::set_hook(Box::new(|_| {})));
 }
 
 /// Runs work; a panic in it gives fallback instead.
-fn guarded<T>(fallback: T, work: impl FnOnce() -> T) -> T {
+pub(crate) fn guarded<T>(fallback: T, work: impl FnOnce() -> T) -> T {
     quiet_panics();
     panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or(fallback)
 }
 
 /// A string for the caller to own (kx_free_string gives it back); an interior NUL ends it.
-fn give(text: &str) -> *mut c_char {
+pub(crate) fn give(text: &str) -> *mut c_char {
     let end = text.find('\0').unwrap_or(text.len());
     CString::new(&text[..end]).map_or(std::ptr::null_mut(), CString::into_raw)
 }
@@ -41,7 +45,7 @@ unsafe fn put(target: *mut *mut c_char, text: &str) {
 ///
 /// # Safety
 /// p must be null or point to a NUL-terminated string that stays valid during the call.
-unsafe fn text_arg<'a>(p: *const c_char, what: &str) -> Result<&'a str, String> {
+pub(crate) unsafe fn text_arg<'a>(p: *const c_char, what: &str) -> Result<&'a str, String> {
     if p.is_null() {
         return Err(format!("{what} is NULL"));
     }
@@ -54,7 +58,7 @@ unsafe fn text_arg<'a>(p: *const c_char, what: &str) -> Result<&'a str, String> 
 ///
 /// # Safety
 /// error must be null or point to a writable `char*`.
-unsafe fn reported(error: *mut *mut c_char, work: impl FnOnce() -> Result<(), String>) -> c_int {
+pub(crate) unsafe fn reported(error: *mut *mut c_char, work: impl FnOnce() -> Result<(), String>) -> c_int {
     let outcome = guarded(Err("an internal error of Kohaku XSLT stopped the work".to_owned()), work);
     match outcome {
         Ok(()) => 1,
@@ -66,7 +70,7 @@ unsafe fn reported(error: *mut *mut c_char, work: impl FnOnce() -> Result<(), St
     }
 }
 
-fn host() -> Host {
+pub(crate) fn host() -> Host {
     Host { decoder: Some(Arc::new(|name: &str, bytes: &[u8]| kx_win::decode_code_page(name, bytes))) }
 }
 

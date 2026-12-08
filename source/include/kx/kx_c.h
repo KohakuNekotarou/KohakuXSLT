@@ -34,6 +34,141 @@ int kx_check_xml_file(const char* path, char** error);
  * base_uri (NULL for none) names the document in errors and is the base for relative external identifiers. */
 int kx_copy_xml(const char* bytes, size_t length, const char* base_uri, char** out, char** error);
 
+/* --- Jobs: a transformation or an XPath expression on a thread of the library's own. ---
+ * The caller starts a job, looks now and then whether it has ended (kx_job_wait), may ask it to stop, reads how it
+ * ended, and frees it. A job is used from one thread at a time. A request, and everything it points to, need only
+ * stay valid during the call that starts the job: the library copies what it keeps.
+ * Requests begin with their own size, so that a caller built with an older header keeps working: fields past the
+ * size given are taken as zero. Set every field you do not use to zero (memset, or {0}).
+ * The values of the date and time functions' implicit timezone, the collations (InDesign's ICU, when it is there)
+ * and the legacy encodings come from Windows. */
+
+typedef struct kx_job kx_job;
+
+/* A stylesheet parameter: name is a local name or Q{namespace-uri}local; value becomes an xs:untypedAtomic. */
+typedef struct kx_param {
+    const char* name;
+    const char* value;
+} kx_param;
+
+typedef struct kx_transform_request {
+    size_t size;                    /* sizeof(kx_transform_request) */
+    const char* stylesheet_path;    /* NULL: the stylesheet the source names for itself (xml-stylesheet) */
+    const char* source_path;        /* the source document's file; or */
+    const char* source_bytes;       /* the source document in memory, source_length bytes in any encoding the */
+    size_t source_length;           /*   parser knows, with source_base_uri (NULL for none) its URI. */
+    const char* source_base_uri;    /*   Neither: no source. Both: the request is refused. */
+    const kx_param* params;         /* param_count stylesheet parameters */
+    size_t param_count;
+    const char* initial_template;   /* a name as kx_param's; NULL: xsl:initial-template, or the template rules */
+    const char* initial_mode;       /* a name, "#unnamed" or "#default"; NULL: the default. Not with a template. */
+    unsigned int time_limit_ms;     /* how long the whole job may take; 0: 120000 */
+    unsigned long long max_bytes;   /* how many bytes the whole job may make, roughly; 0: 1 GiB */
+    int forbid_evaluate;            /* not 0: xsl:evaluate is not there */
+    int forbid_transform;           /* not 0: fn:transform is not there */
+    const char* base_output_uri;    /* the principal result's URI, which xsl:result-document resolves against */
+} kx_transform_request;
+
+typedef struct kx_xpath_request {
+    size_t size;                    /* sizeof(kx_xpath_request) */
+    const char* expression;
+    const char* source_path;        /* the context item's document, as kx_transform_request's source */
+    const char* source_bytes;
+    size_t source_length;
+    const char* source_base_uri;
+    unsigned int time_limit_ms;     /* 0: 120000 */
+    unsigned long long max_bytes;   /* 0: 1 GiB */
+} kx_xpath_request;
+
+/* Starts the job and returns at once. Never NULL: a request that cannot be honoured (NULL, a size of nothing, a
+ * string that is not UTF-8, a name that is none) is a job that has ended with the error KXIO0002. */
+kx_job* kx_transform_start(const kx_transform_request* request);
+kx_job* kx_xpath_start(const kx_xpath_request* request);
+
+/* Waits at most ms milliseconds (0: only looks) for the job to end. 1: it has ended; 0: it is still running. */
+int kx_job_wait(kx_job* job, unsigned int ms);
+
+/* Asks the job to stop: it ends soon after, with the error KXLM0002. Nothing changes for one that has ended. */
+void kx_job_cancel(kx_job* job);
+
+/* Frees the job and every string it gave; a job still running is asked to stop and waited for. NULL is fine. */
+void kx_job_free(kx_job* job);
+
+/* What follows reads a job that has ended - one kx_job_wait has returned 1 for. The job owns every string, which
+ * lasts until kx_job_free. No string returned is NULL: there is "" where there is nothing to say, as for a job that
+ * is NULL or has not ended. */
+
+/* 1: the job gave its result; 0: it ended with an error (or is NULL, or has not ended). */
+int kx_job_succeeded(const kx_job* job);
+
+/* The error as a line for a person: "<file>:<line>: <code>: <message>" for one with a place in a stylesheet,
+ * "<file>:<line>:<column>: <message>" for a document that is not well-formed, else "<code>: <message>" or what
+ * went wrong with a file. "" for a job that succeeded. */
+const char* kx_job_error(const kx_job* job);
+
+/* The error's name: "XTSE0010", "FOAR0001", "XML-WF" ...; of this library's own, "KXLM0001" to "KXLM0007" for a
+ * limit passed (KXLM0002: the time, or stopped; KXLM0003: the bytes), "KXIO0001" for a file that cannot be read,
+ * "KXIO0002" for a request refused, "KXIE0001" for an error inside the library. */
+const char* kx_job_error_code(const kx_job* job);
+
+/* Where the error is, when that is known: the URI of the stylesheet module, or of the document that is not
+ * well-formed, and the line in it (from 1). "" and 0 otherwise. */
+const char* kx_job_error_file(const kx_job* job);
+unsigned int kx_job_error_line(const kx_job* job);
+
+/* The principal result serialized as its output definition says, in the encoding it names: *length bytes (length
+ * may be NULL), not NUL-terminated. For an XPath job: its value as a line for a person, in UTF-8. */
+const char* kx_job_result(const kx_job* job, size_t* length);
+/* The encoding's name in upper case: "UTF-8", "UTF-16" ... */
+const char* kx_job_result_encoding(const kx_job* job);
+
+/* What the principal result (an XPath job's value) holds at its top, comments, processing instructions and white
+ * space aside: 1 one element; 0 nothing; 2 text; 3 two elements or more; 4 an item that is no node of a tree (an
+ * atomic value, a map, an attribute on its own ...). -1 for a job with no result. */
+int kx_job_result_shape(const kx_job* job);
+
+/* The principal result's nodes as events, for a caller that builds its own tree. Names are NUL-terminated (uri and
+ * prefix "" for none); text comes with its length in bytes and is not NUL-terminated. An entry that is NULL is not
+ * called. For each element: start_element, its namespace declarations (prefix "" for the default namespace),
+ * its attributes, then its content, then end_element. */
+typedef struct kx_result_events {
+    size_t size;                    /* sizeof(kx_result_events) */
+    void (*start_element)(void* context, const char* uri, const char* prefix, const char* local);
+    void (*namespace_declaration)(void* context, const char* prefix, const char* uri);
+    void (*attribute)(void* context, const char* uri, const char* prefix, const char* local, const char* value, size_t length);
+    void (*characters)(void* context, const char* text, size_t length);
+    void (*comment)(void* context, const char* text, size_t length);
+    void (*processing_instruction)(void* context, const char* target, const char* data, size_t length);
+    void (*end_element)(void* context);
+} kx_result_events;
+
+/* Calls events for every node of the principal result, in document order, on the calling thread: the comments and
+ * processing instructions beside a root element too; the document nodes themselves are no event. 1: all were given.
+ * 0, with no event given: the result's shape is 4, the job has no result, or events is NULL. The entries must not
+ * let a C++ exception out. */
+int kx_job_result_events(const kx_job* job, const kx_result_events* events, void* context);
+
+/* The secondary results (xsl:result-document), in the order they were made: none is written to a file. */
+size_t kx_job_secondary_count(const kx_job* job);
+const char* kx_job_secondary_uri(const kx_job* job, size_t index);
+const char* kx_job_secondary(const kx_job* job, size_t index, size_t* length);
+const char* kx_job_secondary_encoding(const kx_job* job, size_t index);
+
+/* What xsl:message wrote, each message as its string value: also for a transformation that failed, the messages
+ * before the error. *terminated (it may be NULL) is 1 for a message that ended the transformation. */
+size_t kx_job_message_count(const kx_job* job);
+const char* kx_job_message(const kx_job* job, size_t index, int* terminated);
+
+/* The warnings of a transformation that succeeded. */
+size_t kx_job_warning_count(const kx_job* job);
+const char* kx_job_warning(const kx_job* job, size_t index);
+
+/* The version the stylesheet in the file says it is written for ("1.0", "3.0" ...): the version attribute of its
+ * xsl:stylesheet, xsl:transform or xsl:package, the xsl:version of a simplified stylesheet. The caller gives the
+ * string back with kx_free_string. NULL, with *error set as kx_job_error's line, for a file that cannot be read
+ * or is no stylesheet. Reads the file on the calling thread. */
+char* kx_stylesheet_version(const char* path, char** error);
+
 /* For tests of the boundary: panics inside the library and returns -1. */
 int kx_selftest_panic(void);
 
