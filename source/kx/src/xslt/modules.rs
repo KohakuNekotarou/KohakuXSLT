@@ -73,6 +73,7 @@ impl Compiler {
     pub(super) fn enter(&mut self, m: usize) {
         if self.module != m || !Arc::ptr_eq(&self.doc, &self.modules[m].doc) {
             self.module = m;
+            self.module_name = Arc::from(self.modules[m].base_uri.as_str());
             self.doc = self.modules[m].doc.clone();
             self.base_uri.clone_from(&self.modules[m].base_uri);
         }
@@ -114,7 +115,13 @@ impl Compiler {
     /// XTSE0180 for a module that includes itself, XTSE0210 for one that imports itself, XTSE0165 for one that cannot
     /// be read; XTSE3450 for static variables of one name, at different import precedences, that are not consistent.
     pub(super) fn collect(&mut self, root: u32, resources: &Resources) -> Result<Vec<Decl>, XPathError> {
+        let collected = self.collect_modules(root, resources);
+        self.at_declaration(collected)
+    }
+
+    fn collect_modules(&mut self, root: u32, resources: &Resources) -> Result<Vec<Decl>, XPathError> {
         self.enter(0);
+        self.declaring = Some(self.place_of(root));
         let forwards = self.check_root(root)?;
         if self.attribute(root, "version").is_none() {
             return Err(static_error("XTSE0010", format!("xsl:{} needs a version attribute", self.name(root).1)));
@@ -138,6 +145,8 @@ impl Compiler {
             let (m, node, level, forwards) = (top.module, top.nodes[top.next], top.level, top.forwards);
             top.next += 1;
             self.enter(m);
+            // An xsl:include's or xsl:import's place stays the one for what is wrong with the module it names.
+            self.declaring = Some(self.place_of(node));
             if self.doc.kind_of(node) == NodeKind::Element {
                 self.check_from(node, forwards)?;
                 if self.excluded[m].contains(&node) {

@@ -162,6 +162,7 @@ fn an_error_names_its_file_line_and_column() {
     let e = transform(&request(&dir, false)).err().expect("it is an error");
     assert_eq!(e.code, "XML-WF");
     assert!(e.text.starts_with(&format!("{}:3:", uri(&dir, "a.xsl"))), "{}", e.text);
+    assert_eq!((e.file.as_str(), e.line), (uri(&dir, "a.xsl").as_str(), 3));
     // The source's too.
     let dir = folder("broken source", &[("a.xsl", stylesheet("", "<r/>").as_bytes()), ("a.xml", b"<d>\n<e>\n</d>")]);
     let e = transform(&request(&dir, true)).err().expect("it is an error");
@@ -169,11 +170,24 @@ fn an_error_names_its_file_line_and_column() {
     // A stylesheet that is XML and not XSLT: the error's name first.
     let dir = folder("wrong", &[("a.xsl", stylesheet(r#"<xsl:template name="t" match="e" bogus="1"/>"#, "<r/>").as_bytes())]);
     let e = transform(&request(&dir, false)).err().expect("it is an error");
-    assert!(e.code.starts_with("XTSE") && e.text.starts_with(&format!("{}: ", e.code)), "{} / {}", e.code, e.text);
-    // An expression that is wrong: its place in the expression first.
+    assert!(e.code.starts_with("XTSE") && e.text.starts_with(&format!("{}:2: {}: ", uri(&dir, "a.xsl"), e.code)), "{} / {}", e.code, e.text);
+    assert_eq!((e.file.as_str(), e.line), (uri(&dir, "a.xsl").as_str(), 2));
+    // An expression that is wrong: the module and the line of its element first, its place in the expression last.
     let dir = folder("expression", &[("a.xsl", stylesheet("", r#"<r><xsl:value-of select="1 +"/></r>"#).as_bytes())]);
     let e = transform(&request(&dir, false)).err().expect("it is an error");
-    assert!(e.code == "XPST0003" && e.text.contains(": XPST0003: "), "{} / {}", e.code, e.text);
+    assert!(e.code == "XPST0003" && e.text.starts_with(&format!("{}:3: XPST0003: ", uri(&dir, "a.xsl"))) && e.text.ends_with(" in the expression)"), "{} / {}", e.code, e.text);
+    // An error while it runs, in a module beside the stylesheet (U+65E5 U+672C and spaces in the names).
+    let included = "<xsl:stylesheet version=\"3.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">\n<xsl:template name=\"t\">\n<xsl:sequence select=\"1 div 0\"/>\n</xsl:template>\n</xsl:stylesheet>";
+    let main = stylesheet(r#"<xsl:include href="included module.xsl"/>"#, r#"<xsl:call-template name="t"/>"#);
+    let dir = folder("\u{65E5}\u{672C} folder", &[("a.xsl", main.as_bytes()), ("included module.xsl", included.as_bytes())]);
+    let e = transform(&request(&dir, false)).err().expect("it is an error");
+    // The module's URI is the href as it is written, resolved: its space is not escaped.
+    let module = uri(&dir, "included module.xsl").replace("included%20module", "included module");
+    assert_eq!((e.code.as_str(), e.file.as_str(), e.line), ("FOAR0001", module.as_str(), 3));
+    assert!(e.text.starts_with(&format!("{module}:3: FOAR0001: ")), "{}", e.text);
+    // An input that is not there: no place.
+    let e = transform(&TransformRequest::new(StylesheetSource::File(path(&dir, "none.xsl")))).err().expect("it is an error");
+    assert_eq!((e.code.as_str(), e.file.as_str(), e.line), ("KXIO0001", "", 0));
 }
 
 #[test]

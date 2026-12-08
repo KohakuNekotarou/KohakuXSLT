@@ -60,10 +60,13 @@ pub struct ParseOptions {
     /// White space in element content (Receiver::element_content_whitespace) is delivered as characters: for a
     /// copy of the document as it is written, where the data model's tree leaves it out.
     pub keep_element_content_whitespace: bool,
+    /// Each element's line in the document is given before it (Receiver::element_line): for a document whose errors
+    /// are to name their lines, a stylesheet module.
+    pub element_lines: bool,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
-        Self { base_uri: String::new(), decoder: None, resolver: None, load_external_dtd: true, max_entity_expansion: 10_000_000, keep_element_content_whitespace: false }
+        Self { base_uri: String::new(), decoder: None, resolver: None, load_external_dtd: true, max_entity_expansion: 10_000_000, keep_element_content_whitespace: false, element_lines: false }
     }
 }

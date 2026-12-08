@@ -178,6 +178,8 @@ struct Parser<'a> {
     /// Every entity being expanded, inputs and attribute values alike.
     expanding: Vec<String>,
     expanded: u64,
+    /// How far the document's lines are counted, and the line there (ParseOptions::element_lines).
+    counted: (usize, u32),
 }
 
 impl<'a> Parser<'a> {
@@ -217,6 +219,7 @@ impl<'a> Parser<'a> {
             externals: HashMap::new(),
             expanding: Vec::new(),
             expanded: 0,
+            counted: (0, 1),
         }
     }
 
@@ -273,6 +276,28 @@ impl<'a> Parser<'a> {
         }
         let (line, column) = line_and_column(self.inputs[i].text.as_bytes(), p);
         XmlError::new(code, message, self.inputs[i].uri.clone(), line, column)
+    }
+
+    /// The line of the document that position at of the current input is in: for another input than the document,
+    /// the line of the reference that brought it in. Counted on from the last one asked (line_and_column's lines).
+    fn document_line(&mut self, at: usize) -> u32 {
+        let mut p = at;
+        for input in self.inputs[1..].iter().rev() {
+            p = input.ref_at;
+        }
+        let text = self.inputs[0].text.as_bytes();
+        let p = p.min(text.len());
+        let (mut from, mut line) = self.counted;
+        if p < from {
+            (from, line) = (0, 1);
+        }
+        for k in from..p {
+            if text[k] == b'\n' || (text[k] == b'\r' && text.get(k + 1) != Some(&b'\n')) {
+                line += 1;
+            }
+        }
+        self.counted = (p, line);
+        line
     }
 
     // ---- inputs
@@ -1589,6 +1614,10 @@ impl<'a> Parser<'a> {
             }
         }
         let (prefix, local) = split_qname(&qname);
+        if self.opt.element_lines {
+            let line = self.document_line(element_at);
+            self.out.element_line(line);
+        }
         self.out.start_element(Name { prefix, uri: &element_uri, local }, &declared);
         let entity = self.positional_input();
         if entity != self.open_entity.last().copied().unwrap_or(0) && !self.inputs[entity].uri.is_empty() {

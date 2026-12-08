@@ -76,6 +76,15 @@ impl Resources {
         self.read_document(absolute_uri, static_base, absolute_uri)
     }
 
+    /// load_document for a stylesheet module: one that is read is read with the lines of its elements, which its
+    /// errors name.
+    pub fn load_module(&self, absolute_uri: &str, static_base: &str) -> Result<Arc<Document>, String> {
+        if let Some(doc) = self.documents.get(absolute_uri) {
+            return Ok(doc.clone());
+        }
+        self.read(absolute_uri, static_base, absolute_uri, true)
+    }
+
     /// The text resource at absolute_uri: one the host prepared, or the octets read through the resolver. Why not.
     pub fn load_text(&self, absolute_uri: &str, static_base: &str) -> Result<TextResource, String> {
         if let Some(text) = self.texts.get(absolute_uri) {
@@ -108,6 +117,10 @@ impl Resources {
     /// The document at location (an absolute URI) read through the resolver and parsed - its base URI location -
     /// with document_uri as its document URI (a host preparing a document to be found under another URI). Why not.
     pub fn read_document(&self, location: &str, static_base: &str, document_uri: &str) -> Result<Arc<Document>, String> {
+        self.read(location, static_base, document_uri, false)
+    }
+
+    fn read(&self, location: &str, static_base: &str, document_uri: &str, element_lines: bool) -> Result<Arc<Document>, String> {
         let Some(resolver) = &self.resolver else {
             return Err(format!("{location} is not among the documents available"));
         };
@@ -115,7 +128,7 @@ impl Resources {
             Fetched::Read { bytes, .. } => bytes,
             Fetched::Refused(why) | Fetched::Failed(why) => return Err(why),
         };
-        let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), ..ParseOptions::default() };
+        let options = ParseOptions { base_uri: location.to_owned(), decoder: self.decoder.clone(), resolver: Some(resolver.clone()), element_lines, ..ParseOptions::default() };
         parse_document_at(&bytes, &options, document_uri).map_err(|e| e.describe())
     }
 }

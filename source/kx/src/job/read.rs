@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{JobError, SourceInput};
-use crate::api::{Host, options};
+use crate::api::{Host, options, stylesheet_options};
 use crate::core::meter::bytes_limit_error;
 use crate::host::{file_uri_of, may_read_named_file, read_file};
 use crate::tree::{Document, parse_document, parse_document_at};
@@ -20,7 +20,7 @@ pub(super) fn file_uri(path: &str) -> String {
 /// How a document read is to be parsed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reading {
-    /// A stylesheet module: as it is written, white space in element content kept.
+    /// A stylesheet module: as it is written, white space in element content kept, with the lines of its elements.
     Stylesheet,
     /// A source: the data model's tree, with the URI it was read from as its document URI.
     Source,
@@ -35,7 +35,7 @@ fn room_for(dc: &DynamicContext, bytes: u64) -> Result<(), JobError> {
 fn parsed(dc: &mut DynamicContext, host: &Host, bytes: &[u8], uri: &str, reading: Reading) -> Result<Arc<Document>, JobError> {
     room_for(dc, bytes.len() as u64)?;
     let doc = match reading {
-        Reading::Stylesheet => parse_document(bytes, &options(uri, host, true))?,
+        Reading::Stylesheet => parse_document(bytes, &stylesheet_options(uri, host))?,
         Reading::Source if uri.is_empty() => parse_document(bytes, &options(uri, host, false))?,
         Reading::Source => parse_document_at(bytes, &options(uri, host, false), uri)?,
     };

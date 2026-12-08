@@ -193,6 +193,9 @@ pub struct Document {
     /// The elements and processing instructions read from another external entity than their parent's, in document
     /// order: the entity's URI, the node's base URI but for an element's xml:base attribute.
     pub(crate) entity_bases: Vec<(u32, Box<str>)>,
+    /// The elements whose line in the file was asked for (ParseOptions::element_lines), in document order, each
+    /// with the line; none in a document read without it.
+    pub(crate) lines: Vec<(u32, u32)>,
     /// The unparsed entities its document type declaration declared (the unparsed-entities property), the first of
     /// each name; None for a document without one. A copy of the document node shares them.
     pub(crate) unparsed_entities: Option<Arc<Vec<UnparsedEntity>>>,
@@ -214,6 +217,7 @@ impl Document {
             unescaped: Vec::new(),
             ids: OnceLock::new(),
             entity_bases: Vec::new(),
+            lines: Vec::new(),
             unparsed_entities: None,
         }
     }
@@ -223,7 +227,14 @@ impl Document {
         let nodes = self.nodes.len() * std::mem::size_of::<TreeNode>();
         let attributes = self.attributes.len() * std::mem::size_of::<AttributeEntry>();
         let namespaces = self.namespaces.len() * std::mem::size_of::<NamespaceBinding>();
-        (self.text.len() + nodes + attributes + namespaces) as u64 + self.names.bytes
+        let lines = std::mem::size_of_val(self.lines.as_slice());
+        (self.text.len() + nodes + attributes + namespaces + lines) as u64 + self.names.bytes
+    }
+
+    /// The line of the file element i's start tag begins in (1-based); 0 for a node that is no element, and in a
+    /// document read without ParseOptions::element_lines.
+    pub fn line_of(&self, i: u32) -> u32 {
+        self.lines.binary_search_by_key(&i, |&(node, _)| node).map_or(0, |at| self.lines[at].1)
     }
 
     /// A copy of the document without the nodes keep (one entry a node) leaves out, which have no children (XSLT's
@@ -265,6 +276,7 @@ impl Document {
         doc.unescaped.clone_from(&self.unescaped);
         doc.unparsed_entities.clone_from(&self.unparsed_entities);
         doc.entity_bases = self.entity_bases.iter().filter(|(i, _)| keep[*i as usize]).map(|(i, uri)| (place[*i as usize], uri.clone())).collect();
+        doc.lines = self.lines.iter().filter(|(i, _)| keep[*i as usize]).map(|&(i, line)| (place[i as usize], line)).collect();
         (doc, place)
     }
 
@@ -313,6 +325,7 @@ impl Document {
             doc.nodes.push(copy);
         }
         doc.entity_bases = self.entity_bases.iter().filter(|(i, _)| (element as usize..end).contains(&(*i as usize))).map(|(i, uri)| (place(*i), uri.clone())).collect();
+        doc.lines = self.lines.iter().filter(|(i, _)| (element as usize..end).contains(&(*i as usize))).map(|&(i, line)| (place(i), line)).collect();
         doc
     }
 

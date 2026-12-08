@@ -5,7 +5,7 @@
 //! section 8.4.4's algorithm).
 
 use super::compile::{Compiler, static_error};
-use super::eval::{Ctx, Transformer};
+use super::eval::{Ctx, Transformer, located};
 use super::instructions::Instr;
 use super::iterate::Ending;
 use super::out::Out;
@@ -48,28 +48,37 @@ impl Transformer {
     pub(super) fn conditional(&self, body: &[Instr], ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let mut recorded: Vec<Option<RecordingOut>> = Vec::with_capacity(body.len());
         let mut filled = false;
+        // Each instruction is evaluated apart, so the place the one before it gives is kept here.
+        let mut at = None;
         for instruction in body {
+            if let Instr::At(module, line) = instruction {
+                at = Some((module, *line));
+                recorded.push(None);
+                continue;
+            }
             if matches!(instruction, Instr::OnEmpty(_) | Instr::OnNonEmpty(_)) {
                 recorded.push(None);
                 continue;
             }
             let mut r = RecordingOut::marking(out.keeps_marks(), &ctx.dc.meter());
-            self.body(std::slice::from_ref(instruction), ctx, &mut r)?;
+            self.body(std::slice::from_ref(instruction), ctx, &mut r).map_err(|e| located(e, at))?;
             filled = filled || r.has_content();
             recorded.push(Some(r));
         }
         if filled {
+            let mut at = None;
             for (instruction, r) in body.iter().zip(recorded) {
                 match (instruction, r) {
                     (_, Some(r)) => r.replay(out)?,
-                    (Instr::OnNonEmpty(ending), None) => self.ending(ending, ctx, out)?,
+                    (Instr::At(module, line), None) => at = Some((module, *line)),
+                    (Instr::OnNonEmpty(ending), None) => self.ending(ending, ctx, out).map_err(|e| located(e, at))?,
                     _ => {}
                 }
             }
             return Ok(());
         }
         match body.last() {
-            Some(Instr::OnEmpty(ending)) => self.ending(ending, ctx, out),
+            Some(Instr::OnEmpty(ending)) => self.ending(ending, ctx, out).map_err(|e| located(e, at)),
             _ => recorded.iter().flatten().try_for_each(|r| r.replay(out)),
         }
     }

@@ -133,6 +133,8 @@ pub(crate) struct Global {
     pub visible: bool,
     /// Declared in a library package: evaluated without the global context item (section 3.5.6).
     pub library: bool,
+    /// Where it is declared: the module's URI and the line (0: not known).
+    pub at: (Arc<str>, u32),
 }
 
 /// A stylesheet function (section 10.3): its parameters are the first slots of its frame.
@@ -225,6 +227,10 @@ pub(crate) enum ModeRef {
 pub(crate) type Body = Vec<Instr>;
 
 pub(crate) enum Instr {
+    /// No instruction: the instruction or literal result element that comes next in the sequence constructor begins
+    /// in this line of this stylesheet module (the module's URI). There when the module was read with the lines of
+    /// its elements; an error that leaves the sequence constructor is given the place (XPathError::in_module).
+    At(Arc<str>, u32),
     /// A text node of the stylesheet, or xsl:text.
     Text(String),
     /// A text value template (expand-text="yes", section 5.6.2).

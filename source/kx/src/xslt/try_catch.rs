@@ -204,10 +204,11 @@ impl Transformer {
     }
 
     /// The error variables' values: the code (prefix err in the standard error namespace, none in another), the
-    /// description (the message, unless fn:error was given none), the value, the module; no line and column numbers
-    /// (where the error occurred in the stylesheet is not known).
+    /// description (the message, unless fn:error was given none), the value; the module and the line number of the
+    /// instruction the error came from when the error has that place (else the xsl:try's module and no line); no
+    /// column number.
     fn bind_error(t: &TryC, e: XPathError, ctx: &mut Ctx<'_>) {
-        let XPathError { code, code_namespace, message, detail, .. } = e;
+        let XPathError { code, code_namespace, message, detail, source, .. } = e;
         let uri = code_namespace.unwrap_or_else(|| ERR_NAMESPACE.to_owned());
         let prefix = if uri == ERR_NAMESPACE { "err" } else { "" };
         let (value, described) = match detail {
@@ -215,9 +216,13 @@ impl Transformer {
             None => (Vec::new(), true),
         };
         let description = if described { vec![Item::Atomic(Atomic::string(message))] } else { Vec::new() };
-        let module = t.module.iter().map(|m| Item::Atomic(Atomic::string(m.clone()))).collect();
+        let (module, line) = match source {
+            Some(s) if !s.module.is_empty() => (vec![Item::Atomic(Atomic::string(s.module.to_string()))], vec![Item::Atomic(Atomic::integer(crate::core::integer::Integer::from(i64::from(s.line))))]),
+            Some(s) => (Vec::new(), vec![Item::Atomic(Atomic::integer(crate::core::integer::Integer::from(i64::from(s.line))))]),
+            None => (t.module.iter().map(|m| Item::Atomic(Atomic::string(m.clone()))).collect(), Vec::new()),
+        };
         let code = vec![Item::Atomic(Atomic::qname(QNameValue { prefix: prefix.to_owned(), uri, local: code }))];
-        for (i, v) in [code, description, value, module, Vec::new(), Vec::new()].into_iter().enumerate() {
+        for (i, v) in [code, description, value, module, line, Vec::new()].into_iter().enumerate() {
             ctx.frame[t.slot + i] = v;
         }
     }

@@ -156,7 +156,7 @@ impl Transformer {
         // Section 8.3: an error here is not caught by an xsl:try around the reference.
         let result = self.outside(ctx, |s, ctx| s.global_value(decl, ctx)).map(Arc::new).map_err(|mut e| {
             e.from_global = true;
-            e
+            e.in_module(&decl.at.0, decl.at.1)
         });
         (ctx.item, ctx.position, ctx.size, ctx.rule, ctx.mode, ctx.frame, ctx.tunnel) = saved;
         ctx.state.end_global(g, result.as_ref().ok().cloned());

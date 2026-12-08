@@ -112,29 +112,34 @@ pub struct TransformOutcome {
 
 /// Why a piece of work failed. code: the error's name ("XTSE0010", "KXLM0003", "XML-WF" ...; "KXIO0001" when a
 /// file could not be read). text: the error as a line for a person - "<uri>:<line>:<column>: <message>" for a
-/// document that is not well-formed, "<code>: <message>" otherwise, with "<line>:<column>: " first when the error
-/// has a place in an expression.
+/// document that is not well-formed; "<module>:<line>: <code>: <message>" for an error with a place in the
+/// stylesheet (XPathError::describe); "<code>: <message>" for one with none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobError {
     pub code: String,
     pub text: String,
+    /// Where the error is, when that is known: the URI of the stylesheet module, or of the document that is not
+    /// well-formed, and the line in it (1-based); "" and 0 otherwise.
+    pub file: String,
+    pub line: u32,
 }
 
 impl JobError {
     /// A file that could not be read, or an input that is not there.
     pub(crate) fn input(text: impl Into<String>) -> Self {
-        Self { code: "KXIO0001".to_owned(), text: text.into() }
+        Self { code: "KXIO0001".to_owned(), text: text.into(), file: String::new(), line: 0 }
     }
 }
 
 impl From<XPathError> for JobError {
     fn from(e: XPathError) -> Self {
-        Self { text: e.describe(), code: e.code }
+        let (file, line) = e.source.as_deref().map(|s| (s.module.to_string(), s.line)).unwrap_or_default();
+        Self { text: e.describe(), code: e.code, file, line }
     }
 }
 
 impl From<XmlError> for JobError {
     fn from(e: XmlError) -> Self {
-        Self { text: e.describe(), code: e.code.to_owned() }
+        Self { text: e.describe(), code: e.code.to_owned(), file: e.uri.clone(), line: e.line }
     }
 }

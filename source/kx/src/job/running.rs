@@ -88,7 +88,7 @@ impl Job {
 }
 
 fn internal(code: &str, message: &str) -> JobError {
-    JobError { code: code.to_owned(), text: format!("{code}: {message}") }
+    JobError { code: code.to_owned(), text: format!("{code}: {message}"), file: String::new(), line: 0 }
 }
 
 impl Drop for Job {

@@ -221,7 +221,7 @@ impl TransformFn {
             },
             "stylesheet-text" | "package-text" => {
                 let text = string_option(options, option)?.unwrap_or_default();
-                let parsed = parse_document(text.as_bytes(), &ParseOptions { base_uri: given_base.clone().unwrap_or_default(), ..ParseOptions::default() });
+                let parsed = parse_document(text.as_bytes(), &ParseOptions { base_uri: given_base.clone().unwrap_or_default(), element_lines: true, ..ParseOptions::default() });
                 (parsed.map_err(|e| XPathError::new("FOXT0003", format!("{option} is not a well-formed XML document: {}", e.describe())))?, String::new())
             }
             _ => self.package(options)?,

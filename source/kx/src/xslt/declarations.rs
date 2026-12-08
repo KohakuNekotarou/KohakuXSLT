@@ -642,7 +642,7 @@ impl Compiler {
         }
         if let Some(fixed) = self.static_values.get(&(self.module, e)).cloned() {
             let value = Value { select: None, body: Vec::new(), as_type: None, base_uri: String::new() };
-            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true, library: self.instance != 0 });
+            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true, library: self.instance != 0, at: self.place_of(e) });
         }
         self.scope.clear();
         self.frame_size = 0;
@@ -661,7 +661,7 @@ impl Compiler {
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
         }
-        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true, library: self.instance != 0 })
+        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true, library: self.instance != 0, at: self.place_of(e) })
     }
 
     /// An xsl:function (section 10.3): its parameters (no default value, XTSE0760; a name twice, XTSE0580), the

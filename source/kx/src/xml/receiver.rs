@@ -22,6 +22,10 @@ pub const ATTR_IS_IDREFS: u8 = 2;
 pub trait Receiver {
     fn start_document(&mut self, base_uri: &str);
     fn end_document(&mut self);
+    /// Before start_element, when ParseOptions::element_lines asks for it: the line of the document (1-based) the
+    /// element's start tag begins in; for an element an entity's replacement text holds, the line of the reference
+    /// in the document.
+    fn element_line(&mut self, _line: u32) {}
     /// `declared_here`: the namespace declarations written on this element's start tag.
     fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]);
     /// After start_element, before the element's attributes, for an element whose start tag is in another external

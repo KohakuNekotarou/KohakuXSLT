@@ -188,6 +188,11 @@ pub(super) struct Compiler {
     /// By module: the elements [xsl:]use-when leaves out (section 3.13.1), with their content.
     pub(super) excluded: Vec<HashSet<u32>>,
     /// The stylesheet's modules (super::modules), and the one being read.
+    /// The URI of the module being read, as an error's place names it (Compiler::enter).
+    pub(super) module_name: Arc<str>,
+    /// The declaration being read: its module's URI and its line. An error that leaves Compiler::collect or
+    /// Compiler::stylesheet without a place is given this one.
+    pub(super) declaring: Option<(Arc<str>, u32)>,
     pub(super) modules: Vec<super::modules::Module>,
     pub(super) module: usize,
     /// The declaration being compiled: its import precedence, and the lowest precedence of the levels it imports.
@@ -345,6 +350,8 @@ impl Compiler {
             dynamic_evaluation: true,
             depth: 0,
             excluded: vec![HashSet::new()],
+            module_name: Arc::from(base_uri.as_str()),
+            declaring: None,
             modules: vec![super::modules::Module { doc: doc.clone(), base_uri }],
             module: 0,
             precedence: 0,
@@ -563,6 +570,26 @@ impl Compiler {
     /// unknown ones reported before anything is compiled, the named templates (the one of the highest import
     /// precedence of each name), the globals and functions declared, then each compiled in its module.
     pub(super) fn stylesheet(&mut self, root: u32, all: &[super::modules::Decl]) -> Result<Top, XPathError> {
+        let top = self.declarations(root, all);
+        self.at_declaration(top)
+    }
+
+    /// Element e's place: the URI of the module being read, and e's line in it.
+    pub(super) fn place_of(&self, e: u32) -> (Arc<str>, u32) {
+        (self.module_name.clone(), self.doc.line_of(e))
+    }
+
+    /// result, its error given the place of the declaration that was being read (Compiler::declaring) when it has
+    /// none of its own; no declaration is being read after it.
+    pub(super) fn at_declaration<T>(&mut self, result: Result<T, XPathError>) -> Result<T, XPathError> {
+        let declaring = self.declaring.take();
+        result.map_err(|e| match &declaring {
+            Some((module, line)) => e.in_module(module, *line),
+            None => e,
+        })
+    }
+
+    fn declarations(&mut self, root: u32, all: &[super::modules::Decl]) -> Result<Top, XPathError> {
         let xhtml_by_default = !version_one(self.attribute(root, "version"));
         let mut output = xslt_output_defaults();
         let mut output_method_given = false;
@@ -571,6 +598,7 @@ impl Compiler {
         let mut decls = Vec::with_capacity(all.len());
         for d in all {
             self.enter(d.module);
+            self.declaring = Some(self.place_of(d.element));
             if self.doc.kind_of(d.element) == NodeKind::Element
                 && let (XSLT_NAMESPACE, local) = self.name(d.element)
                 && !DECLARATIONS.contains(&local)
@@ -583,6 +611,7 @@ impl Compiler {
             }
             decls.push(*d);
         }
+        self.declaring = None;
         let decls = decls.as_slice();
         let mut global_context: Option<(ContextUse, Option<SeqTypeC>)> = None;
         let mut global_context_modules = HashSet::new();
@@ -598,6 +627,7 @@ impl Compiler {
         let mut index = self.bases.templates;
         for d in decls {
             self.enter(d.module);
+            self.declaring = Some(self.place_of(d.element));
             if d.simplified {
                 index += 1;
                 continue;
@@ -653,6 +683,7 @@ impl Compiler {
                 _ => {}
             }
         }
+        self.declaring = None;
         self.build.templates.resize_with(index, || None);
         self.template_names = winners(&named, "XTSE0660", "two templates are named")?;
         for (name, index) in &self.template_names {
@@ -674,8 +705,10 @@ impl Compiler {
         // and before anything of it refers to theirs.
         for d in &uses {
             self.enter(d.module);
+            self.declaring = Some(self.place_of(d.element));
             self.use_package(d)?;
         }
+        self.declaring = None;
         // The accumulators of this package go to the table after those of the packages it uses.
         self.accumulator_base = self.build.accumulators.len();
         self.enter(0);
@@ -685,6 +718,7 @@ impl Compiler {
         let mut accumulators: Vec<Option<super::accumulators::Accumulator>> = Vec::new();
         for d in decls {
             self.enter(d.module);
+            self.declaring = Some(self.place_of(d.element));
             (self.precedence, self.level_low) = (d.precedence, d.low);
             let child = d.element;
             if d.simplified {
@@ -753,6 +787,7 @@ impl Compiler {
                 _ => {}
             }
         }
+        self.declaring = None;
         self.overriding_declarations()?;
         let mut named_outputs = Vec::new();
         let build_tree = self.output_definitions(&outputs, &mut output, &mut output_method_given, &mut named_outputs)?.unwrap_or(!matches!(output.method, crate::serialize::params::Method::Json | crate::serialize::params::Method::Adaptive));
@@ -1290,7 +1325,18 @@ impl Compiler {
         // implementation-dependent).
         let unused: Vec<usize> = self.scope.get(mark..).unwrap_or_default().iter().filter(|l| !l.used).map(|l| l.slot).collect();
         if !unused.is_empty() {
-            body.retain(|i| !matches!(i, Instr::Variable { slot, .. } if unused.contains(slot)));
+            let mut kept = Vec::with_capacity(body.len());
+            for instruction in body {
+                if matches!(&instruction, Instr::Variable { slot, .. } if unused.contains(slot)) {
+                    // Its place goes with it: a body nothing is left of is empty.
+                    if matches!(kept.last(), Some(Instr::At(..))) {
+                        kept.pop();
+                    }
+                } else {
+                    kept.push(instruction);
+                }
+            }
+            body = kept;
         }
         if conditional {
             body = vec![Instr::Conditional(body)];
@@ -1338,29 +1384,40 @@ impl Compiler {
                     out.push(self.text_instruction(parent, &text)?);
                 }
                 NodeKind::Element => {
-                    if self.name(child).0 == XSLT_NAMESPACE {
-                        if let Some(instruction) = self.instruction(child)? {
-                            out.push(instruction);
+                    // Its place first: for an error in what it compiles to, and here for one in compiling it.
+                    let (module, line) = self.place_of(child);
+                    let compiled = self.element_instruction(child).map_err(|e| e.in_module(&module, line))?;
+                    if let Some(instruction) = compiled {
+                        if line != 0 {
+                            out.push(Instr::At(module, line));
                         }
-                    } else if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
-                        // An extension instruction (section 24.2). EXSLT's exsl:document is the one this processor
-                        // has, an xsl:result-document by the attributes the two share; another does its fallback.
-                        if self.name(child) == (super::functions::EXSLT_COMMON_NAMESPACE, "document") {
-                            out.push(self.result_document(child)?);
-                            continue;
-                        }
-                        out.push(match self.fallbacks(child)? {
-                            Some(body) => Instr::Block(body),
-                            None => Instr::Unavailable(format!("Q{{{}}}{}", self.name(child).0, self.name(child).1)),
-                        });
-                    } else {
-                        out.push(self.literal_element(child)?);
+                        out.push(instruction);
                     }
                 }
                 _ => {}
             }
         }
         Ok(out)
+    }
+
+    /// What an element in a sequence constructor compiles to: an instruction, an extension instruction or a literal
+    /// result element (None for an instruction that produces nothing).
+    fn element_instruction(&mut self, child: u32) -> Result<Option<Instr>, XPathError> {
+        if self.name(child).0 == XSLT_NAMESPACE {
+            return self.instruction(child);
+        }
+        if self.extensions[self.module] && self.extension_uris(child).iter().any(|u| u == self.name(child).0) {
+            // An extension instruction (section 24.2). EXSLT's exsl:document is the one this processor has, an
+            // xsl:result-document by the attributes the two share; another does its fallback.
+            if self.name(child) == (super::functions::EXSLT_COMMON_NAMESPACE, "document") {
+                return Ok(Some(self.result_document(child)?));
+            }
+            return Ok(Some(match self.fallbacks(child)? {
+                Some(body) => Instr::Block(body),
+                None => Instr::Unavailable(format!("Q{{{}}}{}", self.name(child).0, self.name(child).1)),
+            }));
+        }
+        Ok(Some(self.literal_element(child)?))
     }
 
     /// An attribute's value as owned text (so the compiler may go on borrowing itself).

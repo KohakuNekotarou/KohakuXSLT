@@ -17,7 +17,7 @@ use crate::xpath::resources::Resources;
 /// fragment identifier, the module embedded in it (embedded_module). XTSE0165 when there is none to be had.
 pub fn stylesheet_module_at(uri: &str, static_base: &str, resources: &Resources) -> Result<Arc<Document>, XPathError> {
     let (location, fragment) = uri.split_once('#').unwrap_or((uri, ""));
-    let doc = resources.load_document(location, static_base).map_err(|why| static_error("XTSE0165", format!("the module {location} cannot be read: {why}")))?;
+    let doc = resources.load_module(location, static_base).map_err(|why| static_error("XTSE0165", format!("the module {location} cannot be read: {why}")))?;
     if fragment.is_empty() { Ok(doc) } else { embedded_module(&doc, fragment) }
 }
 

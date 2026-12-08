@@ -95,6 +95,17 @@ pub struct XPathError {
     pub column: u32,
     pub detail: Option<ErrorDetail>,
     pub from_global: bool,
+    /// Where in a stylesheet the error is, when it is in one and that is known. line and column are another
+    /// place: where in an expression's text.
+    pub source: Option<Box<SourcePlace>>,
+}
+
+/// A place in a stylesheet: the module (its URI; "" for one that has none) and the line in it (1-based) that the
+/// element begins in - the instruction or declaration an error came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourcePlace {
+    pub module: Arc<str>,
+    pub line: u32,
 }
 
 impl XPathError {
@@ -105,7 +116,7 @@ impl XPathError {
 
     /// An error at `at`.
     pub fn at(code: impl Into<String>, message: impl Into<String>, at: Place) -> Self {
-        Self { code: code.into(), code_namespace: None, message: message.into(), line: at.line, column: at.column, detail: None, from_global: false }
+        Self { code: code.into(), code_namespace: None, message: message.into(), line: at.line, column: at.column, detail: None, from_global: false, source: None }
     }
 
     /// This error, given the place `at` if it has none.
@@ -117,13 +128,28 @@ impl XPathError {
         self
     }
 
-    /// "<line>:<column>: <code>: <message>" (the place left out when there is none).
-    pub fn describe(&self) -> String {
-        if self.line == 0 {
-            format!("{}: {}", self.code, self.message)
-        } else {
-            format!("{}:{}: {}: {}", self.line, self.column, self.code, self.message)
+    /// This error, in line line of the stylesheet module module if it has no such place yet (the innermost element
+    /// that gives one names it); as it is when the line is not known (0).
+    pub fn in_module(mut self, module: &Arc<str>, line: u32) -> Self {
+        if self.source.is_none() && line != 0 {
+            self.source = Some(Box::new(SourcePlace { module: module.clone(), line }));
         }
+        self
+    }
+
+    /// With a place in a stylesheet: "<module>:<line>: <code>: <message>" ("line <line>: ..." for a module without
+    /// a URI), and " (<line>:<column> in the expression)" after it when the place in an expression is known too.
+    /// Without one: "<line>:<column>: <code>: <message>", the place in the expression (left out when there is none).
+    pub fn describe(&self) -> String {
+        let Some(source) = &self.source else {
+            return if self.line == 0 { format!("{}: {}", self.code, self.message) } else { format!("{}:{}: {}: {}", self.line, self.column, self.code, self.message) };
+        };
+        let mut text = if source.module.is_empty() { format!("line {}: ", source.line) } else { format!("{}:{}: ", source.module, source.line) };
+        text += &format!("{}: {}", self.code, self.message);
+        if self.line != 0 {
+            text += &format!(" ({}:{} in the expression)", self.line, self.column);
+        }
+        text
     }
 }
 
@@ -149,5 +175,20 @@ mod tests {
         // A place, once given, stays.
         assert_eq!(placed.placed(Place { line: 9, column: 9 }).line, 2);
         assert_eq!(XPathError::at("XPST0003", "x", Place { line: 1, column: 3 }).column, 3);
+    }
+
+    #[test]
+    fn a_source_place_comes_first() {
+        let module: Arc<str> = Arc::from("file:///s/a.xsl");
+        let e = XPathError::new("XTSE0010", "bad").in_module(&module, 12);
+        assert_eq!(e.describe(), "file:///s/a.xsl:12: XTSE0010: bad");
+        // The innermost place stays.
+        assert_eq!(e.in_module(&Arc::from("file:///s/b.xsl"), 3).describe(), "file:///s/a.xsl:12: XTSE0010: bad");
+        // The place in the expression's text comes after, and is no line of the module.
+        let e = XPathError::at("XPST0003", "x", Place { line: 1, column: 3 }).in_module(&module, 12);
+        assert_eq!(e.describe(), "file:///s/a.xsl:12: XPST0003: x (1:3 in the expression)");
+        // A module without a name; a line that is not known.
+        assert_eq!(XPathError::new("XTSE0010", "bad").in_module(&Arc::from(""), 12).describe(), "line 12: XTSE0010: bad");
+        assert_eq!(XPathError::new("XTSE0010", "bad").in_module(&module, 0).source, None);
     }
 }

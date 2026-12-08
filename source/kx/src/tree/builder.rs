@@ -23,11 +23,13 @@ pub struct TreeBuilder {
     held_space: String,
     /// Offsets into the document's text are 32-bit: past 4GB the build fails.
     too_large: bool,
+    /// The line given for the element that comes next (0: none).
+    next_line: u32,
 }
 
 impl Default for TreeBuilder {
     fn default() -> Self {
-        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false }
+        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false, next_line: 0 }
     }
 }
 
@@ -175,6 +177,10 @@ impl Receiver for TreeBuilder {
         self.open.push(Open { index, last_child: Document::NONE });
     }
 
+    fn element_line(&mut self, line: u32) {
+        self.next_line = line;
+    }
+
     fn end_document(&mut self) {
         self.flush_text();
         self.open.pop();
@@ -184,6 +190,10 @@ impl Receiver for TreeBuilder {
         self.flush_text();
         let name = self.intern(name);
         let index = self.add_node(NodeKind::Element, name, "");
+        if self.next_line != 0 {
+            self.doc.lines.push((index, self.next_line));
+            self.next_line = 0;
+        }
         let first_namespace = self.doc.namespaces.len() as u32;
         for d in declared_here {
             let binding = NamespaceBinding { prefix: self.doc.names.allocate_prefix(&d.prefix), uri: self.doc.names.allocate_uri(&d.uri) };

@@ -49,7 +49,7 @@ pub(crate) fn module_options(modules: &[(&str, &str)]) -> CompileOptions {
     let mut resources = crate::xpath::resources::Resources::none();
     for (name, text) in modules {
         let uri = crate::core::uri::resolve_reference(name, MAIN_URI).unwrap_or_default();
-        let options = ParseOptions { base_uri: uri.clone(), ..ParseOptions::default() };
+        let options = ParseOptions { base_uri: uri.clone(), element_lines: true, ..ParseOptions::default() };
         let doc = parse_document(text.as_bytes(), &options).expect("the module parses");
         resources.documents.insert(uri, doc);
     }
@@ -115,7 +115,8 @@ fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure
 }
 
 pub(crate) fn run_full_in(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool, setup: impl FnOnce(&mut DynamicContext)) -> String {
-    let doc = match parse_document(xsl.as_bytes(), &ParseOptions::default()) {
+    // With the lines of its elements, as a stylesheet module is read: every test runs with the places in it.
+    let doc = match parse_document(xsl.as_bytes(), &ParseOptions { element_lines: true, ..ParseOptions::default() }) {
         Ok(d) => d,
         Err(e) => return format!("XML: {}", e.describe()),
     };
@@ -149,7 +150,7 @@ fn code_of(e: &crate::core::error::XPathError) -> String {
     }
 }
 
-fn describe(results: &super::Results) -> String {
+pub(crate) fn describe(results: &super::Results) -> String {
     {
         match results.principal.as_slice() {
             [Item::Node(n)] if n.kind() == crate::tree::NodeKind::Document => serialize_node(n, &SerializeOptions { omit_xml_declaration: true }),

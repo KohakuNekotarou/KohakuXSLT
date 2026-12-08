@@ -357,3 +357,34 @@ fn tree_subtree_of_a_parentless_element() {
     let inner = sub.first_child_of(root.index);
     assert_eq!((sub.depth_of(inner), sub.parent_of(inner)), (2, root.index));
 }
+
+// ---- the lines of elements
+
+const LINED: &str = "<!DOCTYPE a [<!ENTITY e \"<f/><g/>\">]>\n<a>\n  <b x='1'\n     y='2'/>\r\n<c/>\r<d>&e;</d>\n</a>";
+
+fn element_lines(doc: &Document) -> Vec<u32> {
+    (0..doc.node_count() as u32).filter(|&i| doc.kind_of(i) == NodeKind::Element).map(|i| doc.line_of(i)).collect()
+}
+
+#[test]
+fn element_lines_are_kept_when_asked() {
+    let doc = parse_document(LINED.as_bytes(), &ParseOptions { element_lines: true, ..ParseOptions::default() }).unwrap();
+    // a, b (its start tag begins in line 3), c (after a CRLF), d (after a CR), and f and g of the entity: the line of
+    // the reference.
+    assert_eq!(element_lines(&doc), [2, 3, 5, 6, 6, 6]);
+    // No other node has one.
+    assert_eq!(doc.line_of(0), 0);
+    // A copy keeps them: without the text nodes, and d alone.
+    let keep: Vec<bool> = (0..doc.node_count() as u32).map(|i| doc.kind_of(i) != NodeKind::Text).collect();
+    assert_eq!(element_lines(&doc.without(&keep).0), [2, 3, 5, 6, 6, 6]);
+    let d = (0..doc.node_count() as u32).filter(|&i| doc.kind_of(i) == NodeKind::Element).nth(3).unwrap();
+    assert_eq!(element_lines(&doc.subtree(d, "")), [6, 6, 6]);
+}
+
+#[test]
+fn a_document_read_without_lines_is_no_larger() {
+    let plain = parse(LINED);
+    assert_eq!(element_lines(&plain), [0; 6]);
+    let lined = parse_document(LINED.as_bytes(), &ParseOptions { element_lines: true, ..ParseOptions::default() }).unwrap();
+    assert_eq!(lined.bytes() - plain.bytes(), 6 * 8);
+}

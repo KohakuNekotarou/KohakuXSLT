@@ -110,6 +110,8 @@ mod tests_sort;
 #[cfg(test)]
 mod tests_static;
 #[cfg(test)]
+mod tests_error_places;
+#[cfg(test)]
 mod tests_templates;
 #[cfg(test)]
 mod tests_transform_fn;

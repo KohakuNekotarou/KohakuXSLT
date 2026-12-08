@@ -28,6 +28,11 @@ pub(crate) fn options(base_uri: &str, host: &Host, as_written: bool) -> ParseOpt
     }
 }
 
+/// options for a stylesheet module: as it is written, and with the lines of its elements, which its errors name.
+pub(crate) fn stylesheet_options(base_uri: &str, host: &Host) -> ParseOptions {
+    ParseOptions { element_lines: true, ..options(base_uri, host, true) }
+}
+
 /// The document in an XML file (any encoding the parser knows), external DTDs and entities read from files; the
 /// error as copy_xml_file gives it.
 pub fn read_document(path: &str, host: &Host) -> Result<Arc<Document>, String> {
@@ -52,7 +57,7 @@ pub fn read_stylesheet_document(path: &str, host: &Host) -> Result<Arc<Document>
     let bytes = read_file(path)?;
     let path = std::path::Path::new(path);
     let uri = crate::host::file_uri_of(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-    parse_document(&bytes, &options(&uri, host, true)).map_err(|e| e.describe())
+    parse_document(&bytes, &stylesheet_options(&uri, host)).map_err(|e| e.describe())
 }
 
 /// read_source_document for a document in memory: bytes (any encoding the parser knows) with base_uri as its base

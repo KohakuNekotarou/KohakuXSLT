@@ -141,6 +141,18 @@ pub(super) struct Ctx<'a> {
     pub(super) breaking: bool,
 }
 
+/// The place a sequence constructor gives for the instruction being evaluated (Instr::At): the module's URI and the
+/// line.
+pub(super) type Place<'a> = Option<(&'a Arc<str>, u32)>;
+
+/// e, in the stylesheet at at when it has no place there yet.
+pub(super) fn located(e: XPathError, at: Place<'_>) -> XPathError {
+    match at {
+        Some((module, line)) => e.in_module(module, line),
+        None => e,
+    }
+}
+
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
         let (build_tree, allow_transform) = (stylesheet.build_tree, stylesheet.allow_transform);
@@ -727,9 +739,23 @@ impl Transformer {
         Self::simple_strings(&items.items)
     }
 
-    /// Evaluates the sequence constructor body, writing to out.
+    /// Evaluates the sequence constructor body, writing to out. An error that has no place in the stylesheet yet is
+    /// given the place of the instruction that was being evaluated (Instr::At).
     pub(super) fn body(&self, body: &[Instr], ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let mut at = None;
+        match self.instructions(body, ctx, out, &mut at) {
+            Err(e) => Err(located(e, at)),
+            done => done,
+        }
+    }
+
+    /// body's instructions one after another; at: the place of the one being evaluated, when the body says it.
+    fn instructions<'b>(&self, body: &'b [Instr], ctx: &mut Ctx<'_>, out: &mut dyn Out, at: &mut Place<'b>) -> Result<(), XPathError> {
         for instruction in body {
+            if let Instr::At(module, line) = instruction {
+                *at = Some((module, *line));
+                continue;
+            }
             ctx.dc.tick()?;
             match instruction {
                 Instr::Text(t) => out.text(t)?,
@@ -988,6 +1014,8 @@ impl Transformer {
             Instr::SourceDocument(sd) => self.source_document(sd, ctx, out)?,
             Instr::Try(t) => self.try_instruction(t, ctx, out)?,
             Instr::Assert(a) => self.assert(a, ctx)?,
+            // Transformer::body takes it itself.
+            Instr::At(..) => {}
             Instr::Conditional(body) => self.conditional(body, ctx, out)?,
             // Only in an Instr::Conditional, which evaluates them itself.
             Instr::OnEmpty(ending) | Instr::OnNonEmpty(ending) => self.ending(ending, ctx, out)?,
