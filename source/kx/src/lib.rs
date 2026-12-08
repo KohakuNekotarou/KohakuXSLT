@@ -7,6 +7,7 @@ pub mod collation;
 pub mod core;
 pub mod format;
 pub mod host;
+pub mod job;
 pub mod json;
 pub mod query;
 pub mod regex;

@@ -18,7 +18,7 @@ pub struct Host {
 
 /// as_written: the document as it is written, white space in element content kept (a copy of it); otherwise the
 /// data model's tree, a transformation's source.
-fn options(base_uri: &str, host: &Host, as_written: bool) -> ParseOptions {
+pub(crate) fn options(base_uri: &str, host: &Host, as_written: bool) -> ParseOptions {
     ParseOptions {
         base_uri: base_uri.to_owned(),
         decoder: host.decoder.clone(),

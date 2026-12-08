@@ -1,0 +1,135 @@
+//! One piece of work for a host, start to end in one execution scope: a transformation that reads its stylesheet
+//! and its source, compiles, runs and serializes under one deadline and one count of bytes made.
+
+mod transform;
+
+pub use transform::transform;
+
+use std::sync::Arc;
+
+use crate::api::Host;
+use crate::collation::Collations;
+use crate::core::error::{XPathError, XmlError};
+use crate::xdm::item::{QNameValue, Sequence};
+use crate::xpath::Limits;
+use crate::xslt::Initial;
+
+#[cfg(test)]
+mod tests;
+
+/// Where a transformation's stylesheet is.
+#[derive(Clone, Debug)]
+pub enum StylesheetSource {
+    /// The file at the path.
+    File(String),
+    /// The one the source document names for itself (an xml-stylesheet processing instruction).
+    Associated,
+}
+
+/// A transformation's source document.
+#[derive(Clone, Debug)]
+pub enum SourceInput {
+    /// The file at the path.
+    File(String),
+    /// A document in memory (any encoding the parser knows): base_uri is its base URI and its document URI.
+    Bytes { bytes: Arc<[u8]>, base_uri: String },
+}
+
+/// A transformation to run.
+#[derive(Clone)]
+pub struct TransformRequest {
+    pub stylesheet: StylesheetSource,
+    /// The global context item and the initial match selection, when there is one.
+    pub source: Option<SourceInput>,
+    /// The stylesheet parameters' values, and the static ones'.
+    pub params: Vec<(QNameValue, Sequence)>,
+    pub static_params: Vec<(QNameValue, Sequence)>,
+    pub initial: Initial,
+    /// The files of the packages xsl:use-package may name.
+    pub packages: Vec<String>,
+    /// Whether xsl:assert is evaluated.
+    pub assertions: bool,
+    /// The principal result's URI, which xsl:result-document's href is resolved against; "" for none.
+    pub base_output_uri: String,
+    /// Whether xsl:evaluate and fn:transform are there.
+    pub dynamic_evaluation: bool,
+    pub allow_transform: bool,
+    /// The limits of the whole of it: reading, compiling, running and serializing.
+    pub limits: Limits,
+    pub host: Host,
+    pub collations: Arc<Collations>,
+    pub implicit_timezone: i16,
+}
+
+impl TransformRequest {
+    /// A request for the stylesheet with nothing else said: no source, no parameters, no limits but the defaults.
+    pub fn new(stylesheet: StylesheetSource) -> Self {
+        Self {
+            stylesheet,
+            source: None,
+            params: Vec::new(),
+            static_params: Vec::new(),
+            initial: Initial::Default,
+            packages: Vec::new(),
+            assertions: false,
+            base_output_uri: String::new(),
+            dynamic_evaluation: true,
+            allow_transform: true,
+            limits: Limits::default(),
+            host: Host::default(),
+            collations: Arc::default(),
+            implicit_timezone: 0,
+        }
+    }
+}
+
+/// A result serialized: its URI, the encoding its output definition names, and its text before that encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Serialized {
+    pub uri: String,
+    pub encoding: String,
+    pub text: String,
+}
+
+/// What a transformation gave.
+pub struct TransformOutcome {
+    /// The principal result as the transformation made it.
+    pub principal: Sequence,
+    pub principal_text: Serialized,
+    /// The secondary results, in the order they were made.
+    pub secondary: Vec<Serialized>,
+    /// The messages xsl:message wrote, each as its string value, and whether it was a terminating one.
+    pub messages: Vec<(String, bool)>,
+    pub warnings: Vec<String>,
+    /// The bytes the whole of it counted (0 when Limits::max_bytes is 0).
+    pub bytes_made: u64,
+}
+
+/// Why a piece of work failed. code: the error's name ("XTSE0010", "KXLM0003", "XML-WF" ...; "KXIO0001" when a
+/// file could not be read). text: the error as a line for a person - "<uri>:<line>:<column>: <message>" for a
+/// document that is not well-formed, "<code>: <message>" otherwise, with "<line>:<column>: " first when the error
+/// has a place in an expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobError {
+    pub code: String,
+    pub text: String,
+}
+
+impl JobError {
+    /// A file that could not be read, or an input that is not there.
+    pub(crate) fn input(text: impl Into<String>) -> Self {
+        Self { code: "KXIO0001".to_owned(), text: text.into() }
+    }
+}
+
+impl From<XPathError> for JobError {
+    fn from(e: XPathError) -> Self {
+        Self { text: e.describe(), code: e.code }
+    }
+}
+
+impl From<XmlError> for JobError {
+    fn from(e: XmlError) -> Self {
+        Self { text: e.describe(), code: e.code.to_owned() }
+    }
+}

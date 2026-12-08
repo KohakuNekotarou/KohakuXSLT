@@ -116,6 +116,7 @@ mod tests_rest;
 
 pub use associated::{associated_module, associated_stylesheet};
 pub use compile::{CompileOptions, compile};
+pub(crate) use compile::compile_within;
 pub use embedded::{embedded_module, stylesheet_module_at};
 pub use packages::{MAX_INSTANCES, MAX_USE_DEPTH, PackageSource};
 pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};

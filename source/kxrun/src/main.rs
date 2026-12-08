@@ -13,7 +13,8 @@
 //!                                 package the stylesheet's xsl:use-package can name; --associated runs the
 //!                                 stylesheet the document names with an xml-stylesheet processing instruction;
 //!                                 --limit-mb stops a run that makes more megabytes than n (without it nothing is
-//!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it)
+//!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it):
+//!                                 reading, compiling, running and serializing together
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -22,6 +23,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use kx::api::Host;
+use kx::job::{SourceInput, StylesheetSource, TransformRequest};
 use kx::tree::NodeRef;
 use kx::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use kx::xdm::types::Type;
@@ -191,76 +193,43 @@ fn secondary_path(out_file: &Path, uri: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Compiles the stylesheet and runs it with the document at xml_path as the global context item; with assertions,
-/// xsl:assert is evaluated. Without out, prints the principal result serialized, and on the standard error the URIs
-/// of the secondary results, which are not written; with out, writes the principal result to it and each secondary
+/// Compiles the stylesheet and runs it with the document at xml_path as the global context item (kx::job, under one
+/// time limit and one count of bytes for all of it); with assertions, xsl:assert is evaluated. Without out, prints
+/// the principal result serialized, and on the standard error the URIs of the secondary results, which are not
+/// written; with out, writes the principal result to it and each secondary
 /// result to secondary_path, and prints the paths - every result serialized and placed before any is written, so
 /// that one that cannot be leaves nothing written.
 fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static_params: Params, options: &XsltOptions) -> ExitCode {
-    let host = host();
     let encode = |name: &str, text: &str| kx::serialize::encoding::encode(name, text).map_err(|e| e.describe());
     let result = (|| -> Result<Vec<String>, String> {
-        let resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
-        let mut source = None;
-        let (doc, base_uri) = match stylesheet {
-            Some(stylesheet) => (kx::api::read_stylesheet_document(stylesheet, &host)?, file_uri(Path::new(stylesheet))),
-            None => {
-                let document = kx::api::read_source_document(xml_path.ok_or("no document")?, &host)?;
-                let module = kx::xslt::associated_module(&document, &resources).map_err(|e| e.describe())?;
-                let module = module.ok_or("the document names no XSLT stylesheet (an xml-stylesheet processing instruction before its outermost element)")?;
-                source = Some(document);
-                let base_uri = module.base_uri().to_owned();
-                (module, base_uri)
-            }
-        };
-        let mut packages = Vec::new();
-        for path in &options.packages {
-            let doc = kx::api::read_stylesheet_document(&path.to_string_lossy(), &host)?;
-            packages.push(kx::xslt::PackageSource { doc, base_uri: file_uri(path), name: None, version: None });
+        let mut request = TransformRequest::new(stylesheet.map_or(StylesheetSource::Associated, |path| StylesheetSource::File(path.to_owned())));
+        request.source = xml_path.map(|path| SourceInput::File(path.to_owned()));
+        request.params = params;
+        request.static_params = static_params;
+        request.packages = options.packages.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        request.assertions = options.assertions;
+        if let Some(out) = &options.out {
+            request.base_output_uri = file_uri(out);
         }
-        // The compilation and the run each under the limits given.
-        let limits = kx::xpath::Limits {
+        request.limits = kx::xpath::Limits {
             time_limit_ms: options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000)),
             max_bytes: options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20)),
             ..kx::xpath::Limits::default()
         };
-        let compile_options = kx::xslt::CompileOptions { base_uri, resources, static_params, packages, limits: limits.clone(), ..kx::xslt::CompileOptions::default() };
-        let compiled = kx::xslt::compile(&doc, &compile_options).map_err(|e| e.describe())?;
-        let mut transformer = kx::xslt::Transformer::new(compiled);
-        transformer.params = params;
-        transformer.assertions = options.assertions;
-        if let Some(out) = &options.out {
-            transformer.base_output_uri = file_uri(out);
-        }
-        if let Some(path) = xml_path {
-            let source = match source {
-                Some(read) => read,
-                None => kx::api::read_source_document(path, &host)?,
-            };
-            transformer.global_context_item = Some(Item::Node(NodeRef::root(&source)));
-        }
-        let mut dc = DynamicContext::default();
-        dc.resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
-        // fn:transform may name the packages given (package-name).
-        dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: compile_options.packages.clone(), ..kx::xslt::TransformFn::default() }));
-        dc.limits = limits;
-        dc.implicit_timezone = kx_win::local_timezone_minutes();
-        dc.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
-        let results = transformer.run(&mut dc).map_err(|e| e.describe())?;
-        let principal = transformer.serialize(&results, &mut dc).map_err(|e| e.describe())?;
+        request.host = host();
+        request.implicit_timezone = kx_win::local_timezone_minutes();
+        request.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
+        let outcome = kx::job::transform(&request).map_err(|e| e.text)?;
         let Some(out) = &options.out else {
-            for s in &results.secondary {
+            for s in &outcome.secondary {
                 note(&format!("not written (no --out): {}", s.uri));
             }
-            return Ok(vec![principal]);
+            return Ok(vec![outcome.principal_text.text]);
         };
-        let format = results.principal_format.clone().unwrap_or_else(|| transformer.output_format());
         let out_path = kx::host::lexically_normal(&std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?);
-        let mut files = vec![(out_path, encode(&format.params.encoding, &principal)?)];
-        for s in &results.secondary {
-            let path = secondary_path(out, &s.uri)?;
-            let text = transformer.serialize_secondary(s, &mut dc).map_err(|e| e.describe())?;
-            files.push((path, encode(&s.format.params.encoding, &text)?));
+        let mut files = vec![(out_path, encode(&outcome.principal_text.encoding, &outcome.principal_text.text)?)];
+        for s in &outcome.secondary {
+            files.push((secondary_path(out, &s.uri)?, encode(&s.encoding, &s.text)?));
         }
         // Two URIs can name one file: Windows does not tell case apart.
         let mut seen = std::collections::HashSet::new();
