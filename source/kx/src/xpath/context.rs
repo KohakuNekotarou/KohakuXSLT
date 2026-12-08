@@ -165,43 +165,8 @@ pub type TraceSink = Box<dyn FnMut(&str) + Send>;
 /// Steps of work between looks at the clock and the cancel flag.
 const TICKS_PER_CHECK: u32 = 1024;
 
-/// The KXLM0003 error: what an evaluation would make passes Limits::max_bytes.
-pub(crate) fn bytes_limit_error(max_bytes: u64) -> XPathError {
-    XPathError::new("KXLM0003", format!("the evaluation would make more than the limit of {max_bytes} bytes"))
-}
-
-/// A handle on an evaluation's count of the bytes it makes (Limits::max_bytes), for what builds without the dynamic
-/// context at hand: what it counts, DynamicContext::charge has counted, and the other way round.
-#[derive(Clone, Debug)]
-pub struct Meter {
-    made: Arc<AtomicU64>,
-    max_bytes: u64,
-}
-
-impl Meter {
-    /// A meter that counts nothing.
-    pub fn none() -> Self {
-        Self { made: Arc::default(), max_bytes: 0 }
-    }
-
-    /// Whether anything is counted.
-    pub fn counts(&self) -> bool {
-        self.max_bytes != 0
-    }
-
-    /// Counts bytes made: KXLM0003, counting nothing, when they would pass the limit (0: nothing is counted).
-    pub fn charge(&self, bytes: u64) -> Result<(), XPathError> {
-        if self.max_bytes == 0 {
-            return Ok(());
-        }
-        let made = self.made.load(Ordering::Relaxed);
-        if bytes > self.max_bytes.saturating_sub(made) {
-            return Err(bytes_limit_error(self.max_bytes));
-        }
-        self.made.store(made + bytes, Ordering::Relaxed);
-        Ok(())
-    }
-}
+pub use crate::core::meter::Meter;
+pub(crate) use crate::core::meter::bytes_limit_error;
 
 #[derive(Default)]
 pub struct DynamicContext {
@@ -222,6 +187,8 @@ pub struct DynamicContext {
     ticks: u32,
     /// The bytes the evaluation has made so far (Limits::max_bytes); its meters count into it.
     made: Arc<AtomicU64>,
+    /// A limit passed where no error could be returned (charge_late): what the next tick returns.
+    over: Option<XPathError>,
     deadline: Option<Instant>,
     /// Evaluations under way (one may start another).
     evaluations: u32,
@@ -318,6 +285,9 @@ impl DynamicContext {
             Some(answer) => answer.clone(),
             None => {
                 let answer = self.resources.load_document(absolute_uri, static_base);
+                if let Ok(doc) = &answer {
+                    self.charge_late(doc.bytes());
+                }
                 self.loaded_documents.insert(absolute_uri.to_owned(), answer.clone());
                 answer
             }
@@ -325,7 +295,12 @@ impl DynamicContext {
         let (Ok(doc), Some(filter)) = (&answer, &self.document_filter) else {
             return answer;
         };
-        let doc = filter(doc.clone());
+        let filtered = filter(doc.clone());
+        // A filter that changes a document makes another.
+        if !Arc::ptr_eq(&filtered, doc) {
+            self.charge_late(filtered.bytes());
+        }
+        let doc = filtered;
         self.filtered_documents.entry(self.document_filter_id).or_default().insert(absolute_uri.to_owned(), doc.clone());
         Ok(doc)
     }
@@ -383,6 +358,9 @@ impl DynamicContext {
             return answer.clone();
         }
         let answer = self.resources.load_text(absolute_uri, static_base).map(Arc::new);
+        if let Ok(text) = &answer {
+            self.charge_late(text.bytes.len() as u64);
+        }
         self.loaded_texts.insert(absolute_uri.to_owned(), answer.clone());
         answer
     }
@@ -573,6 +551,9 @@ impl DynamicContext {
 
     /// Counts a step of work: every so often looks at the clock and the cancel flag (KXLM0002).
     pub fn tick(&mut self) -> Result<(), XPathError> {
+        if let Some(e) = &self.over {
+            return Err(e.clone());
+        }
         self.ticks += 1;
         if self.ticks >= TICKS_PER_CHECK { self.check_time() } else { Ok(()) }
     }
@@ -617,9 +598,25 @@ impl DynamicContext {
         self.meter().charge(bytes)
     }
 
+    /// Counts bytes that are made already, where no error can be returned (a resource read and kept): past the limit
+    /// the evaluation ends at its next tick.
+    fn charge_late(&mut self, bytes: u64) {
+        if let Err(e) = self.charge(bytes)
+            && self.over.is_none()
+        {
+            self.over = Some(e);
+        }
+    }
+
+    /// The limit passed where no error could be returned (charge_late), if one was: an evaluation that ends without
+    /// another tick ends with it all the same.
+    pub(crate) fn late(&self) -> Result<(), XPathError> {
+        self.over.clone().map_or(Ok(()), Err)
+    }
+
     /// A handle on this count, as the limit is now.
     pub fn meter(&self) -> Meter {
-        Meter { made: self.made.clone(), max_bytes: self.limits.max_bytes }
+        Meter::new(self.made.clone(), self.limits.max_bytes)
     }
 
     /// Counts the bytes of items made (sequence_bytes); when nothing is counted, not even what they come to.
@@ -678,6 +675,7 @@ impl DynamicContext {
         if self.evaluations == 0 {
             self.ticks = 0;
             self.made.store(0, Ordering::Relaxed);
+            self.over = None;
             self.call_depth = 0;
             self.item_calls = 0;
             self.transform_depth = 0;

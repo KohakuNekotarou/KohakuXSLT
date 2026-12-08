@@ -5,6 +5,7 @@ pub mod decimal;
 pub mod double;
 pub mod error;
 pub mod integer;
+pub mod meter;
 pub mod uri;
 pub mod utf8;
 pub mod xmlchars;

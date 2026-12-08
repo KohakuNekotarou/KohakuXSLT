@@ -16,8 +16,9 @@ use crate::xml::{ATTR_IS_ID, Name, NamespaceDecl, Receiver, XML_NAMESPACE};
 
 type R = Result<(), XPathError>;
 
-/// What a tree takes beside what is written into it, roughly (Limits::max_bytes).
-pub(crate) const TREE_BYTES: u64 = 256;
+/// What a tree takes beside what Document::bytes sees of it, roughly (Limits::max_bytes): a tree of one small node
+/// was measured at about 2,100 bytes, 500 of them seen.
+pub(crate) const TREE_BYTES: u64 = 1500;
 
 /// What an attribute or a namespace node held for a start tag takes beside its characters, roughly.
 const HELD_BYTES: usize = 64;
@@ -185,20 +186,20 @@ impl TreeOut {
     /// An attribute node without a parent (section 11.3): a document of its own that holds no tree node. A name in a
     /// namespace is given a prefix when it has none.
     pub(crate) fn parentless_attribute(name: &OutName, value: &str, meter: &Meter) -> Result<NodeRef, XPathError> {
-        meter.charge(TREE_BYTES + (HELD_BYTES + name.uri.len() + name.local.len() + value.len()) as u64)?;
         let mut builder = TreeBuilder::default();
         let prefix = if name.prefix.is_empty() && !name.uri.is_empty() { "ns0" } else { name.prefix.as_str() };
         let (value, flags) = if is_xml_id(name) { (id_value(value), ATTR_IS_ID) } else { (value.to_owned(), 0) };
         builder.parentless_attribute(Name { prefix, uri: &name.uri, local: &name.local }, &value, flags);
+        meter.charge(TREE_BYTES + builder.bytes())?;
         let doc = builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))?;
         Ok(NodeRef::attribute(&doc, 0))
     }
 
     /// A namespace node without a parent (section 11.7): a document of its own that holds no tree node.
     pub(crate) fn parentless_namespace(prefix: &str, uri: &str, meter: &Meter) -> Result<NodeRef, XPathError> {
-        meter.charge(TREE_BYTES + (HELD_BYTES + prefix.len() + uri.len()) as u64)?;
         let mut builder = TreeBuilder::default();
         let code = builder.parentless_namespace(prefix, uri);
+        meter.charge(TREE_BYTES + builder.bytes())?;
         let doc = builder.take().map_err(|e| XPathError::new("KXLM0001", e.describe()))?;
         Ok(NodeRef { doc, index: Document::NONE, slot: -2 - code as i32 })
     }

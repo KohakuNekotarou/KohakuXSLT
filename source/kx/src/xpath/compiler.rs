@@ -721,5 +721,5 @@ pub fn evaluate_with_focus(expr: &CompiledXPath, dc: &mut DynamicContext, focus:
     let saved_slots = dc.begin_evaluation(expr.slot_count)?;
     let result = expr.root.evaluate(dc, focus);
     dc.end_evaluation(saved_slots);
-    result
+    result.and_then(|value| dc.late().map(|()| value))
 }

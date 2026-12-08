@@ -12,7 +12,7 @@ use super::options::option_value;
 use super::sequence_types::SeqTypeC;
 use crate::core::error::XPathError;
 use crate::serialize::params::{ExpandedName, Method, OUTPUT_NAMESPACE, PARAMETER_NAMES, is_encoding_name};
-use crate::serialize::{SerializationParams, serialize};
+use crate::serialize::{SerializationParams, serialize_metered};
 use crate::xdm::item::{Atomic, Item, Sequence, string_value};
 use crate::xdm::map::MapItem;
 use crate::xdm::types::Type;
@@ -206,7 +206,8 @@ fn parameters(arg: Option<&Sequence>) -> Result<SerializationParams, XPathError>
 
 fn serialize_value(call: &mut CallContext<'_>, a: &Args) -> Result<Sequence, XPathError> {
     let params = parameters(a.get(1))?;
-    let text = serialize(&a[0], &params, &mut || call.dynamic.tick())?;
+    let meter = call.dynamic.meter();
+    let text = serialize_metered(&a[0], &params, &mut || call.dynamic.tick(), &meter)?;
     Ok(string_of(text, Type::String))
 }
 

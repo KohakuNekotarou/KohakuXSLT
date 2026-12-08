@@ -153,7 +153,8 @@ impl Transformer {
         if build_tree && let Some(separator) = separator {
             let mut items = SequenceOut::marking(true, &ctx.dc.meter());
             write(self, ctx, &mut items)?;
-            let normal = crate::serialize::normalize::normalize(&items.items, Some(separator), &mut || ctx.dc.tick())?;
+            let meter = ctx.dc.meter();
+            let normal = crate::serialize::normalize::normalize(&items.items, Some(separator), &mut || ctx.dc.tick(), &meter)?;
             let mut tree = TreeOut::final_result(base_uri, &ctx.dc.meter());
             for n in &normal {
                 match n {

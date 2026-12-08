@@ -60,3 +60,51 @@ fn encodings_give_their_bytes() {
     assert_eq!(encode("ISO-8859-1", "\u{100}").unwrap_err().code, "SERE0008");
     assert_eq!(encode("x-unknown", "a").unwrap_err().code, "SESU0007");
 }
+
+/// The code of the error serializing items as params ask gives under a limit of max_bytes, or the length written.
+fn metered(items: &[Item], params: &SerializationParams, max_bytes: u64) -> Result<usize, String> {
+    let mut dc = crate::xpath::DynamicContext::default();
+    dc.limits.max_bytes = max_bytes;
+    let written = serialize_metered(items, params, &mut || Ok(()), &dc.meter()).map(|s| s.len()).map_err(|e| e.code);
+    assert!(dc.bytes_made() <= max_bytes);
+    written
+}
+
+fn methods() -> [SerializationParams; 4] {
+    [Method::Xml, Method::Text, Method::Json, Method::Adaptive].map(|method| SerializationParams { method, ..SerializationParams::default() })
+}
+
+#[test]
+fn serialized_output_is_counted() {
+    let doc = parse_document(format!("<r>{}</r>", "<e>text</e>".repeat(10_000)).as_bytes(), &ParseOptions::default()).expect("it parses");
+    let tree = [Item::Node(NodeRef::root(&doc))];
+    let xml = SerializationParams::default();
+    assert_eq!(metered(&tree, &xml, 50 << 10), Err("KXLM0003".to_owned()));
+    assert!(metered(&tree, &xml, 1 << 20).is_ok_and(|n| n > 100_000));
+    assert!(metered(&tree, &xml, 0).is_ok_and(|n| n > 100_000));
+    // Each method, a string of 200,000 characters.
+    let string = [Item::Atomic(crate::xdm::item::Atomic::string("text ".repeat(40_000)))];
+    for params in methods() {
+        assert_eq!(metered(&string, &params, 50 << 10), Err("KXLM0003".to_owned()), "{:?}", params.method);
+        assert!(metered(&string, &params, 1 << 20).is_ok_and(|n| n >= 200_000), "{:?}", params.method);
+    }
+    // A separator between many items.
+    let many: Vec<Item> = (0..10_000).map(|_| Item::Atomic(crate::xdm::item::Atomic::string("a"))).collect();
+    for mut params in methods().into_iter().filter(|p| p.method != Method::Json) {
+        params.item_separator = Some("-".repeat(100));
+        assert_eq!(metered(&many, &params, 50 << 10), Err("KXLM0003".to_owned()), "{:?}", params.method);
+    }
+}
+
+#[test]
+fn a_character_map_cannot_outgrow_the_limit() {
+    // A million characters, each written as a million: written first and counted after, it would end the process.
+    let string = [Item::Atomic(crate::xdm::item::Atomic::string("a".repeat(1_000_000)))];
+    for mut params in methods() {
+        params.use_character_maps = vec![('a', "x".repeat(1_000_000))];
+        assert_eq!(metered(&string, &params, 16 << 20), Err("KXLM0003".to_owned()), "{:?}", params.method);
+    }
+    let mut params = SerializationParams { method: Method::Text, ..SerializationParams::default() };
+    params.use_character_maps = vec![('a', "xyz".to_owned())];
+    assert_eq!(metered(&[Item::Atomic(crate::xdm::item::Atomic::string("banana"))], &params, 1 << 10), Ok(12));
+}

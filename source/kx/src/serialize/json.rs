@@ -8,10 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::chars::{Piece, expand};
+use super::Written;
 use super::encoding::Encoding;
 use super::markup::MAX_INDENT_LEVELS;
 use super::params::SerializationParams;
 use crate::core::error::XPathError;
+use crate::core::meter::Meter;
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
 
@@ -31,6 +33,7 @@ struct Writer<'p> {
     params: &'p SerializationParams,
     encoding: Encoding,
     maps: HashMap<char, String>,
+    written: Written,
 }
 
 fn is_number(ty: Type) -> bool {
@@ -69,6 +72,7 @@ impl Writer<'_> {
                         return Err(XPathError::new("SERE0008", format!("the character map writes U+{:04X}, which the encoding cannot represent", bad as u32)));
                     }
                     self.out.push_str(replacement);
+                    self.written.count(&self.out)?;
                 }
                 Piece::Text(run) => self.escape(&run),
             }
@@ -125,7 +129,7 @@ impl Writer<'_> {
             }
             Item::Node(_) => {
                 let params = SerializationParams { method: self.params.json_node_output_method, omit_xml_declaration: true, ..SerializationParams::default() };
-                let text = super::serialize(std::slice::from_ref(item), &params, tick)?;
+                let text = super::serialize_metered(std::slice::from_ref(item), &params, tick, self.written.meter())?;
                 self.string(&text)?;
             }
             Item::Array(array) => {
@@ -142,12 +146,13 @@ impl Writer<'_> {
     }
 }
 
-pub fn write_json(items: &[Item], params: &SerializationParams, encoding: Encoding, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
-    let mut w = Writer { out: String::new(), params, encoding, maps: params.use_character_maps.iter().cloned().collect() };
+pub fn write_json(items: &[Item], params: &SerializationParams, encoding: Encoding, tick: &mut dyn FnMut() -> Result<(), XPathError>, meter: &Meter) -> Result<String, XPathError> {
+    let mut w = Writer { out: String::new(), params, encoding, maps: params.use_character_maps.iter().cloned().collect(), written: Written::new(meter) };
     let mut stack: Vec<Frame<'_>> = Vec::new();
     w.start(items, &mut stack, tick)?;
     loop {
         tick()?;
+        w.written.count(&w.out)?;
         let step = match stack.last_mut() {
             None => break,
             Some(Frame::Array { members, count }) => match members.next() {

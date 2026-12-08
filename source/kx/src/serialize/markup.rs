@@ -10,11 +10,13 @@
 
 use std::collections::HashMap;
 
+use super::Written;
 use super::chars::{Piece, expand};
 use super::encoding::Encoding;
 use super::html::{self, MATHML_NAMESPACE, SVG_NAMESPACE, XHTML_NAMESPACE};
 use super::params::{ExpandedName, Method, SerializationParams};
 use crate::core::error::XPathError;
+use crate::core::meter::Meter;
 use crate::core::uri::escape_html_uri;
 use crate::core::xmlchars::{self, XmlVersion};
 use crate::unicode::{Form, is_composing, normalize};
@@ -116,6 +118,8 @@ pub struct MarkupWriter<'a> {
     /// Elements being left out (the meta element the added one replaces), counted.
     skip: usize,
     error: Option<XPathError>,
+    /// What has been written, counted as it grows (metered).
+    written: Written,
 }
 
 fn is_xml_space(c: char) -> bool {
@@ -173,11 +177,30 @@ impl<'a> MarkupWriter<'a> {
             spaces: String::new(),
             skip: 0,
             error: None,
+            written: Written::new(&Meter::none()),
         }
     }
 
+    /// The same writer, what it writes counted on meter as it is written (KXLM0003).
+    pub fn metered(mut self, meter: &Meter) -> Self {
+        self.written = Written::new(meter);
+        self
+    }
+
+    /// Counts what has been written since the last count. False once writing has failed - the output is of no use
+    /// then, and nothing more is written.
+    fn going(&mut self) -> bool {
+        if self.error.is_none()
+            && let Err(e) = self.written.count(self.out)
+        {
+            self.error = Some(e);
+        }
+        self.error.is_none()
+    }
+
     /// The first error met while writing.
-    pub fn finish(self) -> Result<(), XPathError> {
+    pub fn finish(mut self) -> Result<(), XPathError> {
+        self.going();
         match self.error {
             Some(e) => Err(e),
             None => Ok(()),
@@ -281,6 +304,8 @@ impl<'a> MarkupWriter<'a> {
             self.fail(XPathError::new("SERE0008", format!("the character map writes U+{:04X}, which the encoding cannot represent", bad as u32)));
         }
         self.out.push_str(replacement);
+        // A character map makes much of little: counted at each character it replaces.
+        self.going();
     }
 
     /// The characters of a text node or an attribute value - with mapped, the character maps applied and the other
@@ -295,6 +320,9 @@ impl<'a> MarkupWriter<'a> {
         let pieces = expand(text, &maps, true, self.normalization);
         self.check_start(&pieces);
         for piece in &pieces {
+            if self.error.is_some() {
+                break;
+            }
             match piece {
                 Piece::Mapped(replacement) => self.write_mapped(replacement),
                 Piece::Text(run) => self.escape(run, attribute),
@@ -334,6 +362,9 @@ impl<'a> MarkupWriter<'a> {
         let pieces = expand(text, &maps, true, self.normalization);
         self.check_start(&pieces);
         for piece in &pieces {
+            if self.error.is_some() {
+                break;
+            }
             match piece {
                 Piece::Mapped(replacement) => self.write_mapped(replacement),
                 Piece::Text(run) => {
@@ -570,6 +601,9 @@ impl Receiver for MarkupWriter<'_> {
     fn start_document(&mut self, _base_uri: &str) {}
 
     fn end_document(&mut self) {
+        if !self.going() {
+            return;
+        }
         self.close_tag();
         if !self.may_indent() {
             let spaces = std::mem::take(&mut self.spaces);
@@ -578,6 +612,9 @@ impl Receiver for MarkupWriter<'_> {
     }
 
     fn start_element(&mut self, name: Name<'_>, declared_here: &[NamespaceDecl]) {
+        if !self.going() {
+            return;
+        }
         if self.skip > 0 {
             self.skip += 1;
             return;
@@ -593,18 +630,27 @@ impl Receiver for MarkupWriter<'_> {
     }
 
     fn attribute(&mut self, name: Name<'_>, value: &str, _flags: u8) {
+        if !self.going() {
+            return;
+        }
         if let Some(tag) = &mut self.pending {
             tag.attributes.push((name.prefix.to_owned(), name.uri.to_owned(), name.local.to_owned(), value.to_owned()));
         }
     }
 
     fn end_start_tag(&mut self) {
+        if !self.going() {
+            return;
+        }
         if let Some(tag) = self.pending.take() {
             self.write_start_tag(tag);
         }
     }
 
     fn end_element(&mut self) {
+        if !self.going() {
+            return;
+        }
         if let Some(tag) = self.pending.take() {
             self.write_start_tag(tag);
         }
@@ -646,6 +692,9 @@ impl Receiver for MarkupWriter<'_> {
     }
 
     fn characters(&mut self, text: &str) {
+        if !self.going() {
+            return;
+        }
         if self.skip > 0 || text.is_empty() {
             return;
         }
@@ -693,6 +742,9 @@ impl Receiver for MarkupWriter<'_> {
     /// Characters written as they are: not escaped, not in a CDATA section, no character map applied (Serialization
     /// 3.1 section 11) - but one the encoding cannot represent is a character reference still (XSLT 3.0 section 26.2).
     fn characters_unescaped(&mut self, text: &str) {
+        if !self.going() {
+            return;
+        }
         if self.skip > 0 || text.is_empty() {
             return;
         }
@@ -725,6 +777,9 @@ impl Receiver for MarkupWriter<'_> {
     }
 
     fn comment(&mut self, text: &str) {
+        if !self.going() {
+            return;
+        }
         if self.skip > 0 {
             return;
         }
@@ -739,6 +794,9 @@ impl Receiver for MarkupWriter<'_> {
     }
 
     fn processing_instruction(&mut self, target: &str, data: &str) {
+        if !self.going() {
+            return;
+        }
         if self.skip > 0 {
             return;
         }

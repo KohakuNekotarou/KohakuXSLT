@@ -21,12 +21,39 @@ pub use params::{ExpandedName, Method, SerializationParams};
 pub use xml::{SerializeOptions, emit_subtree, emit_subtree_ticked, serialize_node};
 
 use crate::core::error::XPathError;
+use crate::core::meter::Meter;
 use crate::tree::NodeKind;
 use crate::xdm::item::Item;
 use crate::xml::Receiver;
 use encoding::Encoding;
 use markup::MarkupWriter;
 use normalize::{Normal, normalize};
+
+/// What a writer has written and had counted (KXLM0003): the output is counted as it grows, so that what multiplies
+/// it - a character map, a separator - cannot take it past the limit.
+pub(crate) struct Written {
+    meter: Meter,
+    counted: usize,
+}
+
+impl Written {
+    pub(crate) fn new(meter: &Meter) -> Self {
+        Self { meter: meter.clone(), counted: 0 }
+    }
+
+    pub(crate) fn meter(&self) -> &Meter {
+        &self.meter
+    }
+
+    /// Counts what out has grown by since the last count.
+    pub(crate) fn count(&mut self, out: &str) -> Result<(), XPathError> {
+        if self.meter.counts() && out.len() > self.counted {
+            self.meter.charge((out.len() - self.counted) as u64)?;
+            self.counted = out.len();
+        }
+        Ok(())
+    }
+}
 
 /// The XML declaration the parameters ask for, or "".
 pub(crate) fn xml_declaration(params: &SerializationParams) -> String {
@@ -44,7 +71,7 @@ pub(crate) fn xml_declaration(params: &SerializationParams) -> String {
 /// The normalized sequence written with a markup output method (xml). SEPM0004 when a document type declaration
 /// or a standalone declaration is asked for something that is not a document: text, or more than one element, at
 /// the top.
-pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Method, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
+pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Method, tick: &mut dyn FnMut() -> Result<(), XPathError>, meter: &Meter) -> Result<String, XPathError> {
     if method != Method::Html && (params.doctype_system.is_some() || params.standalone.is_some()) {
         let elements = items.iter().filter(|i| matches!(i, Normal::Node(n) if n.kind() == NodeKind::Element)).count();
         if elements > 1 || items.iter().any(|i| matches!(i, Normal::Text(_) | Normal::Unescaped(_))) {
@@ -53,7 +80,7 @@ pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Meth
     }
     let encoding = Encoding::from_name(&params.encoding)?;
     let mut out = if method == Method::Html { String::new() } else { xml_declaration(params) };
-    let mut writer = MarkupWriter::new(&mut out, params, encoding, method);
+    let mut writer = MarkupWriter::new(&mut out, params, encoding, method).metered(meter);
     writer.start_document("");
     for item in items {
         tick()?;
@@ -79,17 +106,22 @@ pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Meth
 /// items serialized as params ask (Serialization 3.1): the string the serializer writes before the encoding
 /// stage. tick is called as the work goes on (time limits, cancellation).
 pub fn serialize(items: &[Item], params: &SerializationParams, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
+    serialize_metered(items, params, tick, &Meter::none())
+}
+
+/// serialize, what is written counted on meter as it is written (KXLM0003).
+pub fn serialize_metered(items: &[Item], params: &SerializationParams, tick: &mut dyn FnMut() -> Result<(), XPathError>, meter: &Meter) -> Result<String, XPathError> {
     params.check()?;
     match params.method {
         method @ (Method::Xml | Method::Xhtml | Method::Html) => {
-            let normal = normalize(items, params.item_separator.as_deref(), tick)?;
-            write_markup(&normal, params, method, tick)
+            let normal = normalize(items, params.item_separator.as_deref(), tick, meter)?;
+            write_markup(&normal, params, method, tick, meter)
         }
         Method::Text => {
-            let normal = normalize(items, params.item_separator.as_deref(), tick)?;
-            text::write_text(&normal, params, Encoding::from_name(&params.encoding)?, tick)
+            let normal = normalize(items, params.item_separator.as_deref(), tick, meter)?;
+            text::write_text(&normal, params, Encoding::from_name(&params.encoding)?, tick, meter)
         }
-        Method::Json => json::write_json(items, params, Encoding::from_name(&params.encoding)?, tick),
-        Method::Adaptive => adaptive::write_adaptive(items, params, Encoding::from_name(&params.encoding)?, tick),
+        Method::Json => json::write_json(items, params, Encoding::from_name(&params.encoding)?, tick, meter),
+        Method::Adaptive => adaptive::write_adaptive(items, params, Encoding::from_name(&params.encoding)?, tick, meter),
     }
 }

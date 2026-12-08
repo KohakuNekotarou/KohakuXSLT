@@ -19,7 +19,7 @@ use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::{NodeKind, NodeRef};
 use crate::xdm::deep_equal::atomic_equal;
-use crate::xdm::item::{Atomic, Item, Sequence, atomize, string_value};
+use crate::xdm::item::{Atomic, ITEM_BYTES, Item, Sequence, atomize, string_value};
 use crate::xdm::types::Type;
 use crate::xpath::fn_core::{DistinctKey, distinct_key};
 use crate::xpath::fn_hof::stable_order;
@@ -66,6 +66,13 @@ pub(crate) fn group_bucket(a: &Atomic, implicit_timezone: i16, collation: &Colla
 
 /// value atomized, xs:untypedAtomic values cast to xs:string: the values of grouping keys (section 14.1) and key
 /// values (section 20.2).
+/// The bytes a key kept in a table takes, roughly (Limits::max_bytes): its atoms and their strings, its bucket and
+/// its entry.
+pub(super) fn key_bytes(key: &[Atomic]) -> u64 {
+    const ENTRY_BYTES: usize = 96;
+    (ENTRY_BYTES + key.iter().map(|a| std::mem::size_of::<Atomic>() + a.as_str().map_or(0, str::len)).sum::<usize>()) as u64
+}
+
 pub(super) fn atomized_keys(value: &[Item]) -> Result<Vec<Atomic>, XPathError> {
     let mut atoms = Sequence::new();
     for item in value {
@@ -266,6 +273,16 @@ impl Compiler {
     }
 }
 
+/// What a group being made takes beside its key, roughly (Limits::max_bytes): a group of one item with one key was
+/// measured at about 330 bytes.
+const GROUP_BYTES: u64 = 190;
+
+/// What a grouping key's place among the buckets takes, roughly: measured at about 410 bytes.
+const BUCKET_BYTES: u64 = 410;
+
+/// What an item appended to a group takes, roughly: the item, and the room its list grows by ahead of it.
+const MEMBER_BYTES: u64 = ITEM_BYTES + ITEM_BYTES / 2;
+
 /// A group being made: its items, its grouping key (the initial item's), and the position in the population of the
 /// item appended last (an item joins a group once).
 struct Group {
@@ -418,12 +435,14 @@ impl Transformer {
                 let candidates = buckets.entry(bucket).or_default();
                 match candidates.iter().copied().find(|&g| groups[g].key.as_deref().is_some_and(|k| same_key(k, &key, tz, collation))) {
                     Some(g) => {
+                        ctx.dc.charge(MEMBER_BYTES)?;
                         if groups[g].last != i {
                             groups[g].items.push(population[i].clone());
                             groups[g].last = i;
                         }
                     }
                     None => {
+                        ctx.dc.charge(GROUP_BYTES + BUCKET_BYTES + key_bytes(&key))?;
                         candidates.push(groups.len());
                         groups.push(Group { items: vec![population[i].clone()], key: Some(key), last: i });
                     }
@@ -447,8 +466,14 @@ impl Transformer {
             }
             let item = population[i].clone();
             match groups.last_mut() {
-                Some(g) if previous.as_deref().is_some_and(|p| same_key(p, &key, tz, collation)) => g.items.push(item),
-                _ => groups.push(Group { items: vec![item], key: Some(key.clone()), last: i }),
+                Some(g) if previous.as_deref().is_some_and(|p| same_key(p, &key, tz, collation)) => {
+                    ctx.dc.charge(MEMBER_BYTES)?;
+                    g.items.push(item);
+                }
+                _ => {
+                    ctx.dc.charge(GROUP_BYTES + key_bytes(&key))?;
+                    groups.push(Group { items: vec![item], key: Some(key.clone()), last: i });
+                }
             }
             previous = Some(key);
             Ok(())
@@ -467,8 +492,14 @@ impl Transformer {
             let new = if starting { matched } else { after_match };
             after_match = matched;
             match groups.last_mut() {
-                Some(g) if !new => g.items.push(item),
-                _ => groups.push(Group { items: vec![item], key: None, last: i }),
+                Some(g) if !new => {
+                    ctx.dc.charge(MEMBER_BYTES)?;
+                    g.items.push(item);
+                }
+                _ => {
+                    ctx.dc.charge(GROUP_BYTES)?;
+                    groups.push(Group { items: vec![item], key: None, last: i });
+                }
             }
             Ok(())
         })?;

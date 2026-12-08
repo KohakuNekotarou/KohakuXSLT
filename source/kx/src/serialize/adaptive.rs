@@ -7,9 +7,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::Written;
 use super::encoding::Encoding;
 use super::params::{Method, SerializationParams};
 use crate::core::error::XPathError;
+use crate::core::meter::Meter;
 use crate::format::number::{DecimalFormat, Numeric, format_number, parse_number_picture};
 use crate::tree::NodeKind;
 use crate::xdm::item::{Atomic, Item, Sequence};
@@ -35,6 +37,7 @@ struct Writer<'p> {
     params: &'p SerializationParams,
     encoding: Encoding,
     maps: HashMap<char, String>,
+    written: Written,
 }
 
 /// The conventional prefixes adaptive writes function names with.
@@ -68,17 +71,18 @@ fn escape_attribute(value: &str) -> String {
 impl Writer<'_> {
     /// text as the text method writes it: mapped characters as their replacements; a character the encoding cannot
     /// represent as a character reference (adaptive allows them, and has no error of its own).
-    fn text(&mut self, text: &str) {
+    fn text(&mut self, text: &str) -> Result<(), XPathError> {
         for c in text.chars() {
             if let Some(replacement) = self.maps.get(&c) {
-                let replacement = replacement.clone();
-                self.out.push_str(&replacement);
+                self.out.push_str(replacement);
+                self.written.count(&self.out)?;
             } else if self.encoding.represents(c) {
                 self.out.push(c);
             } else {
                 self.out.push_str(&format!("&#x{:X};", c as u32));
             }
         }
+        Ok(())
     }
 
     fn atomic(&mut self, a: &Atomic) -> Result<(), XPathError> {
@@ -87,7 +91,7 @@ impl Writer<'_> {
             Type::Boolean => self.out.push_str(if a.as_bool() == Some(true) { "true()" } else { "false()" }),
             Type::String | Type::UntypedAtomic | Type::AnyUri => {
                 let quoted = format!("\"{}\"", a.canonical().replace('"', "\"\""));
-                self.text(&quoted);
+                self.text(&quoted)?;
             }
             Type::Decimal => self.out.push_str(&a.canonical()),
             Type::Double => {
@@ -102,7 +106,7 @@ impl Writer<'_> {
             },
             primitive => {
                 let quoted = format!("xs:{}(\"{}\")", primitive.local_name(), a.canonical().replace('"', "\"\""));
-                self.text(&quoted);
+                self.text(&quoted)?;
             }
         }
         Ok(())
@@ -116,17 +120,17 @@ impl Writer<'_> {
                 NodeKind::Attribute => {
                     let name = if n.prefix().is_empty() { n.local_name().to_owned() } else { format!("{}:{}", n.prefix(), n.local_name()) };
                     let value = escape_attribute(&n.string_value());
-                    self.text(&format!("{name}=\"{value}\""));
+                    self.text(&format!("{name}=\"{value}\""))?;
                 }
                 NodeKind::Namespace => {
                     let prefix = n.local_name();
                     let name = if prefix.is_empty() { "xmlns".to_owned() } else { format!("xmlns:{prefix}") };
                     let value = escape_attribute(&n.string_value());
-                    self.text(&format!("{name}=\"{value}\""));
+                    self.text(&format!("{name}=\"{value}\""))?;
                 }
                 _ => {
                     let params = SerializationParams { method: Method::Xml, item_separator: None, byte_order_mark: false, ..self.params.clone() };
-                    let text = super::serialize(std::slice::from_ref(item), &params, tick)?;
+                    let text = super::serialize_metered(std::slice::from_ref(item), &params, tick, self.written.meter())?;
                     self.out.push_str(&text);
                 }
             },
@@ -146,7 +150,7 @@ impl Writer<'_> {
                     },
                     None => "(anonymous-function)".to_owned(),
                 };
-                self.text(&format!("{name}#{}", f.arity()));
+                self.text(&format!("{name}#{}", f.arity()))?;
             }
         }
         Ok(())
@@ -170,6 +174,7 @@ impl Writer<'_> {
         self.start(item, &mut stack, tick)?;
         loop {
             tick()?;
+            self.written.count(&self.out)?;
             let step = match stack.last_mut() {
                 None => return Ok(()),
                 Some(Frame::Seq { items, count }) => match items.next() {
@@ -220,12 +225,12 @@ impl Writer<'_> {
     }
 }
 
-pub fn write_adaptive(items: &[Item], params: &SerializationParams, encoding: Encoding, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
+pub fn write_adaptive(items: &[Item], params: &SerializationParams, encoding: Encoding, tick: &mut dyn FnMut() -> Result<(), XPathError>, meter: &Meter) -> Result<String, XPathError> {
     let separator = params.item_separator.clone().unwrap_or_else(|| "\n".to_owned());
-    let mut w = Writer { out: String::new(), params, encoding, maps: params.use_character_maps.iter().cloned().collect() };
+    let mut w = Writer { out: String::new(), params, encoding, maps: params.use_character_maps.iter().cloned().collect(), written: Written::new(meter) };
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            w.text(&separator);
+            w.text(&separator)?;
         }
         w.item(item, tick)?;
     }

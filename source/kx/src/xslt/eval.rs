@@ -11,7 +11,7 @@ use super::out::{Out, SequenceOut, TreeOut};
 use super::strip::{Stripped, strip};
 use super::templates::Candidates;
 use crate::core::error::XPathError;
-use crate::serialize::{Method, SerializationParams, serialize};
+use crate::serialize::{Method, SerializationParams, serialize_metered};
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::core::xmlchars;
 use crate::xml::XMLNS_NAMESPACE;
@@ -154,8 +154,13 @@ impl Transformer {
     /// run, and what the transformation had in dc for its functions: a function item among its results is called
     /// with it after the transformation has ended.
     pub(super) fn run_homed(&self, dc: &mut DynamicContext) -> Result<(Results, crate::xpath::context::Home), XPathError> {
-        let primed = self.primed()?;
+        let (primed, stripped) = self.primed()?;
         dc.begin_outer()?;
+        // The copies of the documents handed over that whitespace stripping made.
+        if let Err(e) = dc.charge(stripped) {
+            dc.end_outer();
+            return Err(e);
+        }
         let state = Arc::new(XsltState::new(primed.clone()));
         let extension: Arc<dyn std::any::Any + Send + Sync> = state.clone();
         let saved = dc.extension.replace(extension.clone());
@@ -180,7 +185,7 @@ impl Transformer {
         } else if saved_host.is_none() {
             dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: Vec::new(), dynamic_evaluation: primed.stylesheet.dynamic_evaluation }));
         }
-        let result = primed.start(dc, state.clone());
+        let result = primed.start(dc, state.clone()).and_then(|principal| dc.late().map(|()| principal));
         dc.transform_host = saved_host;
         dc.set_document_filter(saved_filter);
         dc.extension = saved;
@@ -260,7 +265,8 @@ impl Transformer {
                 }
             }
         }
-        let out = serialize(items, &params, &mut || dc.tick())?;
+        let meter = dc.meter();
+        let out = serialize_metered(items, &params, &mut || dc.tick(), &meter)?;
         if params.byte_order_mark && matches!(crate::serialize::encoding::Encoding::from_name(&params.encoding)?, crate::serialize::encoding::Encoding::Unicode) {
             return Ok(format!("\u{feff}{out}"));
         }
@@ -269,10 +275,10 @@ impl Transformer {
 
     /// The transformation with its global context item as xsl:global-context-item wants it (section 3.5.6): XTDE3086
     /// when one is required and none is supplied; converted to its type (XTTE0590).
-    fn primed(&self) -> Result<Transformer, XPathError> {
+    fn primed(&self) -> Result<(Transformer, u64), XPathError> {
         let (context_use, as_type) = &self.stylesheet.global_context;
         let mut primed = self.clone();
-        primed.strip_inputs();
+        let stripped = primed.strip_inputs();
         match (&primed.global_context_item.clone(), as_type) {
             (None, _) if *context_use == ContextUse::Required => return Err(XPathError::new("XTDE3086", "the stylesheet requires a global context item, and none is supplied")),
             (Some(item), Some(t)) if *context_use != ContextUse::Absent => {
@@ -281,15 +287,16 @@ impl Transformer {
             }
             _ => {}
         }
-        Ok(primed)
+        Ok((primed, stripped))
     }
 
     /// The global context item and the initial match selection in their documents stripped of whitespace text nodes
-    /// as the stylesheet says (section 4.4: each document once; a node stripped is as if it were not supplied).
-    fn strip_inputs(&mut self) {
+    /// as the stylesheet says (section 4.4: each document once; a node stripped is as if it were not supplied). The
+    /// bytes of the copies made.
+    fn strip_inputs(&mut self) -> u64 {
         let space = self.stylesheet.space.clone();
         if !space.strips_any() {
-            return;
+            return 0;
         }
         let mut copies: HashMap<u64, Option<Stripped>> = HashMap::new();
         let mut moved = |item: Item| -> Option<Item> {
@@ -308,6 +315,7 @@ impl Transformer {
         if let Initial::Mode { select: Some(items), .. } = &mut self.initial {
             *items = std::mem::take(items).into_iter().filter_map(&mut moved).collect();
         }
+        copies.values().flatten().map(|(doc, _)| doc.bytes()).sum()
     }
 
     /// The focus of the global variables and the initial template: the global context item, unless
@@ -436,7 +444,11 @@ impl Transformer {
             None if content.select.is_some() || content.spaced => " ".to_owned(),
             None => String::new(),
         };
-        Ok(self.value_of_strings(&content.select, &content.body, ctx)?.join(&separator))
+        let strings = self.value_of_strings(&content.select, &content.body, ctx)?;
+        // Counted before it is made: a long separator between many strings is more than both.
+        let between = (separator.len() as u64).saturating_mul(strings.len().saturating_sub(1) as u64);
+        ctx.dc.charge(strings.iter().map(|s| s.len() as u64).sum::<u64>().saturating_add(between))?;
+        Ok(strings.join(&separator))
     }
 
     /// A variable's value (section 9.3): select's, or the content's - a temporary tree (document node) without as,
@@ -689,7 +701,8 @@ impl Transformer {
             let value = self.eval(select, ctx)?;
             return Self::simple_strings(&value);
         }
-        let mut items = SequenceOut::new(&ctx.dc.meter());
+        // The items are gone when their strings are taken (which the caller counts): counted apart.
+        let mut items = SequenceOut::new(&ctx.dc.meter().apart());
         self.body(body, ctx, &mut items)?;
         Self::simple_strings(&items.items)
     }

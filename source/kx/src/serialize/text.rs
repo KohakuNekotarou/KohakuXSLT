@@ -5,16 +5,19 @@
 
 use std::collections::HashMap;
 
+use super::Written;
 use super::chars::{Piece, expand};
 use super::encoding::Encoding;
 use super::normalize::Normal;
 use super::params::SerializationParams;
 use crate::core::error::XPathError;
+use crate::core::meter::Meter;
 use crate::tree::NodeKind;
 use crate::unicode::Form;
 
-fn push(out: &mut String, text: &str, maps: &HashMap<char, String>, form: Option<Form>, encoding: Encoding) -> Result<(), XPathError> {
+fn push(out: &mut String, text: &str, maps: &HashMap<char, String>, form: Option<Form>, encoding: Encoding, written: &mut Written) -> Result<(), XPathError> {
     for piece in expand(text, maps, true, form) {
+        written.count(out)?;
         match piece {
             Piece::Mapped(written) => {
                 if let Some(bad) = written.chars().find(|&r| !encoding.represents(r)) {
@@ -33,7 +36,8 @@ fn push(out: &mut String, text: &str, maps: &HashMap<char, String>, form: Option
     Ok(())
 }
 
-pub fn write_text(items: &[Normal], params: &SerializationParams, encoding: Encoding, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<String, XPathError> {
+pub fn write_text(items: &[Normal], params: &SerializationParams, encoding: Encoding, tick: &mut dyn FnMut() -> Result<(), XPathError>, meter: &Meter) -> Result<String, XPathError> {
+    let mut written = Written::new(meter);
     let maps: HashMap<char, String> = params.use_character_maps.iter().cloned().collect();
     let form = params.normalization();
     let mut out = String::new();
@@ -41,10 +45,11 @@ pub fn write_text(items: &[Normal], params: &SerializationParams, encoding: Enco
         tick()?;
         match item {
             // The text method escapes nothing: output escaping disabled changes nothing (XSLT 3.0 section 26.2).
-            Normal::Text(text) | Normal::Unescaped(text) => push(&mut out, text, &maps, form, encoding)?,
-            Normal::Node(node) if node.kind() == NodeKind::Element => push(&mut out, &node.string_value(), &maps, form, encoding)?,
+            Normal::Text(text) | Normal::Unescaped(text) => push(&mut out, text, &maps, form, encoding, &mut written)?,
+            Normal::Node(node) if node.kind() == NodeKind::Element => push(&mut out, &node.string_value(), &maps, form, encoding, &mut written)?,
             Normal::Node(_) => {} // comments and processing instructions have no part in the string value
         }
     }
+    written.count(&out)?;
     Ok(out)
 }

@@ -1,6 +1,8 @@
 //! KXLM0003 in a transformation: the trees, sequences and recordings its instructions make are counted against
 //! Limits::max_bytes as they are written.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::test_helpers::run_full_in;
 use super::{CompileOptions, Transformer, compile};
 use crate::tree::parse_document;
@@ -8,6 +10,7 @@ use crate::xdm::item::Item;
 use crate::xml::ParseOptions;
 use crate::xpath::DynamicContext;
 
+const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 
 fn stylesheet(declarations: &str, body: &str) -> String {
@@ -145,4 +148,113 @@ fn nothing_is_counted_without_a_limit() {
     let (made, tree) = counted("", &format!("<r>{MANY}</r>"), 0);
     assert_eq!(made, 0);
     assert!(tree > MIB);
+}
+
+/// made, with source the global context item and the initial match selection.
+fn made_on(declarations: &str, body: &str, source: &str, max_bytes: u64) -> String {
+    run_full_in(&stylesheet(declarations, body), Some(source), &CompileOptions::default(), |_| {}, |_| {}, false, |dc| dc.limits.max_bytes = max_bytes)
+}
+
+/// What the transformation counts when the limit is a gibibyte.
+fn total(declarations: &str, body: &str) -> u64 {
+    counted(declarations, body, 1 << 30).0
+}
+
+/// A folder of its own with the files given written into it: its file: URI, ending in a slash.
+fn folder(files: &[(&str, &str)]) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("kx-made-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the folder is made");
+    for (name, content) in files {
+        std::fs::write(dir.join(name), content).expect("the file is written");
+    }
+    format!("file:///{}/", dir.to_string_lossy().replace('\\', "/"))
+}
+
+/// Ten thousand small elements in a document: about a megabyte as a tree.
+fn big_document() -> String {
+    format!("<d>{}</d>", "<e>text</e>".repeat(10_000))
+}
+
+#[test]
+fn documents_read_are_counted() {
+    let uri = folder(&[("big.xml", &big_document())]);
+    let body = format!(r#"<r><xsl:value-of select="count(doc('{uri}big.xml')/d)"/></r>"#);
+    assert_eq!(made("", &body, 100 * KIB), "KXLM0003");
+    assert_eq!(made("", &body, 0), "<r>1</r>");
+    // A document that is not looked into is counted all the same.
+    let available = format!(r#"<r><xsl:value-of select="doc-available('{uri}big.xml')"/></r>"#);
+    assert_eq!(made("", &available, 100 * KIB), "KXLM0003");
+}
+
+#[test]
+fn the_same_document_is_counted_once() {
+    let uri = folder(&[("big.xml", &big_document())]);
+    let body = format!(r#"<r><xsl:value-of select="sum((1 to 1000) ! count(doc('{uri}big.xml')/d))"/></r>"#);
+    assert_eq!(made("", &body, 4 * MIB), "<r>1000</r>");
+}
+
+#[test]
+fn texts_read_are_counted() {
+    let uri = folder(&[("big.txt", &"text ".repeat(40_000))]);
+    let body = format!(r#"<r><xsl:value-of select="unparsed-text-available('{uri}big.txt')"/></r>"#);
+    assert_eq!(made("", &body, 100 * KIB), "KXLM0003");
+    assert_eq!(made("", &body, 0), "<r>true</r>");
+}
+
+#[test]
+fn a_stripped_copy_is_counted() {
+    let source = format!("<d>{}</d>", "<e> </e>".repeat(10_000));
+    let declarations = r#"<xsl:strip-space elements="*"/>"#;
+    let body = r#"<r><xsl:value-of select="count(/d/e[1]/text())"/></r>"#;
+    assert_eq!(made_on(declarations, body, &source, 100 * KIB), "KXLM0003");
+    assert_eq!(made_on(declarations, body, &source, 0), "<r>0</r>");
+    // The document handed over is not what the transformation made.
+    assert_eq!(made_on("", body, &source, 100 * KIB), "<r>1</r>");
+}
+
+/// Twenty thousand elements, each with an attribute of its own value, in the variable d.
+const ELEMENTS: &str = r#"<xsl:variable name="d"><xsl:for-each select="1 to 20000"><e a="{.}"/></xsl:for-each></xsl:variable>"#;
+
+#[test]
+fn key_tables_are_counted() {
+    let declarations = r#"<xsl:key name="k" match="e" use="@a"/>"#;
+    let with = total(declarations, &format!(r#"{ELEMENTS}<r><xsl:value-of select="count(key('k', '7', $d))"/></r>"#));
+    let without = total(declarations, &format!(r#"{ELEMENTS}<r><xsl:value-of select="count($d/e[@a = '7'])"/></r>"#));
+    assert!(with >= without + 20_000 * 100, "with the key {with}, without {without}");
+}
+
+#[test]
+fn groups_are_counted() {
+    let with = total("", &format!(r#"{ELEMENTS}<r><xsl:for-each-group select="$d/e" group-by="@a"><xsl:if test="position() = last()"><g/></xsl:if></xsl:for-each-group></r>"#));
+    let without = total("", &format!(r#"{ELEMENTS}<r><xsl:for-each select="$d/e"><xsl:if test="position() = last()"><g/></xsl:if></xsl:for-each></r>"#));
+    assert!(with >= without + 20_000 * 100, "grouped {with}, not grouped {without}");
+}
+
+#[test]
+fn sort_keys_are_counted() {
+    let with = total("", &format!(r#"{ELEMENTS}<r><xsl:for-each select="$d/e"><xsl:sort select="@a"/><xsl:if test="position() = last()"><g/></xsl:if></xsl:for-each></r>"#));
+    let without = total("", &format!(r#"{ELEMENTS}<r><xsl:for-each select="$d/e"><xsl:if test="position() = last()"><g/></xsl:if></xsl:for-each></r>"#));
+    assert!(with >= without + 20_000 * 50, "sorted {with}, not sorted {without}");
+}
+
+#[test]
+fn separators_are_counted_before_the_string_is_made() {
+    // A megabyte between each two of a million strings: made first and counted after, it would end the process.
+    let body = r#"<xsl:variable name="s" select="string-join((1 to 100000) ! 'xxxxxxxxxx')"/><r><xsl:value-of select="1 to 1000000" separator="{$s}"/></r>"#;
+    assert_eq!(made("", body, 64 * MIB), "KXLM0003");
+    let small = r#"<r a="{(1 to 3) ! 'ab'}"><xsl:value-of select="1 to 3" separator="{'--'}"/></r>"#;
+    assert_eq!(made("", small, MIB), r#"<r a="ab ab ab">1--2--3</r>"#);
+}
+
+#[test]
+fn what_simple_content_throws_away_is_not_added() {
+    // The text node a sequence constructor makes for a comment's content is gone when the comment is written.
+    let body = r#"<r><xsl:for-each select="1 to 100000"><xsl:comment>c</xsl:comment></xsl:for-each></r>"#;
+    let (count, tree) = counted("", body, 1 << 30);
+    assert!(count <= 4 * tree, "made {count}, the tree {tree}");
+    // While it is made, it may not pass the limit.
+    let kept = r#"<r><xsl:value-of><xsl:for-each select="1 to 100000"><xsl:text>a</xsl:text><e/></xsl:for-each></xsl:value-of></r>"#;
+    assert_eq!(made("", kept, 16 * MIB), "KXLM0003");
 }

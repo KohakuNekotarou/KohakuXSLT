@@ -348,6 +348,9 @@ impl Transformer {
                 DataType::Typed => atom.map(|a| if a.ty() == Type::UntypedAtomic { Atomic::string(a.canonical()) } else { a }),
             });
         }
+        // The values are kept, one list an item, until the items are in order.
+        let kept = std::mem::size_of::<SortValues>() + out.iter().map(|v| std::mem::size_of::<Option<Atomic>>() + v.as_ref().and_then(Atomic::as_str).map_or(0, str::len)).sum::<usize>();
+        ctx.dc.charge(kept as u64)?;
         Ok(out)
     }
 

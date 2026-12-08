@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::compile::{Compiler, static_error};
 use super::eval::{Ctx, Transformer};
-use super::group::{BucketKey, atomized_keys, group_bucket};
+use super::group::{BucketKey, atomized_keys, group_bucket, key_bytes};
 use super::instructions::{Body, Expr};
 use super::out::SequenceOut;
 use super::patterns::Pattern;
@@ -199,6 +199,7 @@ impl Transformer {
                     }
                     let values = if key.composite { vec![values] } else { values.into_iter().map(|v| vec![v]).collect() };
                     for value in values {
+                        ctx.dc.charge(key_bytes(&value))?;
                         let bucket = value.iter().map(|a| group_bucket(a, tz, &collation)).collect::<Result<Vec<_>, _>>()?;
                         buckets.entry(bucket).or_default().push((value, nodes.len()));
                     }

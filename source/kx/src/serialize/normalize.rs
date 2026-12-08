@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::core::error::XPathError;
+use crate::core::meter::Meter;
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::item::{Item, Sequence, string_value};
 
@@ -75,7 +76,8 @@ fn cannot(what: &str) -> XPathError {
 
 /// The normalized sequence: the document node's children. SENR0001 for an attribute, a namespace node, a map or
 /// another function.
-pub fn normalize(items: &[Item], separator: Option<&str>, tick: &mut dyn FnMut() -> Result<(), XPathError>) -> Result<Vec<Normal>, XPathError> {
+/// The separators and the strings of the atomic values, which the result holds copies of, are counted on meter.
+pub fn normalize(items: &[Item], separator: Option<&str>, tick: &mut dyn FnMut() -> Result<(), XPathError>, meter: &Meter) -> Result<Vec<Normal>, XPathError> {
     let mut out = Vec::new();
     let mut after_string = false;
     for (i, item) in flattened(items, tick)?.into_iter().enumerate() {
@@ -83,6 +85,7 @@ pub fn normalize(items: &[Item], separator: Option<&str>, tick: &mut dyn FnMut()
         if let Some(sep) = separator
             && i > 0
         {
+            meter.charge(sep.len() as u64)?;
             push_text(&mut out, sep);
         }
         match item {
@@ -90,7 +93,9 @@ pub fn normalize(items: &[Item], separator: Option<&str>, tick: &mut dyn FnMut()
                 if separator.is_none() && after_string {
                     push_text(&mut out, " ");
                 }
-                push_text(&mut out, &string_value(item)?);
+                let text = string_value(item)?;
+                meter.charge(text.len() as u64)?;
+                push_text(&mut out, &text);
                 after_string = true;
                 continue;
             }
