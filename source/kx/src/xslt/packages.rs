@@ -397,7 +397,7 @@ impl Compiler {
         let base_uri = if entry.source.base_uri.is_empty() { doc.base_uri().to_owned() } else { entry.source.base_uri.clone() };
         self.build.using.push((entry.name.clone(), entry.version.clone()));
         let rules_from = self.build.rules.len();
-        let mut used = Compiler::new(doc, base_uri, self.static_params.clone(), self.resources.clone(), self.packages.clone(), std::mem::take(&mut self.build))?;
+        let mut used = Compiler::new(doc, base_uri, self.static_params.clone(), self.resources.clone(), self.packages.clone(), std::mem::take(&mut self.build), self.static_dc.limits.clone())?;
         if !self.dynamic_evaluation {
             used.disable_evaluate();
         }

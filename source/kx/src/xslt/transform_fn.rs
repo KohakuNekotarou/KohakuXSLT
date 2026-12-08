@@ -340,7 +340,7 @@ impl TransformHost for TransformFn {
             Initial::Mode { unnamed, name, select } => Initial::Mode { unnamed, name, select: select.map(|s| homed(s, &caller)).transpose()? },
             other => other,
         };
-        let options_of_it = CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?)?, packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true };
+        let options_of_it = CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?)?, packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true, limits: dc.limits.clone() };
         let compiled = compile_within(&doc, &options_of_it, Some(&*dc))?;
         let stylesheet_base = compiled.base_uri.clone();
         let mut transformer = Transformer::new(compiled);

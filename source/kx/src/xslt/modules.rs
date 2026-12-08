@@ -176,6 +176,8 @@ impl Compiler {
                 });
             }
             let doc = super::embedded::stylesheet_module_at(&uri, &base, resources)?;
+            // A module read is made by the compilation.
+            self.static_dc.charge(doc.bytes())?;
             let base_uri = if embedded { doc.base_uri().to_owned() } else { uri.clone() };
             self.modules.push(Module { doc, base_uri });
             self.excluded.push(HashSet::new());

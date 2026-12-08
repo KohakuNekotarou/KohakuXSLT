@@ -649,7 +649,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcom
             _ => return fail(XPathError::new("XTSE0165", "the source names no stylesheet")),
         },
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri, resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_transform: true }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri, resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_transform: true, limits: kx::xpath::Limits::default() }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };

@@ -44,11 +44,14 @@ pub struct CompileOptions {
     /// above, and - unless the host changes Transformer::allow_transform - when the stylesheet runs. When it is not,
     /// the function is disabled (FOXT0004).
     pub allow_transform: bool,
+    /// The limits of the compilation, which is one execution scope: its static expressions, its xsl:use-when and
+    /// the modules it reads share one deadline and one count of bytes made (the default: Limits::default()).
+    pub limits: crate::xpath::Limits,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true, allow_transform: true }
+        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true, allow_transform: true, limits: crate::xpath::Limits::default() }
     }
 }
 
@@ -310,6 +313,7 @@ impl Compiler {
         resources: Arc<crate::xpath::resources::Resources>,
         packages: Arc<Vec<super::packages::PackageEntry>>,
         mut build: Build,
+        limits: crate::xpath::Limits,
     ) -> Result<Compiler, XPathError> {
         let instance = build.instances;
         build.instances += 1;
@@ -378,6 +382,8 @@ impl Compiler {
             resources: resources.clone(),
         };
         c.static_dc.resources = resources;
+        // One execution scope from here to the compilation's end: one deadline, one count of bytes made.
+        c.static_dc.limits = limits;
         c.static_dc.begin_outer()?;
         Ok(c)
     }
@@ -390,11 +396,11 @@ pub fn compile(doc: &Arc<Document>, options: &CompileOptions) -> Result<Arc<Styl
 
 /// compile, for a stylesheet that an evaluation under way compiles (fn:transform): its static expressions are part
 /// of outer's execution scope, so that the transformations they run in turn are counted with outer's and its
-/// limits hold for them.
+/// limits hold for them (not options.limits).
 pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, outer: Option<&crate::xpath::DynamicContext>) -> Result<Arc<Stylesheet>, XPathError> {
     let base_uri = if options.base_uri.is_empty() { doc.base_uri().to_owned() } else { options.base_uri.clone() };
     let packages = Arc::new(super::packages::entries(&options.packages));
-    let mut c = Compiler::new(doc, base_uri, options.static_params.clone(), options.resources.clone(), packages, Build::default())?;
+    let mut c = Compiler::new(doc, base_uri, options.static_params.clone(), options.resources.clone(), packages, Build::default(), options.limits.clone())?;
     if let Some(outer) = outer {
         c.static_dc.within(outer);
     }

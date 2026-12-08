@@ -218,7 +218,13 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
             let doc = kx::api::read_stylesheet_document(&path.to_string_lossy(), &host)?;
             packages.push(kx::xslt::PackageSource { doc, base_uri: file_uri(path), name: None, version: None });
         }
-        let compile_options = kx::xslt::CompileOptions { base_uri, resources, static_params, packages, ..kx::xslt::CompileOptions::default() };
+        // The compilation and the run each under the limits given.
+        let limits = kx::xpath::Limits {
+            time_limit_ms: options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000)),
+            max_bytes: options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20)),
+            ..kx::xpath::Limits::default()
+        };
+        let compile_options = kx::xslt::CompileOptions { base_uri, resources, static_params, packages, limits: limits.clone(), ..kx::xslt::CompileOptions::default() };
         let compiled = kx::xslt::compile(&doc, &compile_options).map_err(|e| e.describe())?;
         let mut transformer = kx::xslt::Transformer::new(compiled);
         transformer.params = params;
@@ -237,8 +243,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         dc.resources = Arc::new(Resources { decoder: host.decoder.clone(), ..Resources::files() });
         // fn:transform may name the packages given (package-name).
         dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: compile_options.packages.clone(), ..kx::xslt::TransformFn::default() }));
-        dc.limits.time_limit_ms = options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000));
-        dc.limits.max_bytes = options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20));
+        dc.limits = limits;
         dc.implicit_timezone = kx_win::local_timezone_minutes();
         dc.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
         let results = transformer.run(&mut dc).map_err(|e| e.describe())?;
