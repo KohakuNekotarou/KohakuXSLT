@@ -411,7 +411,7 @@ pub(super) fn state(dc: &crate::xpath::DynamicContext) -> Option<&XsltState> {
 pub(super) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("version", "3.0"),
     ("vendor", "Kohaku"),
-    ("vendor-url", "https://github.com/KohakuNekotarou"),
+    ("vendor-url", "https://github.com/KohakuNekotarou/KohakuXSLT"),
     ("product-name", "Kohaku XSLT"),
     ("product-version", env!("CARGO_PKG_VERSION")),
     ("is-schema-aware", "no"),
