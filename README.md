@@ -3,14 +3,12 @@
 An XSLT 3.0 processor written from scratch, so that Adobe InDesign can use XSLT 3.0 (InDesign's own XSLT
 engine is XSLT 1.0 only). It is written in Rust without unsafe code and without other crates, so that the XML
 and stylesheets it reads cannot corrupt the memory of InDesign, in whose process it runs. The InDesign
-plug-ins (KohakuTest first, later Kohaku InDesign MCP and Kohaku Change Marker) are C++, as the InDesign SDK
-requires; they call the processor through a small C interface.
+plug-ins that use it are C++, as the InDesign SDK requires; they call the processor through a small C
+interface.
 
 Targets: XSLT 3.0, XPath 3.1, XDM 3.1, Functions and Operators 3.1, Serialization 3.1 - the basic
 XSLT processor with the serialization, XPath 3.1 and higher-order functions features. Not planned:
 streaming, schema awareness, XQuery.
-
-Design: `docs/superpowers/specs/2026-11-18-xslt3-processor-design.md` in the SDK folder.
 
 ## Layout
 
@@ -23,7 +21,7 @@ Design: `docs/superpowers/specs/2026-11-18-xslt3-processor-design.md` in the SDK
 - `source/kxtest/` - the W3C test-suite runner; `source/kxrun/` - the command-line tool.
 - `build/build.ps1` - builds and tests everything.
 
-The C++ processor this replaced (up to M1c Task 4) is kept under the tag `cpp-m1c-t4`. The Rust one reached
+The C++ processor this replaced is kept under the tag `cpp-m1c-t4`. The Rust one reached
 it before the C++ was removed: every C++ test is a Rust test with the same expectations, and `kxtest qt3run`
 gives the same verdicts and details on the whole of w3c/qt3tests.
 
@@ -35,5 +33,14 @@ InDesign SDK builds plug-ins with) for the C++ side:
     powershell -NoProfile -ExecutionPolicy Bypass -File build/build.ps1
 
 It runs `cargo build --release` and `cargo test --release`, then builds `capi_test.cpp` with MSVC 14.42
-(/MD /EHsc /vmg) against `kohaku_xslt.lib` and runs it. The W3C test suites (`w3c/qt3tests`,
-`w3c/xslt30-test`) are fetched next to the SDK (`work/xslt3/suites/`), never into this repository.
+(/MD /EHsc /vmg) against `kohaku_xslt.lib` and runs it. The W3C test suites
+(https://github.com/w3c/qt3tests and https://github.com/w3c/xslt30-test) are fetched separately, never into this
+repository.
+
+## License
+
+MIT - see `LICENSE`. The Unicode tables (`source/kx/src/regex/unicode_tables.rs` and
+`source/kx/src/unicode/normalization_tables.rs`) are generated from the Unicode Character Database, whose licence
+is in `LICENSE-UNICODE`.
+
+Use it at your own risk.

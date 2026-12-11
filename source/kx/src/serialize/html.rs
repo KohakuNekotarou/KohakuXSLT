@@ -1,7 +1,6 @@
 //! What the HTML and XHTML output methods know of HTML (Serialization 3.1 sections 6, 7 and appendix D). The lists
-//! are read from the versions the specification cites - HTML 4.01's DTDs, XHTML 1.0's DTDs and HTML5's (CR
-//! 2014-02-04) index, copied into work/xslt3/specs/html - by work/note-scripts/2026-11-25-xslt3-m2h/html_lists.py;
-//! the void and EMPTY elements are the specification's own lists. Names are compared in lower case.
+//! were read from the versions the specification cites - HTML 4.01's DTDs, XHTML 1.0's DTDs and HTML5's (CR
+//! 2014-02-04) index; the void and EMPTY elements are the specification's own lists. Names are compared in lower case.
 
 pub const XHTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 pub const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
