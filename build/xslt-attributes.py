@@ -1,5 +1,5 @@
 r"""Generates source/kx/src/xslt/attribute_table.rs: the attributes each XSLT element may have (XSLT 3.0's element
-syntax summaries, p.element-syntax in work/xslt3/specs/xslt-30.html), for XTSE0090.
+syntax summaries, p.element-syntax in the specification's HTML, https://www.w3.org/TR/xslt-30/), for XTSE0090.
 
 Usage: py -X utf8 build/xslt-attributes.py <xslt-30.html> <attribute_table.rs>
 """
