@@ -7,8 +7,9 @@
 //! to the document node, its children or elements a plain path of child steps selects, perhaps wrapped in literal
 //! result elements (stream_modes). Projection: content whose expressions look at the document only through paths
 //! down to elements and within them, evaluated on a tree of those elements alone, kept as the stream is read
-//! (stream_project); StreamEach: content that is literal wrappers around one xsl:for-each over such a path, whose
-//! content stays within each item, run on each item as its element is cut from the stream (stream_project); Fold: content whose only looks at the document are aggregates (count, sum and the like) over
+//! (stream_project); StreamEach: content that is literal wrappers around one xsl:for-each or xsl:iterate over such
+//! a path, whose content stays within each item, run on each item as its element is cut from the stream
+//! (stream_project); Fold: content whose only looks at the document are aggregates (count, sum and the like) over
 //! such paths, folded as the stream is read with nothing kept (stream_project).
 
 use super::accumulators::Applicable;
@@ -177,7 +178,7 @@ impl Compiler {
 }
 
 fn is_for_each(instruction: &Instr) -> bool {
-    matches!(instruction, Instr::ForEach { .. })
+    matches!(instruction, Instr::ForEach { .. } | Instr::Iterate(..))
 }
 
 /// Whether ast is a path from the document node down: an optional root, then one or more child or descendant steps

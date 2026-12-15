@@ -274,3 +274,30 @@ fn a_for_each_over_a_path_down_runs_on_each_item_as_it_is_read() {
         assert_eq!(read_with("", content, DOC).1, read, "{content}");
     }
 }
+
+#[test]
+fn an_iterate_over_a_path_down_runs_on_each_item_as_it_is_read() {
+    let xs = "xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs'";
+    for (content, expected) in [
+        (format!("<xsl:iterate select='//item' {xs}><xsl:param name='n' as='xs:integer' select='0'/><xsl:on-completion><total n='{{$n}}'/></xsl:on-completion><i at='{{$n}}'><xsl:value-of select='@id'/></i><xsl:next-iteration><xsl:with-param name='n' select='$n + string-length(.)'/></xsl:next-iteration></xsl:iterate>"), "<i at=\"0\">i1</i><i at=\"3\">i2</i><i at=\"6\">i3</i><i at=\"6\">i4</i><total n=\"10\"/>"),
+        (format!("<out><xsl:iterate select='doc/sec/item' {xs}><xsl:param name='seen' as='xs:string*' select='()'/><xsl:choose><xsl:when test='@id = \"i2\"'><xsl:break select='string-join(($seen, \"stop\"), \",\")'/></xsl:when><xsl:otherwise><xsl:next-iteration><xsl:with-param name='seen' select='($seen, string(@id))'/></xsl:next-iteration></xsl:otherwise></xsl:choose></xsl:iterate></out>"), "<out>i1,stop</out>"),
+        ("<xsl:iterate select='doc/sec'><xsl:on-completion select='\"done\"'/><s><xsl:value-of select='count(.//item)'/></s></xsl:iterate>".to_owned(), "<s>2</s><s>2</s>done"),
+        ("<xsl:iterate select='doc/none'><xsl:on-completion>empty</xsl:on-completion><x/></xsl:iterate>".to_owned(), "empty"),
+    ] {
+        assert_eq!(read_with("", &content, DOC), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for (content, read) in [
+        // A parameter that may carry a node from one item to the next (an xsl:iterate is not projected either).
+        ("<xsl:iterate select='doc/sec/item'><xsl:param name='prev' select='()'/><xsl:value-of select='$prev/@id'/><xsl:next-iteration><xsl:with-param name='prev' select='.'/></xsl:next-iteration></xsl:iterate>", Read::Whole),
+        // A parameter whose default looks at the document.
+        ("<xsl:iterate select='doc/sec/item' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='a' as='xs:string' select='string(doc/@a)'/><xsl:value-of select='$a'/></xsl:iterate>", Read::Whole),
+    ] {
+        assert_eq!(read_with("", content, DOC).1, read, "{content}");
+    }
+    // A malformed document after an xsl:break is an error, as read whole.
+    let broken = "<doc><item id='a'/><item id='b'/><oops></doc>";
+    let content = "<xsl:iterate select='doc/item'><xsl:value-of select='@id'/><xsl:break/></xsl:iterate>";
+    let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert_eq!(eaches, 1);
+    assert!(streamed.contains("FODC0002"), "{streamed}");
+}

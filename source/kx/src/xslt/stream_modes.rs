@@ -285,7 +285,7 @@ impl Compiler {
     }
 
     /// Whether a node of a template's body (and all under it) stays within reach.
-    fn node_within(&self, c: u32, reach: Reach) -> bool {
+    pub(super) fn node_within(&self, c: u32, reach: Reach) -> bool {
         match self.doc.kind_of(c) {
             NodeKind::Element => {}
             NodeKind::Text => {
@@ -406,7 +406,7 @@ impl Compiler {
         match local {
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
-            "apply-templates" | "for-each" => hole(self, c),
+            "apply-templates" | "for-each" | "iterate" => hole(self, c),
             _ => None,
         }
     }

@@ -1018,6 +1018,8 @@ impl Transformer {
             Instr::Merge(m) => self.merge(m, ctx, out)?,
             Instr::Number(n) => self.number(n, ctx, out)?,
             Instr::AnalyzeString(a) => self.analyze_string(a, ctx, out)?,
+            // A streamed xsl:source-document's: its items are processed as the stream is read.
+            Instr::Iterate(..) if ctx.state.is_hole(instruction) => out.hole()?,
             Instr::Iterate(it) => self.iterate(it, ctx, out)?,
             Instr::NextIteration(params) => self.next_iteration(params, ctx)?,
             Instr::Break(ending) => {
