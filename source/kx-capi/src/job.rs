@@ -87,8 +87,9 @@ pub struct KxResultEvents {
     end_element: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
-/// The caller's request or table at p, read as far as the size it begins with says: what is past that is zero. None
-/// for NULL, and for a size that does not cover the size itself.
+/// The caller's request or table at p, read as far as the size it begins with says: what is past that is zero. A
+/// size that ends inside a field (not a multiple of T's alignment) is taken down to one, so that no pointer is read
+/// in part. None for NULL, and for a size that does not cover the size itself.
 ///
 /// # Safety
 /// p must be null or point to as many readable bytes as the usize it begins with says. T must be a repr(C) struct
@@ -102,10 +103,12 @@ unsafe fn sized<T: Copy>(p: *const T) -> Option<T> {
     if size < size_of::<usize>() {
         return None;
     }
+    let whole = size.min(size_of::<T>());
+    let whole = whole - whole % align_of::<T>();
     let mut value = MaybeUninit::<T>::zeroed();
-    // SAFETY: size bytes are readable at p; no more than T holds are written; T is valid with the rest zero.
+    // SAFETY: at most size bytes are read at p; no more than T holds are written; T is valid with the rest zero.
     unsafe {
-        std::ptr::copy_nonoverlapping(p.cast::<u8>(), value.as_mut_ptr().cast::<u8>(), size.min(size_of::<T>()));
+        std::ptr::copy_nonoverlapping(p.cast::<u8>(), value.as_mut_ptr().cast::<u8>(), whole);
         Some(value.assume_init())
     }
 }
@@ -772,7 +775,38 @@ pub unsafe extern "C" fn kx_stylesheet_version(path: *const c_char, error: *mut 
 
 #[cfg(test)]
 mod tests {
-    use super::limits;
+    use super::{limits, sized};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Table {
+        size: usize,
+        first: *const u8,
+        second: *const u8,
+    }
+
+    #[test]
+    fn a_size_that_ends_inside_a_field_reads_none_of_it() {
+        let mark = 7u8;
+        let full = Table { size: size_of::<Table>(), first: &raw const mark, second: &raw const mark };
+        for (size, first, second) in [
+            (size_of::<Table>(), true, true),
+            (size_of::<usize>() + size_of::<*const u8>(), true, false),
+            (size_of::<usize>() + size_of::<*const u8>() + 3, true, false),
+            (size_of::<usize>() + 1, false, false),
+            (size_of::<Table>() + 64, true, true),
+        ] {
+            let mut table = full;
+            table.size = size;
+            // SAFETY: table is a whole Table; sized reads no more of it than a Table holds.
+            let read = unsafe { sized(&raw const table) }.unwrap();
+            assert_eq!((!read.first.is_null(), !read.second.is_null()), (first, second), "{size}");
+        }
+        let mut short = full;
+        short.size = size_of::<usize>() - 1;
+        // SAFETY: as above.
+        assert!(unsafe { sized(&raw const short) }.is_none());
+    }
 
     #[test]
     fn a_request_that_names_no_limit_has_the_defaults() {

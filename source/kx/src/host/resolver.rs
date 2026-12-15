@@ -144,10 +144,21 @@ pub fn may_read_entity_file(target: &str, base: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// \\?\C:\... or \\?\UNC\server\share\... (backslashes only, as Windows takes them): a file's path
+/// in the long form, which Windows passes on as it is written - not a device.
+fn is_long_file_path(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix(r"\\?\") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') || rest.get(..4).is_some_and(|unc| unc.eq_ignore_ascii_case(r"UNC\"))
+}
+
 /// Whether a file the host names itself (a stylesheet, a source, a package) may be read; why not for a device, as
-/// may_read_entity_file has them: reading one could wait for good. Another machine's share is the host's to name.
+/// may_read_entity_file has them: reading one could wait for good. Another machine's share is the host's to name,
+/// and so is a path in the long form (\\?\C:\... and \\?\UNC\...).
 pub fn may_read_named_file(path: &str) -> Result<(), String> {
-    if is_device_path(path) || is_reserved_device_name(path.rsplit(is_separator).next().unwrap_or(path)) {
+    if (is_device_path(path) && !is_long_file_path(path)) || is_reserved_device_name(path.rsplit(is_separator).next().unwrap_or(path)) {
         return Err(format!("{path} names a device, not a file"));
     }
     Ok(())
@@ -175,7 +186,14 @@ pub fn lexically_normal(path: &Path) -> PathBuf {
 /// The file: URI of an absolute path (file_uri_to_path's inverse): its separators made '/', and the characters a URI
 /// takes for its own - '%', '#', '?', space and the controls - written as %HH.
 pub fn file_uri_of(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
+    let written = path.to_string_lossy();
+    // The long form names the file its short form names: \\?\C:\x is C:\x, \\?\UNC\s\x is \\s\x.
+    let short = match written.get(4..) {
+        Some(rest) if is_long_file_path(&written) && rest.get(..4).is_some_and(|unc| unc.eq_ignore_ascii_case(r"UNC\")) => format!(r"\\{}", &rest[4..]),
+        Some(rest) if is_long_file_path(&written) => rest.to_owned(),
+        _ => written.into_owned(),
+    };
+    let text = short.replace('\\', "/");
     let mut out = String::from(if text.starts_with("//") { "file:" } else if text.starts_with('/') { "file://" } else { "file:///" });
     for c in text.chars() {
         if matches!(c, '%' | '#' | '?' | ' ') || c.is_control() {
@@ -253,6 +271,8 @@ mod tests {
             ("C:/x/\u{65E5}.xml", "file:///C:/x/\u{65E5}.xml", "C:/x/\u{65E5}.xml"),
             (r"\\server\share\x.xml", "file://server/share/x.xml", "//server/share/x.xml"),
             ("/usr/x.xml", "file:///usr/x.xml", "/usr/x.xml"),
+            (r"\\?\C:\a b\x.xml", "file:///C:/a%20b/x.xml", "C:/a b/x.xml"),
+            (r"\\?\UNC\server\share\x.xml", "file://server/share/x.xml", "//server/share/x.xml"),
         ] {
             assert_eq!(file_uri_of(Path::new(path)), uri, "{path}");
             assert_eq!(file_uri_to_path(uri), back, "{uri}");
@@ -261,10 +281,16 @@ mod tests {
 
     #[test]
     fn files_the_host_names() {
-        for device in ["NUL", "nul", "nul.xsl", "NUL:", r"C:\x\con.xsl", "C:/x/aux", r"\\.\pipe\x", r"\\?\C:\x\a.xsl", "COM1", "lpt9.txt", "conin$"] {
+        for device in [
+            "NUL", "nul", "nul.xsl", "NUL:", r"C:\x\con.xsl", "C:/x/aux", r"\\.\pipe\x", "COM1", "lpt9.txt", "conin$",
+            r"\\?\GLOBALROOT\Device\Null", r"\\?\pipe\x", r"\\?\C:\x\nul.xsl", "//?/C:/x/a.xsl", r"\\?\C:", r"\\.\C:\x\a.xsl",
+        ] {
             assert!(may_read_named_file(device).is_err(), "{device}");
         }
-        for file in ["a.xsl", r"C:\x\a.xsl", r"\\server\share\a.xsl", "C:/x/null.xsl", "C:/x/com10.xsl", "C:/x/a.nul", "x.xsl:stream", "C:"] {
+        for file in [
+            "a.xsl", r"C:\x\a.xsl", r"\\server\share\a.xsl", "C:/x/null.xsl", "C:/x/com10.xsl", "C:/x/a.nul", "x.xsl:stream", "C:",
+            r"\\?\C:\x\a.xsl", r"\\?\c:\a long folder\a.xsl", r"\\?\UNC\server\share\a.xsl", r"\\?\unc\server\share\a.xsl",
+        ] {
             assert!(may_read_named_file(file).is_ok(), "{file}");
         }
     }
