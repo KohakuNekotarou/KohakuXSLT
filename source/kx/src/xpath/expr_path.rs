@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use super::context::{DynamicContext, Focus};
 use super::expr::{Expr, ExprPtr, Predicate, append_to, filter, placed};
@@ -89,6 +90,8 @@ impl Expr for Root {
 }
 
 struct AxisStep {
+    /// The step's own number, for what a dynamic context keeps about it (DynamicContext::reach).
+    id: u64,
     axis: Axis,
     test: NodeTestC,
     /// The kind of node a name test selects on this axis.
@@ -99,14 +102,26 @@ struct AxisStep {
     predicates: Vec<Predicate>,
 }
 
+/// What AxisStep::exact_name gives.
+type ExactName = Option<(NodeKind, Option<Fingerprint>)>;
+
 impl AxisStep {
     /// For a test of one name (not on the namespace axis, where a name is a prefix): the kind of node it selects and
     /// the name's fingerprint in doc, looked up once - None when no node of doc has that name.
-    fn exact_name(&self, doc: &Document) -> Option<(NodeKind, Option<Fingerprint>)> {
+    fn exact_name(&self, doc: &Document) -> ExactName {
         if self.axis == Axis::Namespace || self.test.name.mode != NameMode::Exact || self.test.kind != NodeTestCKind::Principal {
             return None;
         }
         Some((self.principal, doc.find_name(&self.test.name.uri, &self.test.name.local)))
+    }
+
+    /// Whether n, a node on the axis, passes the test (name from exact_name).
+    fn passes(&self, name: ExactName, n: &NodeRef) -> bool {
+        match name {
+            Some((kind, Some(fp))) => n.kind() == kind && n.name().fp == fp,
+            Some((_, None)) => false,
+            None => matches_node(&self.test, n, self.principal),
+        }
     }
 
     /// The nodes on the axis from origin that pass the test, in the axis's order - no more than limit of them, the
@@ -120,11 +135,7 @@ impl AxisStep {
         }
         let nodes = if limit.is_some() { iterate_axis_nearest(origin, self.axis) } else { iterate_axis(origin, self.axis) };
         for n in nodes {
-            let passes = match name {
-                Some((kind, Some(fp))) => n.kind() == kind && n.name().fp == fp,
-                _ => matches_node(&self.test, &n, self.principal),
-            };
-            if passes {
+            if self.passes(name, &n) {
                 dc.check_length(out.len() + 1)?;
                 out.push(Item::Node(n));
                 if limit == Some(out.len()) {
@@ -134,6 +145,115 @@ impl AxisStep {
             dc.tick()?;
         }
         Ok(out)
+    }
+
+    /// Whether a node on the axis from origin passes the test and has a node down rest, walking the axis until one
+    /// does; and how many nodes the walk passed.
+    fn walk(&self, origin: &NodeRef, rest: &[ExprPtr], dc: &mut DynamicContext) -> Result<(bool, u64), XPathError> {
+        let name = self.exact_name(&origin.doc);
+        if let Some((_, None)) = name {
+            return Ok((false, 0));
+        }
+        let mut walked = 0;
+        for n in iterate_axis_nearest(origin, self.axis) {
+            walked += 1;
+            if self.passes(name, &n) && down_from(&n, rest, dc)? {
+                return Ok((true, walked));
+            }
+            dc.tick()?;
+        }
+        Ok((false, walked))
+    }
+
+    /// Whether this step without predicates, from the context node, has a node down rest.
+    fn exists_plain(&self, rest: &[ExprPtr], dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        let Item::Node(origin) = focus.context_item()? else {
+            return Err(XPathError::new("XPTY0020", "an axis step needs a node as the context item"));
+        };
+        if let Some(n) = self.nth {
+            let found = self.select(origin, dc, Some(n))?;
+            return match found.get(n - 1) {
+                Some(Item::Node(node)) if found.len() == n => down_from(node, rest, dc),
+                _ => Ok(false),
+            };
+        }
+        if matches!(self.axis, Axis::Following | Axis::Preceding) {
+            return self.reach(origin, rest, dc);
+        }
+        Ok(self.walk(origin, rest, dc)?.0)
+    }
+
+    /// exists_plain on following and preceding. A node of the document passes or not whatever the origin, so asked
+    /// from many origins (in a predicate: "a[following::x]") the walks would pass the same nodes again and again,
+    /// the whole document each time when the nearest is far or there is none. The step walks until its walks there
+    /// have passed as many nodes as the document holds; then it finds the nodes it is after in one pass over the
+    /// document, keeps the last and the least end of their subtrees, and answers from those: a node follows the
+    /// origin when it comes after the origin's subtree, and precedes it when its own subtree ends before the origin.
+    fn reach(&self, origin: &NodeRef, rest: &[ExprPtr], dc: &mut DynamicContext) -> Result<bool, XPathError> {
+        if !origin.is_tree_node() && origin.index == Document::NONE {
+            return Ok(false);
+        }
+        let doc = &origin.doc;
+        let mut reach = dc.reach(self.id, doc.document_number());
+        let (last, least_end) = match reach.bounds {
+            Some(bounds) => bounds,
+            None if reach.walked < doc.node_count() as u64 => {
+                let (found, walked) = self.walk(origin, rest, dc)?;
+                // Read again: the walk may have asked other steps, and the kept reaches may have been emptied.
+                let mut reach = dc.reach(self.id, doc.document_number());
+                reach.walked += walked;
+                dc.set_reach(self.id, reach);
+                return Ok(found);
+            }
+            None => {
+                let bounds = self.bounds(doc, rest, dc)?;
+                reach = dc.reach(self.id, doc.document_number());
+                reach.bounds = Some(bounds);
+                dc.set_reach(self.id, reach);
+                bounds
+            }
+        };
+        Ok(if self.axis == Axis::Following {
+            let start = if origin.is_tree_node() { subtree_end(doc, origin.index) } else { origin.index + 1 };
+            last >= start
+        } else {
+            least_end <= origin.index
+        })
+    }
+
+    /// Of the tree nodes of doc that pass the test and have a node down rest: the last one's index (0 for none) and
+    /// the least index just past one's subtree (u32::MAX for none).
+    fn bounds(&self, doc: &Arc<Document>, rest: &[ExprPtr], dc: &mut DynamicContext) -> Result<(u32, u32), XPathError> {
+        let name = self.exact_name(doc);
+        let (mut last, mut least_end) = (0, u32::MAX);
+        if let Some((_, None)) = name {
+            return Ok((last, least_end));
+        }
+        // The root is on neither axis.
+        for i in 1..doc.node_count() as u32 {
+            let n = NodeRef::node(doc, i);
+            if self.passes(name, &n) && down_from(&n, rest, dc)? {
+                last = i;
+                least_end = least_end.min(subtree_end(doc, i));
+            }
+            dc.tick()?;
+        }
+        Ok((last, least_end))
+    }
+}
+
+/// The index just past tree node i's subtree: its next sibling's, or the nearest ancestor's that has one, or the end.
+fn subtree_end(doc: &Document, i: u32) -> u32 {
+    let mut k = i;
+    loop {
+        let sibling = doc.next_sibling_of(k);
+        if sibling != Document::NONE {
+            return sibling;
+        }
+        k = doc.parent_of(k);
+        if k == Document::NONE {
+            return doc.node_count() as u32;
+        }
     }
 }
 
@@ -175,16 +295,50 @@ impl Expr for AxisStep {
     }
 
     /// Without predicates the walk stops at the first node that passes ("a[following::x]" walks no further than
-    /// the nearest x, not to the end of the document for every a). With predicates, all of them are asked.
+    /// the nearest x, not to the end of the document for every a), and on following and preceding, asked again and
+    /// again, the step answers from what it found in one pass (reach). With predicates, all of them are asked.
     fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         if !self.predicates.is_empty() {
             return Ok(!self.evaluate(dc, focus)?.is_empty());
         }
-        let Item::Node(origin) = focus.context_item()? else {
-            return Err(XPathError::new("XPTY0020", "an axis step needs a node as the context item"));
-        };
-        let n = self.nth.unwrap_or(1);
-        Ok(self.select(origin, dc, Some(n))?.len() == n)
+        self.exists_plain(&[], dc, focus)
+    }
+
+    fn plain_step(&self) -> Option<Axis> {
+        self.predicates.is_empty().then_some(self.axis)
+    }
+
+    fn exists_down(&self, rest: &[ExprPtr], dc: &mut DynamicContext, focus: Focus<'_>) -> Option<Result<bool, XPathError>> {
+        self.predicates.is_empty().then(|| self.exists_plain(rest, dc, focus))
+    }
+}
+
+/// Whether first / rest[0] / rest[1] / ... has a node, rest being plain steps: first's own way when it has one,
+/// else its nodes each asked down the rest, one at a time, until one has a node.
+fn exists_down(first: &dyn Expr, rest: &[ExprPtr], dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+    if rest.is_empty() {
+        return first.exists(dc, focus);
+    }
+    if let Some(answer) = first.exists_down(rest, dc, focus) {
+        return answer;
+    }
+    let current = first.evaluate(dc, focus)?;
+    nodes_on_the_left(&current)?;
+    let size = current.len();
+    for (i, item) in current.iter().enumerate() {
+        if exists_down(rest[0].as_ref(), &rest[1..], dc, Focus::of(item, i + 1, size))? {
+            return Ok(true);
+        }
+        dc.tick()?;
+    }
+    Ok(false)
+}
+
+/// Whether node / rest[0] / rest[1] / ... has a node (node itself, for no rest).
+fn down_from(node: &NodeRef, rest: &[ExprPtr], dc: &mut DynamicContext) -> Result<bool, XPathError> {
+    match rest {
+        [] => Ok(true),
+        [step, more @ ..] => exists_down(step.as_ref(), more, dc, Focus::of(&Item::Node(node.clone()), 1, 1)),
     }
 }
 
@@ -249,12 +403,17 @@ impl Expr for Path {
         self.0.last().is_some_and(|step| step.only_nodes())
     }
 
-    /// The steps before the last are evaluated as ever; the last is asked of their nodes one at a time, until one
-    /// has an answer.
+    /// When the steps after the first are plain (axis steps without predicates, whose nodes depend on their context
+    /// node alone), the first's nodes are asked down them one at a time ("a[following::x/@id]" asks each x for an
+    /// id, not every a for all its x first). Otherwise the steps before the last are evaluated as ever, and the last
+    /// is asked of their nodes one at a time, until one has an answer.
     fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         let steps = self.0.len();
         if !self.only_nodes() {
             return Ok(!self.evaluate(dc, focus)?.is_empty());
+        }
+        if self.0[1..].iter().all(|step| step.plain_step().is_some()) {
+            return exists_down(self.0[0].as_ref(), &self.0[1..], dc, focus);
         }
         let current = self.first(steps - 1, dc, focus)?;
         nodes_on_the_left(&current)?;
@@ -396,6 +555,9 @@ pub fn make_root(at: Place) -> ExprPtr {
     placed(at, Root)
 }
 
+/// The number the next axis step made gets.
+static NEXT_STEP: AtomicU64 = AtomicU64::new(1);
+
 /// A step along axis: test (resolved for the axis's principal node kind) and the predicates in order. nth stands for
 /// a first predicate "[N]", N a whole number of 1 or more written out, which predicates then leaves out.
 pub fn make_axis_step(axis: Axis, test: NodeTestC, nth: Option<usize>, predicates: Vec<Predicate>, at: Place) -> ExprPtr {
@@ -404,7 +566,8 @@ pub fn make_axis_step(axis: Axis, test: NodeTestC, nth: Option<usize>, predicate
         Axis::Namespace | Axis::NamespaceTop => NodeKind::Namespace,
         _ => NodeKind::Element,
     };
-    placed(at, AxisStep { axis, test, principal, nth, predicates })
+    let id = NEXT_STEP.fetch_add(1, AtomicOrdering::Relaxed);
+    placed(at, AxisStep { id, axis, test, principal, nth, predicates })
 }
 
 /// steps[0] / steps[1] / ... (two or more).

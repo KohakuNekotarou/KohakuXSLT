@@ -10,6 +10,7 @@ use super::context::{DynamicContext, Focus};
 use crate::collation::Collation;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
+use crate::tree::Axis;
 use crate::xdm::item::{Atomic, Item, Sequence, atomize, effective_boolean_value};
 use crate::xdm::operators::{CompareOp, value_compare};
 
@@ -38,6 +39,18 @@ pub trait Expr: Send + Sync {
     /// stop at the first.
     fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         Ok(!self.evaluate(dc, focus)?.is_empty())
+    }
+
+    /// For an axis step without predicates (but for a whole number written out as the first, nth): its axis. Its
+    /// value then depends on the context node alone. None for anything else.
+    fn plain_step(&self) -> Option<Axis> {
+        None
+    }
+
+    /// Whether self / rest[0] / rest[1] / ... has a node, rest being plain steps (plain_step), when self knows a
+    /// shorter way than walking its own nodes one by one; None by default.
+    fn exists_down(&self, _rest: &[ExprPtr], _dc: &mut DynamicContext, _focus: Focus<'_>) -> Option<Result<bool, XPathError>> {
+        None
     }
 }
 
@@ -68,6 +81,14 @@ impl<E: Expr> Expr for Placed<E> {
 
     fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         self.expr.exists(dc, focus).map_err(|e| e.placed(self.at))
+    }
+
+    fn plain_step(&self) -> Option<Axis> {
+        self.expr.plain_step()
+    }
+
+    fn exists_down(&self, rest: &[ExprPtr], dc: &mut DynamicContext, focus: Focus<'_>) -> Option<Result<bool, XPathError>> {
+        self.expr.exists_down(rest, dc, focus).map(|answer| answer.map_err(|e| e.placed(self.at)))
     }
 }
 
