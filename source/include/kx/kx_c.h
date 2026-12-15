@@ -87,7 +87,8 @@ typedef struct kx_xpath_request {
 kx_job* kx_transform_start(const kx_transform_request* request);
 kx_job* kx_xpath_start(const kx_xpath_request* request);
 
-/* Waits at most ms milliseconds (0: only looks) for the job to end. 1: it has ended; 0: it is still running. */
+/* Waits at most ms milliseconds (0: only looks) for the job to end. 1: it has ended (and at once for NULL); 0: it is
+ * still running. */
 int kx_job_wait(kx_job* job, unsigned int ms);
 
 /* Asks the job to stop: it ends soon after, with the error KXLM0002. Nothing changes for one that has ended. */

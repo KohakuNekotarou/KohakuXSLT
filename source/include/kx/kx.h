@@ -105,7 +105,8 @@ struct ResultEvents : kx_result_events
 class Job
 {
 public:
-	// No job: it reads as one that has not ended.
+	// No job: Wait says at once that it has ended, and it reads as a failure with no error, no result and nothing
+	// counted - as kx_c.h has a NULL job.
 	Job() noexcept = default;
 
 	static Job Transform(const kx_transform_request& request) noexcept
