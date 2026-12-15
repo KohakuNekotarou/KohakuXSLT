@@ -9,7 +9,10 @@
 //! one read, and an archive this module writes again keeps only it. A name given twice in one call to make or update
 //! entries gets the last value given for it, in the place of its first. An entry whose time is not given is written
 //! 1980-01-01T00:00:00 (in a zip archive) or with no time (gzip), so the same call makes the same bytes. A gzip
-//! member with no name in its header has the name "". arch:to-files writes files, which this version does not do.
+//! member with no name in its header has the name "". arch:from-files reads what the EXPath File functions may
+//! read (fn_file), and names each entry by the path given, as the specification's own definition of it does (an
+//! absolute path, or one with "..", is not a name an entry may have). arch:to-files writes files, which this
+//! version does not do.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -18,6 +21,7 @@ use std::sync::Arc;
 use super::context::DynamicContext;
 use super::expath::{ARCH_NAMESPACE, error};
 use super::fn_binary::{EncodeError, binary, encode_text, octets};
+use super::fn_file::files_for_archive;
 use super::fn_serialize::parameters;
 use super::functions::{CallContext, FunctionLibrary, define, optional_atomic};
 use super::text_decode::{check_encoding, decode_named};
@@ -719,6 +723,20 @@ fn create(call: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Sequence, XP
     write(call, format, None, plan)
 }
 
+/// arch:from-files: a zip archive of the files and folders named (fn_file::files_for_archive), deflated.
+fn from_files(call: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let paths: Vec<String> = strings(&a[0]).into_iter().map(str::to_owned).collect();
+    let compress = compress_named(None)?;
+    let mut plan = Plan::default();
+    let mut made = 0;
+    for path in &paths {
+        for (name, data) in files_for_archive(call, path, &mut made)? {
+            plan.put(Planned { body: Body::New { data: entry_data(&name, data), compress }, name, when: When::Same });
+        }
+    }
+    write(call, Format::Zip, None, plan)
+}
+
 fn text(_: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Sequence, XPathError> {
     let encoding = a.get(1).and_then(|e| optional_atomic(e)).and_then(Atomic::as_str).unwrap_or("utf-8").to_owned();
     let joined: String = strings(&a[0]).concat();
@@ -862,6 +880,7 @@ pub fn register_archive_functions(library: &mut FunctionLibrary) {
     });
     define(library, NS, "update", &[B, NAMES, "xs:base64Binary*"], update);
     define(library, NS, "update", &[B, NAMES, "xs:base64Binary*", "xs:dateTime"], update);
+    define(library, NS, "from-files", &[NAMES], from_files);
     define(library, NS, "create", &[NAMES, "xs:base64Binary*"], create);
     define(library, NS, "create", &[NAMES, "xs:base64Binary*", "element(Q{http://expath.org/ns/archive}options)"], create);
     define(library, NS, "to-files", &[B], |_, _| Err(XPathError::new("KXNI0001", "arch:to-files writes files, which this version does not do")));

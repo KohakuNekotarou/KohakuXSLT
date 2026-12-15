@@ -258,6 +258,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_transform::register_transform_functions(&mut library);
         super::fn_binary::register_binary_functions(&mut library);
         super::fn_archive::register_archive_functions(&mut library);
+        super::fn_file::register_file_functions(&mut library);
         library
     });
     &LIBRARY

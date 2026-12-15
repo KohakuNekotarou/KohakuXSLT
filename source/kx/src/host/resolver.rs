@@ -21,7 +21,7 @@ impl Default for FileEntityResolver {
 }
 
 /// The URI scheme of `s`, lower-cased, or "" when it has none. A single letter before ':' is a drive, not a scheme.
-fn scheme_of(s: &str) -> String {
+pub fn scheme_of(s: &str) -> String {
     let b = s.as_bytes();
     if b.first().is_none_or(|c| !c.is_ascii_alphabetic()) {
         return String::new();

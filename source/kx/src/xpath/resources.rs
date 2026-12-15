@@ -4,9 +4,10 @@
 //! for a document from there, at most 64 MB); none() reads nothing.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::host::FileEntityResolver;
+use crate::host::{FileEntityResolver, MAX_ENTITY_FILE_BYTES};
 use crate::tree::{Document, parse_document_at};
 use crate::xml::{Name, NamespaceDecl, Receiver, parse_xml_bytes};
 use crate::xdm::item::Sequence;
@@ -19,6 +20,31 @@ pub struct TextResource {
     /// External encoding information (the encoding to read it in), when there is some.
     pub encoding: Option<String>,
     pub media_type: Option<String>,
+}
+
+/// What the functions of the EXPath File Module (file:read-text, file:list ...) and arch:from-files may reach,
+/// lent by the host. A path is read only as an external entity's file is (host::may_read_entity_file: no device,
+/// another machine's share only for a stylesheet from there) and, when there are read roots, only under one of them
+/// once links are resolved.
+#[derive(Clone, Debug)]
+pub struct FileAccess {
+    /// The folders under which files and folders may be read, their properties asked and their contents listed.
+    /// None: any file external entities may be read from, and no folder listed (file:list and file:children are
+    /// errors).
+    pub read_roots: Option<Vec<PathBuf>>,
+    /// The folder a relative path is resolved against (what file:current-dir returns). None: the folder of the
+    /// static base URI, when that is a file: URI; otherwise a relative path is an error.
+    pub current_dir: Option<PathBuf>,
+    /// What file:temp-dir returns. None: file:temp-dir is an error (the machine's own is not told).
+    pub temp_dir: Option<PathBuf>,
+    /// The largest file read whole (file:read-text ...) or part read (file:read-binary).
+    pub max_bytes: u64,
+}
+
+impl Default for FileAccess {
+    fn default() -> Self {
+        Self { read_roots: None, current_dir: None, temp_dir: None, max_bytes: MAX_ENTITY_FILE_BYTES }
+    }
 }
 
 #[derive(Clone)]
@@ -38,12 +64,15 @@ pub struct Resources {
     pub environment: Vec<(String, String)>,
     /// For the encodings other than UTF-8, UTF-16, ISO-8859-1 and US-ASCII (Shift_JIS ...).
     pub decoder: Option<DecodeHook>,
+    /// What the EXPath File functions may read; None: nothing (each of them is an error but those about paths
+    /// alone).
+    pub file: Option<FileAccess>,
 }
 
 impl Resources {
-    /// Files only, read as external entities are.
+    /// Files only, read as external entities are (the EXPath File functions too, under FileAccess's defaults).
     pub fn files() -> Self {
-        Self { resolver: Some(Arc::new(FileEntityResolver::default())), ..Self::none() }
+        Self { resolver: Some(Arc::new(FileEntityResolver::default())), file: Some(FileAccess::default()), ..Self::none() }
     }
 
     /// Nothing at all.
@@ -56,6 +85,7 @@ impl Resources {
             uri_collections: HashMap::new(),
             environment: Vec::new(),
             decoder: None,
+            file: None,
         }
     }
 }

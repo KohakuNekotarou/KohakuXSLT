@@ -2,7 +2,7 @@
 //! define_with checks a definition against, as it does F&O's), and their errors, which are in the module's own
 //! namespace. Binary: EXPath Binary Module 1.0 (Candidate, 3 December 2013). Archive: EXPath Archive Module 1.0
 //! (Draft, 2 October 2015), both its interfaces; its element types are written as EQNames, which need no prefix
-//! declared.
+//! declared. File: EXPath File Module 1.0 (20 February 2015).
 
 use crate::core::error::XPathError;
 
@@ -10,12 +10,14 @@ use super::spec_signatures::SpecSignature;
 
 pub const BIN_NAMESPACE: &str = "http://expath.org/ns/binary";
 pub const ARCH_NAMESPACE: &str = "http://expath.org/ns/archive";
+pub const FILE_NAMESPACE: &str = "http://expath.org/ns/file";
 
 /// The prefix a module's specification uses for its namespace.
 pub fn prefix_of(uri: &str) -> Option<&'static str> {
     match uri {
         BIN_NAMESPACE => Some("bin"),
         ARCH_NAMESPACE => Some("arch"),
+        FILE_NAMESPACE => Some("file"),
         _ => None,
     }
 }
@@ -39,6 +41,9 @@ const SER: &str = "element(Q{http://www.w3.org/2010/xslt-xquery-serialization}se
 const ENTRIES: &str = "map(xs:string,map(xs:string,item()*))";
 const ENTRIES_OPT: &str = "map(xs:string,map(xs:string,item()?))";
 const ANY_MAP: &str = "map(xs:string,item()*)";
+const E: &str = "empty-sequence()";
+/// The serialization parameters file:write and file:append take (not optional, unlike arch:xml's).
+const SER1: &str = "element(Q{http://www.w3.org/2010/xslt-xquery-serialization}serialization-parameters)";
 
 pub const EXPATH_SIGNATURES: &[SpecSignature] = &[
     sig("bin", "hex", &["xs:string?"], B_OPT),
@@ -92,6 +97,7 @@ pub const EXPATH_SIGNATURES: &[SpecSignature] = &[
     sig("arch", "update", &[B, "xs:string*", "xs:base64Binary*", "xs:dateTime"], B),
     sig("arch", "create", &["xs:string*", "xs:base64Binary*"], B),
     sig("arch", "create", &["xs:string*", "xs:base64Binary*", "element(Q{http://expath.org/ns/archive}options)"], B),
+    sig("arch", "from-files", &["xs:string*"], B),
     sig("arch", "to-files", &[B], "empty-sequence()"),
     sig("arch", "text", &["xs:string*"], B),
     sig("arch", "text", &["xs:string*", S], B),
@@ -110,4 +116,55 @@ pub const EXPATH_SIGNATURES: &[SpecSignature] = &[
     sig("arch", "update-map", &[B, ENTRIES], B),
     sig("arch", "update-map", &[B, ENTRIES, ANY_MAP], B),
     sig("arch", "delete-map", &[B, ANY_MAP], B),
+    sig("file", "exists", &[S], "xs:boolean"),
+    sig("file", "is-dir", &[S], "xs:boolean"),
+    sig("file", "is-file", &[S], "xs:boolean"),
+    sig("file", "last-modified", &[S], "xs:dateTime"),
+    sig("file", "size", &[S], I),
+    sig("file", "append", &[S, "item()*"], E),
+    sig("file", "append", &[S, "item()*", SER1], E),
+    sig("file", "append-binary", &[S, B], E),
+    sig("file", "append-text", &[S, S], E),
+    sig("file", "append-text", &[S, S, S], E),
+    sig("file", "append-text-lines", &[S, "xs:string*"], E),
+    sig("file", "append-text-lines", &[S, "xs:string*", S], E),
+    sig("file", "copy", &[S, S], E),
+    sig("file", "create-dir", &[S], E),
+    sig("file", "create-temp-dir", &[S, S], S),
+    sig("file", "create-temp-dir", &[S, S, S], S),
+    sig("file", "create-temp-file", &[S, S], S),
+    sig("file", "create-temp-file", &[S, S, S], S),
+    sig("file", "delete", &[S], E),
+    sig("file", "delete", &[S, "xs:boolean"], E),
+    sig("file", "list", &[S], "xs:string*"),
+    sig("file", "list", &[S, "xs:boolean"], "xs:string*"),
+    sig("file", "list", &[S, "xs:boolean", S], "xs:string*"),
+    sig("file", "move", &[S, S], E),
+    sig("file", "read-binary", &[S], B),
+    sig("file", "read-binary", &[S, I], B),
+    sig("file", "read-binary", &[S, I, I], B),
+    sig("file", "read-text", &[S], S),
+    sig("file", "read-text", &[S, S], S),
+    sig("file", "read-text-lines", &[S], "xs:string*"),
+    sig("file", "read-text-lines", &[S, S], "xs:string*"),
+    sig("file", "write", &[S, "item()*"], E),
+    sig("file", "write", &[S, "item()*", SER1], E),
+    sig("file", "write-binary", &[S, B], E),
+    sig("file", "write-binary", &[S, B, I], E),
+    sig("file", "write-text", &[S, S], E),
+    sig("file", "write-text", &[S, S, S], E),
+    sig("file", "write-text-lines", &[S, "xs:string*"], E),
+    sig("file", "write-text-lines", &[S, "xs:string*", S], E),
+    sig("file", "name", &[S], S),
+    sig("file", "parent", &[S], "xs:string?"),
+    sig("file", "children", &[S], "xs:string*"),
+    sig("file", "path-to-native", &[S], S),
+    sig("file", "path-to-uri", &[S], "xs:anyURI"),
+    sig("file", "resolve-path", &[S], S),
+    sig("file", "dir-separator", &[], S),
+    sig("file", "line-separator", &[], S),
+    sig("file", "path-separator", &[], S),
+    sig("file", "temp-dir", &[], S),
+    sig("file", "base-dir", &[], "xs:string?"),
+    sig("file", "current-dir", &[], S),
 ];

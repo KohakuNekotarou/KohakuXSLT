@@ -21,7 +21,7 @@ use kx::format::number::DecimalFormat;
 use kx::xpath::context::{CODEPOINT_COLLATION, DecimalFormats};
 use kx::xpath::describe::describe_sequence_within;
 use kx::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
-use kx::xpath::resources::{Resources, TextResource};
+use kx::xpath::resources::{FileAccess, Resources, TextResource};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::core::uri::resolve_reference;
 
@@ -295,7 +295,10 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
 /// The environment an <environment> element describes; folder: where its files are.
 fn build_environment(element: &NodeRef, folder: &Path, options: &Qt3RunOptions) -> EnvPtr {
     let mut env = Environment { base_uri: file_uri(&folder.join("catalog.xml")), ..Environment::default() };
-    let mut resources = Resources { decoder: host().decoder, ..Resources::files() };
+    // The EXPath File tests take the folder of the test set as the current directory, and read and list under it.
+    let here = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let file = FileAccess { read_roots: Some(vec![here.clone()]), current_dir: Some(here), ..FileAccess::default() };
+    let mut resources = Resources { decoder: host().decoder, file: Some(file), ..Resources::files() };
     let mut params = Vec::new();
     let mut context_item = None;
     let mut decimal_formats: Option<DecimalFormats> = None;
