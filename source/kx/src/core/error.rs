@@ -137,14 +137,15 @@ impl XPathError {
         self
     }
 
-    /// With a place in a stylesheet: "<module>:<line>: <code>: <message>" ("line <line>: ..." for a module without
-    /// a URI), and " (<line>:<column> in the expression)" after it when the place in an expression is known too.
-    /// Without one: "<line>:<column>: <code>: <message>", the place in the expression (left out when there is none).
+    /// "<module>:<line>: <code>: <message>" with a place in a stylesheet ("line <line>: ..." for a module without a
+    /// URI), "<code>: <message>" without one; either way " (<line>:<column> in the expression)" after it when the
+    /// place in an expression is known. That place never comes first, where it would read as a line of a file.
     pub fn describe(&self) -> String {
-        let Some(source) = &self.source else {
-            return if self.line == 0 { format!("{}: {}", self.code, self.message) } else { format!("{}:{}: {}: {}", self.line, self.column, self.code, self.message) };
+        let mut text = match &self.source {
+            Some(source) if source.module.is_empty() => format!("line {}: ", source.line),
+            Some(source) => format!("{}:{}: ", source.module, source.line),
+            None => String::new(),
         };
-        let mut text = if source.module.is_empty() { format!("line {}: ", source.line) } else { format!("{}:{}: ", source.module, source.line) };
         text += &format!("{}: {}", self.code, self.message);
         if self.line != 0 {
             text += &format!(" ({}:{} in the expression)", self.line, self.column);
@@ -171,7 +172,7 @@ mod tests {
         assert_eq!(XmlError::new("XML-WF", "bad", "", 1, 1).describe(), "1:1: bad");
         assert_eq!(XPathError::new("FOAR0001", "division by zero").describe(), "FOAR0001: division by zero");
         let placed = XPathError::new("FOAR0001", "division by zero").placed(Place { line: 2, column: 5 });
-        assert_eq!(placed.describe(), "2:5: FOAR0001: division by zero");
+        assert_eq!(placed.describe(), "FOAR0001: division by zero (2:5 in the expression)");
         // A place, once given, stays.
         assert_eq!(placed.placed(Place { line: 9, column: 9 }).line, 2);
         assert_eq!(XPathError::at("XPST0003", "x", Place { line: 1, column: 3 }).column, 3);

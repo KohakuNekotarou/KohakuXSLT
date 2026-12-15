@@ -130,7 +130,7 @@ fn lexer_japanese_names_columns() {
 #[test]
 fn lexer_xpath_error_describe() {
     let e = XPathError::at("XPST0003", "unexpected ')'", Place { line: 2, column: 5 });
-    assert_eq!(e.describe(), "2:5: XPST0003: unexpected ')'");
+    assert_eq!(e.describe(), "XPST0003: unexpected ')' (2:5 in the expression)");
     let d = XPathError::new("FOAR0001", "division by zero");
     assert_eq!(d.describe(), "FOAR0001: division by zero");
 }

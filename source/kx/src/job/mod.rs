@@ -119,7 +119,8 @@ pub struct TransformOutcome {
 /// Why a piece of work failed. code: the error's name ("XTSE0010", "KXLM0003", "XML-WF" ...; "KXIO0001" when a
 /// file could not be read, "KXIO0002" for a request that cannot be honoured). text: the error as a line for a person - "<uri>:<line>:<column>: <message>" for a
 /// document that is not well-formed; "<module>:<line>: <code>: <message>" for an error with a place in the
-/// stylesheet (XPathError::describe); "<code>: <message>" for one with none.
+/// stylesheet (XPathError::describe); "<code>: <message>" for one with none; either way " (<line>:<column> in the
+/// expression)" after it when the error has a place in an expression's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobError {
     pub code: String,
