@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- InDesign imports XML, so the JSON is named from a small XML document: the stylesheet reads it with
+     json-doc, relative to this file. -->
+<catalog-source href="catalog.json"/>

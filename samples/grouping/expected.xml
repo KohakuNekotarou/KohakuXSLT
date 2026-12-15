@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?><Root xmlns:aid="http://ns.adobe.com/AdobeInDesign/4.0/"><Title aid:pstyle="タイトル">組版用語集</Title>
+<Group><Heading aid:pstyle="見出し">あ行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">アキ組み</Term>（あきぐみ）　文字と文字の間を一定に空けて組むこと。</Entry>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">インデント</Term>（いんでんと）　段落の行頭や行末を下げること。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">か行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">カーニング</Term>（かーにんぐ）　特定の文字の組み合わせで字間を詰めること。</Entry>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">行送り</Term>（ぎょうおくり）　ある行の基準から次の行の基準までの距離。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">た行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">段落スタイル</Term>（だんらくすたいる）　段落の書式をまとめて名前を付けたもの。</Entry>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">詰め組み</Term>（つめぐみ）　文字と文字の間を詰めて組むこと。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">な行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">ノンブル</Term>（のんぶる）　ページ番号。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">は行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">柱</Term>（はしら）　ページの余白に入れる章や節の名前。</Entry>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">ぶら下げ</Term>（ぶらさげ）　句読点を行末の外へ出して組むこと。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">ま行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">文字組み</Term>（もじぐみ）　和文と欧文、約物などの間の空きの決まり。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">や行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">横組み</Term>（よこぐみ）　文字を左から右へ並べ、行を上から下へ送る組み方。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">ら行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">ルビ</Term>（るび）　文字の上や横に小さく添える読みがな。</Entry>
+</Group><Group><Heading aid:pstyle="見出し">わ行</Heading>
+<Entry aid:pstyle="用語"><Term aid:cstyle="用語名">割注</Term>（わりちゅう）　本文の行の中に二行に割って入れる注。</Entry>
+</Group></Root>

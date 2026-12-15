@@ -328,6 +328,38 @@ mod tests {
         assert!(xslt_options(&["--limit-seconds", "-1", "a.xsl"]).is_none());
     }
 
+    /// The principal result of samples/<name>/stylesheet.xsl over its source.xml, with params.
+    fn sample(name: &str, params: &[(&str, &str)]) -> String {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples").join(name);
+        let path = |file: &str| folder.join(file).to_string_lossy().into_owned();
+        let mut request = TransformRequest::new(StylesheetSource::File(path("stylesheet.xsl")));
+        request.source = Some(SourceInput::File(path("source.xml")));
+        request.params = params
+            .iter()
+            .map(|(name, value)| {
+                let name = QNameValue { prefix: String::new(), uri: String::new(), local: (*name).to_owned() };
+                (name, vec![Item::Atomic(Atomic::from_string(*value, Type::UntypedAtomic))])
+            })
+            .collect();
+        request.host = host();
+        kx::job::transform(&request).unwrap_or_else(|e| panic!("{name}: {}", e.text)).principal_text.text
+    }
+
+    #[test]
+    fn the_samples_give_their_expected_results() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+        for (name, params, expected) in [
+            ("json-to-tagged", &[][..], "expected.xml"),
+            ("grouping", &[], "expected.xml"),
+            ("japanese-dates", &[], "expected.xml"),
+            ("japanese-dates", &[("numerals", "digits")], "expected-digits.xml"),
+        ] {
+            let expected = std::fs::read_to_string(folder.join(name).join(expected)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // The file ends with a line break; the result does not.
+            assert_eq!(sample(name, params), expected.strip_suffix('\n').unwrap_or(&expected), "{name} {params:?}");
+        }
+    }
+
     #[test]
     fn secondary_results_are_written_only_under_the_principal_results_folder() {
         let out = Path::new("C:/w/out/main.xml");
