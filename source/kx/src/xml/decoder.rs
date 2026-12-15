@@ -211,3 +211,212 @@ pub(crate) fn decode_xml_text(bytes: &[u8], options: &ParseOptions) -> Result<De
     }
     Err(fail(options, format!("the encoding {declared} is not supported"), 1, 1))
 }
+
+// ---- decoding a document as it is read
+
+/// Counts lines and columns as line_and_column does, over text given a piece at a time.
+#[derive(Clone, Copy)]
+pub(crate) struct LineCounter {
+    pub line: u32,
+    pub column: u32,
+    /// The last byte was a CR: an LF next is the same line end.
+    cr: bool,
+}
+
+impl Default for LineCounter {
+    fn default() -> Self {
+        Self { line: 1, column: 1, cr: false }
+    }
+}
+
+impl LineCounter {
+    pub fn feed(&mut self, text: &[u8]) {
+        for &c in text {
+            if c == b'\n' {
+                if !self.cr {
+                    self.line += 1;
+                    self.column = 1;
+                }
+                self.cr = false;
+            } else if c == b'\r' {
+                self.line += 1;
+                self.column = 1;
+                self.cr = true;
+            } else {
+                self.cr = false;
+                if c & 0xC0 != 0x80 {
+                    self.column += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The encodings a document can be decoded in as it is read. Any other (one a DecodeHook knows) is decoded whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StreamEncoding {
+    Utf8,
+    Utf16 { big_endian: bool },
+    Ascii,
+    Latin1,
+}
+
+/// Turns a document's bytes into UTF-8 a piece at a time: the same text, and the same errors (but met where they
+/// are read, not before the first byte is parsed), as decode_xml_text.
+pub(crate) struct StreamDecoder {
+    encoding: StreamEncoding,
+    /// Bytes of a character not yet whole.
+    carry: Vec<u8>,
+    /// Over the text given out (UTF-8), for the place of bytes that are not UTF-8.
+    lines: LineCounter,
+    /// Over the bytes read (US-ASCII), for the place of one that is not US-ASCII.
+    ascii_line: u32,
+    ascii_column: u32,
+    base_uri: String,
+}
+
+/// What one piece of bytes decoded to: the text, and - when bytes in it should be UTF-8 and are not - the text stops
+/// there with U+FFFF standing in their place (see DecodedText), the error for them.
+pub(crate) struct DecodedPiece {
+    pub text: String,
+    pub bad: Option<XmlError>,
+}
+
+impl StreamDecoder {
+    /// The decoder for a document whose first bytes are `head` (all of it when it is shorter than what a declaration
+    /// could need), and how many of them it skips (a byte-order mark). Nothing when the document is to be decoded
+    /// whole: an encoding only a DecodeHook knows, or one whose start decode_xml_text refuses (so that the error is
+    /// its, word for word).
+    pub fn for_head(head: &[u8], options: &ParseOptions) -> Option<(Self, usize)> {
+        let at = |i: usize| head.get(i).copied().unwrap_or(0);
+        let make = |encoding| Self { encoding, carry: Vec::new(), lines: LineCounter::default(), ascii_line: 1, ascii_column: 1, base_uri: options.base_uri.clone() };
+        if head.len() >= 4 && ((at(0) == 0 && at(1) == 0 && at(2) == 0xFE && at(3) == 0xFF) || (at(0) == 0xFF && at(1) == 0xFE && at(2) == 0 && at(3) == 0)) {
+            return None;
+        }
+        if head.starts_with(b"\xEF\xBB\xBF") {
+            if declared_encoding(&head[3..]).is_some_and(|d| !is_utf8_name(&d.to_ascii_lowercase())) {
+                return None;
+            }
+            return Some((make(StreamEncoding::Utf8), 3));
+        }
+        let utf16 = |skip: usize, big_endian: bool| {
+            // The declaration must not name another encoding (from_utf16): decode the head to see it.
+            let body = &head[skip..head.len() - (head.len() - skip) % 2];
+            let units = body.as_chunks::<2>().0.iter().map(|c| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+            let text: String = char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+            if declared_encoding(text.as_bytes()).is_some_and(|d| !is_utf16_name(&d.to_ascii_lowercase())) {
+                return None;
+            }
+            Some((make(StreamEncoding::Utf16 { big_endian }), skip))
+        };
+        if head.len() >= 2 && at(0) == 0xFF && at(1) == 0xFE {
+            return utf16(2, false);
+        }
+        if head.len() >= 2 && at(0) == 0xFE && at(1) == 0xFF {
+            return utf16(2, true);
+        }
+        if head.len() >= 4 && at(0) == 0x3C && at(1) == 0 && at(2) == 0x3F && at(3) == 0 {
+            return utf16(0, false);
+        }
+        if head.len() >= 4 && at(0) == 0 && at(1) == 0x3C && at(2) == 0 && at(3) == 0x3F {
+            return utf16(0, true);
+        }
+        let Some(declared) = declared_encoding(head) else {
+            return Some((make(StreamEncoding::Utf8), 0));
+        };
+        let name = declared.to_ascii_lowercase();
+        if is_utf8_name(&name) {
+            Some((make(StreamEncoding::Utf8), 0))
+        } else if is_ascii_name(&name) {
+            Some((make(StreamEncoding::Ascii), 0))
+        } else if is_latin1_name(&name) {
+            Some((make(StreamEncoding::Latin1), 0))
+        } else {
+            None
+        }
+    }
+
+    fn error(&self, message: &str, line: u32, column: u32) -> XmlError {
+        XmlError::new(ENC, message, self.base_uri.clone(), line, column)
+    }
+
+    /// The next piece of bytes decoded; `last` when no more follow. Once a piece reports bytes that are not UTF-8,
+    /// nothing more is to be decoded.
+    pub fn decode(&mut self, bytes: &[u8], last: bool) -> Result<DecodedPiece, XmlError> {
+        let mut input = std::mem::take(&mut self.carry);
+        input.extend_from_slice(bytes);
+        let piece = match self.encoding {
+            StreamEncoding::Utf8 => self.utf8(input, last),
+            StreamEncoding::Ascii => {
+                for &c in &input {
+                    if c >= 0x80 {
+                        return Err(self.error("a byte here is not US-ASCII", self.ascii_line, self.ascii_column));
+                    }
+                    if c == b'\n' {
+                        self.ascii_line += 1;
+                        self.ascii_column = 1;
+                    } else {
+                        self.ascii_column += 1;
+                    }
+                }
+                self.utf8(input, last)
+            }
+            StreamEncoding::Latin1 => DecodedPiece { text: input.iter().map(|&b| char::from(b)).collect(), bad: None },
+            StreamEncoding::Utf16 { big_endian } => self.utf16(&input, big_endian, last)?,
+        };
+        self.lines.feed(piece.text.as_bytes());
+        Ok(piece)
+    }
+
+    fn utf8(&mut self, input: Vec<u8>, last: bool) -> DecodedPiece {
+        match String::from_utf8(input) {
+            Ok(text) => DecodedPiece { text, bad: None },
+            Err(e) => {
+                let error = e.utf8_error();
+                let at = error.valid_up_to();
+                let mut bytes = e.into_bytes();
+                if error.error_len().is_none() && !last {
+                    // A character cut by the end of the piece: kept for the next.
+                    self.carry = bytes.split_off(at);
+                    return DecodedPiece { text: String::from_utf8(bytes).unwrap_or_default(), bad: None };
+                }
+                bytes.truncate(at);
+                let mut text = String::from_utf8(bytes).unwrap_or_default();
+                let mut place = self.lines;
+                place.feed(text.as_bytes());
+                text.push('\u{FFFF}');
+                DecodedPiece { text, bad: Some(self.error("the bytes here are not UTF-8", place.line, place.column)) }
+            }
+        }
+    }
+
+    fn utf16(&mut self, input: &[u8], big_endian: bool, last: bool) -> Result<DecodedPiece, XmlError> {
+        let whole = input.len() - input.len() % 2;
+        let mut units: Vec<u16> = input[..whole].as_chunks::<2>().0.iter().map(|c| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        let mut keep = input[whole..].to_vec();
+        if !last && units.last().is_some_and(|u| (0xD800..=0xDBFF).contains(u)) {
+            // A high surrogate whose low one is in the next piece.
+            units.pop();
+            keep.splice(0..0, input[whole - 2..whole].iter().copied());
+        }
+        if last && !keep.is_empty() {
+            return Err(self.error("a UTF-16 document has an odd number of bytes", 1, 1));
+        }
+        self.carry = keep;
+        let mut text = String::with_capacity(units.len() * 3 / 2);
+        for unit in char::decode_utf16(units) {
+            match unit {
+                Ok(c) => text.push(c),
+                Err(e) => {
+                    let message = if (0xD800..=0xDBFF).contains(&e.unpaired_surrogate()) {
+                        "a UTF-16 high surrogate is not followed by a low surrogate"
+                    } else {
+                        "a UTF-16 low surrogate stands alone"
+                    };
+                    return Err(self.error(message, 1, 1));
+                }
+            }
+        }
+        Ok(DecodedPiece { text, bad: None })
+    }
+}

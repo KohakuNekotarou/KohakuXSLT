@@ -5,6 +5,7 @@
 pub mod decoder;
 pub mod dtd;
 pub mod parser;
+pub mod pull;
 pub mod receiver;
 #[cfg(test)]
 mod tests;
@@ -12,12 +13,15 @@ mod tests;
 mod tests_dtd;
 #[cfg(test)]
 mod tests_external;
+#[cfg(test)]
+mod tests_pull;
 
 use std::sync::Arc;
 
 pub use decoder::decode_xml_bytes;
 pub use dtd::{DtdInfo, UnparsedEntity};
-pub use parser::{parse_xml, parse_xml_bytes};
+pub use parser::{XmlPull, parse_xml, parse_xml_bytes, parse_xml_reader};
+pub use pull::{OwnedName, XmlEvent};
 pub use receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver};
 
 pub const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";

@@ -6,10 +6,12 @@
 //! in the document or in the external entity it is in (for an error inside an internal entity's replacement text:
 //! the reference that brought it in); the line and column are worked out only when an error is made.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::rc::Rc;
 
-use super::decoder::{BadBytes, decode_xml_text, line_and_column};
+use super::decoder::{BadBytes, StreamDecoder, decode_xml_text, line_and_column};
+use super::pull::XmlEvent;
 use super::dtd::{AttributeDecl, AttributeType, DtdInfo, DtdModel, EntityDecl, UnparsedEntity, normalize_tokenized};
 use super::receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver};
 use super::{Fetched, ParseOptions, XML_NAMESPACE, XMLNS_NAMESPACE};
@@ -148,11 +150,75 @@ struct Input {
 const STOP_STEPS: u32 = 4096;
 const TEXT_BYTES_A_STEP: usize = 16;
 
+/// Where the events go: to a receiver as they are made, or into a queue a puller takes them from.
+enum Sink<'a> {
+    Push(&'a mut dyn Receiver),
+    Queue(VecDeque<XmlEvent>),
+}
+
+/// The receiver the events go to (a macro, not a method, so that the other fields stay free to borrow).
+macro_rules! out {
+    ($p:expr) => {
+        match &mut $p.sink {
+            Sink::Push(r) => &mut **r as &mut dyn Receiver,
+            Sink::Queue(q) => q as &mut dyn Receiver,
+        }
+    };
+}
+
+/// How far reading has got through the document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Nothing read yet: the XML declaration, the prolog.
+    Prolog,
+    /// Before the root element's start tag.
+    Root,
+    /// Inside the root element.
+    Content,
+    /// After it.
+    Epilog,
+    Done,
+}
+
+/// The document being read a piece at a time (only the window of it still needed is kept as text).
+struct Feed<'a> {
+    reader: Box<dyn Read + 'a>,
+    decoder: StreamDecoder,
+    /// Nothing more to read.
+    eof: bool,
+    /// Bytes asked for in one read.
+    read_size: usize,
+    /// How far into the window reading may get before what is behind it is let go.
+    trim_at: usize,
+}
+
+/// Bytes asked for in one read of a document read a piece at a time, and how far into its window reading gets before
+/// the text behind is let go.
+const READ_SIZE: usize = 64 * 1024;
+const TRIM_AT: usize = 256 * 1024;
+/// A puller is given a long run of character data in pieces of about this many bytes.
+const TEXT_CHUNK: usize = 64 * 1024;
+
 struct Parser<'a> {
     s: Rc<str>,
     pos: usize,
     opt: &'a ParseOptions,
-    out: &'a mut dyn Receiver,
+    sink: Sink<'a>,
+    stage: Stage,
+    /// For a document read a piece at a time.
+    feed: Option<Feed<'a>>,
+    /// The line and column of the document where its text in memory begins (1, 1 but for a document read a piece at
+    /// a time).
+    origin: (u32, u32),
+    /// Character data is read no further than this before it is given out (a piece of a long run): the end of the
+    /// text read so far, or TEXT_CHUNK for a puller.
+    text_limit: usize,
+    /// Where the window of a document read a piece at a time ends for character data, when it has no '<' or '&'.
+    stream_text_limit: usize,
+    /// For a puller: the size of the pieces a long run of character data comes in (0: whole).
+    text_chunk: usize,
+    /// A piece of the current run of character data has been given out as characters: the rest is characters too.
+    text_chunked: bool,
     /// The qualified names of the open elements.
     open: Vec<String>,
     /// For each open element, the positional input its start tag is in.
@@ -190,7 +256,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: Rc<str>, opt: &'a ParseOptions, out: &'a mut dyn Receiver) -> Self {
+    fn new(text: Rc<str>, opt: &'a ParseOptions, sink: Sink<'a>) -> Self {
         let document = Input {
             text: text.clone(),
             pos: 0,
@@ -207,7 +273,14 @@ impl<'a> Parser<'a> {
             s: text,
             pos: 0,
             opt,
-            out,
+            sink,
+            stage: Stage::Prolog,
+            feed: None,
+            origin: (1, 1),
+            text_limit: usize::MAX,
+            stream_text_limit: usize::MAX,
+            text_chunk: 0,
+            text_chunked: false,
             open: Vec::new(),
             open_entity: Vec::new(),
             text: String::new(),
@@ -232,27 +305,59 @@ impl<'a> Parser<'a> {
     }
 
     fn run(&mut self) -> R<DtdInfo> {
-        self.out.start_document(&self.opt.base_uri.clone());
-        if self.starts_with("\u{FEFF}") {
-            self.pos += 3;
+        while self.stage != Stage::Done {
+            self.advance()?;
         }
-        if self.starts_with("<?xml") && self.byte_at(self.pos + 5).is_some_and(is_whitespace_byte) {
-            self.parse_xml_declaration()?;
-        }
-        self.parse_misc(true)?;
-        if self.at_end() || !self.starts_with("<") || self.starts_with("<!") || self.starts_with("<?") || self.starts_with("</") {
-            return Err(self.fail(self.pos, WF, "the document has no root element"));
-        }
-        self.parse_root_element()?;
-        self.parse_misc(false)?;
-        if !self.at_end() {
-            if self.starts_with("<") {
-                return Err(self.fail(self.pos, WF, "a document has only one root element"));
-            }
-            return Err(self.fail(self.pos, WF, "text is not allowed after the root element"));
-        }
-        self.out.end_document();
         Ok(std::mem::take(&mut self.info))
+    }
+
+    /// Reads on by one step: the prolog, the root element's start tag, one piece of its content (a tag, a run of
+    /// character data, a reference, a comment, ...), or the rest after it.
+    fn advance(&mut self) -> R<()> {
+        match self.stage {
+            Stage::Prolog => {
+                self.ensure_next(true)?;
+                out!(self).start_document(&self.opt.base_uri.clone());
+                if self.starts_with("\u{FEFF}") {
+                    self.pos += 3;
+                }
+                if self.starts_with("<?xml") && self.byte_at(self.pos + 5).is_some_and(is_whitespace_byte) {
+                    self.parse_xml_declaration()?;
+                }
+                self.parse_misc(true)?;
+                if self.at_end() || !self.starts_with("<") || self.starts_with("<!") || self.starts_with("<?") || self.starts_with("</") {
+                    return Err(self.fail(self.pos, WF, "the document has no root element"));
+                }
+                self.stage = Stage::Root;
+            }
+            Stage::Root => {
+                self.parse_start_tag()?;
+                self.stage = Stage::Content;
+            }
+            Stage::Content => {
+                if self.open.is_empty() {
+                    if self.inputs.len() > 1 {
+                        return Err(self.fail(self.pos, WF, "the root element ended inside an entity's replacement text"));
+                    }
+                    self.stage = Stage::Epilog;
+                } else {
+                    self.content_step()?;
+                }
+            }
+            Stage::Epilog => {
+                self.parse_misc(false)?;
+                if !self.at_end() {
+                    if self.starts_with("<") {
+                        return Err(self.fail(self.pos, WF, "a document has only one root element"));
+                    }
+                    return Err(self.fail(self.pos, WF, "text is not allowed after the root element"));
+                }
+                out!(self).end_document();
+                self.stage = Stage::Done;
+            }
+            Stage::Done => {}
+        }
+        Ok(())
     }
 
     /// Counts steps of reading - an element is one - and, every STOP_STEPS of them, asks ParseOptions::stop
@@ -306,6 +411,7 @@ impl<'a> Parser<'a> {
             }
         }
         let (line, column) = line_and_column(self.inputs[i].text.as_bytes(), p);
+        let (line, column) = if i == 0 { after_origin(self.origin, line, column) } else { (line, column) };
         XmlError::new(code, message, self.inputs[i].uri.clone(), line, column)
     }
 
@@ -901,6 +1007,7 @@ impl<'a> Parser<'a> {
     /// Misc*: comments, processing instructions and white space - and, in the prolog, the DOCTYPE.
     fn parse_misc(&mut self, prolog: bool) -> R<()> {
         loop {
+            self.ensure_next(true)?;
             self.skip_whitespace();
             if self.at_end() {
                 return Ok(());
@@ -1361,7 +1468,7 @@ impl<'a> Parser<'a> {
         }
         if report {
             self.flush_text();
-            self.out.comment(&text);
+            out!(self).comment(&text);
         }
         Ok(())
     }
@@ -1395,9 +1502,9 @@ impl<'a> Parser<'a> {
         self.pos += 2; // "?>"
         if report {
             self.flush_text();
-            self.out.processing_instruction(&target, &data);
+            out!(self).processing_instruction(&target, &data);
             if entity != self.open_entity.last().copied().unwrap_or(0) && !self.inputs[entity].uri.is_empty() {
-                self.out.instruction_entity_base(&self.inputs[entity].uri);
+                out!(self).instruction_entity_base(&self.inputs[entity].uri);
             }
         }
         Ok(())
@@ -1420,7 +1527,7 @@ impl<'a> Parser<'a> {
             text.push(self.take_char()?);
         }
         self.flush_text();
-        self.out.characters(&text);
+        out!(self).characters(&text);
         Ok(())
     }
 
@@ -1428,20 +1535,23 @@ impl<'a> Parser<'a> {
     /// written and the element it is in is declared to hold elements only.
     fn flush_text(&mut self) {
         if self.text.is_empty() {
+            self.text_chunked = false;
             return;
         }
-        let in_element_content = !self.dtd.elements.is_empty()
+        let in_element_content = !self.text_chunked
+            && !self.dtd.elements.is_empty()
             && !self.text_referenced
             && !self.opt.keep_element_content_whitespace
             && self.open.last().is_some_and(|name| self.dtd.elements.get(name) == Some(&true))
             && self.text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
         if in_element_content {
-            self.out.element_content_whitespace(&self.text);
+            out!(self).element_content_whitespace(&self.text);
         } else {
-            self.out.characters(&self.text);
+            out!(self).characters(&self.text);
         }
         self.text.clear();
         self.text_referenced = false;
+        self.text_chunked = false;
     }
 
     /// An attribute value at pos (the opening quote), normalized as CDATA (XML 1.0 section 3.3.3).
@@ -1659,22 +1769,22 @@ impl<'a> Parser<'a> {
         let (prefix, local) = split_qname(&qname);
         if self.opt.element_lines {
             let line = self.document_line(element_at);
-            self.out.element_line(line);
+            out!(self).element_line(line);
         }
-        self.out.start_element(Name { prefix, uri: &element_uri, local }, &declared);
+        out!(self).start_element(Name { prefix, uri: &element_uri, local }, &declared);
         let entity = self.positional_input();
         if entity != self.open_entity.last().copied().unwrap_or(0) && !self.inputs[entity].uri.is_empty() {
-            self.out.entity_base(&self.inputs[entity].uri);
+            out!(self).entity_base(&self.inputs[entity].uri);
         }
         for a in &self.attributes {
             if !a.declaration {
                 let (prefix, local) = split_qname(&a.qname);
-                self.out.attribute(Name { prefix, uri: &a.uri, local }, &a.value, a.flags);
+                out!(self).attribute(Name { prefix, uri: &a.uri, local }, &a.value, a.flags);
             }
         }
-        self.out.end_start_tag();
+        out!(self).end_start_tag();
         if empty {
-            self.out.end_element();
+            out!(self).end_element();
             self.bindings.truncate(scope_start);
         } else {
             self.open.push(qname);
@@ -1701,14 +1811,14 @@ impl<'a> Parser<'a> {
         self.open_entity.pop();
         let start = self.scope_starts.pop().unwrap_or(0);
         self.bindings.truncate(start);
-        self.out.end_element();
+        out!(self).end_element();
         Ok(())
     }
 
     /// Character data up to the next '<' or '&'.
     fn parse_char_data(&mut self) -> R<()> {
         let mut since = self.pos;
-        while !self.at_end() {
+        while !self.at_end() && self.pos < self.text_limit {
             let c = self.cur();
             if c == b'<' || c == b'&' {
                 return Ok(());
@@ -1723,48 +1833,260 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_root_element(&mut self) -> R<()> {
-        self.parse_start_tag()?;
-        while !self.open.is_empty() {
-            if self.at_end() {
-                if self.inputs.len() > 1 {
-                    if self.open.len() != self.inputs.last().map_or(0, |i| i.open_depth) {
-                        return Err(self.fail(self.pos, WF, "an element started in an entity's replacement text must end there"));
-                    }
-                    self.pop_input()?;
-                    continue;
+    /// One piece of the root element's content.
+    fn content_step(&mut self) -> R<()> {
+        self.ensure_next(false)?;
+        if self.at_end() {
+            if self.inputs.len() > 1 {
+                if self.open.len() != self.inputs.last().map_or(0, |i| i.open_depth) {
+                    return Err(self.fail(self.pos, WF, "an element started in an entity's replacement text must end there"));
                 }
-                let open = self.open.last().cloned().unwrap_or_default();
-                return Err(self.fail(self.pos, WF, format!("the element <{open}> is not closed")));
+                return self.pop_input();
             }
-            let c = self.cur();
-            if c == b'<' {
-                if self.starts_with("</") {
-                    self.flush_text();
-                    self.parse_end_tag()?;
-                } else if self.starts_with("<!--") {
-                    self.parse_comment(true)?;
-                } else if self.starts_with("<![CDATA[") {
-                    self.parse_cdata()?;
-                } else if self.starts_with("<?") {
-                    self.parse_processing_instruction(true)?;
-                } else if self.starts_with("<!") {
-                    return Err(self.fail(self.pos, WF, "a markup declaration is not allowed in content"));
-                } else {
-                    self.flush_text();
-                    self.parse_start_tag()?;
-                }
-            } else if c == b'&' {
-                self.take_content_reference()?;
-            } else {
-                self.parse_char_data()?;
-            }
+            let open = self.open.last().cloned().unwrap_or_default();
+            return Err(self.fail(self.pos, WF, format!("the element <{open}> is not closed")));
         }
-        if self.inputs.len() > 1 {
-            return Err(self.fail(self.pos, WF, "the root element ended inside an entity's replacement text"));
+        let c = self.cur();
+        if c == b'<' {
+            if self.starts_with("</") {
+                self.flush_text();
+                self.parse_end_tag()?;
+            } else if self.starts_with("<!--") {
+                self.parse_comment(true)?;
+            } else if self.starts_with("<![CDATA[") {
+                self.parse_cdata()?;
+            } else if self.starts_with("<?") {
+                self.parse_processing_instruction(true)?;
+            } else if self.starts_with("<!") {
+                return Err(self.fail(self.pos, WF, "a markup declaration is not allowed in content"));
+            } else {
+                self.flush_text();
+                self.parse_start_tag()?;
+            }
+        } else if c == b'&' {
+            self.take_content_reference()?;
+        } else {
+            let chunk = if self.text_chunk == 0 { usize::MAX } else { self.pos.saturating_add(self.text_chunk) };
+            self.text_limit = chunk.min(self.stream_text_limit);
+            let read = self.parse_char_data();
+            self.text_limit = usize::MAX;
+            read?;
+            if self.text_chunk != 0 && self.text.len() >= self.text_chunk && !self.text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
+                // A long run of character data goes out in pieces; the rest of it is characters too.
+                self.flush_text();
+                self.text_chunked = true;
+            }
         }
         Ok(())
     }
+
+    // ---- reading a document a piece at a time
+
+    /// For a document read a piece at a time, with the document's own text being read: reads on until the text in
+    /// memory holds the whole of what comes next - the next piece of markup (after white space, outside the root
+    /// element), a reference, or character data up to the next markup or for TEXT_CHUNK bytes - or the document has
+    /// ended. What is behind the reading is let go first. Nothing for a document read whole.
+    fn ensure_next(&mut self, outside: bool) -> R<()> {
+        if self.feed.is_none() || self.inputs.len() > 1 {
+            return Ok(());
+        }
+        self.stream_text_limit = usize::MAX;
+        self.trim();
+        loop {
+            let (bytes, eof) = (self.s.as_bytes(), self.feed.as_ref().is_some_and(|f| f.eof));
+            let mut p = self.pos;
+            if outside {
+                while p < bytes.len() && is_whitespace_byte(bytes[p]) {
+                    p += 1;
+                }
+            }
+            let found = if p >= bytes.len() {
+                Scan::More
+            } else if bytes[p] == b'<' || bytes[p] == b'&' || outside {
+                markup_end(bytes, p)
+            } else {
+                // Character data: up to the next markup, or a piece of it with room for "]]>" and a CR LF behind.
+                match bytes[p..].iter().position(|&b| b == b'<' || b == b'&') {
+                    Some(_) => Scan::Complete,
+                    None if bytes.len() >= p + TEXT_CHUNK.max(self.text_chunk) + 4 => {
+                        self.stream_text_limit = bytes.len() - 4;
+                        Scan::Complete
+                    }
+                    None => Scan::More,
+                }
+            };
+            if found == Scan::Complete || eof {
+                return Ok(());
+            }
+            self.read_more()?;
+        }
+    }
+
+    /// Lets go of the text behind the reading, once it is far enough in.
+    fn trim(&mut self) {
+        let Some(trim_at) = self.feed.as_ref().map(|f| f.trim_at) else {
+            return;
+        };
+        let shift = self.pos;
+        // Never between the CR and LF of one line end: the place of what follows would be counted wrong.
+        if shift < trim_at || self.s.as_bytes().get(shift.wrapping_sub(1)) == Some(&b'\r') {
+            return;
+        }
+        if self.opt.element_lines && self.counted.0 < shift {
+            self.document_line(shift);
+        }
+        self.counted.0 = self.counted.0.saturating_sub(shift);
+        let (line, column) = line_and_column(self.s.as_bytes(), shift);
+        self.origin = after_origin(self.origin, line, column);
+        let kept: Rc<str> = Rc::from(&self.s[shift..]);
+        self.s = kept.clone();
+        self.inputs[0].text = kept;
+        self.pos = 0;
+        if let Some(bad) = self.inputs[0].bad.take() {
+            self.inputs[0].bad = Some(Rc::new(BadBytes { at: bad.at - shift, error: bad.error.clone() }));
+        }
+    }
+
+    /// Reads the next piece of the document onto the end of its text.
+    fn read_more(&mut self) -> R<()> {
+        let Some(feed) = self.feed.as_mut() else {
+            return Ok(());
+        };
+        let mut buffer = vec![0u8; feed.read_size];
+        let read = loop {
+            match feed.reader.read(&mut buffer) {
+                Ok(n) => break Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(format!("cannot read the document: {e}")),
+            }
+        };
+        let read = match read {
+            Ok(n) => n,
+            Err(message) => return Err(self.fail(self.s.len(), IO, message)),
+        };
+        feed.eof = read == 0;
+        let piece = feed.decoder.decode(&buffer[..read], read == 0)?;
+        if piece.bad.is_some() {
+            feed.eof = true;
+        }
+        let mut text = String::with_capacity(self.s.len() + piece.text.len());
+        text.push_str(&self.s);
+        text.push_str(&piece.text);
+        let at = self.s.len() + piece.text.len().saturating_sub('\u{FFFF}'.len_utf8());
+        let text: Rc<str> = Rc::from(text);
+        self.s = text.clone();
+        self.inputs[0].text = text;
+        if let Some(error) = piece.bad {
+            self.inputs[0].bad = Some(Rc::new(BadBytes { at, error }));
+        }
+        Ok(())
+    }
+}
+
+/// Whether the text in memory holds the whole of what comes next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Complete,
+    More,
+}
+
+/// The index just after `pattern` at or after `from`.
+fn find_after(bytes: &[u8], from: usize, pattern: &[u8]) -> Option<usize> {
+    bytes.get(from..)?.windows(pattern.len()).position(|w| w == pattern).map(|i| from + i + pattern.len())
+}
+
+/// Whether the markup (or reference) at p is all in bytes. Malformed markup counts as there once a few bytes of it
+/// are: reading then makes the error. Markup with an unclosed quote is there only once the document has ended.
+fn markup_end(bytes: &[u8], p: usize) -> Scan {
+    let found = |end: Option<usize>| if end.is_some() { Scan::Complete } else { Scan::More };
+    let rest = &bytes[p..];
+    if rest[0] == b'&' {
+        return found(rest.iter().position(|&b| b == b';' || b == b'<'));
+    }
+    if rest[0] != b'<' {
+        return Scan::Complete;
+    }
+    if rest.len() < 9 {
+        return Scan::More;
+    }
+    if rest.starts_with(b"<!--") {
+        found(find_after(bytes, p + 4, b"-->"))
+    } else if rest.starts_with(b"<![CDATA[") {
+        found(find_after(bytes, p + 9, b"]]>"))
+    } else if rest.starts_with(b"<?") {
+        found(find_after(bytes, p + 2, b"?>"))
+    } else if rest.starts_with(b"<!DOCTYPE") {
+        doctype_end(bytes, p + 9)
+    } else if rest.starts_with(b"<!") || rest.starts_with(b"</") {
+        found(rest.iter().position(|&b| b == b'>'))
+    } else {
+        // A start tag: its end is the first '>' outside the quotes of its attribute values.
+        let mut quote = 0u8;
+        for &b in &rest[1..] {
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                return Scan::Complete;
+            }
+        }
+        Scan::More
+    }
+}
+
+/// Whether the rest of a document type declaration (from just after "<!DOCTYPE") is all in bytes: its internal
+/// subset's literals, comments and processing instructions passed over whole.
+fn doctype_end(bytes: &[u8], from: usize) -> Scan {
+    let mut i = from;
+    let mut subset = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            match bytes[i + 1..].iter().position(|&c| c == b) {
+                Some(k) => i += k + 2,
+                None => return Scan::More,
+            }
+            continue;
+        }
+        if subset && b == b'<' {
+            if bytes.len() < i + 4 {
+                return Scan::More;
+            }
+            let end = if bytes[i..].starts_with(b"<!--") {
+                Some(find_after(bytes, i + 4, b"-->"))
+            } else if bytes[i..].starts_with(b"<?") {
+                Some(find_after(bytes, i + 2, b"?>"))
+            } else {
+                None
+            };
+            match end {
+                Some(Some(e)) => {
+                    i = e;
+                    continue;
+                }
+                Some(None) => return Scan::More,
+                None => {}
+            }
+        }
+        if b == b'[' && !subset {
+            subset = true;
+        } else if b == b']' && subset {
+            subset = false;
+        } else if b == b'>' && !subset {
+            return Scan::Complete;
+        }
+        i += 1;
+    }
+    Scan::More
+}
+
+/// A line and column counted in a text that begins at `origin` of the document, as a line and column of the
+/// document.
+fn after_origin(origin: (u32, u32), line: u32, column: u32) -> (u32, u32) {
+    if line == 1 { (origin.0, origin.1 + column - 1) } else { (origin.0 + line - 1, column) }
 }
 
 fn split_qname(qname: &str) -> (&str, &str) {
@@ -1782,19 +2104,131 @@ fn local_part(qname: &str) -> &str {
 /// and Namespaces in XML 1.1 when it declares version 1.1). The error names what is wrong and where; the DTD's
 /// facts come back on success.
 pub fn parse_xml(utf8: &str, options: &ParseOptions, out: &mut dyn Receiver) -> Result<DtdInfo, XmlError> {
-    Parser::new(Rc::from(utf8), options, out).run()
+    Parser::new(Rc::from(utf8), options, Sink::Push(out)).run()
 }
 
 /// Parses a whole document as bytes: the encoding comes from the byte-order mark, the first four bytes and the XML
 /// declaration (XML 1.0 Appendix F).
 pub fn parse_xml_bytes(bytes: &[u8], options: &ParseOptions, out: &mut dyn Receiver) -> Result<DtdInfo, XmlError> {
     let decoded = decode_xml_text(bytes, options)?;
-    let mut parser = Parser::new(Rc::from(decoded.text), options, out);
+    let mut parser = Parser::new(Rc::from(decoded.text), options, Sink::Push(out));
     parser.inputs[0].bad = decoded.bad.clone();
     let info = parser.run()?;
     // Reading stops at bytes that are not UTF-8 before the document's end; a document that ended well has none.
     match decoded.bad {
         Some(bad) => Err(bad.error.clone()),
         None => Ok(info),
+    }
+}
+
+/// Parses a document as it is read from `reader`, keeping in memory only what is still to be read of it (but for
+/// the largest piece of markup in it, and an encoding only a DecodeHook knows, which is read whole first). The same
+/// events and the same errors as parse_xml_bytes on all its bytes, but for where an encoding error is met: here,
+/// once the reading gets there.
+pub fn parse_xml_reader<'a>(reader: impl Read + 'a, options: &'a ParseOptions, out: &'a mut dyn Receiver) -> Result<DtdInfo, XmlError> {
+    let mut parser = reading_parser(Box::new(reader), options, Sink::Push(out), READ_SIZE, TRIM_AT)?;
+    let info = parser.run()?;
+    // As parse_xml_bytes: a document that ended well has no bytes that are not UTF-8.
+    match &parser.inputs[0].bad {
+        Some(bad) => Err(bad.error.clone()),
+        None => Ok(info),
+    }
+}
+
+/// A parser for a document read from `reader`: the start of it read for its encoding.
+fn reading_parser<'a>(mut reader: Box<dyn Read + 'a>, options: &'a ParseOptions, sink: Sink<'a>, read_size: usize, trim_at: usize) -> Result<Parser<'a>, XmlError> {
+    let io = |e: std::io::Error| XmlError::new(IO, format!("cannot read the document: {e}"), options.base_uri.clone(), 1, 1);
+    // Enough of the start for the byte-order mark and the XML declaration.
+    let mut head = Vec::new();
+    let mut buffer = vec![0u8; read_size.max(4)];
+    let mut eof = false;
+    let declared = |h: &[u8]| h.windows(2).any(|w| w == b"?>") || h.windows(4).any(|w| w == b"?\0>\0" || w == b"\0?\0>");
+    while !eof && head.len() < 4096 && !declared(&head) {
+        let n = loop {
+            match reader.read(&mut buffer) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(io(e)),
+            }
+        };
+        eof = n == 0;
+        head.extend_from_slice(&buffer[..n]);
+    }
+    let Some((mut decoder, skip)) = StreamDecoder::for_head(&head, options) else {
+        // Decoded whole: read the rest, then as parse_xml_bytes.
+        reader.read_to_end(&mut head).map_err(io)?;
+        let decoded = decode_xml_text(&head, options)?;
+        let mut parser = Parser::new(Rc::from(decoded.text), options, sink);
+        parser.inputs[0].bad = decoded.bad;
+        return Ok(parser);
+    };
+    let piece = decoder.decode(&head[skip..], eof)?;
+    let at = piece.text.len().saturating_sub('\u{FFFF}'.len_utf8());
+    let bad = piece.bad.is_some();
+    let mut parser = Parser::new(Rc::from(piece.text), options, sink);
+    if let Some(error) = piece.bad {
+        parser.inputs[0].bad = Some(Rc::new(BadBytes { at, error }));
+    }
+    parser.feed = Some(Feed { reader, decoder, eof: eof || bad, read_size: read_size.max(1), trim_at });
+    Ok(parser)
+}
+
+/// A document read one event at a time: from text in memory, or from a reader a piece at a time (see
+/// parse_xml_reader). A long run of character data comes in pieces of about 64 KiB. The events and errors are
+/// parse_xml's.
+pub struct XmlPull<'a> {
+    parser: Parser<'a>,
+    /// Bytes in the document that are not UTF-8: an error once the reading has ended, if it gets that far.
+    bad: Option<XmlError>,
+}
+
+impl<'a> XmlPull<'a> {
+    /// A document that is already UTF-8.
+    pub fn from_str(text: &str, options: &'a ParseOptions) -> Self {
+        let mut parser = Parser::new(Rc::from(text), options, Sink::Queue(VecDeque::new()));
+        parser.text_chunk = TEXT_CHUNK;
+        Self { parser, bad: None }
+    }
+
+    /// A document read from `reader` as the events are taken. The start of it is read now (for its encoding).
+    pub fn from_reader(reader: impl Read + 'a, options: &'a ParseOptions) -> Result<Self, XmlError> {
+        Self::reading(Box::new(reader), options, READ_SIZE, TRIM_AT, TEXT_CHUNK)
+    }
+
+    /// from_reader with the sizes of its reads, of its window and of the pieces of character data given.
+    pub(crate) fn reading(reader: Box<dyn Read + 'a>, options: &'a ParseOptions, read_size: usize, trim_at: usize, text_chunk: usize) -> Result<Self, XmlError> {
+        let mut parser = reading_parser(reader, options, Sink::Queue(VecDeque::new()), read_size, trim_at)?;
+        parser.text_chunk = text_chunk.max(1);
+        let bad = parser.inputs[0].bad.as_ref().map(|b| b.error.clone());
+        Ok(Self { parser, bad })
+    }
+
+    /// The next event; nothing once the document has ended (after EndDocument).
+    pub fn next_event(&mut self) -> Result<Option<XmlEvent>, XmlError> {
+        loop {
+            if let Sink::Queue(queue) = &mut self.parser.sink
+                && let Some(event) = queue.pop_front()
+            {
+                return Ok(Some(event));
+            }
+            if self.parser.stage == Stage::Done {
+                let bad = self.parser.inputs[0].bad.as_ref().map(|b| b.error.clone());
+                return match bad.or(self.bad.take()) {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
+            }
+            self.parser.advance()?;
+        }
+    }
+
+    /// The facts of the document's DTD: whole once the document type declaration has been read.
+    pub fn dtd_info(&self) -> &DtdInfo {
+        &self.parser.info
+    }
+
+    /// How many bytes of the document's text are in memory now.
+    pub fn text_in_memory(&self) -> usize {
+        self.parser.inputs[0].text.len()
     }
 }
