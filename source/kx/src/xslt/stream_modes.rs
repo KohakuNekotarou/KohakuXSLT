@@ -349,7 +349,7 @@ impl Compiler {
     pub(super) fn document_shell(&self, e: u32) -> Option<Applied> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         self.shell_content(&content, true, &|s, c| {
-            if s.children(c).into_iter().any(|x| !s.blank(x)) {
+            if s.name(c).1 != "apply-templates" || s.children(c).into_iter().any(|x| !s.blank(x)) {
                 return None;
             }
             match s.attribute(c, "select").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
@@ -371,7 +371,7 @@ impl Compiler {
     /// Content of which one node holds the hole and the rest is decided by the spine. hole: what an
     /// xsl:apply-templates in the hole's place gives, if it may be one. With document, the shell is run on a
     /// document node: xsl:copy is no wrapper (hole_of).
-    fn shell_content<T>(&self, content: &[u32], document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
+    pub(super) fn shell_content<T>(&self, content: &[u32], document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
         let mut found = None;
         for &c in content {
             if self.node_within(c, Reach::Spine) {
@@ -406,7 +406,7 @@ impl Compiler {
         match local {
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
-            "apply-templates" => hole(self, c),
+            "apply-templates" | "for-each" => hole(self, c),
             _ => None,
         }
     }
@@ -414,7 +414,7 @@ impl Compiler {
     /// A template shell's hole: an xsl:apply-templates with no parameters and no sort, to the children, or to the
     /// attributes and the children.
     fn template_hole(&self, c: u32) -> Option<Shell> {
-        if self.children(c).into_iter().any(|x| !self.blank(x)) {
+        if self.name(c).1 != "apply-templates" || self.children(c).into_iter().any(|x| !self.blank(x)) {
             return None;
         }
         let attributes = match self.attribute(c, "select").map(|s| s.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>()) {
@@ -461,12 +461,17 @@ fn child_path(ast: &Ast) -> Option<usize> {
 /// With document, the shell is run on a document node, which xsl:copy copies into a tree of its own (the hole
 /// would be in that tree): none then.
 pub(super) fn hole_of(body: &Body, document: bool) -> Option<&Instr> {
+    hole_where(body, document, |i| matches!(i, Instr::ApplyTemplates { .. }))
+}
+
+/// As hole_of, for the instruction that is says is the hole (an xsl:apply-templates, or an xsl:for-each).
+pub(super) fn hole_where(body: &Body, document: bool, is: fn(&Instr) -> bool) -> Option<&Instr> {
     let mut found = None;
     for instruction in body {
         let inner = match instruction {
-            Instr::ApplyTemplates { .. } => Some(instruction),
+            _ if is(instruction) => Some(instruction),
             Instr::Copy { .. } if document => return None,
-            Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::Copy { body, .. } => hole_of(body, document),
+            Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::Copy { body, .. } => hole_where(body, document, is),
             _ => None,
         };
         if let Some(i) = inner {
@@ -481,7 +486,7 @@ pub(super) fn hole_of(body: &Body, document: bool) -> Option<&Instr> {
 
 /// What a shell writes, as Out takes it: until the hole, written on; after it, held back (the events after the
 /// children's output).
-enum Event {
+pub(super) enum Event {
     Start(OutName, Vec<NamespaceDecl>),
     Attribute(OutName, String),
     End,
@@ -496,13 +501,22 @@ enum Event {
     Bases(Option<String>, String),
 }
 
-struct Split<'o> {
+pub(super) struct Split<'o> {
     out: &'o mut dyn Out,
     /// Some once the hole has been reached.
     tail: Option<Vec<Event>>,
 }
 
-impl Split<'_> {
+impl<'o> Split<'o> {
+    pub(super) fn new(out: &'o mut dyn Out) -> Self {
+        Split { out, tail: None }
+    }
+
+    /// What was held back after the hole, if it was reached.
+    pub(super) fn into_tail(self) -> Option<Vec<Event>> {
+        self.tail
+    }
+
     fn hold(&mut self, event: Event, write: impl FnOnce(&mut dyn Out) -> R) -> R {
         match &mut self.tail {
             Some(tail) => {
@@ -514,7 +528,7 @@ impl Split<'_> {
     }
 }
 
-fn replay(events: Vec<Event>, out: &mut dyn Out) -> R {
+pub(super) fn replay(events: Vec<Event>, out: &mut dyn Out) -> R {
     for event in events {
         match event {
             Event::Start(name, namespaces) => out.start_element(&name, &namespaces)?,

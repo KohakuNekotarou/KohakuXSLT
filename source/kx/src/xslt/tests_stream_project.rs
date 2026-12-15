@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::source_document::{FOLDS, PROJECTIONS};
+use super::source_document::{EACHES, FOLDS, PROJECTIONS};
 use super::test_helpers::{XSL, run_xsl_dc};
 use crate::xml::{EntityResolver, Fetched};
 
@@ -31,32 +31,34 @@ enum Read {
     Whole,
     Projected,
     Folded,
+    Each,
 }
 
 /// The initial template's output (body in it, the stylesheet's other children declarations) with doc served at D,
 /// and how many documents were read into a projection and folded.
-fn run(declarations: &str, body: &str, doc: &str) -> (String, usize, usize) {
+fn run(declarations: &str, body: &str, doc: &str) -> (String, usize, usize, usize) {
     let xsl = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:p='urn:p' exclude-result-prefixes='p'>{declarations}<xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>");
-    let before = (PROJECTIONS.with(|n| n.get()), FOLDS.with(|n| n.get()));
+    let before = (PROJECTIONS.with(|n| n.get()), FOLDS.with(|n| n.get()), EACHES.with(|n| n.get()));
     let out = run_xsl_dc(&xsl, None, |dc| {
         let mut resources = crate::xpath::resources::Resources::none();
         resources.resolver = Some(Arc::new(Served(HashMap::from([(D.to_owned(), doc.to_owned())]))));
         dc.resources = Arc::new(resources);
     });
-    (out, PROJECTIONS.with(|n| n.get()) - before.0, FOLDS.with(|n| n.get()) - before.1)
+    (out, PROJECTIONS.with(|n| n.get()) - before.0, FOLDS.with(|n| n.get()) - before.1, EACHES.with(|n| n.get()) - before.2)
 }
 
 /// content inside xsl:source-document href=D, streamed and not: the output, which must be the same both ways, and
 /// how the streamed one read the document.
 fn read_with(declarations: &str, content: &str, doc: &str) -> (String, Read) {
-    let (streamed, projections, folds) = run(declarations, &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), doc);
-    let (whole, none, nothing) = run(declarations, &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), doc);
-    assert_eq!((none, nothing), (0, 0));
+    let (streamed, projections, folds, eaches) = run(declarations, &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), doc);
+    let (whole, none, nothing, nil) = run(declarations, &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), doc);
+    assert_eq!((none, nothing, nil), (0, 0, 0));
     assert_eq!(streamed, whole, "streamed and whole differ for {content}");
-    let read = match (projections, folds) {
-        (0, 0) => Read::Whole,
-        (1, 0) => Read::Projected,
-        (0, 1) => Read::Folded,
+    let read = match (projections, folds, eaches) {
+        (0, 0, 0) => Read::Whole,
+        (1, 0, 0) => Read::Projected,
+        (0, 1, 0) => Read::Folded,
+        (0, 0, 1) => Read::Each,
         other => panic!("{other:?} for {content}"),
     };
     (streamed, read)
@@ -213,7 +215,7 @@ fn folds_give_the_errors_and_types_the_whole_document_gives() {
         assert_eq!(out, expected, "{content}");
         assert_eq!(read, Read::Folded, "{content}");
     }
-    let (streamed, _, folds) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'><xsl:value-of select='sum(doc/*)'/></xsl:source-document>"), doc);
+    let (streamed, _, folds, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'><xsl:value-of select='sum(doc/*)'/></xsl:source-document>"), doc);
     assert_eq!(folds, 1);
     assert!(streamed.contains("FORG0001"), "{streamed}");
     // An error raised in folding is raised where the instruction is, if it is evaluated.
@@ -240,6 +242,34 @@ fn other_aggregates_are_projected_or_read_whole() {
         ("<xsl:for-each select='1 to 2'><xsl:value-of select='count(//item)'/></xsl:for-each>", Read::Whole),
         ("<xsl:value-of select='count(.)'/>", Read::Whole),
         ("<xsl:value-of select='count(/)'/>", Read::Whole),
+    ] {
+        assert_eq!(read_with("", content, DOC).1, read, "{content}");
+    }
+}
+
+#[test]
+fn a_for_each_over_a_path_down_runs_on_each_item_as_it_is_read() {
+    for (content, expected) in [
+        ("<xsl:for-each select='doc/sec/item'><i><xsl:value-of select='@id'/></i></xsl:for-each>", "<i>i1</i><i>i2</i><i>i3</i>"),
+        ("<list n='x'><xsl:for-each select='//item'><i p='{position()}' n='{../@n}'><xsl:value-of select='.'/></i></xsl:for-each></list>", "<list n=\"x\"><i p=\"1\" n=\"1\">one</i><i p=\"2\" n=\"1\">two</i><i p=\"3\" n=\"2\"/><i p=\"4\" n=\"\">four</i></list>"),
+        ("<xsl:for-each select='/doc/sec/item/@id'><xsl:value-of select='string(.)'/>,</xsl:for-each>", "i1,i2,i3,"),
+        ("<xsl:for-each select='doc/sec[@n = 2]'><xsl:copy-of select='.'/></xsl:for-each>", "<sec n=\"2\"><item id=\"i3\"/><note><item id=\"i4\">four</item></note></sec>"),
+        ("<xsl:for-each select='doc/sec/item[b]'><xsl:value-of select='count(ancestor::*)'/><xsl:copy-of select='b'/></xsl:for-each>", "2<b>two</b>"),
+        ("<a><xsl:element name='b'><xsl:for-each select='doc/sec'><xsl:variable name='n' select='count(item)'/><xsl:if test='$n gt 0'><s c='{$n}'/></xsl:if></xsl:for-each></xsl:element><after/></a>", "<a><b><s c=\"2\"/><s c=\"1\"/></b><after/></a>"),
+        ("<xsl:for-each select='doc/sec'><xsl:for-each select='item'><xsl:sort select='@id' order='descending'/><xsl:value-of select='@id'/></xsl:for-each>;</xsl:for-each>", "i2i1;i3;"),
+        ("<xsl:for-each select='doc/none'><x/></xsl:for-each><end/>", "<end/>"),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for (content, read) in [
+        // Asking for last(), sorted, or looking beside the item.
+        ("<xsl:for-each select='doc/sec/item'><xsl:value-of select='last()'/></xsl:for-each>", Read::Whole),
+        ("<xsl:for-each select='doc/sec/item'><xsl:sort select='@id'/><xsl:value-of select='@id'/></xsl:for-each>", Read::Projected),
+        ("<xsl:for-each select='doc/sec/item'><xsl:value-of select='count(../item)'/></xsl:for-each>", Read::Whole),
+        ("<xsl:for-each select='doc/sec/item[position() = 1]'><xsl:value-of select='@id'/></xsl:for-each>", Read::Projected),
+        // Something besides it that looks at the document.
+        ("<xsl:value-of select='doc/@a'/><xsl:for-each select='doc/sec/item'><xsl:value-of select='@id'/></xsl:for-each>", Read::Projected),
+        ("<xsl:for-each select='doc/sec'>s</xsl:for-each><xsl:for-each select='doc/other'>o</xsl:for-each>", Read::Projected),
     ] {
         assert_eq!(read_with("", content, DOC).1, read, "{content}");
     }

@@ -24,8 +24,9 @@ use super::XSLT_NAMESPACE;
 use super::compile::Compiler;
 use super::eval::{Ctx, Transformer};
 use super::functions::Folded;
-use super::instructions::Expr;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, avt_parts, motionless_predicate, standard, steps_within, within};
+use super::instructions::{Body, Expr, Instr};
+use super::out::Out;
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_predicate, replay, standard, steps_within, within};
 use crate::core::error::XPathError;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
 use crate::tree::{Axis, Document, NodeKind, NodeRef};
@@ -637,4 +638,100 @@ impl Transformer {
 /// An array of two members, the context item of a fold's step.
 fn pair(a: Sequence, b: Sequence) -> Item {
     Item::Array(Arc::new(ArrayItem::new(vec![a, b])))
+}
+
+/// Content that is a shell (stream_modes: literal result elements and xsl:element, all else decided by the document
+/// node alone) around one xsl:for-each, its select a path folding_path accepts, with no sort, not asking for last(),
+/// whose content's every expression stays within the item (stream_modes::within, Reach::Snapshot): the stream is
+/// read once, each element the path's matcher selects cut from it with all under it and its ancestors, the select
+/// evaluated on the cut and the for-each's content run on each item it gives, as the whole document would give them,
+/// in document order (the cuts are disjoint, as for Fold). Nothing of the document is kept past an item.
+pub(crate) struct StreamEach {
+    matcher: Expr,
+    locals: Option<Vec<String>>,
+}
+
+impl Compiler {
+    /// The StreamEach e's content (an xsl:source-document's) is, if it is one.
+    pub(super) fn stream_each(&mut self, e: u32) -> Option<StreamEach> {
+        let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
+        let (at, target) = self.shell_content(&content, true, &|s, c| s.each_hole(c).map(|t| (c, t)))?;
+        let matcher = self.xpath(at, &target.text).ok()?;
+        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]) })
+    }
+
+    /// The path an xsl:for-each c streams, if it may be the hole.
+    fn each_hole(&self, c: u32) -> Option<Target> {
+        if self.name(c) != (XSLT_NAMESPACE, "for-each") || self.may_ask_for_last(c) {
+            return None;
+        }
+        let names = self.doc.names();
+        let first = self.doc.first_attribute_of(c);
+        for a in first..first + self.doc.attribute_count_of(c) {
+            let name = self.doc.attribute_name(a);
+            if names.local(name.fp) != "select" && self.doc.attribute_value(a).contains(['{', '}']) {
+                return None;
+            }
+        }
+        let target = folding_path(&*parse_xpath(self.attribute(c, "select")?).ok()?)?;
+        let mut found = Vec::new();
+        for child in self.children(c) {
+            if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "sort") {
+                return None;
+            }
+            if !self.projected_node(child, Focus::Item, &mut found, None) {
+                return None;
+            }
+        }
+        found.is_empty().then_some(target)
+    }
+}
+
+impl Transformer {
+    /// A StreamEach's content (body, a shell around hole, an xsl:for-each) run as the stream the cursor reads is
+    /// read (its document's start the last step): what the body writes before the hole written, the for-each's
+    /// content run on each item as its element is read, then what the body writes after.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stream_each(&self, cursor: &mut StreamCursor<'_>, body: &Body, hole: &Instr, each: &StreamEach, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
+        let Instr::ForEach { select, body: content, .. } = hole else {
+            return Err(XPathError::new("XPST0003", "the hole of a streamed xsl:source-document is not an xsl:for-each"));
+        };
+        let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
+        let mut split = Split::new(&mut *out);
+        let before = ctx.state.set_hole(Some(hole));
+        let result = self.body(body, ctx, &mut split);
+        ctx.state.restore_hole(before);
+        result?;
+        let Some(tail) = split.into_tail() else {
+            return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:for-each"));
+        };
+        let mut position = 0;
+        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            if step != StreamStep::StartElement {
+                continue;
+            }
+            if let Some(locals) = &each.locals
+                && !cursor.local_name().is_some_and(|l| locals.iter().any(|x| x == l))
+            {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            if self.eval(&each.matcher, ctx)?.is_empty() {
+                continue;
+            }
+            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
+            let window = ctx.dc.filtered(cut.doc);
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
+            for item in self.eval(select, ctx)? {
+                position += 1;
+                // last() is not asked for; the size is not known until the end.
+                (ctx.item, ctx.position, ctx.size) = (Some(item), position, 0);
+                ctx.dc.tick()?;
+                self.body(content, ctx, out)?;
+            }
+        }
+        replay(tail, out)
+    }
 }

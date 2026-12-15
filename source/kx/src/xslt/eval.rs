@@ -821,6 +821,11 @@ impl Transformer {
                     }
                 }
                 Instr::ForEach { select, sort, body } => {
+                    if ctx.state.is_hole(instruction) {
+                        // A streamed xsl:source-document's: its items are processed as the stream is read.
+                        out.hole()?;
+                        continue;
+                    }
                     let mut items = self.eval(select, ctx)?;
                     if !sort.is_empty() {
                         items = self.sort_items(items, sort, ctx)?;

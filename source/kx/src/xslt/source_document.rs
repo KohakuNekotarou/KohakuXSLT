@@ -7,7 +7,8 @@
 //! to the document node, its children or elements a plain path of child steps selects, perhaps wrapped in literal
 //! result elements (stream_modes). Projection: content whose expressions look at the document only through paths
 //! down to elements and within them, evaluated on a tree of those elements alone, kept as the stream is read
-//! (stream_project); Fold: content whose only looks at the document are aggregates (count, sum and the like) over
+//! (stream_project); StreamEach: content that is literal wrappers around one xsl:for-each over such a path, whose
+//! content stays within each item, run on each item as its element is cut from the stream (stream_project); Fold: content whose only looks at the document are aggregates (count, sum and the like) over
 //! such paths, folded as the stream is read with nothing kept (stream_project).
 
 use super::accumulators::Applicable;
@@ -15,8 +16,8 @@ use super::compile::Compiler;
 use super::eval::{Ctx, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
-use super::stream_modes::{Applied, hole_of};
-use super::stream_project::{Fold, Projection};
+use super::stream_modes::{Applied, hole_of, hole_where};
+use super::stream_project::{Fold, Projection, StreamEach};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
@@ -34,6 +35,8 @@ thread_local! {
     pub(super) static BURSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has applied templates to as a stream (StreamApply).
     pub(super) static STREAM_APPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many documents this thread has read as a stream, an xsl:for-each's content run on each item (stream_project).
+    pub(super) static EACHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has read as a stream, folding the content's aggregates (stream_project).
     pub(super) static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has read as a stream into a projection (stream_project).
@@ -75,6 +78,8 @@ pub(crate) struct SourceDocumentC {
     burst: Option<Burst>,
     /// Some when the document may be read as a stream, templates applied to its nodes as it is read.
     stream_apply: Option<StreamApply>,
+    /// Some when the document may be read as a stream, an xsl:for-each's content run on each item as it is read.
+    each: Option<StreamEach>,
     /// Some when the document may be read as a stream, the content's aggregates folded as it is read.
     fold: Option<Fold>,
     /// Some when the document may be read as a stream into a projection the content is evaluated on.
@@ -107,9 +112,10 @@ impl Compiler {
         let body = body?;
         let burst = if candidate { self.burst(e, &body)? } else { None };
         let stream_apply = if candidate && burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
-        let fold = fold.filter(|_| burst.is_none() && stream_apply.is_none());
-        let projection = if candidate && burst.is_none() && stream_apply.is_none() && fold.is_none() { self.projection(e)? } else { None };
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, fold, projection })))
+        let each = if candidate && burst.is_none() && stream_apply.is_none() && hole_where(&body, true, is_for_each).is_some() { self.stream_each(e) } else { None };
+        let fold = fold.filter(|_| burst.is_none() && stream_apply.is_none() && each.is_none());
+        let projection = if candidate && burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() { self.projection(e)? } else { None };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, each, fold, projection })))
     }
 
     /// The Burst e's content is, if it is one.
@@ -153,7 +159,7 @@ impl Compiler {
     /// Whether anything under e (its attributes, text and descendants) could call last() with the for-each's focus:
     /// the name written anywhere, or an instruction that keeps the focus somewhere this cannot see (a named template,
     /// an attribute set).
-    fn may_ask_for_last(&self, e: u32) -> bool {
+    pub(super) fn may_ask_for_last(&self, e: u32) -> bool {
         let first = self.doc.first_attribute_of(e);
         let attributes = (first..first + self.doc.attribute_count_of(e)).any(|a| {
             let local = self.doc.names().local(self.doc.attribute_name(a).fp);
@@ -168,6 +174,10 @@ impl Compiler {
             _ => false,
         })
     }
+}
+
+fn is_for_each(instruction: &Instr) -> bool {
+    matches!(instruction, Instr::ForEach { .. })
 }
 
 /// Whether ast is a path from the document node down: an optional root, then one or more child or descendant steps
@@ -233,6 +243,22 @@ impl Transformer {
                     s.stream_document(cursor, &sd.body, hole, apply.applied, select, mode, ctx, out, unreadable)
                 });
             }
+        }
+        if let Some(each) = &sd.each
+            && fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+            && let Some(hole) = hole_where(&sd.body, true, is_for_each)
+        {
+            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
+                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+                    Some(StreamStep::StartDocument) => {}
+                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+                }
+                #[cfg(test)]
+                EACHES.with(|n| n.set(n.get() + 1));
+                s.stream_each(cursor, &sd.body, hole, each, ctx, out, unreadable)
+            });
         }
         if let Some(fold) = &sd.fold
             && fragment.is_none()
