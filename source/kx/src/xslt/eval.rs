@@ -486,7 +486,7 @@ impl Transformer {
     /// content, when the instruction gives none).
     fn content(&self, content: &Content, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
         if let (true, Some(select)) = (content.first, &content.select) {
-            let value = self.eval(select, ctx)?;
+            let value = self.selected(select, ctx)?;
             return Self::first_string(&value);
         }
         let separator = match &content.separator {
@@ -746,9 +746,17 @@ impl Transformer {
 
     /// The strings xsl:value-of joins (section 11.4.2): select's atomized value; or the sequence constructor's
     /// result, its adjacent text nodes merged and zero-length ones removed, each item atomized.
+    /// select's value: the one a streamed xsl:source-document folded for it (stream_project), else its own.
+    fn selected(&self, select: &Expr, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        match ctx.state.folded(select) {
+            Some(value) => value,
+            None => self.eval(select, ctx),
+        }
+    }
+
     fn value_of_strings(&self, select: &Option<Expr>, body: &Body, ctx: &mut Ctx<'_>) -> Result<Vec<String>, XPathError> {
         if let Some(select) = select {
-            let value = self.eval(select, ctx)?;
+            let value = self.selected(select, ctx)?;
             return Self::simple_strings(&value);
         }
         // The items are gone when their strings are taken (which the caller counts): counted apart.
@@ -782,7 +790,7 @@ impl Transformer {
                     out.text(&text)?;
                 }
                 Instr::Sequence(e) => {
-                    for item in self.eval(e, ctx)? {
+                    for item in self.selected(e, ctx)? {
                         out.item(&item)?;
                     }
                 }

@@ -23,12 +23,16 @@
 use super::XSLT_NAMESPACE;
 use super::compile::Compiler;
 use super::eval::{Ctx, Transformer};
+use super::functions::Folded;
 use super::instructions::Expr;
 use super::stream_modes::{NAMING, OUTSIDE, Reach, avt_parts, motionless_predicate, standard, steps_within, within};
 use crate::core::error::XPathError;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
 use crate::tree::{Axis, Document, NodeKind, NodeRef};
-use crate::xdm::item::Item;
+use crate::core::integer::Integer;
+use crate::xdm::array::ArrayItem;
+use crate::xdm::item::{Atomic, Item, Sequence};
+use std::sync::Arc;
 use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
 use crate::xpath::parser::parse_xpath;
 
@@ -90,7 +94,7 @@ impl Compiler {
     /// The Projection e's content (an xsl:source-document's) can be evaluated on, if there is one.
     pub(super) fn projection(&mut self, e: u32) -> Result<Option<Projection>, XPathError> {
         let mut found: Vec<(u32, Target)> = Vec::new();
-        if !self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Document, &mut found)) || found.is_empty() {
+        if !self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Document, &mut found, None)) || found.is_empty() {
             return Ok(None);
         }
         let mut paths = Vec::new();
@@ -116,7 +120,7 @@ impl Compiler {
 
     /// Whether a node of the content (and all under it) evaluates the same on the projection, the paths it reads
     /// the document by added to found (with the element they are written at).
-    fn projected_node(&self, c: u32, focus: Focus, found: &mut Vec<(u32, Target)>) -> bool {
+    fn projected_node(&self, c: u32, focus: Focus, found: &mut Vec<(u32, Target)>, mut sites: Option<&mut Vec<FoldSite>>) -> bool {
         match self.doc.kind_of(c) {
             NodeKind::Element => {}
             NodeKind::Text => {
@@ -130,6 +134,13 @@ impl Compiler {
         let xslt = uri == XSLT_NAMESPACE;
         if xslt && !PLAIN.contains(&local) {
             return false;
+        }
+        if focus == Focus::Document
+            && let Some(sites) = sites.as_deref_mut()
+            && let Some(site) = self.fold_site(c)
+        {
+            sites.push(site);
+            return true;
         }
         let names = self.doc.names();
         let first = self.doc.first_attribute_of(c);
@@ -159,7 +170,7 @@ impl Compiler {
             }
         }
         let inner = if xslt && local == "for-each" { Focus::Item } else { focus };
-        self.children(c).into_iter().all(|child| self.projected_node(child, inner, found))
+        self.children(c).into_iter().all(|child| self.projected_node(child, inner, found, sites.as_deref_mut()))
     }
 
     /// Whether an expression written at e evaluates the same on the projection with this focus.
@@ -271,7 +282,7 @@ impl Transformer {
     /// The projection of the stream the cursor reads (its document's start the last step): every element one of
     /// the paths selects on its spine kept, with all under it. Whitespace is stripped from it as from the whole
     /// document.
-    pub(super) fn project(&self, cursor: &mut StreamCursor<'_>, projection: &Projection, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<std::sync::Arc<Document>, XPathError> {
+    pub(super) fn project(&self, cursor: &mut StreamCursor<'_>, projection: &Projection, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<Arc<Document>, XPathError> {
         let mut projector = Projector::new(cursor);
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             ctx.dc.tick()?;
@@ -301,6 +312,329 @@ impl Transformer {
                 _ => {}
             }
         }
-        Ok(ctx.dc.filtered(std::sync::Arc::new(projector.finish())))
+        Ok(ctx.dc.filtered(Arc::new(projector.finish())))
     }
+}
+
+// --- Folding (the content's aggregates computed as the stream is read) ---
+
+/// The functions a fold computes, each over a path's items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldKind {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Exists,
+    Empty,
+}
+
+/// An xsl:value-of or xsl:sequence (at) whose select is F(P), F a FoldKind and P a path folding_path accepts: the
+/// text of P and its matcher.
+pub(super) struct FoldSite {
+    at: u32,
+    kind: FoldKind,
+    path: String,
+    target: Target,
+}
+
+/// Content whose only looks at the document are folded calls (FoldSite): the stream is read once, each element a
+/// call's matcher selects (on its spine) cut from it with all under it, every call's path evaluated on the cut and
+/// its items folded into the call's value; nothing else is kept. The content is then evaluated, the folded
+/// instructions given the values (XsltState::set_folds), on a document node with nothing in it, which nothing in the
+/// content looks at.
+///
+/// Each element a path selects is in one cut (an element a matcher selects is cut whole, and no matcher selects one
+/// of its ancestors, or that one would have been cut), so each item is folded once, in document order. The paths go
+/// down only, after their element steps: an item made of an ancestor (its attribute) could otherwise come from two
+/// cuts, where the whole document gives it once.
+pub(crate) struct Fold {
+    calls: Vec<FoldCall>,
+    locals: Option<Vec<String>>,
+}
+
+struct FoldCall {
+    /// The address of the folded instruction's select (XsltState::folded).
+    select: usize,
+    kind: FoldKind,
+    matcher: Expr,
+    path: Expr,
+    /// For Sum, Min, Max and Avg: the function over the value so far and the new items (an array of the two as the
+    /// context item), giving the value so far. For Avg also how many items there are so far, the same way, and the
+    /// average of a total and a count.
+    step: Option<Expr>,
+    count: Option<Expr>,
+    average: Option<Expr>,
+}
+
+impl FoldSite {
+    pub(super) fn at(&self) -> u32 {
+        self.at
+    }
+}
+
+const FN: &str = "Q{http://www.w3.org/2005/xpath-functions}";
+
+impl Compiler {
+    /// The FoldSites of e's content (an xsl:source-document's), if its looks at the document are folded calls alone.
+    pub(super) fn fold_sites(&self, e: u32) -> Option<Vec<FoldSite>> {
+        let mut found = Vec::new();
+        let mut sites = Vec::new();
+        let fine = self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Document, &mut found, Some(&mut sites)));
+        (fine && found.is_empty() && !sites.is_empty()).then_some(sites)
+    }
+
+    /// The FoldSite c is, if it is one: an xsl:value-of or xsl:sequence with a select F(P), no content, and no other
+    /// attribute with an expression.
+    fn fold_site(&self, c: u32) -> Option<FoldSite> {
+        let (uri, local) = self.name(c);
+        if uri != XSLT_NAMESPACE || !matches!(local, "value-of" | "sequence") || self.children(c).into_iter().any(|x| !self.blank(x)) {
+            return None;
+        }
+        let names = self.doc.names();
+        let first = self.doc.first_attribute_of(c);
+        for a in first..first + self.doc.attribute_count_of(c) {
+            let name = self.doc.attribute_name(a);
+            if names.local(name.fp) != "select" && self.doc.attribute_value(a).contains(['{', '}']) {
+                return None;
+            }
+        }
+        let select = self.attribute(c, "select")?;
+        let ast = parse_xpath(select).ok()?;
+        if ast.kind != AstKind::FunctionCall || ast.children.len() != 1 || !standard(&ast) || !matches!(ast.name.prefix.as_str(), "" | "fn") || ast.name.braced {
+            return None;
+        }
+        let kind = match ast.name.local.as_str() {
+            "count" => FoldKind::Count,
+            "sum" => FoldKind::Sum,
+            "avg" => FoldKind::Avg,
+            "min" => FoldKind::Min,
+            "max" => FoldKind::Max,
+            "exists" => FoldKind::Exists,
+            "empty" => FoldKind::Empty,
+            _ => return None,
+        };
+        // P's own text: what is inside the call's parentheses.
+        let (open, close) = (select.find('(')?, select.rfind(')')?);
+        let path = select.get(open + 1..close)?.to_owned();
+        let target = folding_path(&*parse_xpath(&path).ok()?)?;
+        Some(FoldSite { at: c, kind, path, target })
+    }
+
+    /// The Fold of sites, once the content is compiled (each site's select compiled where Compiler::folds holds its
+    /// address).
+    pub(super) fn fold(&mut self, sites: Vec<FoldSite>) -> Option<Fold> {
+        let mut calls = Vec::new();
+        let mut locals = Some(Vec::new());
+        for site in sites {
+            let select = self.folds.iter().find(|f| f.0 == site.at).map(|f| f.1).filter(|&a| a != 0)?;
+            match (&mut locals, &site.target.local) {
+                (Some(list), Some(l)) if !list.contains(l) => list.push(l.clone()),
+                (_, Some(_)) => {}
+                (_, None) => locals = None,
+            }
+            let matcher = self.xpath(site.at, &site.target.text).ok()?;
+            let path = self.xpath(site.at, &site.path).ok()?;
+            let function = match site.kind {
+                FoldKind::Sum | FoldKind::Avg => Some("sum"),
+                FoldKind::Min => Some("min"),
+                FoldKind::Max => Some("max"),
+                _ => None,
+            };
+            let step = match function {
+                Some(f) => Some(self.xpath(site.at, &format!("{FN}{f}((.?1, .?2))")).ok()?),
+                None => None,
+            };
+            let (count, average) = if site.kind == FoldKind::Avg {
+                (Some(self.xpath(site.at, &format!("{FN}sum(.?1) + {FN}count({FN}data(.?2))")).ok()?), Some(self.xpath(site.at, ".?1 div .?2").ok()?))
+            } else {
+                (None, None)
+            };
+            calls.push(FoldCall { select, kind: site.kind, matcher, path, step, count, average });
+        }
+        Some(Fold { calls, locals })
+    }
+}
+
+/// A path to fold, from the document node: steps down to elements with name tests (child, descendant, "//"), whose
+/// predicates, but the last element step's, look at names and attributes alone, and the last element step's at the
+/// element and what is under it with a boolean value (not a position); then steps down (and to attributes) with
+/// predicates within the item, or expressions within it. Its matcher: the element steps without predicates.
+fn folding_path(ast: &Ast) -> Option<Target> {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return None,
+    };
+    let start = usize::from(matches!(steps.first()?.kind, AstKind::Root | AstKind::ContextItem));
+    let end = start + steps[start..].iter().take_while(|s| element_step(s)).count();
+    let last = (start..end).rev().find(|&i| steps[i].axis != Axis::DescendantOrSelf)?;
+    for (i, step) in steps.iter().enumerate().take(last + 1).skip(start) {
+        let fine = if i == last { step.children.iter().all(|p| p.children.first().is_some_and(|e| filter_predicate(e))) } else { step.children.iter().all(|p| p.children.first().is_some_and(|e| motionless_predicate(e))) };
+        if !fine {
+            return None;
+        }
+    }
+    for step in &steps[last + 1..] {
+        let fine = match step.kind {
+            AstKind::Step => {
+                matches!(step.axis, Axis::Child | Axis::Descendant | Axis::DescendantOrSelf | Axis::Attribute | Axis::SelfAxis)
+                    && step.test.as_ref().is_some_and(|t| !matches!(t.kind, NodeTestKind::SchemaElement | NodeTestKind::SchemaAttribute))
+                    && step.children.iter().all(|p| within(p, Reach::Snapshot, false))
+            }
+            _ => within(step, Reach::Snapshot, false),
+        };
+        if !fine {
+            return None;
+        }
+    }
+    let mut text = String::new();
+    for step in &steps[start..=last] {
+        let axis = match step.axis {
+            Axis::Child => "child",
+            Axis::Descendant => "descendant",
+            _ => "descendant-or-self",
+        };
+        text.push('/');
+        text.push_str(axis);
+        text.push_str("::");
+        text.push_str(&step.test.as_ref().map(|t| t.to_string()).unwrap_or_default());
+    }
+    let local = steps[last].test.as_ref().map(|t| t.name.local.clone()).filter(|l| !l.is_empty() && l != "*");
+    Some(Target { text, local })
+}
+
+/// A predicate that filters by a boolean, by its kind at the top (never a number, which would be a position), and
+/// looks no further than the element, what is under it and its ancestors' names and attributes.
+fn filter_predicate(ast: &Ast) -> bool {
+    let boolean = match ast.kind {
+        AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::And | AstKind::Or => true,
+        AstKind::FunctionCall => standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && BOOLEAN_TOP.contains(&ast.name.local.as_str()),
+        AstKind::Step => true,
+        AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step),
+        _ => false,
+    };
+    boolean && within(ast, Reach::Snapshot, false) && !mentions_position(ast)
+}
+
+/// Functions a filter predicate may be at its top: they give a boolean.
+const BOOLEAN_TOP: &[&str] = &["not", "exists", "empty", "boolean", "starts-with", "ends-with", "contains", "matches", "true", "false"];
+
+fn mentions_position(ast: &Ast) -> bool {
+    (ast.kind == AstKind::FunctionCall && ast.name.local == "position") || ast.children.iter().any(|c| mentions_position(c))
+}
+
+/// The value folded so far for a call.
+struct Folding {
+    /// The error the call's evaluation raised, if it did: raised where the instruction is evaluated (if it is), as
+    /// the whole document's would be.
+    failed: Option<XPathError>,
+    /// Count: the items; Exists and Empty: the cuts with some.
+    n: usize,
+    value: Sequence,
+    count: Sequence,
+}
+
+impl Transformer {
+    /// The values of the Fold's calls over the stream the cursor reads (its document's start the last step), each
+    /// with its select's address, and a document node with nothing in it.
+    pub(super) fn fold_stream(&self, cursor: &mut StreamCursor<'_>, fold: &Fold, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(Arc<Document>, Vec<Folded>), XPathError> {
+        let empty = Projector::new(cursor);
+        let mut folding: Vec<Folding> = fold.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new() }).collect();
+        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            ctx.dc.tick()?;
+            if step != StreamStep::StartElement {
+                continue;
+            }
+            if let Some(locals) = &fold.locals
+                && !cursor.local_name().is_some_and(|l| locals.iter().any(|x| x == l))
+            {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            let mut matched = false;
+            for call in &fold.calls {
+                if !self.eval(&call.matcher, ctx)?.is_empty() {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                continue;
+            }
+            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
+            let window = ctx.dc.filtered(cut.doc);
+            for (call, f) in fold.calls.iter().zip(folding.iter_mut()) {
+                if f.failed.is_none()
+                    && let Err(e) = self.fold_cut(call, f, &window, ctx)
+                {
+                    if e.from_global {
+                        return Err(e);
+                    }
+                    f.failed = Some(e);
+                }
+            }
+        }
+        let mut values = Vec::new();
+        for (call, f) in fold.calls.iter().zip(folding) {
+            if let Some(e) = f.failed {
+                values.push((call.select, Err(e)));
+                continue;
+            }
+            let value = match call.kind {
+                FoldKind::Count => vec![Item::Atomic(Atomic::integer(Integer::from(f.n as i64)))],
+                FoldKind::Exists => vec![Item::Atomic(Atomic::boolean(f.n > 0))],
+                FoldKind::Empty => vec![Item::Atomic(Atomic::boolean(f.n == 0))],
+                FoldKind::Sum if f.value.is_empty() => vec![Item::Atomic(Atomic::integer(Integer::from(0)))],
+                FoldKind::Avg if !f.value.is_empty() => {
+                    let Some(average) = &call.average else {
+                        return Err(XPathError::new("FOER0000", "a folded average has no division"));
+                    };
+                    ctx.item = Some(pair(f.value, f.count));
+                    match self.eval(average, ctx) {
+                        Ok(value) => value,
+                        Err(e) if !e.from_global => {
+                            values.push((call.select, Err(e)));
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => f.value,
+            };
+            values.push((call.select, Ok(value)));
+        }
+        Ok((Arc::new(empty.finish()), values))
+    }
+
+    /// Folds into f the items call's path selects in window (a cut).
+    fn fold_cut(&self, call: &FoldCall, f: &mut Folding, window: &Arc<Document>, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(window))), 1, 1);
+        let items = self.eval(&call.path, ctx)?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        match call.kind {
+            FoldKind::Count => f.n += items.len(),
+            FoldKind::Exists | FoldKind::Empty => f.n += 1,
+            FoldKind::Sum | FoldKind::Avg | FoldKind::Min | FoldKind::Max => {
+                if let Some(count) = &call.count {
+                    ctx.item = Some(pair(std::mem::take(&mut f.count), items.clone()));
+                    f.count = self.eval(count, ctx)?;
+                }
+                if let Some(step) = &call.step {
+                    ctx.item = Some(pair(std::mem::take(&mut f.value), items));
+                    f.value = self.eval(step, ctx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An array of two members, the context item of a fold's step.
+fn pair(a: Sequence, b: Sequence) -> Item {
+    Item::Array(Arc::new(ArrayItem::new(vec![a, b])))
 }

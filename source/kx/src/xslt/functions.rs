@@ -55,7 +55,14 @@ pub(crate) struct XsltState {
     accumulators: Mutex<AccumulatorState>,
     /// The xsl:apply-templates (its address) that says Out::hole when evaluated; 0: none (stream_modes).
     hole: std::sync::atomic::AtomicUsize,
+    /// The values a streamed xsl:source-document folded, by the address of the select they stand for
+    /// (stream_project); folding: whether there are any.
+    folds: Mutex<Vec<Folded>>,
+    folding: std::sync::atomic::AtomicBool,
 }
+
+/// A folded select's address (Transformer::selected) and its value, or the error evaluating it raised.
+pub(crate) type Folded = (usize, Result<Sequence, XPathError>);
 
 /// The final result trees xsl:result-document made.
 #[derive(Default)]
@@ -98,7 +105,27 @@ impl XsltState {
             outputs: Mutex::default(),
             accumulators: Mutex::default(),
             hole: std::sync::atomic::AtomicUsize::new(0),
+            folds: Mutex::default(),
+            folding: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes folds the values (or the errors their evaluation raised) that stand for their selects
+    /// (Transformer::selected); the ones before are returned.
+    pub(crate) fn set_folds(&self, folds: Vec<Folded>) -> Vec<Folded> {
+        let mut held = self.folds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.folding.store(!folds.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        std::mem::replace(&mut *held, folds)
+    }
+
+    /// The value folded for select, if one stands for it.
+    pub(crate) fn folded(&self, select: &super::instructions::Expr) -> Option<Result<Sequence, XPathError>> {
+        if !self.folding.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let address = std::sync::Arc::as_ptr(&select.xpath) as usize;
+        let held = self.folds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.iter().find(|(a, _)| *a == address).map(|(_, v)| v.clone())
     }
 
     /// Makes instruction the one that says Out::hole (None: no instruction); the one before is returned.

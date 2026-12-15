@@ -257,6 +257,9 @@ pub(super) struct Compiler {
     /// The packages that can be used, and where the modules are read.
     pub(super) packages: Arc<Vec<super::packages::PackageEntry>>,
     pub(super) resources: Arc<crate::xpath::resources::Resources>,
+    /// The xsl:value-of and xsl:sequence elements whose select a streamed xsl:source-document folds as it reads
+    /// (stream_project), each with the address of its compiled select once it is compiled (0 until then).
+    pub(super) folds: Vec<(u32, usize)>,
 }
 
 pub(super) fn same_name(a: &QNameValue, b: &QNameValue) -> bool {
@@ -387,6 +390,7 @@ impl Compiler {
             override_modes: None,
             packages,
             resources: resources.clone(),
+            folds: Vec::new(),
         };
         c.static_dc.resources = resources;
         // One execution scope from here to the compilation's end: one deadline, one count of bytes made.
@@ -1528,12 +1532,20 @@ impl Compiler {
         Ok(Value { select, body, as_type, base_uri: self.element_base_uri(e) })
     }
 
+    /// e's select compiled: its address noted if a streamed xsl:source-document folds it (Compiler::folds).
+    fn note_fold(&mut self, e: u32, select: Option<&Expr>) {
+        if let (Some(select), Some(f)) = (select, self.folds.iter_mut().find(|f| f.0 == e)) {
+            f.1 = Arc::as_ptr(&select.xpath) as usize;
+        }
+    }
+
     /// An XSLT instruction (None for one that produces nothing, xsl:fallback).
     pub(super) fn instruction(&mut self, e: u32) -> Result<Option<Instr>, XPathError> {
         let local = self.name(e).1.to_owned();
         Ok(Some(match local.as_str() {
             "value-of" => {
                 let content = self.content(e, "XTSE0870")?;
+                self.note_fold(e, content.select.as_ref());
                 if self.yes_no(e, "disable-output-escaping", false)? { Instr::Unescaped(Box::new(UnescapedText::ValueOf(content))) } else { Instr::ValueOf(content) }
             }
             "text" => {
@@ -1664,7 +1676,10 @@ impl Compiler {
                 let body = self.body(e)?;
                 match self.optional_xpath(e, "select")? {
                     Some(_) if !body.is_empty() => return Err(static_error("XTSE3185", "xsl:sequence has both a select attribute and content")),
-                    Some(select) => Instr::Sequence(select),
+                    Some(select) => {
+                        self.note_fold(e, Some(&select));
+                        Instr::Sequence(select)
+                    }
                     None => Instr::Block(body),
                 }
             }

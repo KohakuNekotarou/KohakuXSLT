@@ -7,7 +7,8 @@
 //! to the document node, its children or elements a plain path of child steps selects, perhaps wrapped in literal
 //! result elements (stream_modes). Projection: content whose expressions look at the document only through paths
 //! down to elements and within them, evaluated on a tree of those elements alone, kept as the stream is read
-//! (stream_project).
+//! (stream_project); Fold: content whose only looks at the document are aggregates (count, sum and the like) over
+//! such paths, folded as the stream is read with nothing kept (stream_project).
 
 use super::accumulators::Applicable;
 use super::compile::Compiler;
@@ -15,7 +16,7 @@ use super::eval::{Ctx, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
 use super::stream_modes::{Applied, hole_of};
-use super::stream_project::Projection;
+use super::stream_project::{Fold, Projection};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
@@ -33,6 +34,8 @@ thread_local! {
     pub(super) static BURSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has applied templates to as a stream (StreamApply).
     pub(super) static STREAM_APPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many documents this thread has read as a stream, folding the content's aggregates (stream_project).
+    pub(super) static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has read as a stream into a projection (stream_project).
     pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -72,6 +75,8 @@ pub(crate) struct SourceDocumentC {
     burst: Option<Burst>,
     /// Some when the document may be read as a stream, templates applied to its nodes as it is read.
     stream_apply: Option<StreamApply>,
+    /// Some when the document may be read as a stream, the content's aggregates folded as it is read.
+    fold: Option<Fold>,
     /// Some when the document may be read as a stream into a projection the content is evaluated on.
     projection: Option<Projection>,
 }
@@ -84,12 +89,27 @@ impl Compiler {
         let href = self.required_avt(e, "href")?;
         let streamable = self.yes_no(e, "streamable", false)?;
         let accumulators = self.applicable(e)?;
-        let body = self.body(e)?;
         let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
+        // The folded instructions are known before the content is compiled, so that their selects' addresses are
+        // noted as they are.
+        let sites = if candidate { self.fold_sites(e) } else { None };
+        let watched = self.folds.len();
+        if let Some(sites) = &sites {
+            self.folds.extend(sites.iter().map(|site| (site.at(), 0)));
+        }
+        let body = self.body(e);
+        let sites = sites.filter(|_| body.is_ok());
+        let fold = match sites {
+            Some(sites) => self.fold(sites),
+            None => None,
+        };
+        self.folds.truncate(watched);
+        let body = body?;
         let burst = if candidate { self.burst(e, &body)? } else { None };
         let stream_apply = if candidate && burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
-        let projection = if candidate && burst.is_none() && stream_apply.is_none() { self.projection(e)? } else { None };
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, projection })))
+        let fold = fold.filter(|_| burst.is_none() && stream_apply.is_none());
+        let projection = if candidate && burst.is_none() && stream_apply.is_none() && fold.is_none() { self.projection(e)? } else { None };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, fold, projection })))
     }
 
     /// The Burst e's content is, if it is one.
@@ -213,6 +233,26 @@ impl Transformer {
                     s.stream_document(cursor, &sd.body, hole, apply.applied, select, mode, ctx, out, unreadable)
                 });
             }
+        }
+        if let Some(fold) = &sd.fold
+            && fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+        {
+            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
+                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+                    Some(StreamStep::StartDocument) => {}
+                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+                }
+                #[cfg(test)]
+                FOLDS.with(|n| n.set(n.get() + 1));
+                let (doc, values) = s.fold_stream(cursor, fold, ctx, unreadable)?;
+                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
+                let before = ctx.state.set_folds(values);
+                let result = s.body(&sd.body, ctx, out);
+                ctx.state.set_folds(before);
+                result
+            });
         }
         if let Some(projection) = &sd.projection
             && fragment.is_none()
