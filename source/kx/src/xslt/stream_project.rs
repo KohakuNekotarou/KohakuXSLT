@@ -68,6 +68,8 @@ const PLAIN: &[&str] = &[
     "for-each",
     "sort",
     "fallback",
+    // Its branches are evaluated in turn, as an xsl:sequence's content is (each xsl:sequence or xsl:fallback).
+    "fork",
     // Only in a streamed xsl:iterate (each_hole), the one place an xsl:iterate is let in.
     "next-iteration",
     "with-param",
@@ -144,7 +146,9 @@ impl Compiler {
         if xslt && local == "apply-templates" && focus == Focus::Each {
             return self.each_applies(c);
         }
-        if xslt && !PLAIN.contains(&local) {
+        // A group of a group's items (current-group(), held whole), as on the document.
+        let nested_group = xslt && local == "for-each-group" && focus == Focus::Each;
+        if xslt && !nested_group && !PLAIN.contains(&local) {
             return false;
         }
         if focus == Focus::Document
@@ -169,6 +173,9 @@ impl Compiler {
                     _ if local == "sort" && a_local != "select" => !value.contains(['{', '}']),
                     // A sort key's focus is the item sorted.
                     "select" if local == "sort" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, Focus::Item, c, found)),
+                    // A grouping key's focus is the item grouped; a pattern is decided by its spine.
+                    "group-by" | "group-adjacent" if nested_group => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, Focus::Item, c, found)),
+                    "group-starting-with" | "group-ending-with" if nested_group => motionless_pattern(value),
                     "select" | "test" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     _ => avt_parts(value, &mut |ast| self.projected(ast, focus, c, found)),
                 }

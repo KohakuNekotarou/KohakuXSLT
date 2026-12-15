@@ -359,3 +359,18 @@ fn templates_applied_to_each_item_run_on_its_cut_when_every_rule_can() {
         assert_eq!(read_with(&declarations, content, DOC).1, Read::Whole, "{declarations} {content}");
     }
 }
+
+#[test]
+fn groups_within_a_streamed_group_and_forks_of_aggregates_are_streamed() {
+    let nested = "<xsl:for-each-group select='doc/sec/*' group-starting-with='item[@id = \"i3\"]'><g><xsl:for-each-group select='current-group()' group-by='name()'><xsl:sort select='current-grouping-key()' order='descending'/><k n='{current-grouping-key()}' c='{count(current-group())}'/></xsl:for-each-group></g></xsl:for-each-group>";
+    assert_eq!(read_with("", nested, DOC), ("<g><k n=\"item\" c=\"2\"/></g><g><k n=\"note\" c=\"1\"/><k n=\"item\" c=\"1\"/></g>".to_owned(), Read::Each));
+    let adjacent = "<xsl:for-each-group select='//item' group-ending-with='item[@id = \"i2\"]'><xsl:for-each-group select='current-group()' group-adjacent='boolean(node())'>[<xsl:value-of select='current-group()/@id'/>]</xsl:for-each-group></xsl:for-each-group>";
+    assert_eq!(read_with("", adjacent, DOC), ("[i1 i2][i3][i4]".to_owned(), Read::Each));
+    // A nested group whose pattern looks under the node.
+    let under = "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:for-each-group select='current-group()' group-starting-with='item[b]'>.</xsl:for-each-group></xsl:for-each-group>";
+    assert_eq!(read_with("", under, DOC).1, Read::Whole);
+    let fork = "<xsl:fork><xsl:sequence select='count(//item)'/><xsl:sequence select='max(//sec/@n)'/></xsl:fork>";
+    assert_eq!(read_with("", fork, DOC), ("4 2".to_owned(), Read::Folded));
+    let projected = "<out><xsl:fork><xsl:sequence><a><xsl:value-of select='//item/@id'/></a></xsl:sequence><xsl:sequence select='count(doc/sec)'/></xsl:fork></out>";
+    assert_eq!(read_with("", projected, DOC), ("<out><a>i1 i2 i3 i4</a>2</out>".to_owned(), Read::Projected));
+}
