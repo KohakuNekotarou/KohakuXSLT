@@ -406,7 +406,7 @@ impl Compiler {
         match local {
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
-            "apply-templates" | "for-each" | "iterate" => hole(self, c),
+            "apply-templates" | "for-each" | "iterate" | "for-each-group" => hole(self, c),
             _ => None,
         }
     }

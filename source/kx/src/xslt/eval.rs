@@ -1014,6 +1014,7 @@ impl Transformer {
                 }
                 out.namespace(&prefix, &uri)?;
             }
+            Instr::ForEachGroup(..) if ctx.state.is_hole(instruction) => out.hole()?,
             Instr::ForEachGroup(g) => self.for_each_group(g, ctx, out)?,
             Instr::Merge(m) => self.merge(m, ctx, out)?,
             Instr::Number(n) => self.number(n, ctx, out)?,

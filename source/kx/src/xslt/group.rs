@@ -104,7 +104,7 @@ pub(crate) enum Grouping {
 
 /// An xsl:for-each-group instruction (section 14.1).
 pub(crate) struct ForEachGroup {
-    select: Expr,
+    pub(super) select: Expr,
     grouping: Grouping,
     composite: bool,
     collation: Option<Avt>,
@@ -283,6 +283,17 @@ const BUCKET_BYTES: u64 = 410;
 /// What an item appended to a group takes, roughly: the item, and the room its list grows by ahead of it.
 const MEMBER_BYTES: u64 = ITEM_BYTES + ITEM_BYTES / 2;
 
+/// A streamed xsl:for-each-group's state between items (Transformer::group_stream): the group being made, the key
+/// of the item before (group-adjacent), whether that item matched (group-ending-with), and how many groups have
+/// been processed.
+pub(crate) struct GroupStream {
+    collation: Arc<Collation>,
+    current: Option<Group>,
+    previous: Option<Vec<Atomic>>,
+    after_match: bool,
+    groups: usize,
+}
+
 /// A group being made: its items, its grouping key (the initial item's), and the position in the population of the
 /// item appended last (an item joins a group once).
 struct Group {
@@ -410,6 +421,90 @@ impl Transformer {
                 break;
             }
         }
+        (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+        result
+    }
+
+    /// The start of an xsl:for-each-group whose population comes an item at a time, as a stream is read
+    /// (stream_project::StreamEach): group-adjacent, group-starting-with or group-ending-with, with no xsl:sort. The
+    /// items are given to group_item in population order, then group_end is called.
+    pub(super) fn group_stream(&self, g: &ForEachGroup, ctx: &mut Ctx<'_>) -> Result<GroupStream, XPathError> {
+        if matches!(g.grouping, Grouping::By(_)) || !g.sort.is_empty() {
+            return Err(XPathError::new("XPST0003", "a streamed xsl:for-each-group neither groups by key nor sorts"));
+        }
+        let collation = match g.grouping {
+            Grouping::Adjacent(_) => self.named_collation(&g.collation, &g.base_uri, &g.default_collation, "XTDE1110", ctx)?,
+            _ => Collation::codepoint(),
+        };
+        Ok(GroupStream { collation, current: None, previous: None, after_match: false, groups: 0 })
+    }
+
+    /// The next item of a streamed xsl:for-each-group's population, at position (its place in the population; the
+    /// population's size is not known): its grouping key or its match found as for_each_group finds them, the group
+    /// before it processed when it starts a new one - as for_each_group processes it, the size not known either (the
+    /// body does not ask for last()). A group is processed once the item after it, or the end, is read.
+    pub(super) fn group_item(&self, g: &ForEachGroup, gs: &mut GroupStream, item: Item, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
+        (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), position, 0);
+        let decided = ctx.dc.tick().and_then(|()| self.starts_group(g, gs, &item, ctx));
+        (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+        let (new, key) = decided?;
+        match gs.current.as_mut() {
+            Some(group) if !new => {
+                ctx.dc.charge(MEMBER_BYTES)?;
+                group.items.push(item);
+            }
+            _ => {
+                ctx.dc.charge(GROUP_BYTES + key.as_deref().map_or(0, key_bytes))?;
+                let done = gs.current.replace(Group { items: vec![item], key, last: position });
+                if let Some(done) = done {
+                    self.stream_group(g, gs, done, ctx, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of a streamed xsl:for-each-group's population: the last group processed.
+    pub(super) fn group_end(&self, g: &ForEachGroup, gs: &mut GroupStream, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        match gs.current.take() {
+            Some(done) => self.stream_group(g, gs, done, ctx, out),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the context item starts a new group of a streamed population, and its grouping key (group-adjacent).
+    fn starts_group(&self, g: &ForEachGroup, gs: &mut GroupStream, item: &Item, ctx: &mut Ctx<'_>) -> Result<(bool, Option<Vec<Atomic>>), XPathError> {
+        match &g.grouping {
+            Grouping::Adjacent(adjacent) => {
+                let key = self.grouping_keys(adjacent, ctx)?;
+                if !g.composite && key.len() != 1 {
+                    return Err(XPathError::new("XTTE1100", format!("the group-adjacent key of an item is a sequence of {} items", key.len())));
+                }
+                let tz = ctx.dc.implicit_timezone;
+                let new = !gs.previous.as_deref().is_some_and(|p| same_key(p, &key, tz, &gs.collation));
+                gs.previous = Some(key.clone());
+                Ok((new, Some(key)))
+            }
+            Grouping::StartingWith(patterns) => Ok((self.patterns_match(patterns, item, ctx)?, None)),
+            Grouping::EndingWith(patterns) => {
+                let new = gs.after_match;
+                gs.after_match = self.patterns_match(patterns, item, ctx)?;
+                Ok((new, None))
+            }
+            Grouping::By(_) => Err(XPathError::new("XPST0003", "a streamed xsl:for-each-group groups by key")),
+        }
+    }
+
+    /// A group of a streamed population processed: the body evaluated with its initial item as the context item and
+    /// its number as the position, as for_each_group evaluates it.
+    fn stream_group(&self, g: &ForEachGroup, gs: &mut GroupStream, group: Group, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        gs.groups += 1;
+        let frame = Arc::new(GroupFrame { items: group.items, key: group.key.map(|k| k.into_iter().map(Item::Atomic).collect()) });
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
+        (ctx.item, ctx.position, ctx.size) = (frame.items.first().cloned(), gs.groups, 0);
+        let d = Dynamic { group: Some(frame), ..ctx.state.dynamic() };
+        let result = ctx.dc.tick().and_then(|()| self.with_dynamic(d, ctx, |s, ctx| s.body(&g.body, ctx, out)));
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
         result
     }

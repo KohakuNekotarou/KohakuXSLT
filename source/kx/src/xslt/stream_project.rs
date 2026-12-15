@@ -26,7 +26,7 @@ use super::eval::{Ctx, Transformer};
 use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_predicate, replay, standard, steps_within, within};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, replay, standard, steps_within, within};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -665,15 +665,30 @@ impl Compiler {
         Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]) })
     }
 
-    /// The path an xsl:for-each or xsl:iterate c streams, if it may be the hole. An xsl:iterate's parameters are
-    /// evaluated at the document node and must not look at it; they carry values from one item to the next, so each
-    /// declares an atomic type (no node of one cut is carried to another); xsl:on-completion has no focus.
+    /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
+    /// xsl:iterate's parameters are evaluated at the document node and must not look at it; they carry values from
+    /// one item to the next, so each declares an atomic type (no node of one cut is carried to another);
+    /// xsl:on-completion has no focus. An xsl:for-each-group groups adjacent items, or starting or ending with a
+    /// motionless pattern (decided on a cut as on the document); its group-adjacent key stays within the item; a group
+    /// holds items of several cuts, so nothing in its content goes up from a node (each cut has its own copies of
+    /// the ancestors).
     fn each_hole(&self, c: u32) -> Option<Target> {
-        let iterate = match self.name(c) {
-            (XSLT_NAMESPACE, "for-each") => false,
-            (XSLT_NAMESPACE, "iterate") => true,
+        let (iterate, group) = match self.name(c) {
+            (XSLT_NAMESPACE, "for-each") => (false, false),
+            (XSLT_NAMESPACE, "iterate") => (true, false),
+            (XSLT_NAMESPACE, "for-each-group") => (false, true),
             _ => return None,
         };
+        if group {
+            let fine = match (self.attribute(c, "group-adjacent"), self.attribute(c, "group-starting-with"), self.attribute(c, "group-ending-with")) {
+                (Some(key), None, None) => parse_xpath(key).is_ok_and(|ast| within(&ast, Reach::Snapshot, false)),
+                (None, Some(pattern), None) | (None, None, Some(pattern)) => motionless_pattern(pattern),
+                _ => false,
+            };
+            if !fine || self.climbs_under(c) {
+                return None;
+            }
+        }
         if self.may_ask_for_last(c) {
             return None;
         }
@@ -717,6 +732,38 @@ impl Compiler {
         }
         found.is_empty().then_some(target)
     }
+
+    /// Whether an expression anywhere under c (its descendants' attributes and text, not c's own) has an upward step;
+    /// one that cannot be read counts as one.
+    fn climbs_under(&self, c: u32) -> bool {
+        self.children(c).into_iter().any(|x| match self.doc.kind_of(x) {
+            NodeKind::Text => {
+                let text = self.doc.text_of(x);
+                text.contains(['{', '}']) && !avt_parts(text, &mut |ast| !climbs(ast))
+            }
+            NodeKind::Element => {
+                let xslt = self.name(x).0 == XSLT_NAMESPACE;
+                let names = self.doc.names();
+                let first = self.doc.first_attribute_of(x);
+                let attributes = (first..first + self.doc.attribute_count_of(x)).any(|a| {
+                    let name = self.doc.attribute_name(a);
+                    let value = self.doc.attribute_value(a);
+                    if xslt && names.uri(name.fp).is_empty() && matches!(names.local(name.fp), "select" | "test") {
+                        parse_xpath(value).is_ok_and(|ast| climbs(&ast)) || parse_xpath(value).is_err()
+                    } else {
+                        !avt_parts(value, &mut |ast| !climbs(ast))
+                    }
+                });
+                attributes || self.climbs_under(x)
+            }
+            _ => false,
+        })
+    }
+}
+
+/// Whether ast has a step to a parent or an ancestor.
+fn climbs(ast: &Ast) -> bool {
+    (ast.kind == AstKind::Step && matches!(ast.axis, Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf)) || ast.children.iter().any(|c| climbs(c))
 }
 
 /// Whether a sequence type, as written, is of atomic items: an xs: type name with an occurrence indicator perhaps.
@@ -729,16 +776,20 @@ fn atomic_type(text: &str) -> bool {
 /// The atomic types a streamed xsl:iterate's parameter may declare.
 const ATOMIC: &[&str] = &["string", "boolean", "decimal", "integer", "double", "float", "anyAtomicType", "untypedAtomic", "date", "dateTime", "time", "duration", "dayTimeDuration", "yearMonthDuration", "anyURI", "QName", "long", "int", "nonNegativeInteger", "positiveInteger"];
 
+/// What is done with each item a StreamEach's select gives, at its position: false to stop reading.
+type ItemWork<'w> = dyn FnMut(&Transformer, Item, usize, &mut Ctx<'_>) -> Result<bool, XPathError> + 'w;
+
 impl Transformer {
     /// A StreamEach's content (body, a shell around hole, an xsl:for-each) run as the stream the cursor reads is
     /// read (its document's start the last step): what the body writes before the hole written, the for-each's
     /// content run on each item as its element is read, then what the body writes after.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stream_each(&self, cursor: &mut StreamCursor<'_>, body: &Body, hole: &Instr, each: &StreamEach, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
-        let (select, content, iterate) = match hole {
-            Instr::ForEach { select, body, .. } => (select, body, None),
-            Instr::Iterate(it) => (&it.select, &it.body, Some(&**it)),
-            _ => return Err(XPathError::new("XPST0003", "the hole of a streamed xsl:source-document is neither xsl:for-each nor xsl:iterate")),
+        let (select, content, iterate, group) = match hole {
+            Instr::ForEach { select, body, .. } => (select, Some(body), None, None),
+            Instr::Iterate(it) => (&it.select, Some(&it.body), Some(&**it), None),
+            Instr::ForEachGroup(g) => (&g.select, None, None, Some(&**g)),
+            _ => return Err(XPathError::new("XPST0003", "the hole of a streamed xsl:source-document is not xsl:for-each, xsl:iterate or xsl:for-each-group")),
         };
         let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
@@ -757,8 +808,24 @@ impl Transformer {
                 ctx.frame[p.slot] = v;
             }
         }
+        if let Some(g) = group {
+            let mut gs = self.group_stream(g, ctx)?;
+            self.streamed_items(cursor, select, each, ctx, unreadable, &mut |s, item, position, ctx| {
+                s.group_item(g, &mut gs, item, position, ctx, out)?;
+                Ok(true)
+            })?;
+            self.group_end(g, &mut gs, ctx, out)?;
+            return replay(tail, out);
+        }
+        let content = content.ok_or_else(|| XPathError::new("XPST0003", "a streamed xsl:for-each has no content"))?;
         let breaking = std::mem::replace(&mut ctx.breaking, false);
-        let result = self.each_item(cursor, select, content, each, ctx, out, unreadable);
+        let result = self.streamed_items(cursor, select, each, ctx, unreadable, &mut |s, item, position, ctx| {
+            // last() is not asked for; the size is not known until the end.
+            (ctx.item, ctx.position, ctx.size) = (Some(item), position, 0);
+            ctx.dc.tick()?;
+            s.body(content, ctx, out)?;
+            Ok(!ctx.breaking)
+        });
         let broke = ctx.breaking;
         ctx.breaking = breaking;
         result?;
@@ -774,10 +841,9 @@ impl Transformer {
         replay(tail, out)
     }
 
-    /// The items a StreamEach's select gives, each processed by content as its element is read, until the stream
-    /// ends or an xsl:break comes (Ctx::breaking).
-    #[allow(clippy::too_many_arguments)]
-    fn each_item(&self, cursor: &mut StreamCursor<'_>, select: &Expr, content: &Body, each: &StreamEach, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
+    /// The items a StreamEach's select gives, each given to work with its position as its element is read, until the
+    /// stream ends or work says to stop (an xsl:break).
+    fn streamed_items(&self, cursor: &mut StreamCursor<'_>, select: &Expr, each: &StreamEach, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError, work: &mut ItemWork<'_>) -> Result<(), XPathError> {
         let mut position = 0;
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             if step != StreamStep::StartElement {
@@ -798,11 +864,7 @@ impl Transformer {
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
             for item in self.eval(select, ctx)? {
                 position += 1;
-                // last() is not asked for; the size is not known until the end.
-                (ctx.item, ctx.position, ctx.size) = (Some(item), position, 0);
-                ctx.dc.tick()?;
-                self.body(content, ctx, out)?;
-                if ctx.breaking {
+                if !work(self, item, position, ctx)? {
                     return Ok(());
                 }
             }

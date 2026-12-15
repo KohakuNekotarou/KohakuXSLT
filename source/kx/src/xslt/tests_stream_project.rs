@@ -301,3 +301,39 @@ fn an_iterate_over_a_path_down_runs_on_each_item_as_it_is_read() {
     assert_eq!(eaches, 1);
     assert!(streamed.contains("FODC0002"), "{streamed}");
 }
+
+#[test]
+fn a_for_each_group_over_a_path_down_groups_the_items_as_they_are_read() {
+    for (content, expected) in [
+        (
+            "<xsl:for-each-group select='//item' group-adjacent='boolean(node())'><g k='{current-grouping-key()}' n='{position()}'><xsl:value-of select='current-group()/@id'/></g></xsl:for-each-group>",
+            "<g k=\"true\" n=\"1\">i1 i2</g><g k=\"false\" n=\"2\">i3</g><g k=\"true\" n=\"3\">i4</g>",
+        ),
+        (
+            "<out><xsl:for-each-group select='doc/sec/*' group-starting-with='item[@id = \"i3\"]'><g><xsl:copy-of select='current-group()'/></g></xsl:for-each-group></out>",
+            "<out><g><item id=\"i1\">one</item><item id=\"i2\"><b>two</b></item></g><g><item id=\"i3\"/><note><item id=\"i4\">four</item></note></g></out>",
+        ),
+        ("<xsl:for-each-group select='//item' group-ending-with='item[@id = \"i2\"]'><xsl:value-of select='count(current-group()), @id'/>;</xsl:for-each-group>", "2 i1;2 i3;"),
+        ("<xsl:for-each-group select='doc/none' group-adjacent='.'><x/></xsl:for-each-group>", ""),
+        ("<xsl:for-each-group select='//item' group-adjacent='(1, 2)'><x/></xsl:for-each-group>", ""),
+    ] {
+        let (out, read) = read_with("", content, DOC);
+        assert_eq!(read, Read::Each, "{content}");
+        if !expected.is_empty() {
+            assert_eq!(out, expected, "{content}");
+        }
+    }
+    assert!(read_with("", "<xsl:for-each-group select='//item' group-adjacent='(1, 2)'><x/></xsl:for-each-group>", DOC).0.contains("XTTE1100"));
+    for content in [
+        // Groups by key: every item is needed before the first group.
+        "<xsl:for-each-group select='//item' group-by='boolean(node())'><xsl:value-of select='@id'/></xsl:for-each-group>",
+        "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:sort select='@id'/><xsl:value-of select='@id'/></xsl:for-each-group>",
+        "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:value-of select='last()'/></xsl:for-each-group>",
+        // The items of a group come from several cuts, each with its own ancestors.
+        "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:value-of select='count(current-group()/..)'/></xsl:for-each-group>",
+        // A pattern that looks under the node is not decided as it starts.
+        "<xsl:for-each-group select='//item' group-starting-with='item[b]'><xsl:value-of select='@id'/></xsl:for-each-group>",
+    ] {
+        assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
+    }
+}

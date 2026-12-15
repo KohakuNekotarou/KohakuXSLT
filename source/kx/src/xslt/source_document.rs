@@ -178,7 +178,7 @@ impl Compiler {
 }
 
 fn is_for_each(instruction: &Instr) -> bool {
-    matches!(instruction, Instr::ForEach { .. } | Instr::Iterate(..))
+    matches!(instruction, Instr::ForEach { .. } | Instr::Iterate(..) | Instr::ForEachGroup(..))
 }
 
 /// Whether ast is a path from the document node down: an optional root, then one or more child or descendant steps
