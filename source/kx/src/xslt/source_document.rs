@@ -1,6 +1,8 @@
 //! xsl:source-document (XSLT 3.0 section 18.1): a document read, and the instruction's content evaluated with its
-//! document node as the context item. This processor streams no document: streamable="yes" reads it whole, with the
-//! accumulators a streamed document has (Transformer::read_source).
+//! document node as the context item. streamable="yes" reads it whole, with the accumulators a streamed document has
+//! (Transformer::read_source), except in one shape that is read as a stream (Burst): content that is one
+//! xsl:for-each over copy-of or snapshot of a plain downward path, each subtree the path selects being cut from the
+//! stream as its start is read, its copy processed, and the rest of the stream read on (section 18.4: bursting).
 
 use super::accumulators::Applicable;
 use super::compile::Compiler;
@@ -10,8 +12,33 @@ use super::out::Out;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
+use crate::tree::stream::{StreamCursor, StreamStep};
+use crate::xml::{ParseOptions, XmlPull};
 use crate::xdm::item::Item;
+use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
+use crate::tree::axis::Axis;
+use super::instructions::Expr;
+use super::XSLT_NAMESPACE;
 
+#[cfg(test)]
+thread_local! {
+    /// How many documents this thread has read as a stream (Transformer::burst).
+    pub(super) static BURSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The shape of xsl:source-document streamable="yes" read as a stream: its content is one xsl:for-each, at
+/// for_each in the body, whose select is copy-of(P) or snapshot(P) for a path P of child and descendant steps from
+/// the document node with element name tests and no predicates; and nothing in it can ask for last(). P selects
+/// nothing but elements, none of them inside another's ancestors; one that P selects is known once its start tag has
+/// been read (P on its spine selects it), and the subtree under it is then cut from the stream with its ancestors
+/// (StreamCursor::cut with snapshot): the for-each's select on that small tree gives exactly the items the whole
+/// document would have given for that subtree, in the same order. So the for-each is run on each in turn, its
+/// position counted over the whole document. Whitespace is stripped from each cut as from the whole document.
+pub(crate) struct Burst {
+    for_each: usize,
+    /// P, compiled where the select is.
+    path: Expr,
+}
 /// A compiled xsl:source-document.
 pub(crate) struct SourceDocumentC {
     /// The package it is in, by its number: the document is read as that package strips whitespace.
@@ -23,6 +50,8 @@ pub(crate) struct SourceDocumentC {
     /// Its base URI, which a relative href is resolved against.
     base_uri: String,
     body: Body,
+    /// Some when the document is read as a stream.
+    burst: Option<Burst>,
 }
 
 impl Compiler {
@@ -34,8 +63,83 @@ impl Compiler {
         let streamable = self.yes_no(e, "streamable", false)?;
         let accumulators = self.applicable(e)?;
         let body = self.body(e)?;
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body })))
+        let burst = if streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty()) { self.burst(e, &body)? } else { None };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst })))
     }
+
+    /// The Burst e's content is, if it is one.
+    fn burst(&mut self, e: u32, body: &Body) -> Result<Option<Burst>, XPathError> {
+        let instructions: Vec<usize> = body.iter().enumerate().filter(|(_, i)| !matches!(i, Instr::At(..))).map(|(n, _)| n).collect();
+        let [for_each] = instructions[..] else {
+            return Ok(None);
+        };
+        if !matches!(&body[for_each], Instr::ForEach { sort, .. } if sort.is_empty()) {
+            return Ok(None);
+        }
+        let Some(element) = self.children(e).into_iter().find(|&c| self.doc.kind_of(c) == crate::tree::NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "for-each")) else {
+            return Ok(None);
+        };
+        if self.may_ask_for_last(element) {
+            return Ok(None);
+        }
+        let Some(select) = self.attribute(element, "select").map(str::to_owned) else {
+            return Ok(None);
+        };
+        let Ok(ast) = crate::xpath::parser::parse_xpath(&select) else {
+            return Ok(None);
+        };
+        let call = ast.kind == AstKind::FunctionCall && ast.children.len() == 1 && matches!(ast.name.prefix.as_str(), "" | "fn") && !ast.name.braced && matches!(ast.name.local.as_str(), "copy-of" | "snapshot");
+        if !call || !downward_path(&ast.children[0]) {
+            return Ok(None);
+        }
+        // P's own text: what is inside the call's parentheses.
+        let (Some(open), Some(close)) = (select.find('('), select.rfind(')')) else {
+            return Ok(None);
+        };
+        let inner = &select[open + 1..close];
+        match crate::xpath::parser::parse_xpath(inner) {
+            Ok(p) if downward_path(&p) => {}
+            _ => return Ok(None),
+        }
+        let path = self.xpath(element, inner)?;
+        Ok(Some(Burst { for_each, path }))
+    }
+
+    /// Whether anything under e (its attributes, text and descendants) could call last() with the for-each's focus:
+    /// the name written anywhere, or an instruction that keeps the focus somewhere this cannot see (a named template,
+    /// an attribute set).
+    fn may_ask_for_last(&self, e: u32) -> bool {
+        let first = self.doc.first_attribute_of(e);
+        let attributes = (first..first + self.doc.attribute_count_of(e)).any(|a| {
+            let local = self.doc.names().local(self.doc.attribute_name(a).fp);
+            local == "use-attribute-sets" || self.doc.attribute_value(a).contains("last")
+        });
+        if attributes || self.name(e) == (XSLT_NAMESPACE, "call-template") {
+            return true;
+        }
+        self.children(e).into_iter().any(|c| match self.doc.kind_of(c) {
+            crate::tree::NodeKind::Element => self.may_ask_for_last(c),
+            crate::tree::NodeKind::Text => self.doc.text_of(c).contains("last"),
+            _ => false,
+        })
+    }
+}
+
+/// Whether ast is a path from the document node down: an optional root, then one or more child or descendant steps
+/// with an element name test (a name or a wildcard) and no predicate; "//" (descendant-or-self::node()) between.
+fn downward_path(ast: &Ast) -> bool {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return false,
+    };
+    let steps = match steps.split_first() {
+        Some((first, rest)) if first.kind == AstKind::Root => rest,
+        _ => &steps[..],
+    };
+    let named = |s: &Ast| s.kind == AstKind::Step && s.children.is_empty() && matches!(s.axis, Axis::Child | Axis::Descendant) && s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard));
+    let gap = |s: &Ast| s.kind == AstKind::Step && s.children.is_empty() && s.axis == Axis::DescendantOrSelf && s.test.as_ref().is_some_and(|t| t.kind == NodeTestKind::AnyKind);
+    steps.last().is_some_and(|s| named(s)) && steps.iter().all(|s| named(s) || gap(s))
 }
 
 impl Transformer {
@@ -54,6 +158,13 @@ impl Transformer {
         } else {
             crate::core::uri::resolve_reference(&reference, &sd.base_uri).unwrap_or(reference)
         };
+        if let Some(burst) = &sd.burst
+            && fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+        {
+            return self.burst(sd, burst, &absolute, ctx, out);
+        }
         let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable, sd.instance)?;
         let node = match fragment {
             None => NodeRef::root(&doc),
@@ -67,5 +178,65 @@ impl Transformer {
         let result = self.body(&sd.body, ctx, out);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
         result
+    }
+}
+
+impl Transformer {
+    /// xsl:source-document read as a stream (Burst): the document at absolute read a step at a time, each element P
+    /// selects cut from it with its ancestors when its start has been read, and the for-each run on what its select
+    /// gives on that cut. Output is written as the stream is read, so an error late in the document comes after
+    /// output for the subtrees before it.
+    fn burst(&self, sd: &SourceDocumentC, burst: &Burst, absolute: &str, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let Instr::ForEach { select, body, .. } = &sd.body[burst.for_each] else {
+            return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
+        };
+        ctx.dc.check_readable(absolute)?;
+        let unreadable = |why: String| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"));
+        let resources = ctx.dc.resources.clone();
+        let Some(resolver) = resources.resolver.clone() else {
+            return Err(unreadable("no resolver".to_owned()));
+        };
+        let bytes = match resolver.fetch(absolute, &sd.base_uri) {
+            crate::xml::Fetched::Read { bytes, .. } => bytes,
+            crate::xml::Fetched::Refused(why) | crate::xml::Fetched::Failed(why) => return Err(unreadable(why)),
+        };
+        let options = ParseOptions { base_uri: absolute.to_owned(), decoder: resources.decoder.clone(), resolver: Some(resolver), stop: ctx.dc.stop_hook(), ..ParseOptions::default() };
+        let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), &options).map_err(|e| unreadable(e.describe()))?;
+        let mut cursor = StreamCursor::new(pull);
+        #[cfg(test)]
+        BURSTS.with(|n| n.set(n.get() + 1));
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
+        let result = self.bursting(&mut cursor, burst, select, body, ctx, out, &unreadable);
+        (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bursting(&self, cursor: &mut StreamCursor<'_>, burst: &Burst, select: &Expr, body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
+        let mut position = 0;
+        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            if step != StreamStep::StartElement {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            if self.eval(&burst.path, ctx)?.is_empty() {
+                continue;
+            }
+            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
+            // Whitespace stripping (section 4.4) is decided by the element and its ancestors' xml:space, which the
+            // cut holds: the cut stripped is what the whole document stripped holds there.
+            let window = ctx.dc.filtered(cut.doc);
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
+            let items = self.eval(select, ctx)?;
+            for item in items {
+                position += 1;
+                // last() is not asked for (Burst); the size is not known until the end.
+                (ctx.item, ctx.position, ctx.size) = (Some(item), position, 0);
+                ctx.dc.tick()?;
+                self.body(body, ctx, out)?;
+            }
+        }
+        Ok(())
     }
 }

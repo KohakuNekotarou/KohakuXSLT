@@ -96,6 +96,8 @@ mod tests_result_document;
 #[cfg(test)]
 mod tests_source_document;
 #[cfg(test)]
+mod tests_burst;
+#[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]
 mod tests_associated;
