@@ -119,6 +119,11 @@ impl<'a> StreamCursor<'a> {
         self.last.as_ref()
     }
 
+    /// The local name of the innermost open element, if any.
+    pub fn local_name(&self) -> Option<&str> {
+        self.open.last().map(|e| e.name.local.as_str())
+    }
+
     /// How many elements are open (the document element's start read and its end not: 1).
     pub fn depth(&self) -> usize {
         self.open.len()
@@ -399,6 +404,56 @@ impl<'a> StreamCursor<'a> {
                 StreamStep::StartDocument => return Err(unexpected("a document inside a document")),
             }
         }
+    }
+}
+
+/// A projection of a stream: a tree of the elements kept (Projector::keep), each with all under it, and their
+/// ancestors with their attributes and namespaces and no other child; nothing else of the stream.
+pub struct Projector {
+    b: TreeBuilder,
+    /// How many of the open elements (outermost first) have been started in the tree.
+    opened: usize,
+}
+
+impl Projector {
+    /// A projection of the stream the cursor reads, its document's start the cursor's last step.
+    pub fn new(cursor: &StreamCursor<'_>) -> Self {
+        let mut b = TreeBuilder::default();
+        b.start_document(&cursor.base_uri);
+        Projector { b, opened: 0 }
+    }
+
+    /// The element the cursor's last step started kept, with all under it, and its ancestors not yet in the tree:
+    /// the cursor is left at the element's end.
+    pub fn keep(&mut self, cursor: &mut StreamCursor<'_>) -> Result<(), XmlError> {
+        if cursor.last != Some(StreamStep::StartElement) {
+            return Err(unexpected("an element kept that has not just started"));
+        }
+        let own = cursor.open.len() - 1;
+        for e in &cursor.open[self.opened.min(own)..own] {
+            start(&mut self.b, e, &e.declared);
+        }
+        self.opened = self.opened.max(own);
+        let e = cursor.open[own].clone();
+        start(&mut self.b, &e, &e.declared);
+        let mut serials = Vec::new();
+        cursor.read_subtree(&mut self.b, &mut serials)?;
+        self.b.end_element();
+        Ok(())
+    }
+
+    /// The cursor's last step ended an element: in the tree, it is ended too.
+    pub fn ended(&mut self, cursor: &StreamCursor<'_>) {
+        if cursor.open.len() < self.opened {
+            self.b.end_element();
+            self.opened -= 1;
+        }
+    }
+
+    /// The tree, once the document's end has been read.
+    pub fn finish(mut self) -> Document {
+        self.b.flush();
+        self.b.into_document()
     }
 }
 

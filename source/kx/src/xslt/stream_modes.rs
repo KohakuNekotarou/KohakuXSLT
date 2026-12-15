@@ -47,10 +47,10 @@ pub(crate) struct Shell {
 
 /// Functions that give nothing but what their node arguments' names, kinds and existence decide: a path ending in
 /// an upward step may be their argument.
-const NAMING: &[&str] = &["name", "local-name", "namespace-uri", "node-name", "exists", "empty", "count", "boolean", "not"];
+pub(super) const NAMING: &[&str] = &["name", "local-name", "namespace-uri", "node-name", "exists", "empty", "count", "boolean", "not"];
 
 /// Functions that look outside a node's subtree and ancestors, or tell trees apart.
-const OUTSIDE: &[&str] = &[
+pub(super) const OUTSIDE: &[&str] = &[
     "last",
     "root",
     "path",
@@ -78,7 +78,7 @@ const BOOLEAN: &[&str] = &["not", "exists", "empty", "boolean", "starts-with", "
 
 /// How far an expression may look from the context item.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
+pub(super) enum Reach {
     /// The node, all under it, its ancestors' names and attributes (a snapshot).
     Snapshot,
     /// The node's name, kind and attributes, its ancestors' (a spine): nothing under it.
@@ -86,13 +86,13 @@ enum Reach {
 }
 
 /// Whether a function call is one this module knows the reach of: one in the standard namespaces, by name.
-fn standard(ast: &Ast) -> bool {
+pub(super) fn standard(ast: &Ast) -> bool {
     !ast.name.braced && matches!(ast.name.prefix.as_str(), "" | "fn" | "xs" | "math" | "map" | "array")
 }
 
 /// Whether ast looks no further than reach from the context item. bare_up: a path ending in an upward step may be
 /// its whole value (it is the argument of a NAMING function).
-fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
+pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
     match ast.kind {
         AstKind::Root | AstKind::DynamicCall | AstKind::NamedFunctionRef | AstKind::Arguments => false,
         AstKind::ContextItem => reach == Reach::Snapshot || bare_up,
@@ -120,6 +120,11 @@ fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
 /// alone (or ends a path that bare_up allows); no step goes sideways.
 fn path_within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
     let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
+    steps_within(&steps, reach, bare_up)
+}
+
+/// path_within for the steps of a path (or the steps after some of them), from the context item.
+pub(super) fn steps_within(steps: &[&Ast], reach: Reach, bare_up: bool) -> bool {
     // At the context item or its ancestors: a step down from there looks below the node (a spine has nothing there).
     let mut at_context = true;
     let mut went_up = false;
@@ -178,7 +183,13 @@ fn path_within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
 
 /// Whether an attribute value template's expressions (the parts in braces) are within reach; one that cannot be
 /// taken apart is not.
-fn avt_within(text: &str, reach: Reach) -> bool {
+pub(super) fn avt_within(text: &str, reach: Reach) -> bool {
+    avt_parts(text, &mut |ast| within(ast, reach, false))
+}
+
+/// Whether check holds for each expression of an attribute value template (the parts in braces); one that cannot
+/// be taken apart fails.
+pub(super) fn avt_parts(text: &str, check: &mut dyn FnMut(&Ast) -> bool) -> bool {
     let mut rest = text;
     loop {
         let Some(open) = rest.find(['{', '}']) else {
@@ -212,7 +223,7 @@ fn avt_within(text: &str, reach: Reach) -> bool {
             return false;
         };
         match parse_xpath(&body[..end]) {
-            Ok(ast) if within(&ast, reach, false) => {}
+            Ok(ast) if check(&ast) => {}
             _ => return false,
         }
         rest = &body[end + 1..];
@@ -254,7 +265,7 @@ fn motionless_alternative(ast: &Ast) -> bool {
 
 /// A predicate of a motionless pattern: a boolean, by its kind at the top, that looks at the node's attributes and
 /// name (and its ancestors').
-fn motionless_predicate(ast: &Ast) -> bool {
+pub(super) fn motionless_predicate(ast: &Ast) -> bool {
     let boolean = match ast.kind {
         AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::And | AstKind::Or | AstKind::String => true,
         AstKind::FunctionCall => standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && BOOLEAN.contains(&ast.name.local.as_str()),
@@ -349,7 +360,7 @@ impl Compiler {
         })
     }
 
-    fn blank(&self, c: u32) -> bool {
+    pub(super) fn blank(&self, c: u32) -> bool {
         match self.doc.kind_of(c) {
             NodeKind::Text => self.doc.text_of(c).chars().all(xmlchars::is_whitespace),
             NodeKind::Element => false,

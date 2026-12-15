@@ -1,0 +1,141 @@
+//! xsl:source-document streamable="yes" evaluated on a projection of the document read as a stream
+//! (source_document's third shape, stream_project): the same results as the document read whole, and the contents
+//! that read it whole after all.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::source_document::PROJECTIONS;
+use super::test_helpers::{XSL, run_xsl_dc};
+use crate::xml::{EntityResolver, Fetched};
+
+/// Documents by URI, read through a resolver (as files are).
+struct Served(HashMap<String, String>);
+
+impl EntityResolver for Served {
+    fn fetch(&self, system_id: &str, _base_uri: &str) -> Fetched {
+        match self.0.get(system_id) {
+            Some(text) => Fetched::Read { bytes: text.as_bytes().to_vec(), resolved_uri: system_id.to_owned() },
+            None => Fetched::Failed(format!("{system_id} is not served")),
+        }
+    }
+}
+
+const D: &str = "http://example.com/d.xml";
+
+const DOC: &str = "<doc a='1'>\n <sec n='1'><item id='i1'>one</item><item id='i2'><b>two</b></item></sec>\n <other/>\n <sec n='2'><item id='i3'/><note><item id='i4'>four</item></note></sec>\n</doc>";
+
+/// The initial template's output (body in it, the stylesheet's other children declarations) with doc served at D,
+/// and how many documents were read into a projection.
+fn run(declarations: &str, body: &str, doc: &str) -> (String, usize) {
+    let xsl = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:p='urn:p' exclude-result-prefixes='p'>{declarations}<xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>");
+    let before = PROJECTIONS.with(|n| n.get());
+    let out = run_xsl_dc(&xsl, None, |dc| {
+        let mut resources = crate::xpath::resources::Resources::none();
+        resources.resolver = Some(Arc::new(Served(HashMap::from([(D.to_owned(), doc.to_owned())]))));
+        dc.resources = Arc::new(resources);
+    });
+    (out, PROJECTIONS.with(|n| n.get()) - before)
+}
+
+/// content inside xsl:source-document href=D, streamed and not: the output, which must be the same both ways, and
+/// whether the streamed one was evaluated on a projection.
+fn both_with(declarations: &str, content: &str, doc: &str) -> (String, bool) {
+    let (streamed, projections) = run(declarations, &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), doc);
+    let (whole, none) = run(declarations, &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), doc);
+    assert_eq!(none, 0);
+    assert_eq!(streamed, whole, "streamed and whole differ for {content}");
+    (streamed, projections == 1)
+}
+
+fn both(content: &str) -> (String, bool) {
+    both_with("", content, DOC)
+}
+
+#[test]
+fn values_over_paths_down_are_read_from_a_projection() {
+    for (content, expected) in [
+        ("<out><xsl:value-of select='count(/doc/sec/item)'/></out>", "<out>3</out>"),
+        ("<xsl:value-of select='count(//item)'/>", "4"),
+        ("<xsl:value-of select='sum(//item/string-length(.))'/>", "10"),
+        ("<xsl:value-of select='string-join(//item/@id, \",\")'/>", "i1,i2,i3,i4"),
+        ("<xsl:value-of select='string-join(/descendant::item!@id, \",\")'/>", "i1,i2,i3,i4"),
+        ("<xsl:value-of select='doc/@a'/>", "1"),
+        ("<xsl:copy-of select='doc/sec[@n=2]'/>", "<sec n=\"2\"><item id=\"i3\"/><note><item id=\"i4\">four</item></note></sec>"),
+        ("<xsl:copy-of select='/doc/sec/item[1]'/>", "<item id=\"i1\">one</item><item id=\"i3\"/>"),
+        ("<xsl:copy-of select='//item[position() = 2]'/>", "<item id=\"i2\"><b>two</b></item>"),
+        ("<xsl:value-of select='doc/sec/item[2]/b'/>", "two"),
+        ("<xsl:value-of select='doc/sec[2]/item/@id'/>", "i3"),
+        // A predicate that looks below: the elements it filters are kept whole.
+        ("<xsl:value-of select='count(doc/sec[item]/note)'/>", "1"),
+        ("<xsl:value-of select='doc/*[2]/name()'/>", "other"),
+        ("<xsl:value-of select='exists(doc/other), empty(doc/none)'/>", "true true"),
+        ("<xsl:value-of select='//*:item[b]/@id'/>", "i2"),
+        ("<xsl:value-of select='doc/sec/item/b/text()'/>", "two"),
+        ("<xsl:value-of select='doc/sec/item/../@n'/>", "1 2"),
+        ("<xsl:value-of select='(doc/sec/item)[3]/@id'/>", "i3"),
+        ("<out n='{count(doc/sec)}'>{doc/other/name()}</out>", "<out n=\"2\">{doc/other/name()}</out>"),
+    ] {
+        assert_eq!(both(content), (expected.to_owned(), true), "{content}");
+    }
+}
+
+#[test]
+fn instructions_that_only_evaluate_and_build_are_run_on_the_projection() {
+    let for_each = "<list><xsl:for-each select='doc/sec/item'><xsl:sort select='@id' order='descending'/><i p='{position()}' n='{../@n}' depth='{count(ancestor::*)}'><xsl:value-of select='.'/></i></xsl:for-each></list>";
+    let expected = "<list><i p=\"1\" n=\"2\" depth=\"2\"/><i p=\"2\" n=\"1\" depth=\"2\">two</i><i p=\"3\" n=\"1\" depth=\"2\">one</i></list>";
+    assert_eq!(both(for_each), (expected.to_owned(), true));
+    let variables = "<xsl:variable name='s' select='doc/sec'/><xsl:variable name='n' as='xs:integer' select='count($s/item)' xmlns:xs='http://www.w3.org/2001/XMLSchema'/><xsl:choose><xsl:when test='$n gt 2'><many n='{$n}'/></xsl:when><xsl:otherwise><few/></xsl:otherwise></xsl:choose><xsl:if test='doc/other'><xsl:element name='e{count(//item)}'><xsl:attribute name='a' select='doc/@a'/></xsl:element></xsl:if>";
+    assert_eq!(both(variables), ("<many n=\"3\"/><e4 a=\"1\"/>".to_owned(), true));
+    let wrappers = "<out><xsl:where-populated><w><xsl:sequence select='doc/none'/></w></xsl:where-populated><xsl:on-empty>none</xsl:on-empty></out>";
+    assert_eq!(both(wrappers), ("<out>none</out>".to_owned(), true));
+    let tried = "<xsl:try><xsl:value-of select='xs:integer(doc/sec[1]/item[1])' xmlns:xs='http://www.w3.org/2001/XMLSchema'/><xsl:catch><caught/></xsl:catch></xsl:try>";
+    assert_eq!(both(tried), ("<caught/>".to_owned(), true));
+}
+
+#[test]
+fn names_and_whitespace_are_as_in_the_whole_document() {
+    let doc = "<p:doc xmlns:p='urn:p' xmlns:q='urn:q'>\n <p:x q:a='1'> 1 </p:x>\n <x/>\n <p:x xml:space='preserve'> <p:y/> </p:x>\n</p:doc>";
+    assert_eq!(both_with("", "<xsl:value-of select='count(/p:doc/p:x)'/>", doc), ("2".to_owned(), true));
+    assert!(both_with("<xsl:strip-space elements='*'/>", "<xsl:copy-of select='/p:doc/p:x'/>", doc).1);
+    assert_eq!(both_with("<xsl:strip-space elements='*'/>", "<xsl:value-of select='count(/p:doc/p:x/node())'/>", doc), ("4".to_owned(), true));
+    assert_eq!(both_with("", "<xsl:value-of select='count(/*:doc/x)'/>", doc), ("1".to_owned(), true));
+}
+
+#[test]
+fn other_contents_are_read_whole() {
+    for content in [
+        // The document node itself, or what defaults to it.
+        "<xsl:value-of select='.'/>",
+        "<xsl:value-of select='string()'/>",
+        "<xsl:copy-of select='/'/>",
+        "<xsl:value-of select='count(/)'/>",
+        "<xsl:value-of select='has-children()'/>",
+        // What tells the projection from the document.
+        "<xsl:value-of select='generate-id(doc) = generate-id(doc)'/>",
+        "<xsl:value-of select='path(doc/sec[2])'/>",
+        "<xsl:value-of select='root(doc) is /'/>",
+        "<xsl:value-of select='count(doc/sec | doc/other)'/>",
+        "<xsl:value-of select='doc/sec[1] is doc/sec[1]'/>",
+        // Beside, or up to what is not kept whole.
+        "<xsl:value-of select='count(doc/sec/preceding-sibling::*)'/>",
+        "<xsl:value-of select='count(doc/sec/..)'/>",
+        "<xsl:value-of select='count(doc/sec[1]/following::item)'/>",
+        "<xsl:value-of select='count(//text())'/>",
+        "<xsl:value-of select='doc/sec[last()]/@n'/>",
+        "<xsl:copy-of select='//item[last()]'/>",
+        // Inside a for-each, the document again.
+        "<xsl:for-each select='doc/sec'><xsl:value-of select='count(/doc/other)'/></xsl:for-each>",
+        "<xsl:for-each select='doc/sec'><xsl:value-of select='last()'/></xsl:for-each>",
+        // Instructions this cannot see into.
+        "<xsl:apply-templates select='doc/sec/item' mode='m'/><xsl:value-of select='count(//item)'/>",
+        "<xsl:call-template name='t'/><xsl:value-of select='count(//item)'/>",
+        "<xsl:number value='count(//item)'/>",
+        "<out xsl:use-attribute-sets='s'><xsl:value-of select='count(//item)'/></out>",
+        // Nothing read from the document.
+        "<out>x</out>",
+    ] {
+        let declarations = "<xsl:template name='t'>t</xsl:template><xsl:template match='*' mode='m'>m</xsl:template><xsl:attribute-set name='s'><xsl:attribute name='a' select='1'/></xsl:attribute-set>";
+        assert!(!both_with(declarations, content, DOC).1, "{content}");
+    }
+}

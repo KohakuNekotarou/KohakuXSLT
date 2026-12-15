@@ -34,6 +34,7 @@ mod record;
 mod result_document;
 mod source_document;
 mod stream_modes;
+mod stream_project;
 mod sort;
 mod static_eval;
 mod strip;
@@ -100,6 +101,8 @@ mod tests_source_document;
 mod tests_burst;
 #[cfg(test)]
 mod tests_stream_modes;
+#[cfg(test)]
+mod tests_stream_project;
 #[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]

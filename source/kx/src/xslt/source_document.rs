@@ -5,7 +5,9 @@
 //! stream as its start is read, its copy processed, and the rest of the stream read on (section 18.4: bursting).
 //! StreamApply: content that applies templates, in a mode whose rules can be chosen from what the stream has read,
 //! to the document node, its children or elements a plain path of child steps selects, perhaps wrapped in literal
-//! result elements (stream_modes).
+//! result elements (stream_modes). Projection: content whose expressions look at the document only through paths
+//! down to elements and within them, evaluated on a tree of those elements alone, kept as the stream is read
+//! (stream_project).
 
 use super::accumulators::Applicable;
 use super::compile::Compiler;
@@ -13,6 +15,7 @@ use super::eval::{Ctx, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
 use super::stream_modes::{Applied, hole_of};
+use super::stream_project::Projection;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
@@ -30,6 +33,8 @@ thread_local! {
     pub(super) static BURSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has applied templates to as a stream (StreamApply).
     pub(super) static STREAM_APPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many documents this thread has read as a stream into a projection (stream_project).
+    pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The shape of xsl:source-document streamable="yes" read as a stream: its content is one xsl:for-each, at
@@ -67,6 +72,8 @@ pub(crate) struct SourceDocumentC {
     burst: Option<Burst>,
     /// Some when the document may be read as a stream, templates applied to its nodes as it is read.
     stream_apply: Option<StreamApply>,
+    /// Some when the document may be read as a stream into a projection the content is evaluated on.
+    projection: Option<Projection>,
 }
 
 impl Compiler {
@@ -81,7 +88,8 @@ impl Compiler {
         let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
         let burst = if candidate { self.burst(e, &body)? } else { None };
         let stream_apply = if candidate && burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply })))
+        let projection = if candidate && burst.is_none() && stream_apply.is_none() { self.projection(e)? } else { None };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, projection })))
     }
 
     /// The Burst e's content is, if it is one.
@@ -205,6 +213,23 @@ impl Transformer {
                     s.stream_document(cursor, &sd.body, hole, apply.applied, select, mode, ctx, out, unreadable)
                 });
             }
+        }
+        if let Some(projection) = &sd.projection
+            && fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+        {
+            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
+                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+                    Some(StreamStep::StartDocument) => {}
+                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+                }
+                #[cfg(test)]
+                PROJECTIONS.with(|n| n.set(n.get() + 1));
+                let doc = s.project(cursor, projection, ctx, unreadable)?;
+                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
+                s.body(&sd.body, ctx, out)
+            });
         }
         let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable, sd.instance)?;
         let node = match fragment {
