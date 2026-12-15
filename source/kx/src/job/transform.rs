@@ -83,6 +83,7 @@ impl Work<'_> {
             dynamic_evaluation: request.dynamic_evaluation,
             allow_transform: request.allow_transform,
             limits: request.limits.clone(),
+            allow_unstreamable: false,
         };
         let compiled = compile_within(&module, &compile_options, Some(self.dc))?;
         let mut transformer = Transformer::new(compiled);
@@ -98,7 +99,7 @@ impl Work<'_> {
             transformer.global_context_item = Some(Item::Node(NodeRef::root(&document)));
         }
         // fn:transform may name the packages given (package-name).
-        self.dc.transform_host = Some(Arc::new(TransformFn { packages: compile_options.packages.clone(), dynamic_evaluation: request.dynamic_evaluation }));
+        self.dc.transform_host = Some(Arc::new(TransformFn { packages: compile_options.packages.clone(), dynamic_evaluation: request.dynamic_evaluation, allow_unstreamable: compile_options.allow_unstreamable }));
         let mut written = Vec::new();
         let ran = transformer.run_telling(self.dc, &mut written);
         self.messages = told(ran.as_ref().map_or(&written, |results| &results.messages));

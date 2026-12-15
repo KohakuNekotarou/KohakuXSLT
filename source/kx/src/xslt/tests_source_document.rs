@@ -54,8 +54,10 @@ fn the_document_is_the_focus() {
     // Its value is its content's: here, nodes of the document, which stay what they are outside.
     let returned = format!("<xsl:variable name='v' as='node()*'><xsl:source-document href='{A}'><xsl:sequence select='//item'/></xsl:source-document></xsl:variable><xsl:value-of select='count($v), document-uri(root($v[1]))'/>");
     assert_eq!(run("", &returned), format!("3 {A}"));
-    // streamable="yes": read whole, the same answer.
-    assert_eq!(run("", &format!("<xsl:source-document href='{A}' streamable='yes'>{counted}</xsl:source-document>")), "true 1 1 3");
+    // streamable="yes": read whole, the same answer (without last(), which a streamable body may not use: XTSE3430).
+    let streamed = "<xsl:value-of select='. instance of document-node(), position(), count(//item)'/>";
+    assert_eq!(run("", &format!("<xsl:source-document href='{A}' streamable='yes'>{streamed}</xsl:source-document>")), "true 1 3");
+    assert_eq!(run("", &format!("<xsl:source-document href='{A}' streamable='yes'>{counted}</xsl:source-document>")), "XTSE3430");
     assert_eq!(run("", &format!("<xsl:source-document href='{A}' streamable='maybe'><x/></xsl:source-document>")), "XTSE0020");
     assert_eq!(run("", "<xsl:value-of select=\"element-available('xsl:source-document')\"/>"), "true");
 }
@@ -139,7 +141,10 @@ fn merge_sources_have_the_accumulators_they_name() {
     };
     assert_eq!(merged("use-accumulators='c'"), "1 2 3");
     assert_eq!(merged(""), "XTDE3362");
-    assert_eq!(merged("use-accumulators='#all' streamable='yes'"), "XTDE3362");
+    // A streamable merge source selects with a striding expression (//item is crawling: XTSE3430).
+    assert_eq!(merged("use-accumulators='#all' streamable='yes'"), "XTSE3430");
+    let striding = run(COUNT, &format!("<xsl:merge><xsl:merge-source for-each-source=\"'{A}'\" select='doc/item' use-accumulators='#all' streamable='yes'><xsl:merge-key select='1'/></xsl:merge-source><xsl:merge-action><xsl:value-of select=\"current-merge-group() ! accumulator-before('c')\"/></xsl:merge-action></xsl:merge>"));
+    assert_eq!(striding, "XTDE3362");
 }
 
 #[test]

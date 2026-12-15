@@ -649,7 +649,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcom
             _ => return fail(XPathError::new("XTSE0165", "the source names no stylesheet")),
         },
     };
-    let compiled = match compile(&doc, &CompileOptions { base_uri, resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_transform: true, limits: kx::xpath::Limits::default() }) {
+    let compiled = match compile(&doc, &CompileOptions { base_uri, resources: env.resources.clone(), static_params: env.static_params.iter().chain(&test.static_params).cloned().collect(), packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_transform: true, limits: kx::xpath::Limits::default(), allow_unstreamable: true }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
@@ -681,7 +681,7 @@ fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcom
     }
     dc.resources = env.resources.clone();
     // fn:transform may name the packages the case has (package-name).
-    dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation }));
+    dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_unstreamable: true }));
     dc.collations = collations();
     dc.limits.time_limit_ms = test.time_limit_ms;
     dc.limits.max_bytes = CASE_MAX_BYTES;
