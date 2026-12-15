@@ -25,6 +25,8 @@ pub(super) enum Reading {
     Stylesheet,
     /// A source: the data model's tree, with the URI it was read from as its document URI.
     Source,
+    /// A source whose elements' lines are kept (a document validated: the report says where).
+    SourceWithLines,
 }
 
 /// KXLM0003 when a file or a text of bytes is more than the scope may still make: it is not read then.
@@ -35,9 +37,14 @@ fn room_for(dc: &DynamicContext, bytes: u64) -> Result<(), JobError> {
 /// The document bytes hold, read from uri: counted.
 fn parsed(dc: &mut DynamicContext, host: &Host, bytes: &[u8], uri: &str, reading: Reading) -> Result<Arc<Document>, JobError> {
     room_for(dc, bytes.len() as u64)?;
-    let options = ParseOptions { stop: dc.stop_hook(), ..if reading == Reading::Stylesheet { stylesheet_options(uri, host) } else { options(uri, host, false) } };
+    let base = match reading {
+        Reading::Stylesheet => stylesheet_options(uri, host),
+        Reading::Source => options(uri, host, false),
+        Reading::SourceWithLines => ParseOptions { element_lines: true, ..options(uri, host, false) },
+    };
+    let options = ParseOptions { stop: dc.stop_hook(), ..base };
     let read = match reading {
-        Reading::Source if !uri.is_empty() => parse_document_at(bytes, &options, uri),
+        Reading::Source | Reading::SourceWithLines if !uri.is_empty() => parse_document_at(bytes, &options, uri),
         _ => parse_document(bytes, &options),
     };
     let doc = match read {
@@ -67,8 +74,13 @@ pub(super) fn file(dc: &mut DynamicContext, host: &Host, path: &str, reading: Re
 
 /// A source document.
 pub(super) fn source(dc: &mut DynamicContext, host: &Host, input: &SourceInput) -> Result<Arc<Document>, JobError> {
+    source_as(dc, host, input, Reading::Source)
+}
+
+/// A source document, read as reading says.
+pub(super) fn source_as(dc: &mut DynamicContext, host: &Host, input: &SourceInput, reading: Reading) -> Result<Arc<Document>, JobError> {
     match input {
-        SourceInput::File(path) => Ok(file(dc, host, path, Reading::Source)?.0),
-        SourceInput::Bytes { bytes, base_uri } => parsed(dc, host, bytes, base_uri, Reading::Source),
+        SourceInput::File(path) => Ok(file(dc, host, path, reading)?.0),
+        SourceInput::Bytes { bytes, base_uri } => parsed(dc, host, bytes, base_uri, reading),
     }
 }

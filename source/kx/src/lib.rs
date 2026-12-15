@@ -11,6 +11,7 @@ pub mod job;
 pub mod json;
 pub mod query;
 pub mod regex;
+pub mod schematron;
 pub mod serialize;
 pub mod tree;
 pub mod unicode;

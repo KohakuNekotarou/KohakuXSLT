@@ -8,7 +8,8 @@ interface.
 
 Targets: XSLT 3.0, XPath 3.1, XDM 3.1, Functions and Operators 3.1, Serialization 3.1 - the basic
 XSLT processor with the serialization, XPath 3.1 and higher-order functions features. Planned later:
-streaming and schema awareness. Not planned: XQuery.
+streaming and schema awareness. Not planned: XQuery. Also: ISO Schematron validation with the XSLT query
+bindings (xslt, xslt2, xslt3), the report in SVRL (`kxrun schematron`).
 
 ## Layout
 
@@ -34,7 +35,8 @@ InDesign SDK builds plug-ins with) for the C++ side:
 
 It runs `cargo build --release` and `cargo test --release`, then builds `capi_test.cpp` with MSVC 14.42
 (/MD /EHsc /vmg) against `kohaku_xslt.lib` and runs it. The W3C test suites
-(https://github.com/w3c/qt3tests and https://github.com/w3c/xslt30-test) are fetched separately, never into this
+(https://github.com/w3c/qt3tests and https://github.com/w3c/xslt30-test), and the Schematron one
+(https://github.com/rkottmann/schxslt-testsuite, `kxtest schrun`), are fetched separately, never into this
 repository.
 
 ## License

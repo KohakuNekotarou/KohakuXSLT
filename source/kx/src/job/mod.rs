@@ -4,12 +4,14 @@
 mod events;
 mod read;
 mod running;
+mod schematron;
 mod transform;
 mod version;
 mod xpath;
 
 pub use events::{Shape, emit, shape};
 pub use running::{Finished, JOB_STACK, Job};
+pub use schematron::{SchematronOutcome, SchematronRequest, schematron, schematron_stylesheet};
 pub use transform::transform;
 pub use version::stylesheet_version;
 pub use xpath::{XPathOutcome, XPathRequest, xpath};
@@ -27,6 +29,8 @@ use crate::xslt::Initial;
 mod tests;
 #[cfg(test)]
 mod tests_events;
+#[cfg(test)]
+mod tests_schematron;
 
 /// Where a transformation's stylesheet is.
 #[derive(Clone, Debug)]

@@ -15,6 +15,17 @@
 //!                                 --limit-mb stops a run that makes more megabytes than n (without it nothing is
 //!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it):
 //!                                 reading, compiling, running and serializing together
+//!   kxrun schematron [--phase <id>] [--binding xslt|xslt2|xslt3] [--all-rules] [--max-per-check <n>] [--max-findings <n>] [--limit-mb <n>] [--limit-seconds <n>] [--emit-xslt] <schema> [<xml> [-p name=value]...]
+//!                                 validates the document against an ISO Schematron schema and prints the SVRL
+//!                                 report (a summary on the standard error); exit code 0 valid, 1 invalid (an
+//!                                 assertion failed or a report was made, whatever its role), 2 an error.
+//!                                 --phase: the phase (#ALL for every pattern; without it the schema's default);
+//!                                 --binding: how a schema without queryBinding is read (xslt without it);
+//!                                 --all-rules keeps every svrl:fired-rule, also those no finding follows;
+//!                                 --max-per-check (100) and --max-findings (1000) limit the findings kept (0: no
+//!                                 limit; kx:omitted counts the rest); --emit-xslt prints the stylesheet the
+//!                                 schema is made instead (no document is needed); -p gives a schema-level
+//!                                 sch:let a value
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -45,7 +56,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | schematron [--phase <id>] [--binding xslt|xslt2|xslt3] [--all-rules] [--max-per-check <n>] [--max-findings <n>] [--limit-mb <n>] [--limit-seconds <n>] [--emit-xslt] <schema> [<xml file> [-p name=value]...]");
     ExitCode::from(2)
 }
 
@@ -260,6 +271,103 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
     }
 }
 
+/// kxrun schematron's options before the schema.
+struct SchematronOptions {
+    phase: Option<String>,
+    binding: kx::schematron::Binding,
+    report: kx::schematron::ReportLimits,
+    limit_mb: Option<u64>,
+    limit_seconds: Option<u32>,
+    emit_xslt: bool,
+}
+
+/// kxrun schematron's options before the schema, and the arguments after them; None when one is not understood.
+fn schematron_options<'a, 'b>(mut rest: &'a [&'b str]) -> Option<(SchematronOptions, &'a [&'b str])> {
+    use kx::schematron::Binding;
+    let mut options = SchematronOptions { phase: None, binding: Binding::Xslt, report: kx::schematron::ReportLimits::default(), limit_mb: None, limit_seconds: None, emit_xslt: false };
+    loop {
+        match rest {
+            ["--phase", phase, more @ ..] => (options.phase, rest) = (Some((*phase).to_owned()), more),
+            ["--binding", binding, more @ ..] => {
+                options.binding = match *binding {
+                    "xslt" => Binding::Xslt,
+                    "xslt2" => Binding::Xslt2,
+                    "xslt3" => Binding::Xslt3,
+                    _ => return None,
+                };
+                rest = more;
+            }
+            ["--all-rules", more @ ..] => (options.report.quiet_rules, rest) = (true, more),
+            ["--max-per-check", n, more @ ..] => (options.report.per_check, rest) = (n.parse().ok()?, more),
+            ["--max-findings", n, more @ ..] => (options.report.total, rest) = (n.parse().ok()?, more),
+            ["--limit-mb", megabytes, more @ ..] => (options.limit_mb, rest) = (Some(megabytes.parse().ok()?), more),
+            ["--limit-seconds", seconds, more @ ..] => (options.limit_seconds, rest) = (Some(seconds.parse().ok()?), more),
+            ["--emit-xslt", more @ ..] => (options.emit_xslt, rest) = (true, more),
+            _ => return Some((options, rest)),
+        }
+    }
+}
+
+/// Validates the document at xml_path against the schema (kx::job::schematron) and prints the report: exit code 0
+/// valid, 1 invalid, 2 an error (printed). With emit_xslt, prints the stylesheet the schema is made instead.
+fn schematron(schema: &str, xml_path: &str, params: Params, options: SchematronOptions) -> ExitCode {
+    let (schema, xml_path) = (schema.to_owned(), xml_path.to_owned());
+    match kx::host::run_with_stack(EVALUATION_STACK, move || validate(&schema, &xml_path, params, &options)) {
+        Ok(code) => code,
+        Err(e) => {
+            print(&e);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn validate(schema: &str, xml_path: &str, params: Params, options: &SchematronOptions) -> ExitCode {
+    let mut request = kx::job::SchematronRequest::new(schema.to_owned(), SourceInput::File(xml_path.to_owned()));
+    request.phase = options.phase.clone();
+    request.without_binding = options.binding;
+    request.params = params;
+    request.report = options.report.clone();
+    request.limits = kx::xpath::Limits {
+        time_limit_ms: options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000)),
+        max_bytes: options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20)),
+        held: Some(kx_alloc::held),
+        ..kx::xpath::Limits::default()
+    };
+    request.host = host();
+    request.implicit_timezone = kx_win::local_timezone_minutes();
+    request.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
+    if options.emit_xslt {
+        return match kx::job::schematron_stylesheet(&request) {
+            Ok(text) => {
+                print(&text);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                print(&e.text);
+                ExitCode::from(2)
+            }
+        };
+    }
+    match kx::job::schematron(&request) {
+        Ok(outcome) => {
+            for warning in &outcome.warnings {
+                note(&format!("warning: {warning}"));
+            }
+            for (message, _) in &outcome.messages {
+                note(&format!("message: {message}"));
+            }
+            print(outcome.svrl.trim_end());
+            let f = &outcome.findings;
+            note(&format!("{}: {} failed, {} reported ({} errors, {} warnings), {} not in the report; phase {}, binding {}", if f.valid() { "valid" } else { "invalid" }, f.failed, f.reported, f.errors, f.warnings, f.omitted, outcome.phase, outcome.binding.name()));
+            if f.valid() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Err(e) => {
+            print(&e.text);
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn well_formed(target: &str) -> ExitCode {
     let root = Path::new(target);
     let files: Vec<String> = if root.is_dir() {
@@ -308,6 +416,19 @@ fn main() -> ExitCode {
                     _ => usage(),
                 },
                 [] => usage(),
+            }
+        }
+        ["schematron", rest @ ..] => {
+            let Some((options, rest)) = schematron_options(rest) else {
+                return usage();
+            };
+            match rest {
+                [schema] if options.emit_xslt => schematron(schema, "", Vec::new(), options),
+                [schema, xml, more @ ..] => match xslt_arguments(more) {
+                    Some((None, params, static_params)) if static_params.is_empty() => schematron(schema, xml, params, options),
+                    _ => usage(),
+                },
+                _ => usage(),
             }
         }
         _ => usage(),

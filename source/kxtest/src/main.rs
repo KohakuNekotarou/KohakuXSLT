@@ -2,14 +2,14 @@
 //! counts a W3C test suite's cases by dependency and lists the files the parser rejects; "kxtest qt3parse <qt3tests
 //! root> <out.tsv>" parses every XPath 3.1 expression of qt3tests and sorts the outcomes; "kxtest qt3run" runs
 //! qt3tests and judges every case, "kxtest qt3compare" compares two runs; "kxtest normtest <TestNorm.pl>" checks
-//! Unicode normalization against NormalizationTest.txt.
+//! Unicode normalization against NormalizationTest.txt; "kxtest schrun" runs the Schematron test suite.
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 
 use kxtest::qt3run::{Qt3RunOptions, compare_qt3, run_qt3};
 
-const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv>\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>";
+const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv>\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>\n       | schrun <schematron testsuite root> <scratch folder> [--case c]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -45,6 +45,8 @@ fn main() -> ExitCode {
             ExitCode::from(kxtest::x30run::run_x30(root, out, &options))
         }
         [_, "x30compare", before, after] => ExitCode::from(compare_qt3(before, after)),
+        [_, "schrun", root, scratch] => ExitCode::from(kxtest::schrun::run_schematron(root, scratch, "")),
+        [_, "schrun", root, scratch, "--case", c] => ExitCode::from(kxtest::schrun::run_schematron(root, scratch, c)),
         _ => {
             eprintln!("{}\n{USAGE}", kx::version());
             ExitCode::from(2)

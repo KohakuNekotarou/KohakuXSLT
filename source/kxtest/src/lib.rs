@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod normtest;
 pub mod qt3;
 pub mod qt3run;
+pub mod schrun;
 pub mod suite_xml;
 pub mod x30run;
 #[cfg(test)]
