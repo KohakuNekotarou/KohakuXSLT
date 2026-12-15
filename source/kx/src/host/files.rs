@@ -4,7 +4,7 @@ use std::fs::ReadDir;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::resolver::may_read_named_file;
+use super::resolver::{file_uri_path, lexically_normal, may_read_entity_file, may_read_named_file};
 
 /// The bytes of the file at `path`, or why they could not be read. A path that names a device is not opened
 /// (may_read_named_file).
@@ -28,6 +28,25 @@ pub fn read_file_start(path: &str, most: u64) -> Result<(Vec<u8>, bool), String>
 /// Writes `bytes` to the file at `path` (replacing it), or says why it could not.
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))
+}
+
+/// The file a secondary result (xsl:result-document) whose URI is `uri` may be written to, when the principal
+/// result goes to `principal`: the path the file: URI names, which has to be under the principal result's folder
+/// (".." and "%2E%2E" folded first) and below it, with no ':' after the folder (an alternate data stream) and no
+/// device or other machine's share (may_read_entity_file); why not otherwise. Reads nothing and makes nothing.
+/// Two URIs can still name one file - Windows does not tell case apart - which the caller that writes them sees.
+pub fn secondary_result_path(principal: &Path, uri: &str) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(principal).map_err(|e| format!("{}: {e}", principal.display()))?;
+    let folder = lexically_normal(absolute.parent().unwrap_or(&absolute));
+    let path = lexically_normal(&file_uri_path(uri)?);
+    let Some(rest) = path.strip_prefix(&folder).ok().filter(|rest| rest.components().next().is_some()) else {
+        return Err(format!("{uri} is not written: it is not under {}, the principal result's folder", folder.display()));
+    };
+    if rest.to_string_lossy().contains(':') {
+        return Err(format!("{uri} is not written: a name with ':' would be an alternate data stream"));
+    }
+    may_read_entity_file(&path.to_string_lossy(), &folder.to_string_lossy()).map_err(|why| format!("{uri} is not written: {why}"))?;
+    Ok(path)
 }
 
 /// Every regular file under root, in the order a recursive directory walk meets them: a folder's entries in the
@@ -63,13 +82,38 @@ pub fn xml_files_under(root: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_file;
+    use std::path::{Path, PathBuf};
+
+    use super::{read_file, secondary_result_path};
 
     #[test]
     fn a_device_is_not_opened() {
         for device in ["NUL", "nul.xml", r"\\.\pipe\kx-no-such-pipe", "con.xml"] {
             let why = read_file(device).expect_err(device);
             assert!(why.contains("names a device"), "{why}");
+        }
+    }
+
+    #[test]
+    fn secondary_results_are_written_only_under_the_principal_results_folder() {
+        let out = Path::new("C:/w/out/main.xml");
+        assert_eq!(secondary_result_path(out, "file:///C:/w/out/a.xml"), Ok(PathBuf::from("C:/w/out/a.xml")));
+        assert_eq!(secondary_result_path(out, "file:///C:/w/out/sub/b%20c.xml"), Ok(PathBuf::from("C:/w/out/sub/b c.xml")));
+        for uri in [
+            "file:///C:/w/a.xml",
+            "file:///C:/w/out/../a.xml",
+            "file:///C:/w/out/%2E%2E/a.xml",
+            "file:///C:/w/out/x%5C..%5C..%5Ca.xml",
+            "file:///C:/w/outside/a.xml",
+            "file:///D:/w/out/a.xml",
+            "file://server/share/w/out/a.xml",
+            "http://e.x/w/out/a.xml",
+            "file:///C:/w/out/nul.xml",
+            "file:///C:/w/out/a.xml:s",
+            "file:///C:/w/out/",
+            "a.xml",
+        ] {
+            assert!(secondary_result_path(out, uri).is_err(), "{uri}");
         }
     }
 }

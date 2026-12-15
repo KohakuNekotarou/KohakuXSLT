@@ -177,29 +177,12 @@ fn xslt(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static
     }
 }
 
-/// Where the secondary result at uri is written: the file its file: URI names, which must be under the folder of
-/// out_file (the principal result's file) - a path out of that folder, on another drive or machine, a device, or a
-/// name with ':' (an alternate data stream) is refused, with why.
-fn secondary_path(out_file: &Path, uri: &str) -> Result<PathBuf, String> {
-    let absolute = std::path::absolute(out_file).map_err(|e| format!("{}: {e}", out_file.display()))?;
-    let folder = kx::host::lexically_normal(absolute.parent().unwrap_or(&absolute));
-    let path = kx::host::lexically_normal(&kx::host::file_uri_path(uri)?);
-    let Some(rest) = path.strip_prefix(&folder).ok().filter(|rest| rest.components().next().is_some()) else {
-        return Err(format!("{uri} is not written: it is not under {}, the principal result's folder", folder.display()));
-    };
-    if rest.to_string_lossy().contains(':') {
-        return Err(format!("{uri} is not written: a name with ':' would be an alternate data stream"));
-    }
-    kx::host::may_read_entity_file(&path.to_string_lossy(), &folder.to_string_lossy()).map_err(|why| format!("{uri} is not written: {why}"))?;
-    Ok(path)
-}
-
 /// Compiles the stylesheet and runs it with the document at xml_path as the global context item (kx::job, under one
 /// time limit and one count of bytes for all of it); with assertions, xsl:assert is evaluated. Without out, prints
 /// the principal result serialized, and on the standard error the URIs of the secondary results, which are not
-/// written; with out, writes the principal result to it and each secondary
-/// result to secondary_path, and prints the paths - every result serialized and placed before any is written, so
-/// that one that cannot be leaves nothing written.
+/// written; with out, writes the principal result to it and each secondary result to the file
+/// kx::host::secondary_result_path gives, and prints the paths - every result serialized and placed before any is
+/// written, so that one that cannot be leaves nothing written.
 fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static_params: Params, options: &XsltOptions) -> ExitCode {
     let encode = |name: &str, text: &str| kx::serialize::encoding::encode(name, text).map_err(|e| e.describe());
     let result = (|| -> Result<Vec<String>, String> {
@@ -231,7 +214,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         let out_path = kx::host::lexically_normal(&std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?);
         let mut files = vec![(out_path, encode(&outcome.principal_text.encoding, &outcome.principal_text.text)?)];
         for s in &outcome.secondary {
-            files.push((secondary_path(out, &s.uri)?, encode(&s.encoding, &s.text)?));
+            files.push((kx::host::secondary_result_path(out, &s.uri)?, encode(&s.encoding, &s.text)?));
         }
         // Two URIs can name one file: Windows does not tell case apart.
         let mut seen = std::collections::HashSet::new();
@@ -326,28 +309,5 @@ mod tests {
         assert_eq!((options.limit_mb, options.limit_seconds, options.assertions, rest.len()), (None, None, true, 2));
         assert!(xslt_options(&["--limit-mb", "many", "a.xsl"]).is_none());
         assert!(xslt_options(&["--limit-seconds", "-1", "a.xsl"]).is_none());
-    }
-
-    #[test]
-    fn secondary_results_are_written_only_under_the_principal_results_folder() {
-        let out = Path::new("C:/w/out/main.xml");
-        assert_eq!(secondary_path(out, "file:///C:/w/out/a.xml"), Ok(PathBuf::from("C:/w/out/a.xml")));
-        assert_eq!(secondary_path(out, "file:///C:/w/out/sub/b%20c.xml"), Ok(PathBuf::from("C:/w/out/sub/b c.xml")));
-        for uri in [
-            "file:///C:/w/a.xml",
-            "file:///C:/w/out/../a.xml",
-            "file:///C:/w/out/%2E%2E/a.xml",
-            "file:///C:/w/out/x%5C..%5C..%5Ca.xml",
-            "file:///C:/w/outside/a.xml",
-            "file:///D:/w/out/a.xml",
-            "file://server/share/w/out/a.xml",
-            "http://e.x/w/out/a.xml",
-            "file:///C:/w/out/nul.xml",
-            "file:///C:/w/out/a.xml:s",
-            "file:///C:/w/out/",
-            "a.xml",
-        ] {
-            assert!(secondary_path(out, uri).is_err(), "{uri}");
-        }
     }
 }

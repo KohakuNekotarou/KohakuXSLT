@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -449,6 +450,30 @@ void Versions(const std::string& folder)
 	Check(kx_stylesheet_version(nullptr, nullptr) == nullptr, "a NULL path with no error out");
 }
 
+// Where a secondary result may be written: under the principal result's folder, and nowhere else.
+void SecondaryPaths(const std::string& folder)
+{
+	const std::string principal = folder + "\\main.xml";
+	std::string uriFolder = "file:///" + folder;
+	for (char& c : uriFolder)
+		if (c == '\\')
+			c = '/';
+	std::string path;
+	std::string error;
+	Check(kx::SecondaryPath(principal, uriFolder + "/sub/b%20c.xml", path, error) && path == folder + "\\sub\\b c.xml" && error.empty(), "a secondary result under the principal result's folder");
+	for (const char* tail : {"/../a.xml", "/%2E%2E/a.xml", "/x%5C..%5C..%5Ca.xml", "/nul.xml", "/a.xml:s", "/"})
+	{
+		path = "kept";
+		Check(!kx::SecondaryPath(principal, uriFolder + tail, path, error) && path.empty() && !error.empty(), (std::string("not written: ") + tail).c_str());
+	}
+	Check(!kx::SecondaryPath(principal, "file://server/share/a.xml", path, error) && !error.empty(), "not written: another machine");
+	Check(!kx::SecondaryPath(principal, "http://e.x/a.xml", path, error) && !error.empty(), "not written: not file:");
+	char* e = nullptr;
+	Check(kx_secondary_path(nullptr, "file:///C:/a.xml", &e) == nullptr && e != nullptr, "a NULL principal path");
+	kx_free_string(e);
+	Check(kx_secondary_path(principal.c_str(), nullptr, nullptr) == nullptr, "a NULL URI with no error out");
+}
+
 void XPaths()
 {
 	const std::string source = "<d><e>1</e><e>2</e></d>";
@@ -525,6 +550,7 @@ int main()
 	Shapes(folder);
 	Refusals(folder);
 	Versions(folder);
+	SecondaryPaths(folder);
 	XPaths();
 
 	std::printf("capi: %d failed\n", failed);

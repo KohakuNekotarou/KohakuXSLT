@@ -156,6 +156,15 @@ const char* kx_job_secondary_uri(const kx_job* job, size_t index);
 const char* kx_job_secondary(const kx_job* job, size_t index, size_t* length);
 const char* kx_job_secondary_encoding(const kx_job* job, size_t index);
 
+/* Where the caller may write the secondary result whose URI is uri (kx_job_secondary_uri) when it writes the
+ * principal result to the file principal_path: the path the file: URI names, for the caller to give back with
+ * kx_free_string. It is under the principal result's folder (".." and %2E%2E folded first) and below it; NULL, with
+ * *error set to why, for any other URI - out of that folder, on another drive or machine, a device (NUL, COM1 ...,
+ * \\.\...), a name with ':' (an alternate data stream), a URI that is not file:. Reads nothing and makes nothing.
+ * Two URIs can still name one file, as Windows does not tell case apart: the caller compares the paths it gets,
+ * without case, before it writes any. */
+char* kx_secondary_path(const char* principal_path, const char* uri, char** error);
+
 /* What xsl:message wrote, each message as its string value: also for a transformation that failed, the messages
  * before the error. *terminated (it may be NULL) is 1 for a message that ended the transformation. */
 size_t kx_job_message_count(const kx_job* job);
