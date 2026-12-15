@@ -63,6 +63,11 @@ pub(crate) trait Out {
     /// an xml:base attribute it has is resolved against instruction, the base URI of the xsl:copy or xsl:copy-of.
     /// Only an output whose next node has no parent asks of.
     fn copy_bases(&mut self, _of: &dyn Fn() -> Option<String>, _instruction: &str) {}
+    /// Said where the xsl:apply-templates a streamed template rule's children go in is evaluated (XsltState::hole):
+    /// what comes after is written once the children have been (stream_modes::Split).
+    fn hole(&mut self) -> R {
+        Ok(())
+    }
 }
 
 /// The base URIs Out::copy_bases is told: the base URI of the node copied, and the instruction's.

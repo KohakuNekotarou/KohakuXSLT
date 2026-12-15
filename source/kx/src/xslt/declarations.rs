@@ -766,6 +766,7 @@ impl Compiler {
             self.behave_1_0(e, &mut sc);
             let vars = self.global_variables(&mut sc);
             let alternatives = compile_pattern(&text, &sc, &vars)?;
+            let motionless = super::stream_modes::motionless_pattern(&text);
             let modes = self.template_modes(e)?;
             match self.override_modes.clone() {
                 Some(of_used) => self.check_override_modes(&modes, &of_used)?,
@@ -788,11 +789,11 @@ impl Compiler {
                 Some(p) => {
                     let priority = priority(&p)?;
                     let patterns = alternatives.into_iter().map(|(p, _)| p).collect();
-                    self.rules.push((Rule { patterns, priority, template: index, precedence: self.precedence, low: self.level_low }, modes));
+                    self.rules.push((Rule { patterns, priority, template: index, precedence: self.precedence, low: self.level_low, motionless }, modes));
                 }
                 None => {
                     for (pattern, priority) in alternatives {
-                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index, precedence: self.precedence, low: self.level_low }, modes.clone()));
+                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index, precedence: self.precedence, low: self.level_low, motionless }, modes.clone()));
                     }
                 }
             }
@@ -837,7 +838,9 @@ impl Compiler {
             }
             body = abstract_body(name);
         }
-        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size })
+        let snapshot_safe = self.snapshot_safe(e);
+        let shell = if snapshot_safe { self.shell(e) } else { None };
+        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell })
     }
 
     /// xsl:context-item (section 10.1.4): use (required, optional, absent; a template rule's only required, XTSE0020)

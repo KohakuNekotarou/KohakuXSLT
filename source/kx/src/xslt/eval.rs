@@ -838,6 +838,11 @@ impl Transformer {
                     ctx.frame[*slot] = v;
                 }
                 Instr::ApplyTemplates { select, implicit, mode, params, sort } => {
+                    if ctx.state.is_hole(instruction) {
+                        // A streamed template rule's: its items are processed by the streaming that ran the rule.
+                        out.hole()?;
+                        continue;
+                    }
                     if *implicit && !matches!(ctx.item, Some(Item::Node(_))) {
                         return Err(XPathError::new("XTTE0510", "xsl:apply-templates without select needs a node as the context item"));
                     }

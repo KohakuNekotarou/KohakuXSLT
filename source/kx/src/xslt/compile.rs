@@ -449,8 +449,8 @@ pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, oute
         return Err(static_error("XTSE0150", "a literal result element used as the stylesheet needs an xsl:version attribute"));
     }
     let body = vec![c.literal_element(root)?];
-    let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size };
-    let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0, precedence: 0, low: 0 }];
+    let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size, snapshot_safe: false, shell: None };
+    let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0, precedence: 0, low: 0, motionless: true }];
     Ok(Arc::new(Stylesheet {
         templates: vec![template],
         template_names: Vec::new(),
@@ -1224,8 +1224,8 @@ impl Compiler {
         self.scope.clear();
         self.frame_size = 0;
         let body = vec![self.literal_element(root)?];
-        let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size };
-        let rule = Rule { patterns: vec![Pattern::Root], priority: -0.5, template: index, precedence: self.precedence, low: self.level_low };
+        let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size, snapshot_safe: false, shell: None };
+        let rule = Rule { patterns: vec![Pattern::Root], priority: -0.5, template: index, precedence: self.precedence, low: self.level_low, motionless: true };
         self.rules.push((rule, RuleModes::Some(vec![0])));
         Ok(template)
     }

@@ -33,6 +33,7 @@ mod patterns;
 mod record;
 mod result_document;
 mod source_document;
+mod stream_modes;
 mod sort;
 mod static_eval;
 mod strip;
@@ -97,6 +98,8 @@ mod tests_result_document;
 mod tests_source_document;
 #[cfg(test)]
 mod tests_burst;
+#[cfg(test)]
+mod tests_stream_modes;
 #[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]

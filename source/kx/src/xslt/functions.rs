@@ -53,6 +53,8 @@ pub(crate) struct XsltState {
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
     outputs: Mutex<Outputs>,
     accumulators: Mutex<AccumulatorState>,
+    /// The xsl:apply-templates (its address) that says Out::hole when evaluated; 0: none (stream_modes).
+    hole: std::sync::atomic::AtomicUsize,
 }
 
 /// The final result trees xsl:result-document made.
@@ -95,7 +97,23 @@ impl XsltState {
             results: Mutex::default(),
             outputs: Mutex::default(),
             accumulators: Mutex::default(),
+            hole: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Makes instruction the one that says Out::hole (None: no instruction); the one before is returned.
+    pub(crate) fn set_hole(&self, instruction: Option<&super::instructions::Instr>) -> usize {
+        self.hole.swap(instruction.map_or(0, |i| std::ptr::from_ref(i) as usize), std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Puts back what set_hole returned.
+    pub(crate) fn restore_hole(&self, before: usize) {
+        self.hole.store(before, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether instruction is the one that says Out::hole.
+    pub(crate) fn is_hole(&self, instruction: &super::instructions::Instr) -> bool {
+        self.hole.load(std::sync::atomic::Ordering::Relaxed) == std::ptr::from_ref(instruction) as usize
     }
 
     /// The trees accumulators apply to, the copies, the tables of values (super::accumulators).

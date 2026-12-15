@@ -110,6 +110,11 @@ pub(crate) struct Template {
     pub context_as: Option<SeqTypeC>,
     /// The local variables' slots the body needs (the parameters' first).
     pub frame_size: usize,
+    /// Whether its body gives the same result with a snapshot of a streamed node as the context item (the node, its
+    /// subtree, its ancestors with their attributes) as with the node itself (stream_modes::Compiler::snapshot_safe).
+    pub snapshot_safe: bool,
+    /// Some when its body only wraps the processing of the node's children (stream_modes::Shell).
+    pub shell: Option<super::stream_modes::Shell>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +167,9 @@ pub(crate) struct Rule {
     /// (xsl:apply-imports looks at the rules of precedence low..precedence).
     pub precedence: u32,
     pub low: u32,
+    /// Whether its pattern is decided by a node's name, kind, attributes and ancestors alone: what a streamed node's
+    /// spine holds (stream_modes::motionless_pattern).
+    pub motionless: bool,
 }
 
 #[derive(Default)]

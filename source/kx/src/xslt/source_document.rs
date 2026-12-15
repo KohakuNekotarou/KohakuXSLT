@@ -1,8 +1,10 @@
 //! xsl:source-document (XSLT 3.0 section 18.1): a document read, and the instruction's content evaluated with its
 //! document node as the context item. streamable="yes" reads it whole, with the accumulators a streamed document has
-//! (Transformer::read_source), except in one shape that is read as a stream (Burst): content that is one
+//! (Transformer::read_source), except in two shapes that are read as a stream. Burst: content that is one
 //! xsl:for-each over copy-of or snapshot of a plain downward path, each subtree the path selects being cut from the
 //! stream as its start is read, its copy processed, and the rest of the stream read on (section 18.4: bursting).
+//! StreamApply: content that is one xsl:apply-templates in a mode whose rules can be chosen from what the stream
+//! has read (stream_modes).
 
 use super::accumulators::Applicable;
 use super::compile::Compiler;
@@ -24,6 +26,8 @@ use super::XSLT_NAMESPACE;
 thread_local! {
     /// How many documents this thread has read as a stream (Transformer::burst).
     pub(super) static BURSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many documents this thread has applied templates to as a stream (StreamApply).
+    pub(super) static STREAM_APPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The shape of xsl:source-document streamable="yes" read as a stream: its content is one xsl:for-each, at
@@ -39,6 +43,15 @@ pub(crate) struct Burst {
     /// P, compiled where the select is.
     path: Expr,
 }
+/// The other shape read as a stream: content that is one xsl:apply-templates, at apply in the body, with no
+/// parameters and no sort, to the document node's children (no select) or to the document node (select=".").
+/// Whether its mode can be streamed (Transformer::streamable_mode) is known when it is applied, as the mode may be
+/// #current.
+pub(crate) struct StreamApply {
+    apply: usize,
+    document_itself: bool,
+}
+
 /// A compiled xsl:source-document.
 pub(crate) struct SourceDocumentC {
     /// The package it is in, by its number: the document is read as that package strips whitespace.
@@ -52,6 +65,8 @@ pub(crate) struct SourceDocumentC {
     body: Body,
     /// Some when the document is read as a stream.
     burst: Option<Burst>,
+    /// Some when the document may be read as a stream, templates applied to its nodes as it is read.
+    stream_apply: Option<StreamApply>,
 }
 
 impl Compiler {
@@ -63,8 +78,28 @@ impl Compiler {
         let streamable = self.yes_no(e, "streamable", false)?;
         let accumulators = self.applicable(e)?;
         let body = self.body(e)?;
-        let burst = if streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty()) { self.burst(e, &body)? } else { None };
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst })))
+        let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
+        let burst = if candidate { self.burst(e, &body)? } else { None };
+        let stream_apply = if candidate && burst.is_none() { self.stream_apply(e, &body) } else { None };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply })))
+    }
+
+    /// The StreamApply e's content is, if it is one.
+    fn stream_apply(&self, e: u32, body: &Body) -> Option<StreamApply> {
+        let instructions: Vec<usize> = body.iter().enumerate().filter(|(_, i)| !matches!(i, Instr::At(..))).map(|(n, _)| n).collect();
+        let [apply] = instructions[..] else {
+            return None;
+        };
+        if !matches!(&body[apply], Instr::ApplyTemplates { params, sort, .. } if params.is_empty() && sort.is_empty()) {
+            return None;
+        }
+        let element = self.children(e).into_iter().find(|&c| self.doc.kind_of(c) == crate::tree::NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "apply-templates"))?;
+        let document_itself = match self.attribute(element, "select").map(|s| s.trim_matches(xmlchars::is_whitespace)) {
+            None => false,
+            Some(".") => true,
+            Some(_) => return None,
+        };
+        Some(StreamApply { apply, document_itself })
     }
 
     /// The Burst e's content is, if it is one.
@@ -165,6 +200,28 @@ impl Transformer {
         {
             return self.burst(sd, burst, &absolute, ctx, out);
         }
+        if let Some(apply) = &sd.stream_apply
+            && fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+            && let Instr::ApplyTemplates { mode, .. } = &sd.body[apply.apply]
+        {
+            let mode = match mode {
+                super::instructions::ModeRef::Current => ctx.mode,
+                super::instructions::ModeRef::Mode(m) => *m,
+            };
+            if self.streamable_mode(mode) {
+                return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
+                    match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+                        Some(StreamStep::StartDocument) => {}
+                        _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+                    }
+                    #[cfg(test)]
+                    STREAM_APPLIES.with(|n| n.set(n.get() + 1));
+                    if apply.document_itself { s.stream_node(cursor, mode, 1, ctx, out, unreadable) } else { s.stream_children(cursor, mode, 0, ctx, out, unreadable) }
+                });
+            }
+        }
         let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable, sd.instance)?;
         let node = match fragment {
             None => NodeRef::root(&doc),
@@ -190,6 +247,16 @@ impl Transformer {
         let Instr::ForEach { select, body, .. } = &sd.body[burst.for_each] else {
             return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
         };
+        self.read_stream(sd, absolute, ctx, |s, cursor, ctx, unreadable| {
+            #[cfg(test)]
+            BURSTS.with(|n| n.set(n.get() + 1));
+            s.bursting(cursor, burst, select, body, ctx, out, unreadable)
+        })
+    }
+
+    /// The document at absolute read as a stream by work, with no focus and no current template rule; an error
+    /// reading it is FODC0002.
+    fn read_stream(&self, sd: &SourceDocumentC, absolute: &str, ctx: &mut Ctx<'_>, work: impl FnOnce(&Self, &mut StreamCursor<'_>, &mut Ctx<'_>, &dyn Fn(String) -> XPathError) -> Result<(), XPathError>) -> Result<(), XPathError> {
         ctx.dc.check_readable(absolute)?;
         let unreadable = |why: String| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"));
         let resources = ctx.dc.resources.clone();
@@ -203,10 +270,8 @@ impl Transformer {
         let options = ParseOptions { base_uri: absolute.to_owned(), decoder: resources.decoder.clone(), resolver: Some(resolver), stop: ctx.dc.stop_hook(), ..ParseOptions::default() };
         let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), &options).map_err(|e| unreadable(e.describe()))?;
         let mut cursor = StreamCursor::new(pull);
-        #[cfg(test)]
-        BURSTS.with(|n| n.set(n.get() + 1));
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
-        let result = self.bursting(&mut cursor, burst, select, body, ctx, out, &unreadable);
+        let result = work(self, &mut cursor, ctx, &unreadable);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
         result
     }
