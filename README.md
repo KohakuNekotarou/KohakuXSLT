@@ -7,8 +7,8 @@ plug-ins that use it are C++, as the InDesign SDK requires; they call the proces
 interface.
 
 Targets: XSLT 3.0, XPath 3.1, XDM 3.1, Functions and Operators 3.1, Serialization 3.1 - the basic
-XSLT processor with the serialization, XPath 3.1 and higher-order functions features. Not planned:
-streaming, schema awareness, XQuery.
+XSLT processor with the serialization, XPath 3.1 and higher-order functions features. Planned later:
+streaming and schema awareness. Not planned: XQuery.
 
 ## Layout
 
