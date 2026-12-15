@@ -60,6 +60,16 @@ impl TreeBuilder {
         Ok(Arc::new(self.doc))
     }
 
+    /// The pending text made a node now (as the next markup would).
+    pub(crate) fn flush(&mut self) {
+        self.flush_text();
+    }
+
+    /// The document built so far, as it is (no limit checked): for a tree of part of a stream (tree::stream).
+    pub(crate) fn into_document(self) -> Document {
+        self.doc
+    }
+
     /// The bytes the document holds so far (Document::bytes), with the characters that are not in a node yet.
     pub(crate) fn bytes(&self) -> u64 {
         self.doc.bytes() + (self.pending_text.len() + self.held_space.len()) as u64

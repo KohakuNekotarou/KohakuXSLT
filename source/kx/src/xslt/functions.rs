@@ -65,7 +65,7 @@ struct Outputs {
 }
 
 /// A node's identity (expr_path::node_key).
-pub(crate) type NodeKey = (u64, u32, i32);
+pub(crate) type NodeKey = (u64, u64, i64);
 
 /// The key indexes made, by key and the root of the tree (None: being made).
 type KeyIndexes = HashMap<(usize, NodeKey), Option<Arc<KeyIndex>>>;

@@ -44,6 +44,8 @@ mod test_helpers;
 #[cfg(test)]
 mod tests_accumulators;
 #[cfg(test)]
+mod tests_stream_accumulators;
+#[cfg(test)]
 mod tests_character_maps;
 #[cfg(test)]
 mod tests_backwards;

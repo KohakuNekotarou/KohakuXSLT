@@ -1,0 +1,272 @@
+//! A stream's steps, spines and cuts against the tree the whole document parses to.
+
+use std::sync::Arc;
+
+use super::document::{Document, NodeKind, NodeRef, compare_order, in_scope_bindings};
+use super::stream::{StreamCursor, StreamStep};
+use super::{Axis, iterate_axis, parse_document};
+use crate::xml::{ParseOptions, XmlPull};
+
+const DOC: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE r [<!ELEMENT list (item*)> <!ELEMENT item ANY> <!ATTLIST item id ID #IMPLIED>]>
+<?first pi?>
+<r xmlns="urn:d" xmlns:p="urn:p" a="1" xml:base="sub/">
+  <!-- c -->
+  <list>
+    <item id="i1" p:x="y">one <b>two</b> three</item>
+    <item id="i2" xmlns:q="urn:q"><q:deep xmlns="">four<e/></q:deep></item>
+  </list>
+  tail &amp; more<?pi data?>
+</r>"#;
+
+fn options() -> ParseOptions {
+    ParseOptions { base_uri: "file:///base/doc.xml".to_owned(), element_lines: true, ..ParseOptions::default() }
+}
+
+fn whole() -> Arc<Document> {
+    parse_document(DOC.as_bytes(), &options()).expect("parses")
+}
+
+/// A line for a tree node and what is under it: kind, name, text, attributes, in-scope namespaces; one per node.
+fn dump(n: &NodeRef) -> Vec<String> {
+    let doc = &n.doc;
+    let depth = doc.depth_of(n.index);
+    let end = (n.index + 1..doc.node_count() as u32).find(|&i| doc.depth_of(i) <= depth).unwrap_or(doc.node_count() as u32);
+    (n.index..end)
+        .map(|i| {
+            let node = NodeRef::node(doc, i);
+            let mut line = format!("{}:{:?} {{{}}}{}", doc.depth_of(i) - depth, node.kind(), node.namespace_uri(), node.local_name());
+            match node.kind() {
+                NodeKind::Element => {
+                    for a in iterate_axis(&node, Axis::Attribute) {
+                        line += &format!(" @{{{}}}{}={}", a.namespace_uri(), a.local_name(), a.string_value());
+                    }
+                    let mut ns: Vec<String> =
+                        in_scope_bindings(doc, i).iter().map(|b| format!("{}={}", doc.names().prefix(b.prefix), doc.names().uri_text(b.uri))).collect();
+                    ns.sort();
+                    line += &format!(" ns[{}] line {}", ns.join(","), doc.line_of(i));
+                }
+                NodeKind::Document => {}
+                _ => line += &format!(" {:?}", node.string_value()),
+            }
+            line
+        })
+        .collect()
+}
+
+fn names_up(n: &NodeRef) -> Vec<String> {
+    iterate_axis(n, Axis::AncestorOrSelf).map(|a| a.local_name().to_owned()).collect()
+}
+
+#[test]
+fn every_tree_node_is_a_step_with_its_index_as_serial() {
+    let tree = whole();
+    let options = options();
+    for chunk in [1, 3, 64 * 1024] {
+        let pull = XmlPull::reading(Box::new(DOC.as_bytes()), &options, 7, 16, chunk).expect("reads");
+        let mut cursor = StreamCursor::new(pull);
+        let mut seen = Vec::new();
+        let mut kinds = Vec::new();
+        while let Some(step) = cursor.next_step().expect("steps") {
+            let serial = cursor.current_serial().expect("a current node");
+            if !matches!(step, StreamStep::EndElement | StreamStep::EndDocument) {
+                seen.push(serial);
+            }
+            let spine = cursor.spine().expect("spine");
+            let full = NodeRef::node(&tree, serial as u32);
+            assert_eq!(dump(&spine)[0], dump(&full)[0], "the current node at {step:?} {serial}");
+            assert_eq!(names_up(&spine), names_up(&full));
+            kinds.push(step);
+        }
+        assert_eq!(seen, (0..tree.node_count() as u64).collect::<Vec<_>>(), "chunk {chunk}");
+        assert_eq!(kinds.first(), Some(&StreamStep::StartDocument));
+        assert_eq!(kinds.last(), Some(&StreamStep::EndDocument));
+        assert!(cursor.next_step().unwrap().is_none());
+    }
+}
+
+#[test]
+fn spines_made_at_different_times_hold_the_same_nodes() {
+    let tree = whole();
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    let mut spines: Vec<NodeRef> = Vec::new();
+    while cursor.next_step().unwrap().is_some() {
+        spines.push(cursor.spine().unwrap());
+    }
+    // The root element in every spine that holds it is the same node: identity, order, generate-id.
+    let roots: Vec<NodeRef> = spines.iter().filter_map(|s| iterate_axis(s, Axis::AncestorOrSelf).find(|a| a.local_name() == "r")).collect();
+    assert!(roots.len() > 10);
+    for r in &roots {
+        assert!(*r == roots[0]);
+        assert_eq!(compare_order(r, &roots[0]), std::cmp::Ordering::Equal);
+        let a: Vec<NodeRef> = iterate_axis(r, Axis::Attribute).collect();
+        let b: Vec<NodeRef> = iterate_axis(&roots[0], Axis::Attribute).collect();
+        assert_eq!(a, b);
+    }
+    // Document order across spines is the whole tree's order.
+    for x in &spines {
+        for y in &spines {
+            let (i, j) = (x.doc.stream_serial(x.index).unwrap(), y.doc.stream_serial(y.index).unwrap());
+            assert_eq!(compare_order(x, y), i.cmp(&j));
+            assert_eq!(*x == *y, i == j);
+        }
+    }
+    // Different streams of the same text are different documents.
+    let mut other = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    other.next_step().unwrap();
+    let root = other.spine().unwrap();
+    assert!(root != *iterate_axis(&spines[3], Axis::AncestorOrSelf).last().as_ref().unwrap());
+    // One step for each node, one more for each element's end and one for the document's end.
+    let elements = (0..tree.node_count() as u32).filter(|&i| tree.kind_of(i) == NodeKind::Element).count();
+    assert_eq!(spines.len(), tree.node_count() + elements + 1);
+}
+
+#[test]
+fn a_node_the_stream_has_gone_past_is_an_error() {
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    let mut first_item = None;
+    while let Some(step) = cursor.next_step().unwrap() {
+        let spine = cursor.spine().unwrap();
+        if step == StreamStep::StartElement && spine.local_name() == "item" {
+            match &first_item {
+                None => first_item = Some(spine.clone()),
+                Some(old) => {
+                    // The parent is still open; the first item is not.
+                    assert!(cursor.holds(&spine.parent().unwrap()));
+                    assert!(!cursor.holds(old));
+                    assert_eq!(cursor.check(old).unwrap_err().code, "KXNI0001");
+                    return;
+                }
+            }
+            assert!(cursor.holds(&spine));
+        }
+    }
+    panic!("no second item");
+}
+
+#[test]
+fn cuts_are_the_subtrees_of_the_whole_tree() {
+    let tree = whole();
+    let options = options();
+    for snapshot in [false, true] {
+        let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+        let mut cuts = 0;
+        while let Some(step) = cursor.next_step().unwrap() {
+            let spine = cursor.spine().unwrap();
+            let wanted = matches!(step, StreamStep::StartElement) && matches!(spine.local_name(), "item" | "deep")
+                || matches!(step, StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction);
+            if !wanted {
+                continue;
+            }
+            let serial = cursor.current_serial().unwrap();
+            let full = NodeRef::node(&tree, serial as u32);
+            let (cut, at) = cursor.cut(snapshot).unwrap();
+            let copy = NodeRef::node(&cut.doc, at);
+            cuts += 1;
+            // The node and what is under it, with its in-scope namespaces, as in the whole tree.
+            assert_eq!(dump(&copy), dump(&full), "{snapshot} {serial}");
+            // Each node of the cut names the node of the stream it copies.
+            for (i, s) in cut.serials.iter().enumerate() {
+                let c = NodeRef::node(&cut.doc, i as u32);
+                let f = NodeRef::node(&tree, *s as u32);
+                assert_eq!(dump(&c)[0].split(" ns[").next(), dump(&f)[0].split(" ns[").next());
+            }
+            assert!(cut.doc.stream_serial(0).is_none(), "a cut is a tree of new nodes");
+            if snapshot {
+                // The ancestors, each with no other child.
+                assert_eq!(names_up(&copy), names_up(&full));
+                for a in iterate_axis(&copy, Axis::Ancestor) {
+                    assert!(iterate_axis(&a, Axis::Child).count() <= 1);
+                }
+                assert_eq!(cut.doc.kind_of(0), NodeKind::Document);
+            } else {
+                assert!(copy.parent().is_none());
+                assert_eq!(at, 0);
+            }
+            if step == StreamStep::StartElement {
+                // The cursor is at the element's end.
+                assert_eq!(cursor.last_step(), Some(&StreamStep::EndElement));
+                assert_eq!(cursor.current_serial(), Some(serial));
+            }
+        }
+        // item i1, b's "two" is inside: cut with i1; the second item, and the leaves outside them.
+        assert!(cuts >= 6, "{cuts}");
+    }
+}
+
+#[test]
+fn a_parentless_copy_keeps_the_base_uri_its_parent_gave() {
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    while let Some(step) = cursor.next_step().unwrap() {
+        if step == StreamStep::StartElement && cursor.spine().unwrap().local_name() == "list" {
+            let (cut, _) = cursor.cut(false).unwrap();
+            assert_eq!(cut.doc.base_uri(), "file:///base/sub/");
+            return;
+        }
+    }
+    panic!("no list");
+}
+
+#[test]
+fn the_whole_document_can_be_cut() {
+    let tree = whole();
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    assert_eq!(cursor.next_step().unwrap(), Some(StreamStep::StartDocument));
+    let (cut, at) = cursor.cut(false).unwrap();
+    assert_eq!(at, 0);
+    assert_eq!(dump(&NodeRef::root(&cut.doc)), dump(&NodeRef::root(&tree)));
+    assert_eq!(cut.serials, (0..tree.node_count() as u64).collect::<Vec<_>>());
+    assert_eq!(cursor.last_step(), Some(&StreamStep::EndDocument));
+    assert!(cursor.next_step().unwrap().is_none());
+}
+
+#[test]
+fn a_deep_document_streams_without_recursion() {
+    let depth = 100_000;
+    let text = format!("{}x{}", "<a>".repeat(depth), "</a>".repeat(depth));
+    let options = ParseOptions::default();
+    let mut cursor = StreamCursor::new(XmlPull::from_str(&text, &options));
+    let mut max = 0;
+    let mut steps = 0;
+    while let Some(step) = cursor.next_step().unwrap() {
+        max = max.max(cursor.depth());
+        steps += 1;
+        if step == StreamStep::Text {
+            let spine = cursor.spine().unwrap();
+            assert_eq!(iterate_axis(&spine, Axis::Ancestor).count(), depth + 1);
+        }
+    }
+    assert_eq!(max, depth);
+    assert_eq!(steps, 2 * depth + 3);
+}
+
+#[test]
+fn a_node_has_the_same_key_in_every_spine() {
+    use crate::xpath::expr_path::node_key;
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    let mut keys: Vec<Vec<(u64, u64, i64)>> = Vec::new();
+    while cursor.next_step().unwrap().is_some() {
+        let spine = cursor.spine().unwrap();
+        // The root element's own key, its attributes' and its namespace nodes'.
+        let Some(r) = iterate_axis(&spine, Axis::AncestorOrSelf).find(|a| a.local_name() == "r") else {
+            continue;
+        };
+        let mut k = vec![node_key(&r)];
+        k.extend(iterate_axis(&r, Axis::Attribute).map(|a| node_key(&a)));
+        let mut ns: Vec<(String, (u64, u64, i64))> = iterate_axis(&r, Axis::Namespace).map(|n| (n.local_name().to_owned(), node_key(&n))).collect();
+        ns.sort();
+        k.extend(ns.into_iter().map(|(_, key)| key));
+        keys.push(k);
+    }
+    assert!(keys.len() > 10);
+    assert!(keys.iter().all(|k| *k == keys[0]));
+    let mut distinct = keys[0].clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), keys[0].len(), "{:?}", keys[0]);
+}
