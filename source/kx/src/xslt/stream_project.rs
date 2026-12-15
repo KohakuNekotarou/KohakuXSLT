@@ -26,7 +26,8 @@ use super::eval::{Ctx, Transformer};
 use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, replay, standard, steps_within, within};
+use super::overrides::is_original;
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -165,7 +166,13 @@ impl Compiler {
             let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
             let value = self.doc.attribute_value(a);
             if a_local == "use-attribute-sets" {
-                return false;
+                // The sets' attributes are evaluated with this focus: at an item, sets that StreamCalls has; at the
+                // document node, none (a set's body may look at its focus, which the projection does not hold).
+                let sets = (xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE);
+                if !sets || focus == Focus::Document || !self.sets_stream(c, value, false) {
+                    return false;
+                }
+                continue;
             }
             let fine = if xslt && a_uri.is_empty() {
                 match a_local {
@@ -195,10 +202,10 @@ impl Compiler {
     /// Whether an expression written at e evaluates the same on the projection with this focus.
     fn projected(&self, ast: &Ast, focus: Focus, e: u32, found: &mut Vec<(u32, Target)>) -> bool {
         match focus {
-            Focus::Item | Focus::Each => within(ast, Reach::Snapshot, false),
+            Focus::Item | Focus::Each => within_calling(ast, Reach::Snapshot, false, &|call| self.called(call, e).is_some()),
             Focus::Document => {
                 let mut paths = Vec::new();
-                let fine = document_within(ast, &mut paths);
+                let fine = document_within(ast, &mut paths, &|call| self.called(call, e).is_some());
                 found.extend(paths.into_iter().map(|p| (e, p)));
                 fine
             }
@@ -208,7 +215,7 @@ impl Compiler {
 
 /// Whether ast, with the document node as its focus, looks at the document only by covered paths (whose
 /// projection paths are added to paths).
-fn document_within(ast: &Ast, paths: &mut Vec<Target>) -> bool {
+fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool) -> bool {
     match ast.kind {
         AstKind::Root
         | AstKind::ContextItem
@@ -220,25 +227,27 @@ fn document_within(ast: &Ast, paths: &mut Vec<Target>) -> bool {
         | AstKind::IntersectExcept
         | AstKind::NodeCompare => false,
         AstKind::FunctionCall => {
+            // A stylesheet function's body looks no further than a cut from what it is given: the projection holds
+            // that of what its arguments select.
             if !standard(ast) {
-                return false;
+                return calls(ast) && ast.children.iter().all(|c| document_within(c, paths, calls));
             }
             let local = ast.name.local.as_str();
             let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
             if fn_namespace && (OUTSIDE.contains(&local) || (ast.children.is_empty() && (CONTEXT_DEFAULT.contains(&local) || NAMING.contains(&local))) || (local == "lang" && ast.children.len() == 1)) {
                 return false;
             }
-            ast.children.iter().all(|c| document_within(c, paths))
+            ast.children.iter().all(|c| document_within(c, paths, calls))
         }
-        AstKind::Step | AstKind::Path => covered_path(ast, paths),
+        AstKind::Step | AstKind::Path => covered_path(ast, paths, calls),
         AstKind::Postfix => ast.children.iter().enumerate().all(|(i, c)| match c.kind {
             // A predicate's focus is the item it filters.
-            AstKind::Predicate if i > 0 => within(c, Reach::Snapshot, false),
-            _ => document_within(c, paths),
+            AstKind::Predicate if i > 0 => within_calling(c, Reach::Snapshot, false, calls),
+            _ => document_within(c, paths, calls),
         }),
         // Each operand after the first has the items of the one before as its focus.
-        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| if i == 0 { document_within(c, paths) } else { within(c, Reach::Snapshot, false) }),
-        _ => ast.children.iter().all(|c| document_within(c, paths)),
+        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| if i == 0 { document_within(c, paths, calls) } else { within_calling(c, Reach::Snapshot, false, calls) }),
+        _ => ast.children.iter().all(|c| document_within(c, paths, calls)),
     }
 }
 
@@ -253,7 +262,7 @@ fn element_step(s: &Ast) -> bool {
 }
 
 /// Whether a path, from the document node, is covered by a projection path (added to paths): see the module.
-fn covered_path(ast: &Ast, paths: &mut Vec<Target>) -> bool {
+fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool) -> bool {
     let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
     let Some(first) = steps.first() else {
         return false;
@@ -262,7 +271,7 @@ fn covered_path(ast: &Ast, paths: &mut Vec<Target>) -> bool {
         AstKind::Root | AstKind::ContextItem => 1,
         AstKind::Step => 0,
         // Another primary: the rest goes from its value.
-        _ => return document_within(first, paths) && steps_within(&steps[1..], Reach::Snapshot, false),
+        _ => return document_within(first, paths, calls) && steps_within_calling(&steps[1..], Reach::Snapshot, false, calls),
     };
     let end = start + steps[start..].iter().take_while(|s| element_step(s)).count();
     // The last step a projection path holds: the first whose predicates look beyond names and attributes (an
@@ -273,10 +282,10 @@ fn covered_path(ast: &Ast, paths: &mut Vec<Target>) -> bool {
         return false;
     };
     let end = last + 1;
-    if !steps[last].children.iter().all(|p| within(p, Reach::Snapshot, false)) {
+    if !steps[last].children.iter().all(|p| within_calling(p, Reach::Snapshot, false, calls)) {
         return false;
     }
-    if !steps_within(&steps[end..], Reach::Snapshot, false) {
+    if !steps_within_calling(&steps[end..], Reach::Snapshot, false, calls) {
         return false;
     }
     let mut text = String::new();
@@ -768,7 +777,7 @@ impl Compiler {
         self.children(c).into_iter().any(|x| match self.doc.kind_of(x) {
             NodeKind::Text => {
                 let text = self.doc.text_of(x);
-                text.contains(['{', '}']) && !avt_parts(text, &mut |ast| !climbs(ast))
+                text.contains(['{', '}']) && !avt_parts(text, &mut |ast| !self.climbs(ast, c))
             }
             NodeKind::Element => {
                 let xslt = self.name(x).0 == XSLT_NAMESPACE;
@@ -777,10 +786,13 @@ impl Compiler {
                 let attributes = (first..first + self.doc.attribute_count_of(x)).any(|a| {
                     let name = self.doc.attribute_name(a);
                     let value = self.doc.attribute_value(a);
-                    if xslt && names.uri(name.fp).is_empty() && matches!(names.local(name.fp), "select" | "test") {
-                        parse_xpath(value).is_ok_and(|ast| climbs(&ast)) || parse_xpath(value).is_err()
+                    let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
+                    if a_local == "use-attribute-sets" && ((xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE)) {
+                        !self.sets_stream(x, value, true)
+                    } else if xslt && a_uri.is_empty() && matches!(a_local, "select" | "test") {
+                        parse_xpath(value).is_ok_and(|ast| self.climbs(&ast, x)) || parse_xpath(value).is_err()
                     } else {
-                        !avt_parts(value, &mut |ast| !climbs(ast))
+                        !avt_parts(value, &mut |ast| !self.climbs(ast, x))
                     }
                 });
                 attributes || self.climbs_under(x)
@@ -790,9 +802,172 @@ impl Compiler {
     }
 }
 
-/// Whether ast has a step to a parent or an ancestor.
-fn climbs(ast: &Ast) -> bool {
-    (ast.kind == AstKind::Step && matches!(ast.axis, Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf)) || ast.children.iter().any(|c| climbs(c))
+/// What streamed content may call and use beside the standard functions and its own instructions: the stylesheet
+/// functions and attribute sets whose declarations look no further than a cut from what they are given (each
+/// declaration's content as projected_node takes it at an item, calling and using only these, and with no union,
+/// intersect, except or node comparison, which could meet the nodes of another tree; a set's, which is evaluated
+/// with the focus it is used at, with no last() either), and of these the ones without
+/// an upward step (in themselves or in what they call or use), which a group's content may call (each_hole).
+#[derive(Clone)]
+pub(crate) struct StreamCalls {
+    /// By function in scope: namespace URI, local name, arity, whether it streams and whether it is without an
+    /// upward step.
+    functions: Vec<(String, String, usize, bool, bool)>,
+    /// By attribute set (its place in Compiler::set_names): whether it streams and whether it is without an upward
+    /// step.
+    sets: Vec<(bool, bool)>,
+}
+
+impl Compiler {
+    /// Works StreamCalls out, once: assuming every function and set streams, those whose declarations do not are
+    /// taken out until the rest all do (so a function may call itself); then the same for the ones without an upward
+    /// step among them.
+    pub(super) fn learn_stream_calls(&mut self) {
+        if self.stream_calls.is_some() {
+            return;
+        }
+        let back = (self.module, self.doc.clone(), self.module_name.clone(), self.base_uri.clone());
+        let functions = self.function_decls.clone();
+        let set_decls = self.set_decls.clone();
+        let mut calls = StreamCalls {
+            functions: functions.iter().map(|(name, arity, _, _)| (name.uri.clone(), name.local.clone(), *arity, true, true)).collect(),
+            sets: self.set_names.iter().map(|_| (true, true)).collect(),
+        };
+        for flat in [false, true] {
+            loop {
+                self.stream_calls = Some(calls.clone());
+                let mut changed = false;
+                for (i, &(_, _, module, e)) in functions.iter().enumerate() {
+                    let held = if flat { calls.functions[i].4 } else { calls.functions[i].3 };
+                    if !held {
+                        continue;
+                    }
+                    self.enter(module);
+                    let fine = if flat { !self.climbs_under(e) } else { self.function_streams(e) };
+                    if !fine {
+                        if !flat {
+                            calls.functions[i].3 = false;
+                        }
+                        calls.functions[i].4 = false;
+                        changed = true;
+                    }
+                }
+                for &(set, module, e) in &set_decls {
+                    let held = if flat { calls.sets[set].1 } else { calls.sets[set].0 };
+                    if !held {
+                        continue;
+                    }
+                    self.enter(module);
+                    let own = self.attribute(e, "use-attribute-sets");
+                    let fine = if flat {
+                        !self.climbs_under(e) && own.is_none_or(|v| self.sets_stream(e, v, true))
+                    } else {
+                        !self.compares_nodes_under(e)
+                            && own.is_none_or(|v| self.sets_stream(e, v, false))
+                            && self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Item, &mut Vec::new(), None) && !self.may_ask_for_last(c))
+                    };
+                    if !fine {
+                        if !flat {
+                            calls.sets[set].0 = false;
+                        }
+                        calls.sets[set].1 = false;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        self.stream_calls = Some(calls);
+        let (module, doc, module_name, base_uri) = back;
+        self.module = module;
+        self.doc = doc;
+        self.module_name = module_name;
+        self.base_uri = base_uri;
+    }
+
+    /// Whether an xsl:function's declaration e streams (StreamCalls): its parameters have no default, and its
+    /// content is as projected_node takes it at an item, with no comparison of nodes.
+    fn function_streams(&self, e: u32) -> bool {
+        !self.compares_nodes_under(e)
+            && self.children(e).into_iter().all(|c| {
+                if self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "param") {
+                    self.attribute(c, "select").is_none() && self.children(c).into_iter().all(|x| self.blank(x))
+                } else {
+                    self.projected_node(c, Focus::Item, &mut Vec::new(), None)
+                }
+            })
+    }
+
+    /// The function a call written at e is of, when StreamCalls has it as streaming.
+    fn called(&self, call: &Ast, e: u32) -> Option<&(String, String, usize, bool, bool)> {
+        let calls = self.stream_calls.as_ref()?;
+        let uri = if call.name.braced {
+            call.name.uri.clone()
+        } else if call.name.prefix.is_empty() {
+            return None;
+        } else {
+            self.bindings(e).into_iter().find(|(p, _)| *p == call.name.prefix)?.1
+        };
+        calls.functions.iter().find(|f| f.3 && f.0 == uri && f.1 == call.name.local && f.2 == call.children.len())
+    }
+
+    /// Whether every attribute set a use-attribute-sets value written at e names streams (StreamCalls); with flat, is
+    /// also without an upward step. A set another package gives, or xsl:original, does not.
+    pub(super) fn sets_stream(&self, e: u32, value: &str, flat: bool) -> bool {
+        let Some(calls) = &self.stream_calls else {
+            return false;
+        };
+        value.split(xmlchars::is_whitespace).filter(|t| !t.is_empty()).all(|token| {
+            let Ok(name) = self.qname(e, token) else {
+                return false;
+            };
+            if is_original(&name) {
+                return false;
+            }
+            self.set_names.iter().position(|n| n.uri == name.uri && n.local == name.local).is_some_and(|set| if flat { calls.sets[set].1 } else { calls.sets[set].0 })
+        })
+    }
+
+    /// Whether an expression has a step to a parent or an ancestor, or calls a function that has one or that
+    /// StreamCalls does not have (written at e).
+    fn climbs(&self, ast: &Ast, e: u32) -> bool {
+        if ast.kind == AstKind::FunctionCall && !standard(ast) && !self.called(ast, e).is_some_and(|f| f.4) {
+            return true;
+        }
+        (ast.kind == AstKind::Step && matches!(ast.axis, Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf)) || ast.children.iter().any(|c| self.climbs(c, e))
+    }
+
+    /// Whether an expression under e (its descendants' attributes and text) compares nodes or puts nodes together
+    /// (union, intersect, except, is, << and >>); one that cannot be read counts as one.
+    fn compares_nodes_under(&self, e: u32) -> bool {
+        fn compares(ast: &Ast) -> bool {
+            matches!(ast.kind, AstKind::Union | AstKind::IntersectExcept | AstKind::NodeCompare) || ast.children.iter().any(|c| compares(c))
+        }
+        self.children(e).into_iter().any(|x| match self.doc.kind_of(x) {
+            NodeKind::Text => {
+                let text = self.doc.text_of(x);
+                text.contains(['{', '}']) && !avt_parts(text, &mut |ast| !compares(ast))
+            }
+            NodeKind::Element => {
+                let xslt = self.name(x).0 == XSLT_NAMESPACE;
+                let names = self.doc.names();
+                let first = self.doc.first_attribute_of(x);
+                let attributes = (first..first + self.doc.attribute_count_of(x)).any(|a| {
+                    let name = self.doc.attribute_name(a);
+                    let value = self.doc.attribute_value(a);
+                    if xslt && names.uri(name.fp).is_empty() && matches!(names.local(name.fp), "select" | "test") {
+                        parse_xpath(value).map_or(true, |ast| compares(&ast))
+                    } else {
+                        !avt_parts(value, &mut |ast| !compares(ast))
+                    }
+                });
+                attributes || self.compares_nodes_under(x)
+            }
+            _ => false,
+        })
+    }
 }
 
 /// Whether a sequence type, as written, is of atomic items: an xs: type name with an occurrence indicator perhaps.

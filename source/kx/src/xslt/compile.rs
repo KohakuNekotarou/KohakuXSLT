@@ -159,6 +159,12 @@ pub(super) struct Compiler {
     /// precedences, in declaration order.
     pub(super) set_names: Vec<QNameValue>,
     pub(super) set_parts: Vec<Vec<(u32, super::instructions::AttributeSetPart)>>,
+    /// Each xsl:attribute-set declaration: its set's place in set_names, its module and its element.
+    pub(super) set_decls: Vec<(usize, usize, u32)>,
+    /// Each stylesheet function in scope (the winner of its name and arity): name, arity, module and element.
+    pub(super) function_decls: Vec<(QNameValue, usize, usize, u32)>,
+    /// What streamed content may call and use (super::stream_project), worked out when first asked for.
+    pub(super) stream_calls: Option<super::stream_project::StreamCalls>,
     /// The xsl:key declarations read: each one's name, composite, collation and pattern and key specifier.
     pub(super) key_parts: Vec<(QNameValue, bool, String, bool, super::keys::KeyPart)>,
     /// The statically known decimal formats the xsl:decimal-format declarations make (None: there are none).
@@ -361,6 +367,9 @@ impl Compiler {
             level_low: 0,
             declaring_name: None,
             global_wins: Vec::new(),
+            set_decls: Vec::new(),
+            function_decls: Vec::new(),
+            stream_calls: None,
             statics: Vec::new(),
             static_values: HashMap::new(),
             static_params,
@@ -681,8 +690,10 @@ impl Compiler {
                 "attribute-set" => {
                     let name = self.required_name(d.element)?;
                     if !self.set_names.iter().any(|n| same_name(n, &name)) {
-                        self.set_names.push(name);
+                        self.set_names.push(name.clone());
                     }
+                    let set = self.set_names.iter().position(|n| same_name(n, &name)).unwrap_or(0);
+                    self.set_decls.push((set, d.module, d.element));
                 }
                 _ => {}
             }

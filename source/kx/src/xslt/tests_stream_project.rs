@@ -374,3 +374,42 @@ fn groups_within_a_streamed_group_and_forks_of_aggregates_are_streamed() {
     let projected = "<out><xsl:fork><xsl:sequence><a><xsl:value-of select='//item/@id'/></a></xsl:sequence><xsl:sequence select='count(doc/sec)'/></xsl:fork></out>";
     assert_eq!(read_with("", projected, DOC), ("<out><a>i1 i2 i3 i4</a>2</out>".to_owned(), Read::Projected));
 }
+
+#[test]
+fn stylesheet_functions_and_attribute_sets_that_stay_within_a_cut_are_streamed() {
+    let functions = "<xsl:function name='p:label'><xsl:param name='n'/><xsl:sequence select='concat($n/@id, \":\", string($n), \"/\", $n/../@n)'/></xsl:function>\
+        <xsl:function name='p:depth'><xsl:param name='n'/><xsl:sequence select='if ($n/*) then 1 + max($n/* ! p:depth(.)) else 0'/></xsl:function>\
+        <xsl:function name='p:twice'><xsl:param name='n'/><xsl:sequence select='p:depth($n) * 2'/></xsl:function>\
+        <xsl:attribute-set name='p:ids'><xsl:attribute name='id' select='@id'/></xsl:attribute-set>\
+        <xsl:attribute-set name='p:more' use-attribute-sets='p:ids'><xsl:attribute name='d' select='p:depth(.)'/></xsl:attribute-set>";
+    for (content, expected, read) in [
+        // On each item's cut: a function may go up to an ancestor's attribute, and call itself.
+        ("<xsl:for-each select='//item'><xsl:value-of select='p:label(.)'/>;</xsl:for-each>", "i1:one/1;i2:two/1;i3:/2;i4:four/;", Read::Each),
+        ("<xsl:for-each select='doc/sec'><xsl:value-of select='p:twice(.)'/></xsl:for-each>", "44", Read::Each),
+        ("<xsl:for-each select='//item'><i xsl:use-attribute-sets='p:more'/></xsl:for-each>", "<i id=\"i1\" d=\"0\"/><i id=\"i2\" d=\"1\"/><i id=\"i3\" d=\"0\"/><i id=\"i4\" d=\"0\"/>", Read::Each),
+        ("<xsl:for-each select='//item'><xsl:element name='e' use-attribute-sets='p:ids'/></xsl:for-each>", "<e id=\"i1\"/><e id=\"i2\"/><e id=\"i3\"/><e id=\"i4\"/>", Read::Each),
+        // A group's content may call a function that does not go up.
+        ("<xsl:for-each-group select='//item' group-adjacent='boolean(node())'>[<xsl:value-of select='current-group() ! p:depth(.)'/>]</xsl:for-each-group>", "[0 1][0][0]", Read::Each),
+        // On the projection: the function's argument is a path the projection keeps whole.
+        ("<xsl:value-of select='p:depth(doc)'/>", "3", Read::Projected),
+    ] {
+        assert_eq!(read_with(functions, content, DOC), (expected.to_owned(), read), "{content}");
+    }
+    for (declarations, content) in [
+        // A function that looks beside its argument.
+        ("<xsl:function name='p:f'><xsl:param name='n'/><xsl:sequence select='count($n/following-sibling::*)'/></xsl:function>", "<xsl:for-each select='//item'><xsl:value-of select='p:f(.)'/></xsl:for-each>"),
+        // One that calls a function that does.
+        ("<xsl:function name='p:f'><xsl:param name='n'/><xsl:sequence select='count($n/following-sibling::*)'/></xsl:function><xsl:function name='p:g'><xsl:param name='n'/><xsl:sequence select='p:f($n)'/></xsl:function>", "<xsl:for-each select='//item'><xsl:value-of select='p:g(.)'/></xsl:for-each>"),
+        // One that puts nodes together.
+        ("<xsl:function name='p:f'><xsl:param name='n'/><xsl:sequence select='count($n | $n/*)'/></xsl:function>", "<xsl:for-each select='//item'><xsl:value-of select='p:f(.)'/></xsl:for-each>"),
+        // A group's content calling one that goes up (each cut has its own ancestors).
+        (functions, "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:value-of select='current-group() ! p:label(.)'/></xsl:for-each-group>"),
+        // An attribute set that looks beside the node, and one used at the document node.
+        ("<xsl:attribute-set name='p:s'><xsl:attribute name='c' select='count(preceding-sibling::*)'/></xsl:attribute-set>", "<xsl:for-each select='//item'><i xsl:use-attribute-sets='p:s'/></xsl:for-each>"),
+        (functions, "<out xsl:use-attribute-sets='p:ids'><xsl:value-of select='count(//item)'/></out>"),
+        // A set asking for last(), which a streamed item cannot tell.
+        ("<xsl:attribute-set name='p:s'><xsl:attribute name='n' select='last()'/></xsl:attribute-set>", "<xsl:for-each select='//item'><i xsl:use-attribute-sets='p:s'/></xsl:for-each>"),
+    ] {
+        assert_eq!(read_with(declarations, content, DOC).1, Read::Whole, "{declarations} {content}");
+    }
+}

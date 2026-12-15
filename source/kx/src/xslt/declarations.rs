@@ -534,6 +534,7 @@ impl Compiler {
         // parameter that is not static.
         let mut global_facts: Vec<(Option<Visibility>, bool)> = Vec::new();
         let mut function_visibility: Vec<Option<Visibility>> = Vec::new();
+        let mut function_places: Vec<(usize, u32)> = Vec::new();
         for d in decls {
             self.enter(d.module);
             let child = d.element;
@@ -558,6 +559,7 @@ impl Compiler {
                     let (name, types, result) = self.function_signature(child)?;
                     function_visibility.push(self.declared_visibility(child)?);
                     functions.push((name, d.precedence, types, result));
+                    function_places.push((d.module, child));
                 }
                 _ => {}
             }
@@ -581,6 +583,8 @@ impl Compiler {
         for (_, index) in super::compile::winners(&keyed, "XTSE0770", "two functions have the name and arity")? {
             let (name, _, types, result) = functions[index].clone();
             let place = self.bases.functions + index;
+            let (module, element) = function_places[index];
+            self.function_decls.push((name.clone(), types.len(), module, element));
             let signature = Some(Arc::new((types.clone(), result.clone())));
             self.components.push(Component { signature, ..Component::new(Kind::Function, name.clone(), types.len(), place, function_visibility[index]) });
             if self.instance != 0 {

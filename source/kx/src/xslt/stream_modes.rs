@@ -93,12 +93,18 @@ pub(super) fn standard(ast: &Ast) -> bool {
 /// Whether ast looks no further than reach from the context item. bare_up: a path ending in an upward step may be
 /// its whole value (it is the argument of a NAMING function).
 pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
+    within_calling(ast, reach, bare_up, &|_| false)
+}
+
+/// within, where a call of a stylesheet function for which calls says yes (one whose body looks no further than a
+/// cut from what it is given: stream_project::StreamCalls) may be made on a cut, its arguments within reach.
+pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
     match ast.kind {
         AstKind::Root | AstKind::DynamicCall | AstKind::NamedFunctionRef | AstKind::Arguments => false,
         AstKind::ContextItem => reach == Reach::Snapshot || bare_up,
         AstKind::FunctionCall => {
             if !standard(ast) {
-                return false;
+                return reach == Reach::Snapshot && calls(ast) && ast.children.iter().all(|c| within_calling(c, reach, false, calls));
             }
             let local = ast.name.local.as_str();
             let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
@@ -109,22 +115,23 @@ pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
                 return false;
             }
             let naming = fn_namespace && NAMING.contains(&local);
-            ast.children.iter().all(|c| within(c, reach, naming))
+            ast.children.iter().all(|c| within_calling(c, reach, naming, calls))
         }
-        AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up),
-        _ => ast.children.iter().all(|c| within(c, reach, false)),
+        AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
+        _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
     }
 }
 
 /// A path's steps: from the context item they stay inside reach; an upward step is followed by attribute steps
 /// alone (or ends a path that bare_up allows); no step goes sideways.
-fn path_within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
+fn path_within(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
     let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
-    steps_within(&steps, reach, bare_up)
+    steps_within_calling(&steps, reach, bare_up, calls)
 }
 
-/// path_within for the steps of a path (or the steps after some of them), from the context item.
-pub(super) fn steps_within(steps: &[&Ast], reach: Reach, bare_up: bool) -> bool {
+/// path_within for the steps of a path (or the steps after some of them), from the context item, with calls as
+/// within_calling has them.
+pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
     // At the context item or its ancestors: a step down from there looks below the node (a spine has nothing there).
     let mut at_context = true;
     let mut went_up = false;
@@ -134,7 +141,7 @@ pub(super) fn steps_within(steps: &[&Ast], reach: Reach, bare_up: bool) -> bool 
                 continue;
             }
             // Another primary: what follows starts from its value.
-            if !within(step, reach, false) {
+            if !within_calling(step, reach, false, calls) {
                 return false;
             }
             at_context = false;
@@ -149,20 +156,20 @@ pub(super) fn steps_within(steps: &[&Ast], reach: Reach, bare_up: bool) -> bool 
                     return false;
                 }
                 at_context = false;
-                if !step.children.iter().all(|p| within(p, reach, false)) {
+                if !step.children.iter().all(|p| within_calling(p, reach, false, calls)) {
                     return false;
                 }
             }
             Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf => {
                 went_up = true;
                 // An ancestor holds its attributes alone.
-                if !step.children.iter().all(|p| within(p, Reach::Spine, false)) {
+                if !step.children.iter().all(|p| within_calling(p, Reach::Spine, false, calls)) {
                     return false;
                 }
             }
             Axis::Attribute | Axis::Namespace => {
                 let after = if went_up || at_context { Reach::Spine } else { reach };
-                if !step.children.iter().all(|p| within(p, after, false)) {
+                if !step.children.iter().all(|p| within_calling(p, after, false, calls)) {
                     return false;
                 }
                 at_context = false;
@@ -170,7 +177,7 @@ pub(super) fn steps_within(steps: &[&Ast], reach: Reach, bare_up: bool) -> bool 
             }
             Axis::SelfAxis => {
                 let after = if went_up || at_context { Reach::Spine } else { reach };
-                if !step.children.iter().all(|p| within(p, after, false)) {
+                if !step.children.iter().all(|p| within_calling(p, after, false, calls)) {
                     return false;
                 }
             }

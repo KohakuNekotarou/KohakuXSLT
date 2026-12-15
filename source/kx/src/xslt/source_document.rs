@@ -98,6 +98,9 @@ impl Compiler {
         let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
         // The folded instructions are known before the content is compiled, so that their selects' addresses are
         // noted as they are.
+        if candidate {
+            self.learn_stream_calls();
+        }
         let sites = if candidate { self.fold_sites(e) } else { None };
         let watched = self.folds.len();
         if let Some(sites) = &sites {
@@ -164,7 +167,12 @@ impl Compiler {
         let first = self.doc.first_attribute_of(e);
         let attributes = (first..first + self.doc.attribute_count_of(e)).any(|a| {
             let local = self.doc.names().local(self.doc.attribute_name(a).fp);
-            local == "use-attribute-sets" || self.doc.attribute_value(a).contains("last")
+            let value = self.doc.attribute_value(a);
+            // A set's attributes are evaluated with this focus: one StreamCalls has asks for no last().
+            if local == "use-attribute-sets" {
+                return !self.sets_stream(e, value, false);
+            }
+            value.contains("last")
         });
         if attributes || self.name(e) == (XSLT_NAMESPACE, "call-template") {
             return true;
