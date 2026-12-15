@@ -16,6 +16,7 @@ pub mod expr_types;
 pub mod focus;
 pub mod expath;
 pub mod fn_array;
+pub mod fn_archive;
 pub mod fn_binary;
 pub mod fn_constructors;
 pub mod fn_core;
@@ -86,6 +87,8 @@ mod tests_fn_map_array;
 mod tests_fn_math;
 #[cfg(test)]
 mod tests_fn_binary;
+#[cfg(test)]
+mod tests_fn_archive;
 #[cfg(test)]
 mod tests_fn_node;
 #[cfg(test)]

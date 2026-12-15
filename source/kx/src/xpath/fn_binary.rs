@@ -159,15 +159,18 @@ fn decode_string(call: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Seque
     Ok(vec![Item::Atomic(Atomic::string(text))])
 }
 
-fn encode_string(call: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Sequence, XPathError> {
-    let name = encoding_of(call, a.get(1).map(Vec::as_slice))?;
-    let Some(text) = string_arg(&a[0]) else {
-        return Ok(Vec::new());
-    };
-    let unencodable = |c: char| bin_error("conversion-error", format!("U+{:04X} cannot be written in {name}", u32::from(c)));
-    let bytes: Vec<u8> = match name.to_ascii_lowercase().as_str() {
+/// Why text could not be encoded: the encoding is not one strings are written in, or it cannot hold a character.
+pub(crate) enum EncodeError {
+    UnknownEncoding(String),
+    Unencodable(String),
+}
+
+/// text in the encoding name: UTF-8, UTF-16 (with a byte order mark, big-endian, as Java writes it), UTF-16BE/LE,
+/// UTF-32 (big-endian)/BE/LE, ISO-8859-1 or US-ASCII.
+pub(crate) fn encode_text(text: &str, name: &str) -> Result<Vec<u8>, EncodeError> {
+    let unencodable = |c: char| EncodeError::Unencodable(format!("U+{:04X} cannot be written in {name}", u32::from(c)));
+    Ok(match name.to_ascii_lowercase().as_str() {
         "utf-8" | "utf8" => text.as_bytes().to_vec(),
-        // With a byte order mark, big-endian (as Java writes "UTF-16").
         "utf-16" | "utf16" => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
         "utf-16be" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
         "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
@@ -175,9 +178,20 @@ fn encode_string(call: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Seque
         "utf-32le" => text.chars().flat_map(|c| u32::from(c).to_le_bytes()).collect(),
         "iso-8859-1" | "iso_8859-1" | "latin1" | "l1" => text.chars().map(|c| u8::try_from(u32::from(c)).map_err(|_| unencodable(c))).collect::<Result<_, _>>()?,
         "us-ascii" | "ascii" => text.chars().map(|c| if c.is_ascii() { Ok(c as u8) } else { Err(unencodable(c)) }).collect::<Result<_, _>>()?,
-        _ => return Err(bin_error("unknown-encoding", format!("strings cannot be encoded in {name} (UTF-8, UTF-16, UTF-32, ISO-8859-1 and US-ASCII can)"))),
+        _ => return Err(EncodeError::UnknownEncoding(format!("strings cannot be encoded in {name} (UTF-8, UTF-16, UTF-32, ISO-8859-1 and US-ASCII can)"))),
+    })
+}
+
+fn encode_string(call: &mut CallContext<'_>, a: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let name = encoding_of(call, a.get(1).map(Vec::as_slice))?;
+    let Some(text) = string_arg(&a[0]) else {
+        return Ok(Vec::new());
     };
-    Ok(binary(bytes))
+    match encode_text(text, &name) {
+        Ok(bytes) => Ok(binary(bytes)),
+        Err(EncodeError::UnknownEncoding(m)) => Err(bin_error("unknown-encoding", m)),
+        Err(EncodeError::Unencodable(m)) => Err(bin_error("conversion-error", m)),
+    }
 }
 
 /// octets in the order asked, from most significant first.

@@ -1,17 +1,21 @@
 //! The EXPath modules this version has: their namespaces, the signatures their specifications give (what
 //! define_with checks a definition against, as it does F&O's), and their errors, which are in the module's own
-//! namespace. Binary: EXPath Binary Module 1.0 (Candidate, 3 December 2013).
+//! namespace. Binary: EXPath Binary Module 1.0 (Candidate, 3 December 2013). Archive: EXPath Archive Module 1.0
+//! (Draft, 2 October 2015), both its interfaces; its element types are written as EQNames, which need no prefix
+//! declared.
 
 use crate::core::error::XPathError;
 
 use super::spec_signatures::SpecSignature;
 
 pub const BIN_NAMESPACE: &str = "http://expath.org/ns/binary";
+pub const ARCH_NAMESPACE: &str = "http://expath.org/ns/archive";
 
 /// The prefix a module's specification uses for its namespace.
 pub fn prefix_of(uri: &str) -> Option<&'static str> {
     match uri {
         BIN_NAMESPACE => Some("bin"),
+        ARCH_NAMESPACE => Some("arch"),
         _ => None,
     }
 }
@@ -31,6 +35,10 @@ const B: &str = "xs:base64Binary";
 const B_OPT: &str = "xs:base64Binary?";
 const I: &str = "xs:integer";
 const S: &str = "xs:string";
+const SER: &str = "element(Q{http://www.w3.org/2010/xslt-xquery-serialization}serialization-parameters)?";
+const ENTRIES: &str = "map(xs:string,map(xs:string,item()*))";
+const ENTRIES_OPT: &str = "map(xs:string,map(xs:string,item()?))";
+const ANY_MAP: &str = "map(xs:string,item()*)";
 
 pub const EXPATH_SIGNATURES: &[SpecSignature] = &[
     sig("bin", "hex", &["xs:string?"], B_OPT),
@@ -73,4 +81,33 @@ pub const EXPATH_SIGNATURES: &[SpecSignature] = &[
     sig("bin", "and", &[B_OPT, B_OPT], B_OPT),
     sig("bin", "not", &[B_OPT], B_OPT),
     sig("bin", "shift", &[B_OPT, I], B_OPT),
+    sig("arch", "options", &[B], "element(Q{http://expath.org/ns/archive}options)*"),
+    sig("arch", "entry-names", &[B], "xs:string*"),
+    sig("arch", "entries", &[B], "element(Q{http://expath.org/ns/archive}entry)*"),
+    sig("arch", "extract-binary", &[B, "xs:string*"], "xs:base64Binary*"),
+    sig("arch", "extract-text", &[B, "xs:string*"], "xs:string*"),
+    sig("arch", "extract-text", &[B, "xs:string*", S], "xs:string*"),
+    sig("arch", "delete", &[B, "xs:string*"], B),
+    sig("arch", "update", &[B, "xs:string*", "xs:base64Binary*"], B),
+    sig("arch", "update", &[B, "xs:string*", "xs:base64Binary*", "xs:dateTime"], B),
+    sig("arch", "create", &["xs:string*", "xs:base64Binary*"], B),
+    sig("arch", "create", &["xs:string*", "xs:base64Binary*", "element(Q{http://expath.org/ns/archive}options)"], B),
+    sig("arch", "to-files", &[B], "empty-sequence()"),
+    sig("arch", "text", &["xs:string*"], B),
+    sig("arch", "text", &["xs:string*", S], B),
+    sig("arch", "xml", &["item()*"], B),
+    sig("arch", "xml", &["item()*", SER], B),
+    sig("arch", "xml", &["item()*", SER, S], B),
+    sig("arch", "options-map", &[B], "map(xs:string,item()?)"),
+    sig("arch", "entries-map", &[B], ENTRIES),
+    sig("arch", "entries-map", &[B, "xs:boolean"], ENTRIES),
+    sig("arch", "extract-map", &[B, ENTRIES_OPT], ENTRIES_OPT),
+    sig("arch", "extract-binary-map", &[B, ANY_MAP], "xs:base64Binary*"),
+    sig("arch", "extract-text-map", &[B, ENTRIES_OPT], "xs:string*"),
+    sig("arch", "extract-text-map", &[B, ENTRIES_OPT, S], "xs:string*"),
+    sig("arch", "create-map", &[ENTRIES], B),
+    sig("arch", "create-map", &[ENTRIES, ANY_MAP], B),
+    sig("arch", "update-map", &[B, ENTRIES], B),
+    sig("arch", "update-map", &[B, ENTRIES, ANY_MAP], B),
+    sig("arch", "delete-map", &[B, ANY_MAP], B),
 ];

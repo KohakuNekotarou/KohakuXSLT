@@ -238,7 +238,7 @@ pub fn sequence_bytes(items: &[Item]) -> u64 {
         .map(|item| {
             ITEM_BYTES
                 + match item {
-                    Item::Atomic(a) => a.as_str().map_or(0, |s| s.len() as u64),
+                    Item::Atomic(a) => a.as_str().map(str::len).or_else(|| a.as_binary().map(<[u8]>::len)).unwrap_or(0) as u64,
                     _ => 0,
                 }
         })
