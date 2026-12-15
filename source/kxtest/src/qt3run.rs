@@ -477,13 +477,20 @@ impl Outcome {
     }
 }
 
+/// The standard errors' namespace.
+const STANDARD_ERRORS: &str = "http://www.w3.org/2005/xqt-errors";
+
 fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str, mode: Mode) -> Outcome {
     match evaluate_in_mode(env, expression, options, None, Some(query_base), mode) {
         Ok(value) => Outcome { value, ..Outcome::default() },
         Err(e) => Outcome {
             error: true,
             place: if e.line != 0 { format!("{}:{}", e.line, e.column) } else { String::new() },
-            code: e.code,
+            // A code in a namespace of its own (an EXPath module's) as the catalog writes it: Q{uri}local.
+            code: match e.code_namespace.as_deref() {
+                Some(uri) if uri != STANDARD_ERRORS => format!("Q{{{uri}}}{}", e.code),
+                _ => e.code,
+            },
             message: e.message,
             value: Sequence::new(),
         },
@@ -695,6 +702,7 @@ impl Judge<'_> {
             "error" => {
                 let code = attribute(assertion, "code");
                 let code = trim(&code);
+                let code = code.strip_prefix(&format!("Q{{{STANDARD_ERRORS}}}")).unwrap_or(code);
                 if !self.outcome.error || is_own_error(&self.outcome.code) {
                     let expected = if self.outcome.error { format!("the error {code}") } else { format!("an error {code}") };
                     return self.note(&expected);

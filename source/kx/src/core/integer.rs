@@ -268,6 +268,42 @@ impl Integer {
         Self { small: 0, negative, mag: magnitude }
     }
 
+    /// The value of bytes read as an unsigned number, least significant byte first.
+    pub fn from_unsigned_le_bytes(bytes: &[u8]) -> Self {
+        let m = bytes.chunks(4).map(|c| c.iter().rev().fold(0u32, |acc, &b| (acc << 8) | u32::from(b))).collect();
+        Self::from_magnitude(false, m)
+    }
+
+    /// The value of bytes read as a two's complement number, least significant byte first (none: zero).
+    pub fn from_signed_le_bytes(bytes: &[u8]) -> Self {
+        match bytes.last() {
+            Some(&top) if top & 0x80 != 0 => {
+                // -(~x + 1): the magnitude is the bytes inverted, plus one.
+                let inverted: Vec<u8> = bytes.iter().map(|b| !b).collect();
+                let magnitude = &Self::from_unsigned_le_bytes(&inverted) + &Self::from(1);
+                -&magnitude
+            }
+            _ => Self::from_unsigned_le_bytes(bytes),
+        }
+    }
+
+    /// The low size bytes of this value's two's complement form, least significant byte first: the higher bits are
+    /// dropped.
+    pub fn to_twos_complement_le(&self, size: usize) -> Vec<u8> {
+        let (negative, m) = self.to_magnitude();
+        let mut bytes: Vec<u8> = (0..size).map(|i| m.get(i / 4).map_or(0, |limb| (limb >> (8 * (i % 4))) as u8)).collect();
+        if negative {
+            // ~magnitude + 1, over the size bytes kept.
+            let mut carry = true;
+            for b in &mut bytes {
+                let (v, c) = (!*b).overflowing_add(u8::from(carry));
+                *b = v;
+                carry = c;
+            }
+        }
+        bytes
+    }
+
     /// [+-]?[0-9]+ (XSD's lexical form, no white space); None for anything else.
     pub fn parse(lexical: &str) -> Option<Self> {
         let bytes = lexical.as_bytes();

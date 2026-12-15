@@ -116,7 +116,7 @@ fn decode_unicode(bytes: &[u8], encoding: Unicode) -> Result<String, String> {
 }
 
 /// bytes in the encoding name names (its byte order mark, when it has one, skipped); FOUT1190 when they are not.
-fn decode_named(bytes: &[u8], name: &str, decoder: Option<&DecodeHook>) -> Result<String, TextError> {
+pub(crate) fn decode_named(bytes: &[u8], name: &str, decoder: Option<&DecodeHook>) -> Result<String, TextError> {
     let failed = |why: String| error("FOUT1190", format!("the resource is not in {name}: {why}"));
     let mark = byte_order_mark(bytes);
     let unicode = |encoding: Unicode| {

@@ -14,7 +14,9 @@ pub mod expr_maps;
 pub mod expr_path;
 pub mod expr_types;
 pub mod focus;
+pub mod expath;
 pub mod fn_array;
+pub mod fn_binary;
 pub mod fn_constructors;
 pub mod fn_core;
 pub mod fn_datetime;
@@ -82,6 +84,8 @@ mod tests_fn_json;
 mod tests_fn_map_array;
 #[cfg(test)]
 mod tests_fn_math;
+#[cfg(test)]
+mod tests_fn_binary;
 #[cfg(test)]
 mod tests_fn_node;
 #[cfg(test)]

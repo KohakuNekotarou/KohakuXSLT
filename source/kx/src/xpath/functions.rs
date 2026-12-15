@@ -195,9 +195,10 @@ pub fn signature_type(text: &str) -> SeqTypeC {
     parse_resolved_sequence_type(text, &SIGNATURES).unwrap_or_else(|e| panic!("the signature type {text}: {}", e.describe()))
 }
 
-/// The specification's signature of prefix:local with arity parameters (variadic: the last one repeats).
+/// The specification's signature of prefix:local with arity parameters (variadic: the last one repeats): F&O's, or an
+/// EXPath module's.
 pub fn spec_signature(prefix: &str, local: &str, arity: usize, variadic: bool) -> Option<&'static SpecSignature> {
-    SPEC_SIGNATURES.iter().find(|s| s.prefix == prefix && s.local == local && s.params.len() == arity && s.variadic == variadic)
+    SPEC_SIGNATURES.iter().chain(super::expath::EXPATH_SIGNATURES).find(|s| s.prefix == prefix && s.local == local && s.params.len() == arity && s.variadic == variadic)
 }
 
 /// define, for a function whose last parameter may repeat when variadic. The parameter types must be the
@@ -219,7 +220,7 @@ pub fn define_with(
             None => signature_type(&format!("xs:{local}?")),
         }
     } else {
-        let prefix = prefix_of(uri).unwrap_or_else(|| panic!("{local} is not in a namespace of the specification"));
+        let prefix = prefix_of(uri).or_else(|| super::expath::prefix_of(uri)).unwrap_or_else(|| panic!("{local} is not in a namespace of a specification"));
         let spec = spec_signature(prefix, local, params.len(), variadic).unwrap_or_else(|| panic!("the specification has no {prefix}:{local}#{}", params.len()));
         if spec.params != params {
             panic!("{prefix}:{local}#{}: the parameters {params:?} are not the specification's {:?}", params.len(), spec.params);
@@ -230,7 +231,8 @@ pub fn define_with(
     library.add(FunctionDef { uri: uri.to_owned(), local: local.to_owned(), params, result, variadic, implementation: Box::new(implementation) });
 }
 
-/// The functions of F&O 3.1 this version has, and the constructor functions of its atomic types. Built once;
+/// The functions of F&O 3.1 this version has, the constructor functions of its atomic types, and the functions of the
+/// EXPath modules it has (expath.rs). Built once;
 /// immutable afterwards, so any number of threads may use it.
 pub fn core_functions() -> &'static FunctionLibrary {
     static LIBRARY: LazyLock<FunctionLibrary> = LazyLock::new(|| {
@@ -254,6 +256,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_parse_xml::register_parse_xml_functions(&mut library);
         super::fn_serialize::register_serialize_functions(&mut library);
         super::fn_transform::register_transform_functions(&mut library);
+        super::fn_binary::register_binary_functions(&mut library);
         library
     });
     &LIBRARY
@@ -286,7 +289,7 @@ pub fn is_not_built_yet(uri: &str, local: &str, arity: usize) -> bool {
 /// The name a function of the library carries as a function item: with the prefix its specification uses (fn,
 /// math, map, array, xs), and the prefix it was written with in any other namespace.
 pub fn function_item_name(uri: &str, local: &str, written_prefix: &str) -> QNameValue {
-    let prefix = if uri == XS_NAMESPACE { "xs" } else { prefix_of(uri).unwrap_or(written_prefix) };
+    let prefix = if uri == XS_NAMESPACE { "xs" } else { prefix_of(uri).or_else(|| super::expath::prefix_of(uri)).unwrap_or(written_prefix) };
     QNameValue { prefix: prefix.to_owned(), uri: uri.to_owned(), local: local.to_owned() }
 }
 
