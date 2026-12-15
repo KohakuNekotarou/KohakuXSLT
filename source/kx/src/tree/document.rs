@@ -106,6 +106,21 @@ impl NameTable {
         fp
     }
 
+    /// The code of a namespace URI the table has seen.
+    pub fn find_uri(&self, uri: &str) -> Option<UriCode> {
+        self.uri_codes.get(uri).copied()
+    }
+
+    /// The code of a prefix the table has seen.
+    pub fn find_prefix(&self, prefix: &str) -> Option<PrefixCode> {
+        self.prefix_codes.get(prefix).copied()
+    }
+
+    /// The bytes the table's entries take, roughly.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// The fingerprint of a name the table has seen.
     pub fn find(&self, uri: &str, local: &str) -> Option<Fingerprint> {
         let uri = *self.uri_codes.get(uri)?;
@@ -194,7 +209,9 @@ pub struct Document {
     pub(crate) base_uri: String,
     /// The absolute URI it was retrieved from (fn:doc, a document the host prepared); "" when absent.
     pub(crate) document_uri: String,
-    pub(crate) names: NameTable,
+    /// The table of its names; documents made from one stream share one, which may hold names none of their nodes
+    /// has (a fingerprint means the same name in each).
+    pub(crate) names: Arc<NameTable>,
     pub(crate) nodes: Vec<TreeNode>,
     pub(crate) attributes: Vec<AttributeEntry>,
     pub(crate) namespaces: Vec<NamespaceBinding>,
@@ -218,6 +235,12 @@ pub struct Document {
     pub(crate) streamed: Option<Box<StreamIdentity>>,
 }
 
+/// The table with only the names every table has, shared until a document enters one of its own.
+fn empty_names() -> Arc<NameTable> {
+    static EMPTY: OnceLock<Arc<NameTable>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(NameTable::default())).clone()
+}
+
 impl Document {
     pub const NONE: u32 = u32::MAX;
 
@@ -226,7 +249,7 @@ impl Document {
             number: new_document_number(),
             base_uri: String::new(),
             document_uri: String::new(),
-            names: NameTable::default(),
+            names: empty_names(),
             nodes: Vec::new(),
             attributes: Vec::new(),
             namespaces: Vec::new(),
@@ -350,6 +373,30 @@ impl Document {
     /// The document's IDs and IDREFs (made the first time they are asked for; the document is complete by then).
     pub fn id_index(&self) -> &IdIndex {
         self.ids.get_or_init(|| IdIndex::build(self))
+    }
+
+    /// The fingerprint of (uri, local), entered in the table if it is new (the table is copied first when shared).
+    pub(crate) fn name_code(&mut self, uri: &str, local: &str) -> Fingerprint {
+        match self.names.find(uri, local) {
+            Some(fp) => fp,
+            None => Arc::make_mut(&mut self.names).allocate(uri, local),
+        }
+    }
+
+    /// The code of prefix, entered in the table if it is new.
+    pub(crate) fn prefix_code(&mut self, prefix: &str) -> PrefixCode {
+        match self.names.find_prefix(prefix) {
+            Some(code) => code,
+            None => Arc::make_mut(&mut self.names).allocate_prefix(prefix),
+        }
+    }
+
+    /// The code of a namespace URI, entered in the table if it is new.
+    pub(crate) fn uri_code(&mut self, uri: &str) -> UriCode {
+        match self.names.find_uri(uri) {
+            Some(code) => code,
+            None => Arc::make_mut(&mut self.names).allocate_uri(uri),
+        }
     }
 
     pub fn names(&self) -> &NameTable {

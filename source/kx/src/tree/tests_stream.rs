@@ -270,3 +270,40 @@ fn a_node_has_the_same_key_in_every_spine() {
     distinct.dedup();
     assert_eq!(distinct.len(), keys[0].len(), "{:?}", keys[0]);
 }
+
+#[test]
+fn trees_of_one_stream_share_their_names_and_a_stream_of_ever_new_names_still_reads_right() {
+    let options = options();
+    let doc = "<r><a x='1'/><a x='2'/><a x='3'/></r>";
+    let mut cursor = StreamCursor::new(XmlPull::from_str(doc, &options));
+    let mut tables = Vec::new();
+    while let Some(step) = cursor.next_step().unwrap() {
+        if step == StreamStep::StartElement && cursor.local_name() == Some("a") {
+            let (cut, _) = cursor.cut(false).unwrap();
+            tables.push(cut.doc.clone());
+        }
+    }
+    assert_eq!(tables.len(), 3);
+    // The first cut enters a and x; the next ones find them and share its table.
+    assert!(Arc::ptr_eq(&tables[1].names, &tables[2].names));
+    // Thousands of names, past what the cursor keeps: each cut still names its element and attribute.
+    let mut many = String::from("<r>");
+    for i in 0..3000 {
+        many.push_str(&format!("<e{i} a{i}='{i}'/>"));
+    }
+    many.push_str("</r>");
+    let mut cursor = StreamCursor::new(XmlPull::from_str(&many, &options));
+    let mut seen = 0;
+    while let Some(step) = cursor.next_step().unwrap() {
+        if step == StreamStep::StartElement && cursor.depth() == 2 {
+            let (cut, at) = cursor.cut(seen % 2 == 0).unwrap();
+            let e = NodeRef::node(&cut.doc, at);
+            assert_eq!(e.local_name(), format!("e{seen}"));
+            let a = iterate_axis(&e, Axis::Attribute).next().unwrap();
+            assert_eq!(a.local_name(), format!("a{seen}"));
+            assert!(cut.doc.names.bytes() <= 64 * 1024, "{}", cut.doc.names.bytes());
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 3000);
+}

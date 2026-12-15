@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use super::builder::TreeBuilder;
-use super::document::{Document, NodeRef, StreamIdentity, new_document_number};
+use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document_number};
 use crate::core::error::XmlError;
 use crate::core::uri::resolve_reference;
 use crate::xml::{DtdInfo, NamespaceDecl, OwnedName, Receiver, XML_NAMESPACE, XmlEvent, XmlPull};
@@ -82,7 +82,14 @@ pub struct StreamCursor<'a> {
     next_serial: u64,
     /// The spine of the current node, made on first use since the last step.
     spine: Option<NodeRef>,
+    /// The names the trees made from the stream so far hold: each new tree starts from them, so a name is entered
+    /// once and not once a tree. Dropped when it grows past NAMES_KEPT.
+    names: Arc<NameTable>,
 }
+
+/// The most bytes of names a cursor keeps for its next trees (NameTable::bytes): a stream with ever new names
+/// keeps no more than this.
+const NAMES_KEPT: u64 = 32 * 1024;
 
 fn unexpected(what: &str) -> XmlError {
     XmlError::new("KXNI0001", format!("a stream's events came in an unexpected order: {what}"), "", 0, 0)
@@ -101,7 +108,18 @@ impl<'a> StreamCursor<'a> {
             last: None,
             next_serial: 0,
             spine: None,
+            names: Arc::new(NameTable::default()),
         }
+    }
+
+    /// A builder for a tree of part of the stream, its names the ones kept.
+    fn builder(&self) -> TreeBuilder {
+        TreeBuilder::with_names(self.names.clone())
+    }
+
+    /// The names of a tree just made kept for the next ones, while they are few enough.
+    fn keep_names(&mut self, doc: &Document) {
+        self.names = if doc.names.bytes() <= NAMES_KEPT { doc.names.clone() } else { Arc::new(NameTable::default()) };
     }
 
     /// The stream's number: the order number (Document::order_number) of every spine made from it.
@@ -277,11 +295,10 @@ impl<'a> StreamCursor<'a> {
         if self.last.is_none() {
             return Err(unexpected("a spine asked for before the first step"));
         }
-        let mut b = TreeBuilder::default();
+        let mut b = self.builder();
         let mut serials = vec![0];
         b.start_document(&self.base_uri);
-        let elements: Vec<OpenElement> = self.spine_elements().cloned().collect();
-        for e in &elements {
+        for e in self.spine_elements() {
             start(&mut b, e, &e.declared);
             serials.push(e.serial);
         }
@@ -291,6 +308,7 @@ impl<'a> StreamCursor<'a> {
         }
         b.flush();
         let mut doc = b.into_document();
+        self.keep_names(&doc);
         let last = (doc.nodes.len() - 1) as u32;
         doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials }));
         let node = NodeRef::node(&Arc::new(doc), last);
@@ -325,16 +343,13 @@ impl<'a> StreamCursor<'a> {
     /// element and its attributes alone.
     pub fn cut(&mut self, snapshot: bool) -> Result<(Cut, u32), XmlError> {
         let step = self.last.clone().ok_or_else(|| unexpected("a cut asked for before the first step"))?;
-        let mut b = TreeBuilder::default();
+        let mut b = self.builder();
         let mut serials = Vec::new();
-        let (ancestors, own): (Vec<OpenElement>, Option<OpenElement>) = match step {
-            StreamStep::StartElement => {
-                let mut all: Vec<OpenElement> = self.open.clone();
-                let own = all.pop();
-                (all, own)
-            }
-            StreamStep::EndElement => (self.open.clone(), self.closed.clone()),
-            _ => (self.spine_elements().cloned().collect(), None),
+        // The ancestors are the open elements but, after a start step, the last, which is the cut's own element;
+        // after an end step, the element closed is.
+        let ancestors = match step {
+            StreamStep::StartElement => self.open.len().saturating_sub(1),
+            _ => self.open.len(),
         };
         let whole_document = matches!(step, StreamStep::StartDocument | StreamStep::EndDocument);
         if whole_document || snapshot {
@@ -343,8 +358,9 @@ impl<'a> StreamCursor<'a> {
         } else {
             b.set_base_uri(&self.base_of_parent(self.leaf.is_some()));
         }
+        let element_step = matches!(step, StreamStep::StartElement | StreamStep::EndElement);
         if snapshot && !whole_document {
-            for e in &ancestors {
+            for e in self.open[..ancestors].iter().chain(if element_step { None } else { self.closed.as_ref() }) {
                 start(&mut b, e, &e.declared);
                 serials.push(e.serial);
             }
@@ -358,10 +374,11 @@ impl<'a> StreamCursor<'a> {
                 }
             }
             StreamStep::StartElement | StreamStep::EndElement => {
-                let Some(e) = own else {
+                let own = if step == StreamStep::StartElement { self.open.last() } else { self.closed.as_ref() };
+                let Some(e) = own.cloned() else {
                     return Err(unexpected("no element to cut"));
                 };
-                let declared = if snapshot { e.declared.clone() } else { in_scope(&ancestors, &e) };
+                let declared = if snapshot { e.declared.clone() } else { in_scope(&self.open[..ancestors], &e) };
                 start(&mut b, &e, &declared);
                 serials.push(e.serial);
                 if step == StreamStep::StartElement {
@@ -374,6 +391,7 @@ impl<'a> StreamCursor<'a> {
         }
         b.flush();
         let doc = b.into_document();
+        self.keep_names(&doc);
         Ok((Cut { doc: Arc::new(doc), serials }, node))
     }
 
@@ -418,7 +436,7 @@ pub struct Projector {
 impl Projector {
     /// A projection of the stream the cursor reads, its document's start the cursor's last step.
     pub fn new(cursor: &StreamCursor<'_>) -> Self {
-        let mut b = TreeBuilder::default();
+        let mut b = cursor.builder();
         b.start_document(&cursor.base_uri);
         Projector { b, opened: 0 }
     }
