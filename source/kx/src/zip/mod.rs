@@ -1,12 +1,13 @@
 //! Zip archives (PKWARE APPNOTE 6.3), independent of XPath: reading one from its bytes (read.rs) and writing one
-//! (write.rs), with DEFLATE (inflate.rs, deflate.rs, RFC 1951) and CRC-32 (crc32.rs). Nothing here recurses, every
-//! offset and length read from an archive is checked against the bytes there are before it is used, and what an
-//! entry opens to may not pass a limit the caller sets: a damaged or hostile archive is an error, never a crash,
-//! a read out of range or memory without end. Encryption, and methods other than stored and DEFLATE, are errors
-//! for the entries that use them.
+//! (write.rs), with DEFLATE (inflate.rs, deflate.rs, RFC 1951) and CRC-32 (crc32.rs); and gzip files (gzip.rs, RFC
+//! 1952), which use the same DEFLATE and CRC-32. Nothing here recurses, every offset and length read from an archive
+//! is checked against the bytes there are before it is used, and what an entry opens to may not pass a limit the
+//! caller sets: a damaged or hostile archive is an error, never a crash, a read out of range or memory without end.
+//! Encryption, and methods other than stored and DEFLATE, are errors for the entries that use them.
 
 pub mod crc32;
 pub mod deflate;
+pub mod gzip;
 pub mod inflate;
 pub mod read;
 pub mod write;
@@ -15,7 +16,7 @@ mod tests;
 
 pub use crc32::crc32;
 pub use deflate::deflate;
-pub use inflate::inflate;
+pub use inflate::{inflate, inflate_prefix};
 pub use read::{Archive, Entry, NameDecoder, ReadOptions, open};
 pub use write::{Content, NewEntry, check_name, write};
 

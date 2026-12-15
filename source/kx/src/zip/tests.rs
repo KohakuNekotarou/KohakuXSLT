@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::convert::Infallible;
 
-use super::{Content, DosTime, Failure, NewEntry, ReadOptions, ZipError, check_name, crc32, deflate, inflate, open, write};
+use super::{Content, DosTime, Failure, NewEntry, ReadOptions, ZipError, check_name, crc32, deflate, gzip, inflate, open, write};
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex")).collect()
@@ -239,4 +239,77 @@ fn dos_times() {
     assert_eq!(DosTime::EARLIEST.fields(), (1980, 1, 1, 0, 0, 0));
     assert!(DosTime::new(1979, 12, 31, 0, 0, 0).is_none());
     assert!(DosTime::new(2108, 1, 1, 0, 0, 0).is_none());
+}
+
+/// Two members Python's gzip wrote: "a.txt" (time 1000000000) and one with no name and no time.
+const PYTHON_GZIP: &str = "1f8b080800ca9a3b02ff612e74787400cb48cdc9c95748afca2ce0cac0ca04003aa768cc210000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000";
+
+#[test]
+fn reads_gzip_another_program_wrote() {
+    let bytes = hex(PYTHON_GZIP);
+    assert!(gzip::is_gzip(&bytes));
+    let members = gzip::read(&bytes, 1000, &mut no_progress()).expect("it reads");
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].name.as_deref(), Some("a.txt"));
+    assert_eq!(members[0].modified, 1_000_000_000);
+    assert_eq!(members[0].data, b"hello gzip\n".repeat(3));
+    assert_eq!(members[1].name, None);
+    assert_eq!(members[1].modified, 0);
+    assert_eq!(members[1].data, b"second");
+}
+
+#[test]
+fn gzip_writes_what_it_reads() {
+    let data = b"some text, some text, some text".to_vec();
+    let written = gzip::write(&[
+        gzip::NewMember { name: Some("caf\u{E9}.txt".into()), modified: 0, data: &data },
+        gzip::NewMember { name: None, modified: 86400, data: b"" },
+    ])
+    .expect("it writes");
+    let members = gzip::read(&written, 1000, &mut no_progress()).expect("it reads");
+    assert_eq!(members[0].name.as_deref(), Some("caf\u{E9}.txt"));
+    assert_eq!(members[0].data, data);
+    assert_eq!((members[1].name.as_deref(), members[1].modified, members[1].data.len()), (None, 86400, 0));
+    assert_eq!(gzip::write(&[gzip::NewMember { name: Some("\u{65E5}".into()), modified: 0, data: b"" }]).map_err(|e| e.code), Err("bad-name"));
+}
+
+#[test]
+fn gzip_refuses_damaged_data_and_keeps_to_its_limit() {
+    let bytes = hex(PYTHON_GZIP);
+    assert_eq!(zip_error(gzip::read(&bytes, 20, &mut no_progress())).code, "too-large");
+    assert_eq!(zip_error(gzip::read(&[], 20, &mut no_progress())).code, "read-error");
+    for cut in [3, 12, 30, bytes.len() - 1] {
+        assert_eq!(zip_error(gzip::read(&bytes[..cut], 1000, &mut no_progress())).code, "read-error", "cut at {cut}");
+    }
+    let mut wrong_crc = bytes.clone();
+    wrong_crc[33] ^= 1;
+    assert_eq!(zip_error(gzip::read(&wrong_crc, 1000, &mut no_progress())).code, "entry-data-mismatch");
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(zip_error(gzip::read(&trailing, 1000, &mut no_progress())).code, "read-error");
+    let mut extra_past_end = hex("1f8b0804000000000000ffff");
+    extra_past_end.push(0);
+    assert_eq!(zip_error(gzip::read(&extra_past_end, 1000, &mut no_progress())).code, "read-error");
+}
+
+/// An archive with two entries of one name (written as "a.txt" and "b.txt", the second renamed in its local
+/// header and in the directory).
+fn archive_with_a_name_twice() -> Vec<u8> {
+    let mut bytes = write(vec![entry("a.txt", b"first", false), entry("b.txt", b"second", false)]).expect("it writes");
+    let mut at = 0;
+    while let Some(p) = bytes[at..].windows(5).position(|w| w == b"b.txt") {
+        bytes[at + p] = b'a';
+        at += p + 5;
+    }
+    bytes
+}
+
+#[test]
+fn of_two_entries_with_one_name_the_later_is_found() {
+    let bytes = archive_with_a_name_twice();
+    let a = open(&bytes, &ReadOptions::default()).expect("it opens");
+    assert_eq!(a.entries.len(), 2);
+    let i = a.find("a.txt").expect("found");
+    assert_eq!(i, 1);
+    assert_eq!(a.extract(i, 100, &mut no_progress()).ok(), Some(b"second".to_vec()));
 }

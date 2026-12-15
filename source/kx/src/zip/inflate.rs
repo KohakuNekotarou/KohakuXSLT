@@ -148,6 +148,12 @@ impl<E> Output<'_, E> {
 /// error), progress called with the length so far every 64 KiB written (an error from it stops the work). Bytes
 /// after the final block are ignored.
 pub fn inflate<E>(input: &[u8], limit: usize, progress: &mut dyn FnMut(usize) -> Result<(), E>) -> Result<Vec<u8>, Failure<E>> {
+    inflate_prefix(input, limit, progress).map(|(bytes, _)| bytes)
+}
+
+/// inflate, and how many bytes of input the compressed data took (up to and with the byte that holds the end of
+/// the final block): where what follows it (a gzip trailer) starts.
+pub fn inflate_prefix<E>(input: &[u8], limit: usize, progress: &mut dyn FnMut(usize) -> Result<(), E>) -> Result<(Vec<u8>, usize), Failure<E>> {
     let mut bits = Bits { input, pos: 0, buffer: 0, count: 0 };
     let mut out = Output { bytes: Vec::new(), limit, next_progress: PROGRESS_EVERY, progress };
     let (fixed_lit, fixed_dist) = fixed_lengths();
@@ -164,7 +170,8 @@ pub fn inflate<E>(input: &[u8], limit: usize, progress: &mut dyn FnMut(usize) ->
             _ => return Err(Failure::Zip(ZipError::new("read-error", "the compressed data has a block of the reserved type 3"))),
         }
         if last {
-            return Ok(out.bytes);
+            // need() reads a byte only when it wants a bit of it, so pos is just past the last byte used.
+            return Ok((out.bytes, bits.pos));
         }
     }
 }
