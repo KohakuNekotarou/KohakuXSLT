@@ -12,7 +12,7 @@ use super::expr::{Expr, ExprPtr, Predicate, append_to, filter, placed};
 use super::node_test::{NameMode, NodeTestC, NodeTestCKind, matches_node};
 use crate::core::error::{Place, XPathError};
 use crate::tree::{Axis, Document, Fingerprint, NodeKind, NodeRef, compare_order, iterate_axis, iterate_axis_nearest};
-use crate::xdm::item::{Atomic, Item, Sequence};
+use crate::xdm::item::{Atomic, Item, Sequence, effective_boolean_value};
 
 /// The root of the tree node is in (for an attribute or namespace node, its element's; one without a parent is its
 /// own root).
@@ -165,6 +165,27 @@ impl Expr for AxisStep {
         }
         Ok(nodes)
     }
+
+    fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        self.exists(dc, focus)
+    }
+
+    fn only_nodes(&self) -> bool {
+        true
+    }
+
+    /// Without predicates the walk stops at the first node that passes ("a[following::x]" walks no further than
+    /// the nearest x, not to the end of the document for every a). With predicates, all of them are asked.
+    fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        if !self.predicates.is_empty() {
+            return Ok(!self.evaluate(dc, focus)?.is_empty());
+        }
+        let Item::Node(origin) = focus.context_item()? else {
+            return Err(XPathError::new("XPTY0020", "an axis step needs a node as the context item"));
+        };
+        let n = self.nth.unwrap_or(1);
+        Ok(self.select(origin, dc, Some(n))?.len() == n)
+    }
 }
 
 // --- The path operator ---
@@ -172,34 +193,80 @@ impl Expr for AxisStep {
 /// steps[0] / steps[1] / ..., grouped from the left.
 struct Path(Vec<ExprPtr>);
 
-impl Expr for Path {
-    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+impl Path {
+    /// The value of the first steps (one or more of them).
+    fn first(&self, steps: usize, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
         let mut current = self.0[0].evaluate(dc, focus)?;
-        for step in &self.0[1..] {
-            if current.iter().any(|item| !matches!(item, Item::Node(_))) {
-                return Err(XPathError::new("XPTY0019", "the left-hand side of '/' is not a sequence of nodes"));
-            }
-            let size = current.len();
-            let mut out = Sequence::new();
-            let (mut nodes, mut others) = (false, false);
-            for (i, item) in current.iter().enumerate() {
-                let more = step.evaluate(dc, Focus::of(item, i + 1, size))?;
-                for x in &more {
-                    if matches!(x, Item::Node(_)) {
-                        nodes = true;
-                    } else {
-                        others = true;
-                    }
-                }
-                if nodes && others {
-                    return Err(XPathError::new("XPTY0018", "the right-hand side of '/' gave both nodes and items that are not nodes"));
-                }
-                append_to(&mut out, more, dc)?;
-                dc.tick()?;
-            }
-            current = if others { out } else { into_document_order(out) };
+        for step in &self.0[1..steps] {
+            current = Self::then(current, step.as_ref(), dc)?;
         }
         Ok(current)
+    }
+
+    /// current / step.
+    fn then(current: Sequence, step: &dyn Expr, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+        nodes_on_the_left(&current)?;
+        let size = current.len();
+        let mut out = Sequence::new();
+        let (mut nodes, mut others) = (false, false);
+        for (i, item) in current.iter().enumerate() {
+            let more = step.evaluate(dc, Focus::of(item, i + 1, size))?;
+            for x in &more {
+                if matches!(x, Item::Node(_)) {
+                    nodes = true;
+                } else {
+                    others = true;
+                }
+            }
+            if nodes && others {
+                return Err(XPathError::new("XPTY0018", "the right-hand side of '/' gave both nodes and items that are not nodes"));
+            }
+            append_to(&mut out, more, dc)?;
+            dc.tick()?;
+        }
+        Ok(if others { out } else { into_document_order(out) })
+    }
+}
+
+/// XPTY0019 unless current is nodes only.
+fn nodes_on_the_left(current: &Sequence) -> Result<(), XPathError> {
+    if current.iter().any(|item| !matches!(item, Item::Node(_))) {
+        return Err(XPathError::new("XPTY0019", "the left-hand side of '/' is not a sequence of nodes"));
+    }
+    Ok(())
+}
+
+impl Expr for Path {
+    fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
+        self.first(self.0.len(), dc, focus)
+    }
+
+    fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        if self.only_nodes() { self.exists(dc, focus) } else { effective_boolean_value(&self.evaluate(dc, focus)?) }
+    }
+
+    fn only_nodes(&self) -> bool {
+        self.0.last().is_some_and(|step| step.only_nodes())
+    }
+
+    /// The steps before the last are evaluated as ever; the last is asked of their nodes one at a time, until one
+    /// has an answer.
+    fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        let steps = self.0.len();
+        if !self.only_nodes() {
+            return Ok(!self.evaluate(dc, focus)?.is_empty());
+        }
+        let current = self.first(steps - 1, dc, focus)?;
+        nodes_on_the_left(&current)?;
+        let size = current.len();
+        let last = self.0[steps - 1].as_ref();
+        for (i, item) in current.iter().enumerate() {
+            if last.exists(dc, Focus::of(item, i + 1, size))? {
+                return Ok(true);
+            }
+            dc.tick()?;
+        }
+        Ok(false)
     }
 }
 

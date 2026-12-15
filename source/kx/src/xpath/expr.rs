@@ -27,6 +27,18 @@ pub trait Expr: Send + Sync {
     fn kept<'a>(&self, _dc: &'a DynamicContext) -> Option<&'a Sequence> {
         None
     }
+
+    /// Whether the value is nodes only, whatever the focus: then its effective boolean value, and its truth as a
+    /// predicate, is whether it is empty. False by default.
+    fn only_nodes(&self) -> bool {
+        false
+    }
+
+    /// Whether the value has an item; by default, the value's length. An expression that walks for its items may
+    /// stop at the first.
+    fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        Ok(!self.evaluate(dc, focus)?.is_empty())
+    }
 }
 
 pub type ExprPtr = Box<dyn Expr>;
@@ -48,6 +60,14 @@ impl<E: Expr> Expr for Placed<E> {
 
     fn kept<'a>(&self, dc: &'a DynamicContext) -> Option<&'a Sequence> {
         self.expr.kept(dc)
+    }
+
+    fn only_nodes(&self) -> bool {
+        self.expr.only_nodes()
+    }
+
+    fn exists(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
+        self.expr.exists(dc, focus).map_err(|e| e.placed(self.at))
     }
 }
 
@@ -134,9 +154,12 @@ fn predicate_truth(value: &[Item], position: usize) -> Result<bool, XPathError> 
 fn filter_by_predicate(input: Sequence, predicate: &dyn Expr, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
     let size = input.len();
     let mut keep = Vec::with_capacity(size);
+    // A value of nodes only is never a number: whether it has one is the answer, and finding one is enough.
+    let nodes = predicate.only_nodes();
     for (i, item) in input.iter().enumerate() {
-        let value = predicate.evaluate(dc, Focus::of(item, i + 1, size))?;
-        keep.push(predicate_truth(&value, i + 1)?);
+        let focus = Focus::of(item, i + 1, size);
+        let holds = if nodes { predicate.exists(dc, focus)? } else { predicate_truth(&predicate.evaluate(dc, focus)?, i + 1)? };
+        keep.push(holds);
         dc.tick()?;
     }
     Ok(input.into_iter().zip(keep).filter_map(|(item, k)| k.then_some(item)).collect())

@@ -207,3 +207,78 @@ fn picking_by_number_is_not_a_walk() {
     assert_eq!(run_with(&format!("let $s := (1 to {n}) ! string() return count(for $i in 1 to count($s) return $s[$i])"), &setup), format!("integer {n}"));
     assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
 }
+
+#[test]
+fn a_step_of_nodes_as_a_predicate_asks_whether_there_is_one() {
+    // What the walk that stops at the first node gives is what the whole walk gives: the count of the step's nodes
+    // (which walks all of them) is the oracle.
+    let xml = "<r><s><a k='1'/><p>t</p><x/></s><s><a/><x id='i'/><a/></s><x/><a><x/></a><a/></r>";
+    for step in [
+        "following::x",
+        "preceding::x",
+        "following-sibling::x",
+        "preceding-sibling::x",
+        "ancestor::s",
+        "descendant::x",
+        "child::x",
+        "parent::s",
+        "following::*",
+        "following::x[2]",
+        "preceding::x[1]",
+        "following::x[3]",
+        "following::x[@id]",
+        "following::x[last()]",
+        "following::x[position() > 1]",
+        "following::x/@id",
+        "../x",
+        "../x/following::a",
+        "following::nothing",
+        "@k",
+        "following::x | preceding::x",
+    ] {
+        let by_existence = run_on(xml, &format!("for $a in //a return count($a[{step}])"));
+        let by_count = run_on(xml, &format!("for $a in //a return count($a[count({step}) > 0])"));
+        assert_eq!(by_existence, by_count, "{step}");
+        let as_a_boolean = run_on(xml, &format!("for $a in //a return boolean($a/({step}))"));
+        let by_count = run_on(xml, &format!("for $a in //a return count($a/({step})) > 0"));
+        assert_eq!(as_a_boolean, by_count, "boolean of {step}");
+    }
+    for (expression, expected) in [
+        ("count(//a[following::x])", "integer 3"),
+        ("count(//a[preceding::x])", "integer 4"),
+        ("count(//a[following::x[2]])", "integer 3"),
+        ("count(//a[following::x/@id])", "integer 2"),
+        ("if (/r/s[1]/following::x) then 'y' else 'n'", "string \"y\""),
+        ("if (/r/a[last()]/following::x) then 'y' else 'n'", "string \"n\""),
+        // The errors of a path are its own, whether its value or whether it has one is asked.
+        ("count(//a[(1, 2)/x])", "XPTY0019"),
+        ("count((1, 2)[child::x])", "XPTY0020"),
+        ("count(//a[string(.)/x])", "XPTY0019"),
+    ] {
+        assert_eq!(run_on(xml, expression), expected, "{expression}");
+    }
+}
+
+#[test]
+fn a_step_asked_whether_it_has_a_node_walks_no_further_than_the_first() {
+    // Every element has following elements: walking to the end of the document for each would take time with the
+    // square of its size (hours here; the time limit ends it).
+    let n = if cfg!(debug_assertions) { 5_000 } else { 100_000 };
+    let mut xml = String::from("<r>");
+    for _ in 0..n / 2 {
+        xml.push_str("<a/><x/>");
+    }
+    xml.push_str("</r>");
+    let setup = EvalSetup { xml, limits: Limits { time_limit_ms: 60_000, ..Limits::default() }, ..EvalSetup::default() };
+    let started = Instant::now();
+    for (expression, expected) in [
+        ("count(//*[following::*])", n - 1),
+        ("count(//a[following::x])", n / 2),
+        ("count(//x[preceding::a])", n / 2),
+        ("count(//a[following-sibling::*[2]])", n / 2 - 1),
+        ("count(//a[../x])", n / 2),
+    ] {
+        assert_eq!(run_with(expression, &setup), format!("integer {expected}"), "{expression}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+}
