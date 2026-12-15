@@ -3,14 +3,16 @@
 //! (Transformer::read_source), except in two shapes that are read as a stream. Burst: content that is one
 //! xsl:for-each over copy-of or snapshot of a plain downward path, each subtree the path selects being cut from the
 //! stream as its start is read, its copy processed, and the rest of the stream read on (section 18.4: bursting).
-//! StreamApply: content that is one xsl:apply-templates in a mode whose rules can be chosen from what the stream
-//! has read (stream_modes).
+//! StreamApply: content that applies templates, in a mode whose rules can be chosen from what the stream has read,
+//! to the document node, its children or elements a plain path of child steps selects, perhaps wrapped in literal
+//! result elements (stream_modes).
 
 use super::accumulators::Applicable;
 use super::compile::Compiler;
 use super::eval::{Ctx, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
+use super::stream_modes::{Applied, hole_of};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
@@ -43,13 +45,11 @@ pub(crate) struct Burst {
     /// P, compiled where the select is.
     path: Expr,
 }
-/// The other shape read as a stream: content that is one xsl:apply-templates, at apply in the body, with no
-/// parameters and no sort, to the document node's children (no select) or to the document node (select=".").
-/// Whether its mode can be streamed (Transformer::streamable_mode) is known when it is applied, as the mode may be
-/// #current.
+/// The other shape read as a stream: content that is a shell (Compiler::document_shell) around one
+/// xsl:apply-templates with no parameters and no sort, to what applied names. Whether its mode can be streamed
+/// (Transformer::streamable_mode) is known when it is applied, as the mode may be #current.
 pub(crate) struct StreamApply {
-    apply: usize,
-    document_itself: bool,
+    applied: Applied,
 }
 
 /// A compiled xsl:source-document.
@@ -80,26 +80,8 @@ impl Compiler {
         let body = self.body(e)?;
         let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
         let burst = if candidate { self.burst(e, &body)? } else { None };
-        let stream_apply = if candidate && burst.is_none() { self.stream_apply(e, &body) } else { None };
+        let stream_apply = if candidate && burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
         Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply })))
-    }
-
-    /// The StreamApply e's content is, if it is one.
-    fn stream_apply(&self, e: u32, body: &Body) -> Option<StreamApply> {
-        let instructions: Vec<usize> = body.iter().enumerate().filter(|(_, i)| !matches!(i, Instr::At(..))).map(|(n, _)| n).collect();
-        let [apply] = instructions[..] else {
-            return None;
-        };
-        if !matches!(&body[apply], Instr::ApplyTemplates { params, sort, .. } if params.is_empty() && sort.is_empty()) {
-            return None;
-        }
-        let element = self.children(e).into_iter().find(|&c| self.doc.kind_of(c) == crate::tree::NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "apply-templates"))?;
-        let document_itself = match self.attribute(element, "select").map(|s| s.trim_matches(xmlchars::is_whitespace)) {
-            None => false,
-            Some(".") => true,
-            Some(_) => return None,
-        };
-        Some(StreamApply { apply, document_itself })
     }
 
     /// The Burst e's content is, if it is one.
@@ -204,7 +186,9 @@ impl Transformer {
             && fragment.is_none()
             && !ctx.dc.resources.documents.contains_key(&absolute)
             && ctx.dc.resources.resolver.is_some()
-            && let Instr::ApplyTemplates { mode, .. } = &sd.body[apply.apply]
+            && let Some(hole @ Instr::ApplyTemplates { mode, params, sort, select, .. }) = hole_of(&sd.body, true)
+            && params.is_empty()
+            && sort.is_empty()
         {
             let mode = match mode {
                 super::instructions::ModeRef::Current => ctx.mode,
@@ -218,7 +202,7 @@ impl Transformer {
                     }
                     #[cfg(test)]
                     STREAM_APPLIES.with(|n| n.set(n.get() + 1));
-                    if apply.document_itself { s.stream_node(cursor, mode, 1, ctx, out, unreadable) } else { s.stream_children(cursor, mode, 0, ctx, out, unreadable) }
+                    s.stream_document(cursor, &sd.body, hole, apply.applied, select, mode, ctx, out, unreadable)
                 });
             }
         }

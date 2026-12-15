@@ -132,3 +132,72 @@ fn a_bad_document_is_fodc0002() {
     let caught = format!("<xsl:try><xsl:source-document href='{D}' streamable='yes'><xsl:apply-templates/></xsl:source-document><xsl:catch select='local-name-from-QName($err:code)'/></xsl:try>");
     assert_eq!(run("<xsl:template match='item'/>", &caught, "<doc><item id='a'/><item id='b'></doc>"), ("FODC0002".to_owned(), 1));
 }
+
+#[test]
+fn a_shell_whose_output_is_weighed_is_given_the_whole_node() {
+    // xsl:on-empty and xsl:on-non-empty beside the hole depend on what the children give: the template is no shell
+    // (hole_of finds no hole inside them), and each sec is cut whole.
+    let empty = "<xsl:template match='sec'><s><xsl:apply-templates/><xsl:on-empty>none</xsl:on-empty></s></xsl:template><xsl:template match='item'>x</xsl:template>";
+    assert_eq!(both(empty, AT, DOC), ("<s>xx</s><s>x</s>".to_owned(), true));
+    let filled = "<xsl:template match='sec'><s><xsl:on-non-empty>[</xsl:on-non-empty><xsl:apply-templates/></s></xsl:template><xsl:template match='item'>x</xsl:template>";
+    assert_eq!(both(filled, AT, DOC), ("<s>[xx</s><s>[x</s>".to_owned(), true));
+    let none = "<xsl:template match='sec'><s><xsl:apply-templates/><xsl:on-empty>none</xsl:on-empty></s></xsl:template><xsl:template match='item'/>";
+    assert_eq!(both(none, AT, DOC), ("<s>none</s><s>none</s>".to_owned(), true));
+}
+
+const ITEMS: &str = "<xsl:template match='item'><i p='{position()}' sec='{../@n}'><xsl:value-of select='.'/></i></xsl:template><xsl:template match='sec|other|doc'>(<xsl:value-of select='name()'/> <xsl:value-of select='position()'/>)</xsl:template>";
+
+#[test]
+fn the_content_may_wrap_what_it_applies_templates_to() {
+    let wrapped = "<out n='{name()}' kind='doc'><xsl:element name='inner'><xsl:attribute name='a' select='1'/>[<xsl:apply-templates/>]</xsl:element><xsl:text>end</xsl:text><xsl:value-of select='1 + 1'/></out>";
+    assert_eq!(both(ITEMS, wrapped, DOC), ("<out n=\"\" kind=\"doc\"><inner a=\"1\">[(doc1)]</inner>end2</out>".to_owned(), true));
+    assert!(both(ITEMS, "<out><xsl:apply-templates select='.'/></out>", DOC).1);
+    // Text before and after, with no wrapper.
+    assert_eq!(both(ITEMS, "<xsl:text>[</xsl:text><xsl:apply-templates/>]", DOC), ("[(doc1)]".to_owned(), true));
+}
+
+#[test]
+fn the_content_may_apply_templates_to_a_path_of_children() {
+    for (select, expected) in [
+        ("doc", "<out>(doc1)</out>"),
+        ("./doc", "<out>(doc1)</out>"),
+        ("*", "<out>(doc1)</out>"),
+        ("/doc/sec", "<out>(sec1)(sec2)</out>"),
+        ("doc/*", "<out>(sec1)(other2)(sec3)</out>"),
+        ("doc/sec/item", "<out><i p=\"1\" sec=\"1\">one</i><i p=\"2\" sec=\"1\">two</i><i p=\"3\" sec=\"2\"/></out>"),
+        ("*/*/item", "<out><i p=\"1\" sec=\"1\">one</i><i p=\"2\" sec=\"1\">two</i><i p=\"3\" sec=\"2\"/></out>"),
+        ("doc/other/item", "<out/>"),
+        ("nothing", "<out/>"),
+    ] {
+        assert_eq!(both(ITEMS, &format!("<out><xsl:apply-templates select='{select}'/></out>"), DOC), (expected.to_owned(), true), "{select}");
+    }
+    // In a named mode, and #current from the initial template's (unnamed) mode.
+    let moded = "<xsl:template match='item' mode='m'><xsl:value-of select='@id'/></xsl:template>";
+    assert_eq!(both(moded, "<xsl:apply-templates select='doc/sec/item' mode='m'/>", DOC), ("i1i2i3".to_owned(), true));
+    assert_eq!(both(ITEMS, "<xsl:apply-templates select='doc/sec' mode='#current'/>", DOC), ("(sec1)(sec2)".to_owned(), true));
+}
+
+#[test]
+fn other_contents_are_read_whole() {
+    for content in [
+        // Looking below the document node beside the hole.
+        "<out n='{count(*)}'><xsl:apply-templates/></out>",
+        "<out><xsl:value-of select='doc/@a'/><xsl:apply-templates/></out>",
+        // Paths other than plain child steps.
+        "<xsl:apply-templates select='//item'/>",
+        "<xsl:apply-templates select='doc/sec[1]'/>",
+        "<xsl:apply-templates select='doc/sec/@n'/>",
+        "<xsl:apply-templates select='doc/sec/text()'/>",
+        "<xsl:apply-templates select='doc/..'/>",
+        // Two holes, parameters, a sort, xsl:copy of the document node.
+        "<xsl:apply-templates/><xsl:apply-templates/>",
+        "<xsl:apply-templates select='doc/sec'><xsl:with-param name='p' select='1'/></xsl:apply-templates>",
+        "<xsl:apply-templates select='doc/sec'><xsl:sort select='@n' order='descending'/></xsl:apply-templates>",
+        "<xsl:copy><xsl:apply-templates/></xsl:copy>",
+        // A hole whose output is weighed.
+        "<out><xsl:apply-templates select='doc/sec'/><xsl:on-empty>none</xsl:on-empty></out>",
+    ] {
+        let rules = format!("{ITEMS}<xsl:template match='sec' priority='2'><xsl:param name='p'/>(<xsl:value-of select='@n, $p'/>)</xsl:template>");
+        assert!(!both(&rules, content, DOC).1, "{content}");
+    }
+}

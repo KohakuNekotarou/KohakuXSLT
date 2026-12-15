@@ -23,7 +23,7 @@ use std::sync::Arc;
 use super::XSLT_NAMESPACE;
 use super::compile::Compiler;
 use super::eval::{Ctx, Params, Transformer};
-use super::instructions::{Body, Instr, ModeRef, OnNoMatch, OutName};
+use super::instructions::{Body, Expr, Instr, ModeRef, OnNoMatch, OutName};
 use super::out::Out;
 use super::templates::Candidates;
 use crate::core::error::XPathError;
@@ -328,7 +328,25 @@ impl Compiler {
         if content.iter().any(|&c| self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "param")) {
             return None;
         }
-        self.shell_content(&content)
+        self.shell_content(&content, false, &|s, c| s.template_hole(c))
+    }
+
+    /// What the content of e (an xsl:source-document) applies templates to, if it is a shell run on the document
+    /// node: wrappers (literal result elements, xsl:element) around one xsl:apply-templates with no parameters and
+    /// no sort, to the document node's children, the document node itself (select=".") or the elements a
+    /// child_path selects, and all else decided by the document node alone.
+    pub(super) fn document_shell(&self, e: u32) -> Option<Applied> {
+        let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
+        self.shell_content(&content, true, &|s, c| {
+            if s.children(c).into_iter().any(|x| !s.blank(x)) {
+                return None;
+            }
+            match s.attribute(c, "select").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
+                None => Some(Applied::Children),
+                Some(".") => Some(Applied::Itself),
+                Some(v) => child_path(&*parse_xpath(v).ok()?).map(Applied::Path),
+            }
+        })
     }
 
     fn blank(&self, c: u32) -> bool {
@@ -339,8 +357,10 @@ impl Compiler {
         }
     }
 
-    /// Content of which one node holds the hole and the rest is decided by the spine.
-    fn shell_content(&self, content: &[u32]) -> Option<Shell> {
+    /// Content of which one node holds the hole and the rest is decided by the spine. hole: what an
+    /// xsl:apply-templates in the hole's place gives, if it may be one. With document, the shell is run on a
+    /// document node: xsl:copy is no wrapper (hole_of).
+    fn shell_content<T>(&self, content: &[u32], document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
         let mut found = None;
         for &c in content {
             if self.node_within(c, Reach::Spine) {
@@ -349,16 +369,16 @@ impl Compiler {
             if found.is_some() || self.doc.kind_of(c) != NodeKind::Element {
                 return None;
             }
-            found = Some(self.shell_node(c)?);
+            found = Some(self.shell_node(c, document, hole)?);
         }
         found
     }
 
-    fn shell_node(&self, c: u32) -> Option<Shell> {
+    fn shell_node<T>(&self, c: u32, document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
         let (uri, local) = self.name(c);
         let inner = || {
             let content: Vec<u32> = self.children(c).into_iter().filter(|&x| !self.blank(x)).collect();
-            self.shell_content(&content)
+            self.shell_content(&content, document, hole)
         };
         let attributes_within = |skip: &[&str]| {
             let names = self.doc.names();
@@ -373,31 +393,63 @@ impl Compiler {
             return if attributes_within(&[]) { inner() } else { None };
         }
         match local {
-            "copy" if self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
+            "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
-            "apply-templates" => {
-                if self.children(c).into_iter().any(|x| !self.blank(x)) {
-                    return None;
-                }
-                let attributes = match self.attribute(c, "select").map(|s| s.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>()) {
-                    None => false,
-                    Some(s) => match s.as_str() {
-                        "node()" | "child::node()" => false,
-                        "@*|node()" | "node()|@*" | "@*|child::node()" | "attribute::*|child::node()" | "attribute::*|node()" => true,
-                        _ => return None,
-                    },
-                };
-                Some(Shell { attributes })
-            }
+            "apply-templates" => hole(self, c),
             _ => None,
         }
     }
+
+    /// A template shell's hole: an xsl:apply-templates with no parameters and no sort, to the children, or to the
+    /// attributes and the children.
+    fn template_hole(&self, c: u32) -> Option<Shell> {
+        if self.children(c).into_iter().any(|x| !self.blank(x)) {
+            return None;
+        }
+        let attributes = match self.attribute(c, "select").map(|s| s.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>()) {
+            None => false,
+            Some(s) => match s.as_str() {
+                "node()" | "child::node()" => false,
+                "@*|node()" | "node()|@*" | "@*|child::node()" | "attribute::*|child::node()" | "attribute::*|node()" => true,
+                _ => return None,
+            },
+        };
+        Some(Shell { attributes })
+    }
+}
+
+/// What a streamed xsl:source-document applies templates to (Compiler::document_shell).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// The document node's children.
+    Children,
+    /// The document node.
+    Itself,
+    /// The elements a child_path of this many steps selects.
+    Path(usize),
+}
+
+/// How many steps ast has if it is a path of child steps from the document node: an optional root ("/") or context
+/// item ("."), then one or more steps on the child axis with an element name test (a name or a wildcard) and no
+/// predicate. All it selects are elements at that depth, in document order, none inside another.
+fn child_path(ast: &Ast) -> Option<usize> {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return None,
+    };
+    let steps = match steps.split_first() {
+        Some((first, rest)) if matches!(first.kind, AstKind::Root | AstKind::ContextItem) => rest,
+        _ => &steps[..],
+    };
+    let named = |s: &&Ast| s.kind == AstKind::Step && s.children.is_empty() && s.axis == Axis::Child && s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard));
+    (!steps.is_empty() && steps.iter().all(named)).then_some(steps.len())
 }
 
 /// The xsl:apply-templates a shell's body holds: inside its literal result elements, xsl:copy and xsl:element.
 /// With document, the shell is run on a document node, which xsl:copy copies into a tree of its own (the hole
 /// would be in that tree): none then.
-fn hole_of(body: &Body, document: bool) -> Option<&Instr> {
+pub(super) fn hole_of(body: &Body, document: bool) -> Option<&Instr> {
     let mut found = None;
     for instruction in body {
         let inner = match instruction {
@@ -531,6 +583,18 @@ fn attributes(node: &NodeRef) -> Sequence {
     iterate_axis(node, Axis::Attribute).map(Item::Node).collect()
 }
 
+/// The element whose start the cursor's last step read passed over: the cursor is left at its end.
+fn pass_over(cursor: &mut StreamCursor<'_>, unreadable: Unreadable<'_>) -> R {
+    let depth = cursor.depth();
+    loop {
+        match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            None => return Err(unreadable("the document ends inside an element".to_owned())),
+            Some(StreamStep::EndElement) if cursor.depth() < depth => return Ok(()),
+            Some(_) => {}
+        }
+    }
+}
+
 /// The stream read on, as StreamCursor reports what it cannot read.
 type Unreadable<'a> = &'a dyn Fn(String) -> XPathError;
 
@@ -608,6 +672,58 @@ impl Transformer {
                 result
             }
         }
+    }
+
+    /// A streamed xsl:source-document's content (body, a document shell around hole) run as the stream is read,
+    /// the cursor at the document's start: what the body writes before the hole written, templates applied in mode
+    /// to what applied names, then what it writes after.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stream_document(&self, cursor: &mut StreamCursor<'_>, body: &Body, hole: &Instr, applied: Applied, select: &Expr, mode: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
+        let before = ctx.state.set_hole(Some(hole));
+        let mut split = Split { out: &mut *out, tail: None };
+        let result = self.body(body, ctx, &mut split);
+        ctx.state.restore_hole(before);
+        result?;
+        let Some(tail) = split.tail else {
+            return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:apply-templates"));
+        };
+        match applied {
+            Applied::Children => self.stream_children(cursor, mode, 0, ctx, out, unreadable)?,
+            Applied::Itself => self.stream_node(cursor, mode, 1, ctx, out, unreadable)?,
+            Applied::Path(depth) => {
+                ctx.dc.enter_call()?;
+                let saved = (ctx.item.take(), ctx.position, ctx.size);
+                let result = self.stream_selected(cursor, mode, depth, select, ctx, out, unreadable);
+                (ctx.item, ctx.position, ctx.size) = saved;
+                ctx.dc.leave_call();
+                result?;
+            }
+        }
+        replay(tail, out)
+    }
+
+    /// Templates applied in mode to the elements select (a child_path of depth steps) selects, each as its start is
+    /// read: the path run on its spine selects it or not. Those it does not select are passed over unread.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_selected(&self, cursor: &mut StreamCursor<'_>, mode: usize, depth: usize, select: &Expr, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let mut position = 0;
+        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            ctx.dc.tick()?;
+            if step != StreamStep::StartElement || cursor.depth() != depth {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            if self.eval(select, ctx)?.is_empty() {
+                pass_over(cursor, unreadable)?;
+                continue;
+            }
+            position += 1;
+            self.stream_node(cursor, mode, position, ctx, out, unreadable)?;
+        }
+        Ok(())
     }
 
     /// Templates applied to node's attributes, as the built-in rules and a shell selecting "@*|node()" do; how many
