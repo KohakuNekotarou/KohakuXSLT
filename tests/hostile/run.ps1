@@ -1,7 +1,9 @@
 # Runs each hostile stylesheet of cases.tsv through kxrun under its limits, watching the process from outside:
 # a case passes when kxrun ends by itself within its seconds (and 5 more) with one of the expected error codes, its
 # peak working set never past three times its megabytes and 100 more. A process past either is killed, and the case
-# fails. One line a case goes to the console and to <OutDir>\summary.txt:  name|verdict|seconds|peak MB|peak / limit
+# fails. The peak is the process's own (GetProcessMemoryInfo on its handle once it has ended), so a case that ends
+# between two looks of the watch is measured too; the watch, every 100 ms, is only what kills a process that runs on.
+# One line a case goes to the console and to <OutDir>\summary.txt:  name|verdict|seconds|peak MB|peak / limit
 # Exit code 1 when a case failed.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/hostile/run.ps1 -Exe <kxrun.exe> [-Only <name>] [-OutDir <folder>]
 param(
@@ -11,6 +13,30 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not ("KxHostilePeak" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KxHostilePeak {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Counters {
+        public uint cb; public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize; public UIntPtr WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage; public UIntPtr QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage; public UIntPtr QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage; public UIntPtr PeakPagefileUsage;
+    }
+    [DllImport("psapi.dll", SetLastError = true)]
+    static extern bool GetProcessMemoryInfo(IntPtr process, out Counters counters, uint size);
+    // The peak working set of the process, in bytes; -1 when Windows does not give it.
+    public static long PeakWorkingSet(IntPtr process) {
+        Counters c;
+        if (!GetProcessMemoryInfo(process, out c, (uint)Marshal.SizeOf(typeof(Counters)))) { return -1; }
+        return (long)c.PeakWorkingSetSize.ToUInt64();
+    }
+}
+"@
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $lines = @()
 $failed = 0
@@ -37,12 +63,16 @@ foreach ($row in Get-Content -LiteralPath (Join-Path $here "cases.tsv") -Encodin
     }
     $p.WaitForExit()
     $took = $watch.Elapsed.TotalSeconds
+    # The handle read above keeps the ended process's counters: its peak, also between two looks of the watch.
+    $counted = [KxHostilePeak]::PeakWorkingSet($p.Handle)
+    if ($counted -gt $peak) { $peak = $counted }
     $code = $p.ExitCode
     $text = ""
     foreach ($f in @($log, $err)) { if (Test-Path -LiteralPath $f) { $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8; if ($t) { $text += $t } } }
     $codes = $expected.Split("|")
     $found = $codes | Where-Object { $_ -ne "OK" -and $text.Contains($_) } | Select-Object -First 1
     if ($killed -ne "") { $verdict = "FAIL killed:$killed" }
+    elseif ($peak -gt $most) { $verdict = "FAIL peak past three times the limit and 100 MB" }
     elseif ($code -eq 0) { if ($codes -contains "OK") { $verdict = "pass OK" } else { $verdict = "FAIL ended without an error" } }
     elseif ($code -ne 1) { $verdict = "FAIL crashed with exit code $code" }
     elseif ($found) { $verdict = "pass $found" }
