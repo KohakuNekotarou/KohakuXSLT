@@ -246,6 +246,7 @@ impl Transformer {
             }
         }
         if let Some(each) = &sd.each
+            && self.each_streams(each)
             && fragment.is_none()
             && !ctx.dc.resources.documents.contains_key(&absolute)
             && ctx.dc.resources.resolver.is_some()

@@ -80,11 +80,14 @@ struct Target {
     local: Option<String>,
 }
 
-/// Where an expression's focus is: the document node, or an item of a sequence (for-each, a predicate, "!").
+/// Where an expression's focus is: the document node, or an item of a sequence (for-each, a predicate, "!"); Each:
+/// an item of a streamed xsl:for-each, xsl:iterate or xsl:for-each-group (StreamEach), where templates may be
+/// applied too (each_applies).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Document,
     Item,
+    Each,
 }
 
 /// The paths the projection keeps the elements of, compiled where they were written: each from the document node,
@@ -138,6 +141,9 @@ impl Compiler {
         }
         let (uri, local) = self.name(c);
         let xslt = uri == XSLT_NAMESPACE;
+        if xslt && local == "apply-templates" && focus == Focus::Each {
+            return self.each_applies(c);
+        }
         if xslt && !PLAIN.contains(&local) {
             return false;
         }
@@ -175,14 +181,14 @@ impl Compiler {
                 return false;
             }
         }
-        let inner = if xslt && local == "for-each" { Focus::Item } else { focus };
+        let inner = if xslt && local == "for-each" && focus != Focus::Each { Focus::Item } else { focus };
         self.children(c).into_iter().all(|child| self.projected_node(child, inner, found, sites.as_deref_mut()))
     }
 
     /// Whether an expression written at e evaluates the same on the projection with this focus.
     fn projected(&self, ast: &Ast, focus: Focus, e: u32, found: &mut Vec<(u32, Target)>) -> bool {
         match focus {
-            Focus::Item => within(ast, Reach::Snapshot, false),
+            Focus::Item | Focus::Each => within(ast, Reach::Snapshot, false),
             Focus::Document => {
                 let mut paths = Vec::new();
                 let fine = document_within(ast, &mut paths);
@@ -654,6 +660,8 @@ fn pair(a: Sequence, b: Sequence) -> Item {
 pub(crate) struct StreamEach {
     matcher: Expr,
     locals: Option<Vec<String>>,
+    /// Whether the content applies templates (Focus::Each).
+    applies: bool,
 }
 
 impl Compiler {
@@ -662,7 +670,7 @@ impl Compiler {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         let (at, target) = self.shell_content(&content, true, &|s, c| s.each_hole(c).map(|t| (c, t)))?;
         let matcher = self.xpath(at, &target.text).ok()?;
-        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]) })
+        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at) })
     }
 
     /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
@@ -726,11 +734,25 @@ impl Compiler {
                     _ => {}
                 }
             }
-            if !self.projected_node(child, Focus::Item, &mut found, None) {
+            if !self.projected_node(child, Focus::Each, &mut found, None) {
                 return None;
             }
         }
         found.is_empty().then_some(target)
+    }
+
+    /// Whether an xsl:apply-templates c in a StreamEach's content gives the same on an item's cut as on the
+    /// document: its select stays within the item, it has no parameters and no sort, and its mode is named (not
+    /// #current). The templates it may apply are checked when the document is read (Transformer::each_streams).
+    fn each_applies(&self, c: u32) -> bool {
+        self.attribute(c, "mode").is_none_or(|m| m.trim_matches(xmlchars::is_whitespace) != "#current")
+            && self.attribute(c, "select").is_none_or(|v| parse_xpath(v).is_ok_and(|ast| within(&ast, Reach::Snapshot, false)))
+            && self.children(c).into_iter().all(|x| self.blank(x))
+    }
+
+    /// Whether an element under c is an xsl:apply-templates.
+    fn applies_under(&self, c: u32) -> bool {
+        self.children(c).into_iter().any(|x| self.doc.kind_of(x) == NodeKind::Element && (self.name(x) == (XSLT_NAMESPACE, "apply-templates") || self.applies_under(x)))
     }
 
     /// Whether an expression anywhere under c (its descendants' attributes and text, not c's own) has an upward step;
@@ -780,6 +802,14 @@ const ATOMIC: &[&str] = &["string", "boolean", "decimal", "integer", "double", "
 type ItemWork<'w> = dyn FnMut(&Transformer, Item, usize, &mut Ctx<'_>) -> Result<bool, XPathError> + 'w;
 
 impl Transformer {
+    /// Whether a StreamEach may be run as the document is read: when its content applies templates, every mode can
+    /// be streamed (Transformer::streamable_mode: every pattern motionless, every template rule's template within
+    /// a cut), so that what any template rule does with an item, or what it applies templates to, gives the same
+    /// on the item's cut.
+    pub(super) fn each_streams(&self, each: &StreamEach) -> bool {
+        !each.applies || (0..self.stylesheet.modes.len()).all(|m| self.streamable_mode(m))
+    }
+
     /// A StreamEach's content (body, a shell around hole, an xsl:for-each) run as the stream the cursor reads is
     /// read (its document's start the last step): what the body writes before the hole written, the for-each's
     /// content run on each item as its element is read, then what the body writes after.

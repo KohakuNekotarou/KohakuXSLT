@@ -337,3 +337,25 @@ fn a_for_each_group_over_a_path_down_groups_the_items_as_they_are_read() {
         assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
     }
 }
+
+#[test]
+fn templates_applied_to_each_item_run_on_its_cut_when_every_rule_can() {
+    let rules = "<xsl:template match='item'><i><xsl:value-of select='@id'/><xsl:apply-templates/></i></xsl:template><xsl:template match='b'>[B]</xsl:template>";
+    for (content, expected) in [
+        ("<xsl:for-each select='doc/sec/item'><xsl:apply-templates select='.'/></xsl:for-each>", "<i>i1one</i><i>i2[B]</i><i>i3</i>"),
+        ("<out><xsl:for-each-group select='//item' group-adjacent='boolean(node())'><g><xsl:apply-templates select='current-group()'/></g></xsl:for-each-group></out>", "<out><g><i>i1one</i><i>i2[B]</i></g><g><i>i3</i></g><g><i>i4four</i></g></out>"),
+        ("<xsl:for-each select='//item'><xsl:apply-templates/>;</xsl:for-each>", "one;[B];;four;"),
+    ] {
+        assert_eq!(read_with(rules, content, DOC), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for (declarations, content) in [
+        // A rule whose pattern looks under the node.
+        (format!("{rules}<xsl:template match='item[b]' priority='9'>X</xsl:template>"), "<xsl:for-each select='//item'><xsl:apply-templates select='.'/></xsl:for-each>"),
+        // A rule that looks beside the node.
+        (format!("{rules}<xsl:template match='i' mode='m'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>"), "<xsl:for-each select='//item'><xsl:apply-templates select='.'/></xsl:for-each>"),
+        (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.' mode='#current'/></xsl:for-each>"),
+        (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.'><xsl:with-param name='p' select='1'/></xsl:apply-templates></xsl:for-each>"),
+    ] {
+        assert_eq!(read_with(&declarations, content, DOC).1, Read::Whole, "{declarations} {content}");
+    }
+}
