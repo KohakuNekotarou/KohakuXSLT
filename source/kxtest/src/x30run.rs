@@ -66,7 +66,13 @@ pub struct X30RunOptions {
     pub set: String,
     /// Only the test case of this name ("" for all).
     pub test_case: String,
+    /// Claim the streaming feature (--claim streaming): the cases that depend on it run (their streamed inputs
+    /// read whole until the processor streams), and the ones that want a processor without it do not.
+    pub claim_streaming: bool,
 }
+
+/// What X30RunOptions::claim_streaming says, for has().
+static CLAIM_STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // --- Dependencies ---
 
@@ -107,6 +113,7 @@ fn has(kind: &str, value: &str) -> bool {
         // dtd: the reader takes the attribute types of a document type declaration (ID attributes have is-id).
         // XML_1.1: the reader takes version="1.1" documents and the serializer writes them.
         // xsl-stylesheet-processing-instruction: a case without a stylesheet runs the one its source names.
+        "feature" if value == "streaming" => CLAIM_STREAMING.load(Ordering::Relaxed),
         "feature" => matches!(value, "higher_order_functions" | "XPath_3.1" | "namespace_axis" | "serialization" | "built_in_derived_types" | "HTML5" | "XSD_1.1" | "disabling_output_escaping" | "dtd" | "XML_1.1" | "xsl-stylesheet-processing-instruction" | "backwards_compatibility" | "dynamic_evaluation"),
         // The two test sets that declare it (unicode-90: 9.0, regex-classes: 6.0, with expected documents by
         // version in folders 3.1, 5.2 and 6.0) hold results made from that version's character database. This
@@ -994,6 +1001,7 @@ fn judge_case(outcome: &Outcome, assertion: &NodeRef, folder: &Path) -> Verdict 
 /// test case, detail, stylesheet (as qt3run does). Prints the counts, the commonest reasons for fail and the
 /// slowest cases. Exit code 0.
 pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
+    CLAIM_STREAMING.store(options.claim_streaming, Ordering::Relaxed);
     let started = Instant::now();
     let folder = Path::new(root);
     let catalog = match load(&folder.join("catalog.xml").to_string_lossy()) {
