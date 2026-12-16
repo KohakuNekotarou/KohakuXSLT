@@ -1639,7 +1639,9 @@ impl Compiler {
             "variable" => self.variable(e)?,
             "copy-of" => {
                 let select = self.required_xpath(e, "select")?;
-                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)?, accumulators: self.yes_no(e, "copy-accumulators", false)?, base: self.element_base_uri(e).into() }
+                let (copy_namespaces, accumulators) = (self.yes_no(e, "copy-namespaces", true)?, self.yes_no(e, "copy-accumulators", false)?);
+                let children = copy_namespaces && !accumulators && self.copies_children(e);
+                Instr::CopyOf { select, copy_namespaces, accumulators, base: self.element_base_uri(e).into(), children }
             }
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;

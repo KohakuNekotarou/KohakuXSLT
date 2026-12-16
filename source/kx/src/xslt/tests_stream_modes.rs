@@ -313,6 +313,27 @@ fn the_built_in_deep_copy_rule_copies_as_the_document_is_read() {
 }
 
 #[test]
+fn the_content_may_copy_the_children_as_they_are_read() {
+    let doc = "<!--c--><doc xmlns:p='urn:p' a='1'><sec n='1'>\n  <item p:x='y'>one<?pi data?></item>\n  <item><b>two</b> <q:c xmlns:q='urn:q'/></item></sec></doc><?end?>";
+    let copied = "<!--c--><doc xmlns:p=\"urn:p\" a=\"1\"><sec n=\"1\">\n  <item p:x=\"y\">one<?pi data?></item>\n  <item><b>two</b> <q:c xmlns:q=\"urn:q\"/></item></sec></doc><?end?>";
+    let before = CUTS.with(|n| n.get());
+    for (content, expected) in [
+        ("<w><xsl:copy-of select='child::node()'/></w>", format!("<w>{copied}</w>")),
+        ("<head/><xsl:element name='w'><xsl:copy-of select=' node( ) ' copy-namespaces='yes'/></xsl:element><tail/>", format!("<head/><w>{copied}</w><tail/>")),
+        ("<xsl:choose><xsl:when test='false()'/><xsl:otherwise><w><xsl:copy-of select='node()'/></w></xsl:otherwise></xsl:choose>", format!("<w>{copied}</w>")),
+    ] {
+        assert_eq!(both("", content, doc), (expected, true), "{content}");
+    }
+    let stripped = copied.replace("\n  ", "").replace("</b> <", "</b><");
+    assert_eq!(both("<xsl:strip-space elements='*'/>", "<w><xsl:copy-of select='node()'/></w>", doc), (format!("<w>{stripped}</w>"), true));
+    assert_eq!(CUTS.with(|n| n.get()), before);
+    // Not without namespaces, nor with the accumulators, nor the document node itself.
+    for content in ["<w><xsl:copy-of select='node()' copy-namespaces='no'/></w>", "<w><xsl:copy-of select='node()' copy-accumulators='yes'/></w>", "<w><xsl:copy-of select='.'/></w>", "<w><xsl:copy-of select='node()'/><xsl:copy-of select='node()'/></w>"] {
+        assert!(!both("", content, doc).1, "{content}");
+    }
+}
+
+#[test]
 fn other_contents_are_read_whole() {
     for content in [
         // Looking below the document node beside the hole.

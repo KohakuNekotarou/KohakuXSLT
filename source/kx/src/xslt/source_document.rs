@@ -278,6 +278,7 @@ impl Transformer {
                     super::instructions::ModeRef::Current => ctx.mode,
                     super::instructions::ModeRef::Mode(m) => *m,
                 }),
+                Instr::CopyOf { children: true, .. } => true,
                 _ => false,
             };
             if !holes.is_empty() && holes.iter().all(streams) {

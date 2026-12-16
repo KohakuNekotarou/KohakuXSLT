@@ -608,6 +608,9 @@ impl Compiler {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         let same = |a: &Applied, b: &Applied| a == b;
         self.shell_content(&content, true, &|s, c| {
+            if s.name(c).1 == "copy-of" {
+                return s.copies_children(c).then_some(Applied::Copied);
+            }
             if s.name(c).1 != "apply-templates" || !s.document_params(c) {
                 return None;
             }
@@ -620,6 +623,26 @@ impl Compiler {
                 _ => child_path(&*parse_xpath(select).ok()?).map(Applied::Path),
             }
         }, Some(&same))
+    }
+
+    /// Whether c (an xsl:copy-of) copies the context node's children: its select is child::node() or node(), and it
+    /// has no attribute but select, copy-namespaces="yes" and copy-accumulators="no" (compiled into Instr::CopyOf's
+    /// children with those two checked there).
+    pub(super) fn copies_children(&self, c: u32) -> bool {
+        let names = self.doc.names();
+        let first = self.doc.first_attribute_of(c);
+        let others = (first..first + self.doc.attribute_count_of(c)).all(|a| {
+            let name = self.doc.attribute_name(a);
+            let value = self.doc.attribute_value(a).trim_matches(xmlchars::is_whitespace);
+            match (names.uri(name.fp), names.local(name.fp)) {
+                ("", "select") => true,
+                ("", "copy-namespaces") => matches!(value, "yes" | "true" | "1"),
+                ("", "copy-accumulators") => matches!(value, "no" | "false" | "0"),
+                (u, _) => !u.is_empty() && u != XSLT_NAMESPACE,
+            }
+        });
+        let select = self.attribute(c, "select").map(|v| v.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>());
+        others && matches!(select.as_deref(), Some("node()" | "child::node()"))
     }
 
     pub(super) fn blank(&self, c: u32) -> bool {
@@ -669,7 +692,7 @@ impl Compiler {
         match local {
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
-            "apply-templates" | "for-each" | "iterate" | "for-each-group" | "fork" => hole(self, c),
+            "apply-templates" | "for-each" | "iterate" | "for-each-group" | "fork" | "copy-of" => hole(self, c),
             "choose" | "if" => self.chosen_shell(c, document, hole, same?),
             _ => None,
         }
@@ -742,6 +765,8 @@ pub(crate) enum Applied {
     Itself,
     /// The elements a child_path of this many steps selects.
     Path(usize),
+    /// No templates: the document node's children copied, by an xsl:copy-of (Compiler::copies_children).
+    Copied,
 }
 
 /// How many steps ast has if it is a path of child steps from the document node: an optional root ("/") or context
@@ -794,7 +819,7 @@ pub(super) fn applied_holes(body: &Body) -> Vec<&Instr> {
     let mut holes = Vec::new();
     for instruction in body {
         match instruction {
-            Instr::ApplyTemplates { .. } => holes.push(instruction),
+            Instr::ApplyTemplates { .. } | Instr::CopyOf { children: true, .. } => holes.push(instruction),
             Instr::Copy { .. } => return Vec::new(),
             Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::If { body, .. } => holes.extend(applied_holes(body)),
             Instr::Choose { whens, otherwise } => {
@@ -1069,7 +1094,7 @@ impl Transformer {
                         s.apply_attributes(&spine, mode, &tunnel, ctx, out)?;
                         s.stream_children(cursor, mode, 0, ctx, out, unreadable)
                     }),
-                    OnNoMatch::DeepCopy if !document => self.stream_copy(cursor, &spine, ctx, out, unreadable),
+                    OnNoMatch::DeepCopy if !document => self.stream_copy(cursor, Some(&spine), &self.stylesheet.base_uri, ctx, out, unreadable),
                     OnNoMatch::DeepCopy | OnNoMatch::Fail => {
                         (ctx.mode, ctx.rule) = (ctx_mode, ctx_rule);
                         return self.stream_cut(cursor, mode, position, ctx, out, unreadable);
@@ -1088,14 +1113,10 @@ impl Transformer {
     pub(super) fn stream_document(&self, cursor: &mut StreamCursor<'_>, body: &Body, applied: Applied, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
-        let Some(hole @ Instr::ApplyTemplates { mode, select, .. }) = self.chosen_hole(body, ctx)? else {
+        let Some(hole) = self.chosen_hole(body, ctx)? else {
             // The branches chosen hold no xsl:apply-templates: the content is decided by the document node alone, and
             // the rest of the document is not read (chapter 2, streamed validation).
             return self.body(body, ctx, out);
-        };
-        let mode = match mode {
-            ModeRef::Current => ctx.mode,
-            ModeRef::Mode(m) => *m,
         };
         let before = ctx.state.set_hole(Some(hole));
         let kept = ctx.state.set_hole_params(None);
@@ -1106,6 +1127,16 @@ impl Transformer {
         result?;
         let Some(tail) = split.tail else {
             return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:apply-templates"));
+        };
+        let (mode, select) = match hole {
+            Instr::ApplyTemplates { mode: ModeRef::Current, select, .. } => (ctx.mode, select),
+            Instr::ApplyTemplates { mode: ModeRef::Mode(m), select, .. } => (*m, select),
+            Instr::CopyOf { base, .. } => {
+                // Applied::Copied: the children copied as they are read.
+                self.stream_copy(cursor, None, base, ctx, out, unreadable)?;
+                return replay(tail, out);
+            }
+            _ => return Err(XPathError::new("FOER0000", "a streamed xsl:source-document's hole is no xsl:apply-templates")),
         };
         // The parameters the hole passed (Compiler::document_params) reach the templates applied: the tunnel ones
         // all of them, the others those applied to what the hole applies to (and, through the built-in rules, to
@@ -1125,6 +1156,8 @@ impl Transformer {
         match applied {
             Applied::Children => self.stream_children(cursor, mode, 0, ctx, out, unreadable)?,
             Applied::Itself => self.stream_node(cursor, mode, 1, ctx, out, unreadable)?,
+            // stream_document copies the children itself.
+            Applied::Copied => return Err(XPathError::new("FOER0000", "a streamed xsl:source-document copies with no xsl:apply-templates")),
             Applied::Path(depth) => {
                 ctx.dc.enter_call()?;
                 let saved = (ctx.item.take(), ctx.position, ctx.size);
@@ -1144,7 +1177,7 @@ impl Transformer {
         let mut found = None;
         for instruction in body {
             let inner = match instruction {
-                Instr::ApplyTemplates { .. } => Some(instruction),
+                Instr::ApplyTemplates { .. } | Instr::CopyOf { children: true, .. } => Some(instruction),
                 Instr::Copy { .. } => return Ok(None),
                 Instr::Element { body, .. } | Instr::ComputedElement { body, .. } => self.chosen_hole(body, ctx)?,
                 Instr::If { test, body } => match effective_boolean_value(&self.eval(test, ctx)?)? {
@@ -1218,12 +1251,14 @@ impl Transformer {
         Ok(n)
     }
 
-    /// The built-in deep-copy rule on the element whose start the cursor's last step read (spine), written as the
+    /// A deep copy of the element whose start the cursor's last step read (spine: the built-in deep-copy rule), or with
+    /// None of the children of the document node the cursor is at (an xsl:copy-of, Applied::Copied), written as the
     /// stream is read rather than from a cut: each element started, with its in-scope namespaces and attributes, as
     /// its start tag is read, each leaf copied as it comes and each element ended at its end tag. Whitespace stripping
-    /// drops text as it would from a cut. The cursor is left at the element's end.
-    fn stream_copy(&self, cursor: &mut StreamCursor<'_>, spine: &NodeRef, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
-        let base = self.stylesheet.base_uri.as_str();
+    /// drops text as it would from a cut. base: the base URI of the instruction copying. The cursor is left at the
+    /// element's end, or the document's.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_copy(&self, cursor: &mut StreamCursor<'_>, spine: Option<&NodeRef>, base: &str, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let start = |node: &NodeRef, out: &mut dyn Out| -> Result<(), XPathError> {
             super::eval::start_copy(node, true, base, out)?;
             for attribute in attributes(node) {
@@ -1233,21 +1268,26 @@ impl Transformer {
             }
             Ok(())
         };
-        start(spine, out)?;
-        let mut depth = 1usize;
+        let mut depth = 0usize;
+        if let Some(spine) = spine {
+            start(spine, out)?;
+            depth = 1;
+        }
         loop {
             let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
                 return Err(unreadable("the document ends inside an element".to_owned()));
             };
             ctx.dc.tick()?;
             match step {
-                StreamStep::EndElement => {
+                StreamStep::EndElement if depth > 0 => {
                     out.end_element()?;
                     depth -= 1;
-                    if depth == 0 {
+                    if depth == 0 && spine.is_some() {
                         return Ok(());
                     }
                 }
+                StreamStep::EndElement => return Err(unreadable("an element ends outside any element".to_owned())),
+                StreamStep::EndDocument if depth == 0 && spine.is_none() => return Ok(()),
                 StreamStep::EndDocument => return Err(unreadable("the document ends inside an element".to_owned())),
                 StreamStep::StartDocument => return Err(unreadable("a document starts inside a document".to_owned())),
                 StreamStep::StartElement => {

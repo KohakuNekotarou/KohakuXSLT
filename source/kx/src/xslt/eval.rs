@@ -901,7 +901,11 @@ impl Transformer {
     /// it).
     fn other_instruction(&self, instruction: &Instr, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         match instruction {
-            Instr::CopyOf { select, copy_namespaces, accumulators, base } => {
+            Instr::CopyOf { .. } if ctx.state.is_hole(instruction) => {
+                // A streamed xsl:source-document's: the children are copied as the stream is read.
+                out.hole()?;
+            }
+            Instr::CopyOf { select, copy_namespaces, accumulators, base, .. } => {
                 for item in self.eval(select, ctx)? {
                     match &item {
                         // copy-accumulators="yes": the copy a raw sequence would hold, its nodes noted as copies; in a
