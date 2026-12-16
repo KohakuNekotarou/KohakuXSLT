@@ -721,12 +721,12 @@ fn folding_path(ast: &Ast) -> Option<Target> {
     Some(Target { text, local, leaf: None })
 }
 
-/// A predicate that filters by a boolean, by its kind at the top (never a number, which would be a position), and
+/// A predicate that filters by a boolean or a string, by its kind at the top (never a number, which would be a position), and
 /// looks no further than the element, what is under it and its ancestors' names and attributes.
 fn filter_predicate(ast: &Ast) -> bool {
     let boolean = match ast.kind {
         AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::And | AstKind::Or => true,
-        AstKind::FunctionCall => standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && BOOLEAN_TOP.contains(&ast.name.local.as_str()),
+        AstKind::FunctionCall => standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && (BOOLEAN_TOP.contains(&ast.name.local.as_str()) || STRING_TOP.contains(&ast.name.local.as_str())),
         AstKind::Step => true,
         AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step),
         _ => false,
@@ -736,6 +736,9 @@ fn filter_predicate(ast: &Ast) -> bool {
 
 /// Functions a filter predicate may be at its top: they give a boolean.
 const BOOLEAN_TOP: &[&str] = &["not", "exists", "empty", "boolean", "starts-with", "ends-with", "contains", "matches", "true", "false"];
+
+/// Functions a filter predicate may be at its top too: they give one string, which filters by whether it is empty.
+const STRING_TOP: &[&str] = &["string", "normalize-space", "name", "local-name", "namespace-uri", "lower-case", "upper-case", "concat", "substring", "substring-before", "substring-after", "translate", "string-join", "normalize-unicode", "replace"];
 
 fn mentions_position(ast: &Ast) -> bool {
     (ast.kind == AstKind::FunctionCall && ast.name.local == "position") || ast.children.iter().any(|c| mentions_position(c))

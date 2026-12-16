@@ -379,6 +379,22 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
 }
 
 #[test]
+fn a_predicate_giving_a_string_filters_by_whether_it_is_empty() {
+    let doc = "<doc><x n='a'>1</x><x n=''> </x><x>3</x></doc>";
+    for (content, expected) in [
+        ("<xsl:for-each select='//x[string(@n)]'><xsl:value-of select='.'/></xsl:for-each>", "1"),
+        ("<xsl:for-each select='//x[normalize-space()]'><xsl:value-of select='.'/></xsl:for-each>", "13"),
+        ("<xsl:for-each select='//text()[normalize-space()]'><xsl:value-of select='.'/></xsl:for-each>", "13"),
+        ("<xsl:for-each select='//x[concat(@n, .) = \"a1\" or name(@n)]'><xsl:value-of select='.'/>;</xsl:for-each>", "1; ;"),
+    ] {
+        assert_eq!(read_with("", content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    // A number is a position.
+    let content = "<xsl:for-each select='//x[string-length(@n)]'><xsl:value-of select='.'/></xsl:for-each>";
+    assert_ne!(read_with("", content, doc).1, Read::Each);
+}
+
+#[test]
 fn text_nodes_comments_and_processing_instructions_are_taken_as_the_stream_is_read() {
     let doc = "<doc><?p one?><a n='1'>x<!--c1--><b>y</b> </a><!--c2--><a>z</a><?q two?></doc>";
     for (declarations, content, expected) in [
