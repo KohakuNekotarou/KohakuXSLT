@@ -119,6 +119,27 @@ fn other_stylesheets_are_read_whole() {
 }
 
 #[test]
+fn rules_of_modes_that_are_not_reached_do_not_stop_a_stream() {
+    let apply = "<xsl:apply-templates mode='s'/>";
+    // Rules of modes never applied from here, however they look (the default mode's included).
+    let others = "<xsl:template match='item' mode='s'>[<xsl:value-of select='@id'/>]</xsl:template>\
+        <xsl:template match='item[1]' mode='u'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>\
+        <xsl:template match='/'><xsl:value-of select='count(//item)'/></xsl:template>";
+    assert_eq!(both(others, apply, DOC), ("[i1][i2][i3]".to_owned(), true));
+    // A mode that a rule applied here applies in turn, by name or as the default mode: its rules may meet a cut.
+    let fine = "<xsl:template match='sec' mode='s'><xsl:apply-templates mode='u'/></xsl:template><xsl:template match='item' mode='u'><xsl:value-of select='@id'/></xsl:template>";
+    assert_eq!(both(fine, apply, DOC), ("i1i2i3".to_owned(), true));
+    for reached in [
+        "<xsl:template match='sec' mode='s'><xsl:apply-templates mode='u'/></xsl:template><xsl:template match='item[1]' mode='u'>first</xsl:template>",
+        "<xsl:template match='sec' mode='s'><b><xsl:apply-templates select='item'/></b></xsl:template><xsl:template match='item[last()]'>last</xsl:template>",
+        "<xsl:template match='sec' mode='s'><xsl:apply-templates mode='u'/></xsl:template><xsl:template match='item' mode='u'><xsl:apply-templates select='.' mode='v'/></xsl:template>\
+            <xsl:template match='item' mode='v'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>",
+    ] {
+        assert!(!both(reached, apply, DOC).1, "{reached}");
+    }
+}
+
+#[test]
 fn a_shell_that_looks_below_the_node_is_given_the_whole_node() {
     // The rule for sec reads its children (string(.)) beside xsl:apply-templates: sec is cut whole and the rule run
     // on the cut; the rest is still streamed.

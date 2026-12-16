@@ -849,8 +849,11 @@ impl Compiler {
             self.learn_stream_calls();
             snapshot_safe = self.snapshot_safe(e, true);
         }
+        // A mode it applies that cannot be told: taken as not safe.
+        let applies = if snapshot_safe { self.applied_modes(e) } else { None };
+        let snapshot_safe = snapshot_safe && applies.is_some();
         let shell = if snapshot_safe { self.shell(e) } else { None };
-        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell })
+        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell, applies: applies.unwrap_or_default() })
     }
 
     /// xsl:context-item (section 10.1.4): use (required, optional, absent; a template rule's only required, XTSE0020)

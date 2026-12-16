@@ -473,6 +473,36 @@ impl Compiler {
         self.node_within_calling(c, reach, false)
     }
 
+    /// The modes the xsl:apply-templates under e name, as their places in the tables (ModeRef::Mode), or None when
+    /// one cannot be told. #current is the mode the template is applied in, so it names none.
+    pub(super) fn applied_modes(&mut self, e: u32) -> Option<Vec<usize>> {
+        let mut modes = Vec::new();
+        let mut stack = vec![e];
+        while let Some(n) = stack.pop() {
+            for c in self.children(n) {
+                if self.doc.kind_of(c) != NodeKind::Element {
+                    continue;
+                }
+                stack.push(c);
+                if self.name(c) != (XSLT_NAMESPACE, "apply-templates") {
+                    continue;
+                }
+                let text = self.attribute(c, "mode").map(|v| v.trim_matches(xmlchars::is_whitespace).to_owned());
+                let named = match text.as_deref() {
+                    None | Some("#default") => self.default_mode(c).ok()?,
+                    Some("#current") => continue,
+                    Some("#unnamed") => 0,
+                    Some(q) => {
+                        let name = self.qname(c, q).ok()?;
+                        self.mode_index(name)
+                    }
+                };
+                modes.push(*self.mode_ids.get(named)?);
+            }
+        }
+        Some(modes)
+    }
+
     /// node_within, where the functions and attribute sets StreamCalls has may be called and used when calling says
     /// so (the ones that stream at snapshot reach, the Spine ones at any).
     fn node_within_calling(&self, c: u32, reach: Reach, calling: bool) -> bool {
@@ -921,13 +951,34 @@ fn pass_over(cursor: &mut StreamCursor<'_>, unreadable: Unreadable<'_>) -> R {
 type Unreadable<'a> = &'a dyn Fn(String) -> XPathError;
 
 impl Transformer {
-    /// Whether templates applied in mode can be applied as the stream is read: every pattern of the stylesheet is
-    /// motionless and every template rule's template snapshot_safe (a rule applied to a cut, in this mode or
-    /// another, sees the cut alone), and the mode neither checks for rules that clash nor validates.
+    /// Whether templates applied in mode can be applied as the stream is read: every pattern of the mode, and of the
+    /// modes its rules apply in turn (Template::applies, again and again), is motionless and every such rule's
+    /// template snapshot_safe (a rule applied to a cut, in this mode or another, sees the cut alone), and none of
+    /// these modes checks for rules that clash or validates.
     pub(super) fn streamable_mode(&self, mode: usize) -> bool {
         let s = &self.stylesheet;
-        let m = &s.modes[mode];
-        !m.typed && !m.fail_on_multiple && !m.warn_on_multiple && !m.warn_on_no_match && s.rules.iter().all(|r| r.motionless && s.templates[r.template].snapshot_safe)
+        let mut modes = vec![mode];
+        let mut next = 0;
+        while let Some(&m) = modes.get(next) {
+            next += 1;
+            let m = &s.modes[m];
+            if m.typed || m.fail_on_multiple || m.warn_on_multiple || m.warn_on_no_match {
+                return false;
+            }
+            for &r in &m.rules {
+                let rule = &s.rules[r];
+                let template = &s.templates[rule.template];
+                if !rule.motionless || !template.snapshot_safe {
+                    return false;
+                }
+                for &a in &template.applies {
+                    if !modes.contains(&a) {
+                        modes.push(a);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Templates applied in mode to the node the cursor's last step started (the document node or an element),

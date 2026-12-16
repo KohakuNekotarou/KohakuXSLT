@@ -115,6 +115,9 @@ pub(crate) struct Template {
     pub snapshot_safe: bool,
     /// Some when its body only wraps the processing of the node's children (stream_modes::Shell).
     pub shell: Option<super::stream_modes::Shell>,
+    /// When snapshot_safe: the modes its xsl:apply-templates name (stream_modes::Compiler::applied_modes), which a
+    /// rule applied to a cut applies in turn.
+    pub applies: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
