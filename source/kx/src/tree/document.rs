@@ -245,31 +245,32 @@ impl Document {
     pub const NONE: u32 = u32::MAX;
 
     /// A copy of the document as it is: a document of its own (a new number; its IDs found afresh), with room made
-    /// for as many more nodes, attributes and bytes of text.
-    pub(crate) fn copy_with_room(&self, nodes: usize, attributes: usize, text: usize) -> Document {
-        fn with_room<T: Clone>(v: &[T], more: usize) -> Vec<T> {
-            let mut out = Vec::with_capacity(v.len() + more);
+    /// for as many more nodes, attributes and bytes of text, made in spare's buffers when one is given (a document no
+    /// longer used, whose parts are all replaced).
+    pub(crate) fn copy_into(&self, spare: Option<Document>, nodes: usize, attributes: usize, text: usize) -> Document {
+        fn refill<T: Clone>(out: &mut Vec<T>, v: &[T], more: usize) {
+            out.clear();
+            out.reserve_exact(v.len() + more);
             out.extend_from_slice(v);
-            out
         }
-        let mut text_copy = String::with_capacity(self.text.len() + text);
-        text_copy.push_str(&self.text);
-        Document {
-            number: new_document_number(),
-            base_uri: self.base_uri.clone(),
-            document_uri: self.document_uri.clone(),
-            names: self.names.clone(),
-            nodes: with_room(&self.nodes, nodes),
-            attributes: with_room(&self.attributes, attributes),
-            namespaces: self.namespaces.clone(),
-            text: text_copy,
-            unescaped: self.unescaped.clone(),
-            ids: OnceLock::new(),
-            entity_bases: self.entity_bases.clone(),
-            lines: self.lines.clone(),
-            unparsed_entities: self.unparsed_entities.clone(),
-            streamed: self.streamed.clone(),
-        }
+        let mut d = spare.unwrap_or_else(Document::new);
+        d.number = new_document_number();
+        d.base_uri.clone_from(&self.base_uri);
+        d.document_uri.clone_from(&self.document_uri);
+        d.names = self.names.clone();
+        refill(&mut d.nodes, &self.nodes, nodes);
+        refill(&mut d.attributes, &self.attributes, attributes);
+        refill(&mut d.namespaces, &self.namespaces, 0);
+        d.text.clear();
+        d.text.reserve_exact(self.text.len() + text);
+        d.text.push_str(&self.text);
+        refill(&mut d.unescaped, &self.unescaped, 0);
+        d.ids = OnceLock::new();
+        d.entity_bases.clone_from(&self.entity_bases);
+        refill(&mut d.lines, &self.lines, 0);
+        d.unparsed_entities.clone_from(&self.unparsed_entities);
+        d.streamed.clone_from(&self.streamed);
+        d
     }
 
     pub(crate) fn new() -> Self {

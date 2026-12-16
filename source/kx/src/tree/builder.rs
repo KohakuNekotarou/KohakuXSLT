@@ -36,6 +36,28 @@ pub(crate) struct Leftovers {
     text: usize,
 }
 
+/// What the spines of a stream (tree::stream) leave for the next ones: documents and open lists no longer used,
+/// a few, whose buffers the next copies are made in.
+#[derive(Default)]
+pub(crate) struct SpineSpare {
+    docs: Vec<Document>,
+    opens: Vec<Vec<Open>>,
+}
+
+/// The most documents and open lists a SpineSpare keeps: as many as spines are held at once in most streams (a node's
+/// and its children's).
+const SPARE_SPINES: usize = 8;
+
+impl SpineSpare {
+    /// Keeps doc's buffers for a next spine while they are small and few (a spine much larger than the next is let
+    /// go).
+    pub(crate) fn keep(&mut self, doc: Document) {
+        if self.docs.len() < SPARE_SPINES && doc.nodes.capacity() <= ROOM_NODES && doc.attributes.capacity() <= ROOM_NODES && doc.text.capacity() <= ROOM_BYTES {
+            self.docs.push(doc);
+        }
+    }
+}
+
 /// The largest sizes Leftovers passes on as room to make (larger trees are not taken for the next one's shape), and
 /// the largest work buffer kept.
 const ROOM_NODES: usize = 4096;
@@ -149,29 +171,39 @@ impl TreeBuilder {
         self.doc
     }
 
-    /// A copy of the builder as it is, its document a document of its own, with memo (whose codes must hold in its
-    /// names, as with_names_memo says).
-    pub(crate) fn fork(&self, memo: Option<NameMemo>) -> Self {
-        self.fork_with_room(memo, 0, 0, 0)
-    }
-
-    /// TreeBuilder::fork, its document with room for as many more nodes, attributes and bytes of text
-    /// (Document::copy_with_room).
-    pub(crate) fn fork_with_room(&self, memo: Option<NameMemo>, nodes: usize, attributes: usize, text: usize) -> Self {
+    /// A copy of the builder as it is, its document a document of its own (Document::copy_into: with room for as many
+    /// more nodes, attributes and bytes of text, made in spare's buffers when it has some), with memo (whose codes
+    /// must hold in its names, as with_names_memo says).
+    pub(crate) fn fork_into(&self, spare: &mut SpineSpare, memo: Option<NameMemo>, nodes: usize, attributes: usize, text: usize) -> Self {
+        let mut open = spare.opens.pop().unwrap_or_default();
+        open.reserve_exact(self.open.len() + nodes);
+        open.extend_from_slice(&self.open);
         Self {
-            doc: self.doc.copy_with_room(nodes, attributes, text),
+            doc: self.doc.copy_into(spare.docs.pop(), nodes, attributes, text),
             memo,
-            open: {
-                let mut open = Vec::with_capacity(self.open.len() + nodes);
-                open.extend_from_slice(&self.open);
-                open
-            },
+            open,
             pending_text: self.pending_text.clone(),
             pending_marks: self.pending_marks.clone(),
             held_space: self.held_space.clone(),
             too_large: self.too_large,
             next_line: self.next_line,
         }
+    }
+
+    /// Gives spare the open list's buffer, when it is small, for the next fork_into: the builder is done with it.
+    pub(crate) fn leave_open(&mut self, spare: &mut SpineSpare) {
+        if spare.opens.len() < SPARE_SPINES && self.open.capacity() <= ROOM_NODES {
+            let mut open = std::mem::take(&mut self.open);
+            open.clear();
+            spare.opens.push(open);
+        }
+    }
+
+    /// Gives spare the builder's document and open list, when they are small, for the next fork_into: the builder is
+    /// done with.
+    pub(crate) fn leave(mut self, spare: &mut SpineSpare) {
+        self.leave_open(spare);
+        spare.keep(self.doc);
     }
 
     /// Whether the document's names are the table names (not a copy).

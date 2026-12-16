@@ -778,6 +778,17 @@ impl Transformer {
     /// at position among its siblings, as the stream is read; the cursor is left at its end.
     pub(super) fn stream_node(&self, cursor: &mut StreamCursor<'_>, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        let result = self.stream_spine(cursor, spine.clone(), mode, position, ctx, out, unreadable);
+        // Done with the node: its spine goes back to the cursor for the next one's buffers.
+        if matches!(&ctx.item, Some(Item::Node(n)) if Arc::ptr_eq(&n.doc, &spine.doc)) {
+            ctx.item = None;
+        }
+        cursor.recycle(spine);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_spine(&self, cursor: &mut StreamCursor<'_>, spine: NodeRef, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let item = Item::Node(spine.clone());
         (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), position, 0);
         let s = &self.stylesheet;
@@ -875,13 +886,18 @@ impl Transformer {
     #[allow(clippy::too_many_arguments)]
     fn stream_selected(&self, cursor: &mut StreamCursor<'_>, mode: usize, depth: usize, select: &Expr, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let mut position = 0;
-        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+        loop {
+            // The last node's spine is let go before the step, so that the cursor can reuse it.
+            ctx.item = None;
+            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+                break;
+            };
             ctx.dc.tick()?;
             if step != StreamStep::StartElement || cursor.depth() != depth {
                 continue;
             }
-            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
-            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            let root = NodeRef::root(&cursor.spine().map_err(|e| unreadable(e.describe()))?.doc);
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(root)), 1, 1);
             if self.eval(select, ctx)?.is_empty() {
                 pass_over(cursor, unreadable)?;
                 continue;
@@ -930,6 +946,8 @@ impl Transformer {
     fn streaming_children(&self, cursor: &mut StreamCursor<'_>, mode: usize, offset: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let mut position = offset;
         loop {
+            // The last child's spine is let go before the step, so that the cursor can reuse it.
+            ctx.item = None;
             let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
                 return Err(unreadable("the document ends inside an element".to_owned()));
             };

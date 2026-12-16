@@ -226,6 +226,51 @@ fn cuts_one_after_another_of_other_shapes_are_whole() {
 }
 
 #[test]
+fn spines_let_go_lend_their_buffers_and_spines_kept_stay_whole() {
+    // A spine nothing holds at the next step, or given back, lends its buffers to the next spines; one still held is
+    // left as it is. Each spine, whether kept to the end, given back or let go, has its ancestors and attributes.
+    let mut text = String::from("<r a=\"1\">");
+    for i in 0..30 {
+        let attributes: String = (0..i % 4).map(|a| format!(" b{a}=\"{}\"", "w".repeat(i + a))).collect();
+        text.push_str(&format!("<item{attributes}><c>{}</c><d e=\"{i}\"/>t{i}</item>", "z".repeat(i)));
+    }
+    text.push_str("</r>");
+    let options = ParseOptions::default();
+    let tree = parse_document(text.as_bytes(), &options).expect("parses");
+    let ancestors_of = |n: &NodeRef| -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        let mut at = Some(n.clone());
+        while let Some(node) = at {
+            out.push(dump(&node).into_iter().take(1).collect());
+            at = node.parent();
+        }
+        out
+    };
+    let mut cursor = StreamCursor::new(XmlPull::from_str(&text, &options));
+    let mut kept = Vec::new();
+    let mut steps = 0;
+    while let Some(step) = cursor.next_step().unwrap() {
+        if step == StreamStep::EndElement || step == StreamStep::EndDocument {
+            continue;
+        }
+        let spine = cursor.spine().unwrap();
+        let serial = cursor.current_serial().unwrap();
+        let expected = ancestors_of(&NodeRef::node(&tree, serial as u32));
+        assert_eq!(ancestors_of(&spine), expected, "{serial}");
+        match steps % 3 {
+            0 => kept.push((spine, expected)),
+            1 => cursor.recycle(spine),
+            _ => drop(spine),
+        }
+        steps += 1;
+    }
+    assert!(steps > 100);
+    for (spine, expected) in &kept {
+        assert_eq!(&ancestors_of(spine), expected);
+    }
+}
+
+#[test]
 fn a_parentless_copy_keeps_the_base_uri_its_parent_gave() {
     let options = options();
     let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));

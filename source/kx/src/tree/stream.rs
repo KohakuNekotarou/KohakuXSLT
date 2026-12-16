@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use super::builder::{Leftovers, NameMemo, TreeBuilder};
+use super::builder::{Leftovers, NameMemo, SpineSpare, TreeBuilder};
 use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document_number};
 use crate::core::error::XmlError;
 use crate::core::uri::resolve_reference;
@@ -95,6 +95,11 @@ pub struct StreamCursor<'a> {
     cut_serials: usize,
     /// Lists of attributes of elements gone, emptied, for the next elements.
     spare_attributes: Vec<Vec<(OwnedName, String, u8)>>,
+    /// What spines no longer held left (StreamCursor::recycle): their buffers, for the next spines'; the boxes
+    /// of their identities (Document::streamed) are kept as boxes.
+    spine_spare: SpineSpare,
+    #[allow(clippy::vec_box)]
+    spare_identities: Vec<Box<StreamIdentity>>,
 }
 
 /// The most serials a cut makes room for at its start, and the most spare lists of attributes kept.
@@ -138,6 +143,8 @@ impl<'a> StreamCursor<'a> {
             cut_leftovers: Leftovers::default(),
             cut_serials: 0,
             spare_attributes: Vec::new(),
+            spine_spare: SpineSpare::default(),
+            spare_identities: Vec::new(),
         }
     }
 
@@ -229,7 +236,9 @@ impl<'a> StreamCursor<'a> {
         if let Some((Leaf::Text(text) | Leaf::Comment(text), _)) = self.leaf.take() {
             self.pull.recycle(text);
         }
-        self.spine = None;
+        if let Some(spine) = self.spine.take() {
+            self.recycle(spine);
+        }
         let mut line = 0;
         let step = loop {
             let Some(event) = self.event()? else {
@@ -372,12 +381,37 @@ impl<'a> StreamCursor<'a> {
             serials.push(*serial);
         }
         b.flush();
+        b.leave_open(&mut self.spine_spare);
         let mut doc = self.done(b);
         let last = (doc.nodes.len() - 1) as u32;
-        doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials }));
+        doc.streamed = Some(match self.spare_identities.pop() {
+            Some(mut identity) => {
+                *identity = StreamIdentity { stream: self.stream, serials };
+                identity
+            }
+            None => Box::new(StreamIdentity { stream: self.stream, serials }),
+        });
         let node = NodeRef::node(&Arc::new(doc), last);
         self.spine = Some(node.clone());
         Ok(node)
+    }
+
+    /// Takes the buffers of a spine of this stream for the next spine when nothing else holds it (Arc::try_unwrap):
+    /// the step's own, let go at the next step, or one its user is done with.
+    pub fn recycle(&mut self, spine: NodeRef) {
+        if spine.doc.streamed.as_ref().is_none_or(|s| s.stream != self.stream) {
+            return;
+        }
+        let Ok(mut doc) = Arc::try_unwrap(spine.doc) else {
+            return;
+        };
+        if let Some(identity) = doc.streamed.take()
+            && identity.serials.capacity() <= ROOM_SERIALS
+            && self.spare_identities.len() < SPARE_LISTS
+        {
+            self.spare_identities.push(identity);
+        }
+        self.spine_spare.keep(doc);
     }
 
     /// A builder holding the document node and the first ancestors elements of the spine, with their serials, the
@@ -395,7 +429,9 @@ impl<'a> StreamCursor<'a> {
             }
             held += 1;
         }
-        self.prefixes.truncate(held);
+        for p in self.prefixes.drain(held..) {
+            p.builder.leave(&mut self.spine_spare);
+        }
         // A copy of a start has room for what the spine adds to it: the elements past the start's (with the spine's
         // last element), their attributes, and the characters of these and of a leaf.
         let room = |c: &Self, from: usize| {
@@ -410,23 +446,19 @@ impl<'a> StreamCursor<'a> {
             }
             (nodes, attributes, text)
         };
-        let with_room = |serials: &[u64], more: usize| {
-            let mut out = Vec::with_capacity(serials.len() + more);
-            out.extend_from_slice(serials);
-            out
-        };
-        if let Some(p) = self.prefixes.last()
-            && p.depth == ancestors
-        {
-            let (nodes, attributes, text) = room(self, p.depth);
-            let b = p.builder.fork_with_room(Some(std::mem::take(&mut self.memo)), nodes, attributes, text);
-            return (b, with_room(&p.serials, nodes));
-        }
+        // The start to copy: one holding all the ancestors, or the deepest holding some of them.
         let (mut b, mut serials, from) = match self.prefixes.last() {
             Some(p) => {
                 let (nodes, attributes, text) = room(self, p.depth);
-                let b = p.builder.fork_with_room(Some(std::mem::take(&mut self.memo)), nodes, attributes, text);
-                (b, with_room(&p.serials, nodes), p.depth)
+                let b = p.builder.fork_into(&mut self.spine_spare, Some(std::mem::take(&mut self.memo)), nodes, attributes, text);
+                let mut serials = self.spare_identities.last_mut().map(|i| std::mem::take(&mut i.serials)).unwrap_or_default();
+                serials.clear();
+                serials.reserve_exact(p.serials.len() + nodes);
+                serials.extend_from_slice(&p.serials);
+                if p.depth == ancestors {
+                    return (b, serials);
+                }
+                (b, serials, p.depth)
             }
             None => {
                 let mut b = self.keeping_builder();
@@ -438,7 +470,7 @@ impl<'a> StreamCursor<'a> {
             start(&mut b, e, &e.declared);
             serials.push(e.serial);
         }
-        self.prefixes.push(SpinePrefix { depth: ancestors, last: serial_at(self, ancestors), builder: b.fork(None), serials: serials.clone() });
+        self.prefixes.push(SpinePrefix { depth: ancestors, last: serial_at(self, ancestors), builder: b.fork_into(&mut self.spine_spare, None, 0, 0, 0), serials: serials.clone() });
         (b, serials)
     }
 
