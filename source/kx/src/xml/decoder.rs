@@ -231,6 +231,23 @@ impl Default for LineCounter {
 
 impl LineCounter {
     pub fn feed(&mut self, text: &[u8]) {
+        let chars = |t: &[u8]| t.iter().filter(|&&c| c & 0xC0 != 0x80).count() as u32;
+        if !text.contains(&b'\r') {
+            // The usual text, counted a whole piece at a time.
+            match text.iter().rposition(|&c| c == b'\n') {
+                None => self.column += chars(text),
+                Some(last) => {
+                    let newlines = text.iter().filter(|&&c| c == b'\n').count() as u32;
+                    // A line end split as CR | LF between two pieces is one line end.
+                    self.line += newlines - u32::from(self.cr && text[0] == b'\n');
+                    self.column = 1 + chars(&text[last + 1..]);
+                }
+            }
+            if !text.is_empty() {
+                self.cr = false;
+            }
+            return;
+        }
         for &c in text {
             if c == b'\n' {
                 if !self.cr {

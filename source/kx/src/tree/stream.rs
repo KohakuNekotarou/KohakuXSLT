@@ -169,7 +169,7 @@ impl<'a> StreamCursor<'a> {
 
     /// The local name of the innermost open element, if any.
     pub fn local_name(&self) -> Option<&str> {
-        self.open.last().map(|e| e.name.local.as_str())
+        self.open.last().map(|e| &*e.name.local)
     }
 
     /// The names of the open elements, the document element's first: after an element's start step, the last is
@@ -401,7 +401,7 @@ impl<'a> StreamCursor<'a> {
             if let Some(uri) = &e.entity_base {
                 base.clone_from(uri);
             }
-            if let Some((_, value, _)) = e.attributes.iter().find(|(a, _, _)| a.uri == XML_NAMESPACE && a.local == "base") {
+            if let Some((_, value, _)) = e.attributes.iter().find(|(a, _, _)| *a.uri == *XML_NAMESPACE && &*a.local == "base") {
                 base = resolve_reference(value, &base).unwrap_or(base);
             }
         }

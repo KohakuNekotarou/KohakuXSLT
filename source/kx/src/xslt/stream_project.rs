@@ -482,9 +482,9 @@ fn passing(name: &NameMatcher, open: &[&OwnedName]) -> u128 {
     for (i, e) in open.iter().enumerate() {
         let passes = match name.mode {
             NameMode::Any => true,
-            NameMode::Exact => e.local == name.local && e.uri == name.uri,
-            NameMode::AnyLocal => e.uri == name.uri,
-            NameMode::AnyUri => e.local == name.local,
+            NameMode::Exact => *e.local == *name.local && *e.uri == *name.uri,
+            NameMode::AnyLocal => *e.uri == *name.uri,
+            NameMode::AnyUri => *e.local == *name.local,
         };
         if passes {
             bits |= 1u128 << (i + 1);
