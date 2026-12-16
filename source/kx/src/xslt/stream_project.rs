@@ -133,6 +133,9 @@ pub(crate) struct Projection {
     /// Whether the content applies templates: the nodes it applies them to are the projection's, so every template
     /// rule must look no further than a snapshot of its node (Transformer::streamable_mode, for every mode).
     pub(super) applies: bool,
+    /// The kinds of leaf of which the first in the document is kept (head(//text()) and the like), with its
+    /// ancestors: one of each kind, so that no two kept text nodes are siblings with nothing kept between them.
+    first_leaves: Vec<StreamStep>,
 }
 
 impl Compiler {
@@ -146,7 +149,14 @@ impl Compiler {
         let mut paths = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let mut locals = Some(Vec::new());
-        for (at, Target { text, local, .. }) in found {
+        let mut first_leaves = Vec::new();
+        for (at, Target { text, local, leaf, .. }) in found {
+            if let Some((leaf, _)) = leaf {
+                if !first_leaves.contains(&leaf) {
+                    first_leaves.push(leaf);
+                }
+                continue;
+            }
             match (&mut locals, local) {
                 (Some(list), Some(l)) if !list.contains(&l) => list.push(l),
                 (_, Some(_)) => {}
@@ -161,7 +171,7 @@ impl Compiler {
             }
             seen.push(text);
         }
-        Ok(Some(Projection { paths, locals, applies: self.applies_under(e) }))
+        Ok(Some(Projection { paths, locals, applies: self.applies_under(e), first_leaves }))
     }
 
     /// Whether a node of the content (and all under it) evaluates the same on the projection, the paths it reads
@@ -362,6 +372,15 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
             if fn_namespace && matches!(local, "document-uri" | "base-uri") && ast.children.iter().all(|c| matches!(c.kind, AstKind::ContextItem | AstKind::Root)) {
                 return true;
             }
+            // The first text node, comment or processing instruction of the document: kept, with its ancestors.
+            if fn_namespace
+                && local == "head"
+                && let [path] = &ast.children[..]
+                && let Some(Target { leaf: Some((leaf, true)), .. }) = leaf_path("", path)
+            {
+                paths.push(Target { text: String::new(), local: None, leaf: Some((leaf, true)), spines: None });
+                return true;
+            }
             if fn_namespace && (OUTSIDE.contains(&local) || (ast.children.is_empty() && (CONTEXT_DEFAULT.contains(&local) || NAMING.contains(&local))) || (local == "lang" && ast.children.len() == 1)) {
                 return false;
             }
@@ -445,6 +464,7 @@ impl Transformer {
     /// document.
     pub(super) fn project(&self, cursor: &mut StreamCursor<'_>, projection: &Projection, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<Arc<Document>, XPathError> {
         let mut projector = Projector::new(cursor);
+        let mut first = projection.first_leaves.clone();
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             ctx.dc.tick()?;
             match step {
@@ -468,6 +488,23 @@ impl Transformer {
                     }
                 }
                 StreamStep::EndElement => projector.ended(cursor),
+                StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction if !first.is_empty() => {
+                    let Some(i) = first.iter().position(|l| *l == step) else {
+                        continue;
+                    };
+                    // A text node that whitespace stripping removes is not there: the next one is the first.
+                    if step == StreamStep::Text && cursor.leaf_text().is_some_and(|t| t.chars().all(xmlchars::is_whitespace)) {
+                        let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+                        let count = spine.doc.node_count();
+                        let kept = ctx.dc.filtered(spine.doc.clone()).node_count() == count;
+                        cursor.recycle(spine);
+                        if !kept {
+                            continue;
+                        }
+                    }
+                    projector.keep_leaf(cursor).map_err(|e| unreadable(e.describe()))?;
+                    first.swap_remove(i);
+                }
                 _ => {}
             }
         }

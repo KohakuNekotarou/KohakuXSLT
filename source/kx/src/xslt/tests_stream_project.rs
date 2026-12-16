@@ -291,6 +291,22 @@ fn aggregates_over_leaves_are_folded_at_each_leaf() {
 }
 
 #[test]
+fn the_first_leaf_of_a_kind_is_kept_in_the_projection() {
+    let doc = "<?p0 z?><!--c0-->\n<doc>\n <a>7<b>y</b><!--c--></a>8\n <c> </c><?p x?>\n</doc>";
+    for (declarations, content, expected) in [
+        ("", "<xsl:value-of select='string-length(head(//text()))'/>", "2"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:value-of select='head(//text())'/>", "7"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:value-of select='head(//text())/../name(), count(head(//text())/ancestor::*)'/>", "a 2"),
+        ("", "<out><xsl:attribute name='a' select='1, head(//comment()), head(//processing-instruction())'/></out>", "<out a=\"1 c0 z\"/>"),
+        // An element kept whole may hold the first: a later one is kept too, and head() still gives the first.
+        ("<xsl:strip-space elements='*'/>", "<xsl:value-of select='head(//text()), count(//a/b)'/>", "7 1"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:value-of select='head(//text()), //b'/>", "7 y"),
+    ] {
+        assert_eq!(read_with(declarations, content, doc), (expected.to_owned(), Read::Projected), "{content}");
+    }
+}
+
+#[test]
 fn other_aggregates_are_projected_or_read_whole() {
     for (content, read) in [
         // Beside a path that is not folded.

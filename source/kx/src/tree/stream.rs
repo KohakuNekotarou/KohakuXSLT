@@ -658,6 +658,21 @@ impl Projector {
         Ok(())
     }
 
+    /// The leaf the cursor's last step read (a text node, comment or processing instruction) kept, with its
+    /// ancestors not yet in the tree.
+    pub fn keep_leaf(&mut self, cursor: &StreamCursor<'_>) -> Result<(), XmlError> {
+        let Some((leaf, _)) = &cursor.leaf else {
+            return Err(unexpected("a leaf kept that has not just been read"));
+        };
+        let own = cursor.open.len();
+        for e in &cursor.open[self.opened.min(own)..own] {
+            start(&mut self.b, e, &e.declared);
+        }
+        self.opened = self.opened.max(own);
+        add_leaf(&mut self.b, leaf);
+        Ok(())
+    }
+
     /// The ancestors of the element the cursor's last step started that are not yet in the tree started in it.
     fn open_ancestors(&mut self, cursor: &StreamCursor<'_>) {
         let own = cursor.open.len().saturating_sub(1);
