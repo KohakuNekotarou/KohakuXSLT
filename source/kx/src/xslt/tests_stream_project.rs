@@ -139,7 +139,6 @@ fn other_contents_are_read_whole() {
         "<xsl:value-of select='generate-id(doc) = generate-id(doc)'/>",
         "<xsl:value-of select='path(doc/sec[2])'/>",
         "<xsl:value-of select='root(doc) is /'/>",
-        "<xsl:value-of select='count(doc/sec | doc/other)'/>",
         "<xsl:value-of select='doc/sec[1] is doc/sec[1]'/>",
         // Beside, or up to what is not kept whole.
         "<xsl:value-of select='count(doc/sec/preceding-sibling::*)'/>",
@@ -452,5 +451,29 @@ fn a_path_up_may_end_in_the_name_of_where_it_went() {
     // Not a name: the parent's value, or the name of a node beside.
     for content in ["<xsl:for-each select='//item'><xsl:value-of select='../string()'/></xsl:for-each>", "<xsl:for-each select='//item'><xsl:value-of select='../preceding-sibling::*[1]/name()'/></xsl:for-each>"] {
         assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
+    }
+}
+
+#[test]
+fn unions_intersections_and_differences_of_paths_down_are_read_from_a_projection() {
+    let other = "<xsl:variable name='x'><item id='z'/></xsl:variable>";
+    let with_other = format!("{other}<xsl:value-of select='count(//item union $x/item)'/>");
+    let without_other = format!("{other}<xsl:value-of select='count((//item union $x/item) except $x/item)'/>");
+    for (content, expected) in [
+        ("<xsl:value-of select='string-join((doc/sec/item union //note/item)/@id, \",\")'/>", "i1,i2,i3,i4"),
+        ("<xsl:value-of select='string-join((//note/item | doc/sec/item)/@id, \",\")'/>", "i1,i2,i3,i4"),
+        ("<xsl:value-of select='(//item[b] | doc/other)/name()'/>", "item other"),
+        ("<xsl:value-of select='count(doc/sec | doc/other)'/>", "3"),
+        ("<xsl:value-of select='count(//item except //note/item)'/>", "3"),
+        ("<xsl:value-of select='(//item intersect doc/sec/item)/@id'/>", "i1 i2 i3"),
+        ("<xsl:value-of select='sum((doc/sec/item union doc/sec/note/item)/string-length(.))'/>", "10"),
+        (with_other.as_str(), "5"),
+        (without_other.as_str(), "4"),
+    ] {
+        assert_eq!(both(content), (expected.to_owned(), true), "{content}");
+    }
+    // Comparing nodes still reads the document whole, as does a union with the document node.
+    for content in ["<xsl:value-of select='//item[1] is //item[1]'/>", "<xsl:value-of select='count(/ | //item)'/>"] {
+        assert!(!both(content).1, "{content}");
     }
 }

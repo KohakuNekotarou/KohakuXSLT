@@ -14,7 +14,8 @@
 //!   subtree and its ancestors' names and attributes (stream_modes::within, Reach::Snapshot);
 //! - nothing else looks at the document node (".", "/", the functions that default to the context item) and nothing
 //!   tells the projection from the document (root, generate-id, path, base-uri and the like: stream_modes::OUTSIDE;
-//!   union, intersect, except, is, << and >>, which could meet nodes of other trees, are left out);
+//!   is, << and >> are left out; union, intersect and except are not, as each operand selects within the
+//!   projection, which keeps the nodes of the document it holds in their order, or does not look at the document);
 //! - the instructions are ones that only evaluate expressions and build results (no template rules, no named
 //!   templates, no attribute sets, no keys).
 //!
@@ -223,9 +224,9 @@ fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> b
         | AstKind::NamedFunctionRef
         | AstKind::Arguments
         | AstKind::InlineFunction
-        | AstKind::Union
-        | AstKind::IntersectExcept
         | AstKind::NodeCompare => false,
+        // union, intersect and except of what the operands select: the projection holds the nodes each selects, in
+        // the document's order, so the result has the same nodes in the same order (the default arm).
         AstKind::FunctionCall => {
             // A stylesheet function's body looks no further than a cut from what it is given: the projection holds
             // that of what its arguments select.
