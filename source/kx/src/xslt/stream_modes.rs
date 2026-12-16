@@ -140,6 +140,9 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
         // (an upward path gives nodes) is asked.
         AstKind::If => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, i == 0 || bare_up, calls)),
         AstKind::Sequence | AstKind::Union | AstKind::IntersectExcept => ast.children.iter().all(|c| within_calling(c, reach, bare_up, calls)),
+        // is, << and >> ask only which node each operand is and where it stands, which a spine holds of an ancestor:
+        // an operand may end in an upward step.
+        AstKind::NodeCompare => ast.children.iter().all(|c| within_calling(c, reach, true, calls)),
         // An operand whose items the next one only names may end in an upward step.
         AstKind::SimpleMap => map_within(ast, 0, reach, bare_up, calls),
         _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),

@@ -326,6 +326,9 @@ fn a_for_each_over_a_path_down_runs_on_each_item_as_it_is_read() {
         ("<xsl:for-each select='doc/sec'><xsl:for-each select='item'><xsl:sort select='@id' order='descending'/><xsl:value-of select='@id'/></xsl:for-each>;</xsl:for-each>", "i2i1;i3;"),
         ("<xsl:for-each select='doc/none'><x/></xsl:for-each><end/>", "<end/>"),
         ("<xsl:for-each select='doc/sec/item[position() = 1]'><xsl:value-of select='@id'/></xsl:for-each>", "i1i3"),
+        // is, << and >> may have an upward step for an operand: they ask only which node it is and where.
+        ("<xsl:for-each select='doc/sec'><xsl:value-of select='*[.. is current()]/@id'/>;</xsl:for-each>", "i1 i2;i3;"),
+        ("<xsl:for-each select='//item'><xsl:value-of select='.. is ancestor::sec, ancestor::doc &lt;&lt; ., b &gt;&gt; ..'/>;</xsl:for-each>", "true true;true true true;true true;false true;"),
     ] {
         assert_eq!(read_with("", content, DOC), (expected.to_owned(), Read::Each), "{content}");
     }
