@@ -410,6 +410,7 @@ impl Transformer {
         let options = ParseOptions { base_uri: absolute.to_owned(), decoder: resources.decoder.clone(), resolver: Some(resolver), stop: ctx.dc.stop_hook(), ..ParseOptions::default() };
         let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), &options).map_err(|e| unreadable(e.describe()))?;
         let mut cursor = StreamCursor::new(pull);
+        cursor.set_document_uri(absolute);
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
         let result = work(self, &mut cursor, ctx, &unreadable);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;

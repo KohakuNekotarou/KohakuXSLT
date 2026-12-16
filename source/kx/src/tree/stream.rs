@@ -72,6 +72,8 @@ pub struct StreamCursor<'a> {
     /// The stream's number: from the same count as documents' numbers, so it orders the stream among documents.
     stream: u64,
     base_uri: String,
+    /// The document-uri of the document read (set_document_uri): every tree made from the stream has it.
+    document_uri: String,
     /// An event read ahead (after a run of character data or a processing instruction).
     ahead: Option<XmlEvent>,
     open: Vec<OpenElement>,
@@ -125,11 +127,17 @@ fn unexpected(what: &str) -> XmlError {
 }
 
 impl<'a> StreamCursor<'a> {
+    /// Makes uri the document-uri property of the trees made from the stream (that of the document read whole).
+    pub fn set_document_uri(&mut self, uri: &str) {
+        uri.clone_into(&mut self.document_uri);
+    }
+
     pub fn new(pull: XmlPull<'a>) -> Self {
         Self {
             pull,
             stream: new_document_number(),
             base_uri: String::new(),
+            document_uri: String::new(),
             ahead: None,
             open: Vec::new(),
             closed: None,
@@ -463,6 +471,7 @@ impl<'a> StreamCursor<'a> {
             None => {
                 let mut b = self.keeping_builder();
                 b.start_document(&self.base_uri);
+                b.set_document_uri(&self.document_uri);
                 (b, vec![0], 0)
             }
         };
@@ -529,6 +538,7 @@ impl<'a> StreamCursor<'a> {
         let whole_document = matches!(step, StreamStep::StartDocument | StreamStep::EndDocument);
         if whole_document || snapshot {
             b.start_document(&self.base_uri);
+            b.set_document_uri(&self.document_uri);
             serials.push(0);
         } else {
             b.set_base_uri(&self.base_of_parent(self.leaf.is_some()));
@@ -629,6 +639,7 @@ impl Projector {
     pub fn new(cursor: &StreamCursor<'_>) -> Self {
         let mut b = cursor.builder();
         b.start_document(&cursor.base_uri);
+        b.set_document_uri(&cursor.document_uri);
         Projector { b, opened: 0 }
     }
 

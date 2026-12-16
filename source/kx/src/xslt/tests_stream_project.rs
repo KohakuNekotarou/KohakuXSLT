@@ -118,6 +118,22 @@ fn instructions_that_only_evaluate_and_build_are_run_on_the_projection() {
 }
 
 #[test]
+fn the_document_node_s_uris_are_as_in_the_whole_document() {
+    // xslt30-test si-choose-009, si-on-empty-025.
+    for (content, expected, read) in [
+        ("<xsl:choose><xsl:when test='document-uri(.) = \"x\"'><no/></xsl:when><xsl:when test='.//b'><yes/></xsl:when></xsl:choose>", "<yes/>", Read::Projected),
+        ("<xsl:value-of select='document-uri(/), base-uri(), base-uri(.), ends-with(document-uri(), \"d.xml\") and exists(doc/sec)'/>", "http://example.com/d.xml http://example.com/d.xml http://example.com/d.xml true", Read::Projected),
+        ("<xsl:value-of select='document-uri(.)'/>|<xsl:value-of select='count(//item)'/>", "http://example.com/d.xml|4", Read::Folded),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), read), "{content}");
+    }
+    // An element's, or the document-uri of what a path selects: read whole.
+    for content in ["<xsl:value-of select='base-uri(doc)'/>", "<xsl:value-of select='doc/document-uri(.)'/>", "<xsl:value-of select='doc ! base-uri()'/>"] {
+        assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
+    }
+}
+
+#[test]
 fn names_and_whitespace_are_as_in_the_whole_document() {
     let doc = "<p:doc xmlns:p='urn:p' xmlns:q='urn:q'>\n <p:x q:a='1'> 1 </p:x>\n <x/>\n <p:x xml:space='preserve'> <p:y/> </p:x>\n</p:doc>";
     assert_eq!(both_with("", "<xsl:value-of select='count(/p:doc/p:x)'/>", doc), ("2".to_owned(), true));

@@ -358,6 +358,10 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
             }
             let local = ast.name.local.as_str();
             let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
+            // The document node's own document-uri and base URI: every tree made from the stream has them.
+            if fn_namespace && matches!(local, "document-uri" | "base-uri") && ast.children.iter().all(|c| matches!(c.kind, AstKind::ContextItem | AstKind::Root)) {
+                return true;
+            }
             if fn_namespace && (OUTSIDE.contains(&local) || (ast.children.is_empty() && (CONTEXT_DEFAULT.contains(&local) || NAMING.contains(&local))) || (local == "lang" && ast.children.len() == 1)) {
                 return false;
             }
