@@ -94,7 +94,7 @@ pub(super) fn standard(ast: &Ast) -> bool {
 }
 
 /// Whether ast looks no further than reach from the context item. bare_up: a path ending in an upward step may be
-/// its whole value (it is the argument of a NAMING function).
+/// its whole value (it is the argument of a NAMING function, or what a simple map's next operand only names).
 pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
     within_calling(ast, reach, bare_up, &|_| false)
 }
@@ -123,7 +123,22 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
             ast.children.iter().all(|c| within_calling(c, reach, naming, calls))
         }
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
+        // What the expression gives is what a branch or an operand gives; of the condition, only whether it is empty
+        // (an upward path gives nodes) is asked.
+        AstKind::If => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, i == 0 || bare_up, calls)),
+        AstKind::Sequence | AstKind::Union | AstKind::IntersectExcept => ast.children.iter().all(|c| within_calling(c, reach, bare_up, calls)),
+        // An operand whose items the next one only names may end in an upward step.
+        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, named_next(ast, i, bare_up), calls)),
         _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
+    }
+}
+
+/// Whether the items operand i of a simple map gives are only named: the next operand is a call of a NAMES function
+/// with no argument (or, for the last, the map's own value may end in an upward step).
+pub(super) fn named_next(map: &Ast, i: usize, bare_up: bool) -> bool {
+    match map.children.get(i + 1) {
+        Some(next) => next.kind == AstKind::FunctionCall && next.children.is_empty() && standard(next) && matches!(next.name.prefix.as_str(), "" | "fn") && NAMES.contains(&next.name.local.as_str()),
+        None => bare_up,
     }
 }
 

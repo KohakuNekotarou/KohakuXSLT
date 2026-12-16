@@ -16,8 +16,9 @@
 //!   tells the projection from the document (root, generate-id, path, base-uri and the like: stream_modes::OUTSIDE;
 //!   is, << and >> are left out; union, intersect and except are not, as each operand selects within the
 //!   projection, which keeps the nodes of the document it holds in their order, or does not look at the document);
-//! - the instructions are ones that only evaluate expressions and build results (no template rules, no named
-//!   templates, no attribute sets, no keys).
+//! - the instructions are ones that only evaluate expressions and build results (no named templates, no attribute
+//!   sets, no keys), or apply templates to nodes such paths select, in modes whose every rule looks no further than
+//!   a snapshot of its node (as when template rules are streamed).
 //!
 //! The projection's size is that of the subtrees kept: the document's, when the paths select most of it.
 
@@ -28,7 +29,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, motionless_pattern, motionless_predicate, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, motionless_pattern, named_next, motionless_predicate, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -106,6 +107,9 @@ pub(crate) struct Projection {
     /// The local names the paths' last steps select, when every one names it: an element with another is not
     /// selected, and the paths need not be evaluated for it.
     locals: Option<Vec<String>>,
+    /// Whether the content applies templates: the nodes it applies them to are the projection's, so every template
+    /// rule must look no further than a snapshot of its node (Transformer::streamable_mode, for every mode).
+    pub(super) applies: bool,
 }
 
 impl Compiler {
@@ -134,7 +138,7 @@ impl Compiler {
             }
             seen.push(text);
         }
-        Ok(Some(Projection { paths, locals }))
+        Ok(Some(Projection { paths, locals, applies: self.applies_under(e) }))
     }
 
     /// Whether a node of the content (and all under it) evaluates the same on the projection, the paths it reads
@@ -151,8 +155,8 @@ impl Compiler {
         }
         let (uri, local) = self.name(c);
         let xslt = uri == XSLT_NAMESPACE;
-        if xslt && local == "apply-templates" && focus == Focus::Each {
-            return self.each_applies(c);
+        if xslt && local == "apply-templates" {
+            return if focus == Focus::Each { self.each_applies(c) } else { self.projected_applies(c, focus, found) };
         }
         // Groups of the items selected, or (at a streamed item) of a group's items (current-group(), held whole), as
         // on the document.
@@ -219,6 +223,19 @@ impl Compiler {
         }
     }
 
+    /// Whether an xsl:apply-templates c gives the same on the projection: it has a select (at the document node; at
+    /// an item the children are all kept) that reads the document by covered paths or stays within the item, no
+    /// parameters and no sort, and its mode is named (not #current). The rules it may apply must each look no
+    /// further than a snapshot of the node, which is checked when the document is read (Projection::applies).
+    fn projected_applies(&self, c: u32, focus: Focus, found: &mut Vec<(u32, Target)>) -> bool {
+        self.attribute(c, "mode").is_none_or(|m| m.trim_matches(xmlchars::is_whitespace) != "#current")
+            && self.children(c).into_iter().all(|x| self.blank(x))
+            && match self.attribute(c, "select") {
+                None => focus != Focus::Document,
+                Some(v) => parse_xpath(v).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
+            }
+    }
+
     /// Whether an expression written at e evaluates the same on the projection with this focus.
     fn projected(&self, ast: &Ast, focus: Focus, e: u32, found: &mut Vec<(u32, Target)>) -> bool {
         match focus {
@@ -237,6 +254,12 @@ impl Compiler {
 /// Whether ast, with the document node as its focus, looks at the document only by covered paths (whose
 /// projection paths are added to paths).
 fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    document_within_up(ast, paths, calls, false)
+}
+
+/// document_within, where with bare_up a covered path may end in an upward step (its items are only named: the
+/// projection keeps every kept element's ancestors, with their names).
+fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool, bare_up: bool) -> bool {
     match ast.kind {
         AstKind::Root
         | AstKind::ContextItem
@@ -260,14 +283,19 @@ fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> b
             }
             ast.children.iter().all(|c| document_within(c, paths, calls))
         }
-        AstKind::Step | AstKind::Path => covered_path(ast, paths, calls),
+        AstKind::Step | AstKind::Path => covered_path(ast, paths, calls, bare_up),
+        AstKind::If => ast.children.iter().enumerate().all(|(i, c)| document_within_up(c, paths, calls, i == 0 || bare_up)),
+        AstKind::Sequence | AstKind::Union | AstKind::IntersectExcept => ast.children.iter().all(|c| document_within_up(c, paths, calls, bare_up)),
         AstKind::Postfix => ast.children.iter().enumerate().all(|(i, c)| match c.kind {
             // A predicate's focus is the item it filters.
             AstKind::Predicate if i > 0 => within_calling(c, Reach::Snapshot, false, calls),
             _ => document_within(c, paths, calls),
         }),
         // Each operand after the first has the items of the one before as its focus.
-        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| if i == 0 { document_within(c, paths, calls) } else { within_calling(c, Reach::Snapshot, false, calls) }),
+        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| {
+            let up = named_next(ast, i, bare_up);
+            if i == 0 { document_within_up(c, paths, calls, up) } else { within_calling(c, Reach::Snapshot, up, calls) }
+        }),
         _ => ast.children.iter().all(|c| document_within(c, paths, calls)),
     }
 }
@@ -283,7 +311,7 @@ fn element_step(s: &Ast) -> bool {
 }
 
 /// Whether a path, from the document node, is covered by a projection path (added to paths): see the module.
-fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool) -> bool {
+fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool, bare_up: bool) -> bool {
     let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
     let Some(first) = steps.first() else {
         return false;
@@ -292,7 +320,7 @@ fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool
         AstKind::Root | AstKind::ContextItem => 1,
         AstKind::Step => 0,
         // Another primary: the rest goes from its value.
-        _ => return document_within(first, paths, calls) && steps_within_calling(&steps[1..], Reach::Snapshot, false, calls),
+        _ => return document_within(first, paths, calls) && steps_within_calling(&steps[1..], Reach::Snapshot, bare_up, calls),
     };
     let end = start + steps[start..].iter().take_while(|s| element_step(s)).count();
     // The last step a projection path holds: the first whose predicates look beyond names and attributes (an
@@ -306,7 +334,7 @@ fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool
     if !steps[last].children.iter().all(|p| within_calling(p, Reach::Snapshot, false, calls)) {
         return false;
     }
-    if !steps_within_calling(&steps[end..], Reach::Snapshot, false, calls) {
+    if !steps_within_calling(&steps[end..], Reach::Snapshot, bare_up, calls) {
         return false;
     }
     let mut text = String::new();
@@ -789,6 +817,7 @@ impl Compiler {
                     (XSLT_NAMESPACE, "on-completion") => {
                         // Without a focus: what it reads of the document is an error both ways.
                         let fine = self.attribute(child, "select").is_none_or(|v| parse_xpath(v).is_ok_and(|ast| within(&ast, Reach::Snapshot, false)))
+                            && !self.applies_under(child)
                             && self.children(child).into_iter().all(|x| self.projected_node(x, Focus::Item, &mut found, None));
                         if !fine {
                             return None;
@@ -911,6 +940,7 @@ impl Compiler {
                         !self.climbs_under(e) && own.is_none_or(|v| self.sets_stream(e, v, true))
                     } else {
                         !self.compares_nodes_under(e)
+                            && !self.applies_under(e)
                             && own.is_none_or(|v| self.sets_stream(e, v, false))
                             && self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Item, &mut Vec::new(), None) && !self.may_ask_for_last(c))
                     };
@@ -936,9 +966,10 @@ impl Compiler {
     }
 
     /// Whether an xsl:function's declaration e streams (StreamCalls): its parameters have no default, and its
-    /// content is as projected_node takes it at an item, with no comparison of nodes.
+    /// content is as projected_node takes it at an item, with no comparison of nodes and no xsl:apply-templates.
     fn function_streams(&self, e: u32) -> bool {
         !self.compares_nodes_under(e)
+            && !self.applies_under(e)
             && self.children(e).into_iter().all(|c| {
                 if self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "param") {
                     self.attribute(c, "select").is_none() && self.children(c).into_iter().all(|x| self.blank(x))

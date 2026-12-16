@@ -340,6 +340,7 @@ impl Transformer {
             });
         }
         if let Some(projection) = &sd.projection
+            && (!projection.applies || (0..self.stylesheet.modes.len()).all(|m| self.streamable_mode(m)))
             && fragment.is_none()
             && !ctx.dc.resources.documents.contains_key(&absolute)
             && ctx.dc.resources.resolver.is_some()

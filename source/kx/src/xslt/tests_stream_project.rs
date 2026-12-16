@@ -150,13 +150,13 @@ fn other_contents_are_read_whole() {
         // Inside a for-each, the document again.
         "<xsl:for-each select='doc/sec'><xsl:value-of select='count(/doc/other)'/></xsl:for-each>",
         "<xsl:for-each select='doc/sec'><xsl:value-of select='last()'/></xsl:for-each>",
-        // Instructions this cannot see into.
+        // Instructions this cannot see into, or rules that look beside their node.
         "<xsl:apply-templates select='doc/sec/item' mode='m'/><xsl:value-of select='count(//item)'/>",
         "<xsl:call-template name='t'/><xsl:value-of select='count(//item)'/>",
         "<xsl:number value='count(//item)'/>",
         "<out xsl:use-attribute-sets='s'><xsl:value-of select='count(//item)'/></out>",
     ] {
-        let declarations = "<xsl:template name='t'>t</xsl:template><xsl:template match='*' mode='m'>m</xsl:template><xsl:attribute-set name='s'><xsl:attribute name='a' select='1'/></xsl:attribute-set>";
+        let declarations = "<xsl:template name='t'>t</xsl:template><xsl:template match='*' mode='m'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template><xsl:attribute-set name='s'><xsl:attribute name='a' select='1'/></xsl:attribute-set>";
         assert!(!both_with(declarations, content, DOC).1, "{content}");
     }
 }
@@ -561,6 +561,46 @@ fn groups_of_what_paths_select_are_made_on_a_projection() {
     for content in [
         "<xsl:for-each-group select='//item' group-by='count(current()//sec)'><xsl:value-of select='current-grouping-key()'/></xsl:for-each-group>",
         "<xsl:for-each-group select='//item' group-by='@id'><xsl:value-of select='count(current-group()/following-sibling::*)'/></xsl:for-each-group>",
+    ] {
+        assert!(!both(content).1, "{content}");
+    }
+}
+
+#[test]
+fn templates_are_applied_to_what_paths_select_on_a_projection() {
+    let rules = "<xsl:template match='item' mode='m'>[<xsl:value-of select='@id, ../@n, count(*)'/>]</xsl:template><xsl:template match='sec' mode='m'>(<xsl:apply-templates mode='m'/>)</xsl:template>";
+    for (content, expected) in [
+        // (A plain path of child steps is streamed as template rules are: stream_modes.)
+        ("<xsl:apply-templates select='//sec' mode='m'/>", "([i1 1 0][i2 1 1])([i3 2 0][i4  0])"),
+        ("<xsl:apply-templates select='if (count(//item) gt 3) then doc/sec[2] else ()' mode='m'/>", "([i3 2 0][i4  0])"),
+        ("<xsl:apply-templates select='//item | doc/other' mode='m'/>", "[i1 1 0][i2 1 1][i3 2 0][i4  0]"),
+        ("<xsl:for-each select='doc/sec'><xsl:sort select='@n' order='descending'/><xsl:apply-templates select='item' mode='m'/></xsl:for-each>", "[i3 2 0][i1 1 0][i2 1 1]"),
+    ] {
+        let (out, read) = read_with(rules, content, DOC);
+        assert_eq!((out.replace(char::is_whitespace, ""), read), (expected.replace(' ', ""), Read::Projected), "{content}");
+    }
+    // A rule that looks beside its node (any mode), the children of the document node, or #current: read whole.
+    let beside = format!("{rules}<xsl:template match='other' mode='n'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>");
+    assert!(!both_with(&beside, "<xsl:apply-templates select='//sec' mode='m'/>", DOC).1);
+    assert!(!both_with(rules, "<out><xsl:apply-templates mode='m'/></out><xsl:value-of select='count(//item)'/>", DOC).1);
+    assert!(!both_with(rules, "<xsl:apply-templates select='//sec' mode='#current'/>", DOC).1);
+}
+
+#[test]
+fn ancestors_that_are_only_named_or_tested_are_read_from_a_projection() {
+    for (content, expected) in [
+        ("<xsl:value-of select='(//item[@id = \"i4\"]/ancestor::*) ! name()'/>", "doc sec note"),
+        ("<xsl:value-of select='(if (exists(//b)) then doc/sec/item/b/.. else ()) ! local-name()'/>", "item"),
+        ("<xsl:value-of select='if (//b/ancestor::sec) then \"yes\" else \"no\"'/>", "yes"),
+        ("<xsl:for-each select='doc/sec'><xsl:value-of select='(item/.., note/..) ! name()'/>;</xsl:for-each>", "sec;sec sec;"),
+    ] {
+        assert_eq!(both(content), (expected.to_owned(), true), "{content}");
+    }
+    // Ancestors that are copied, counted after a step down, or named after another operand.
+    for content in [
+        "<xsl:copy-of select='//b/ancestor::sec'/>",
+        "<xsl:value-of select='(//b/ancestor::sec) ! count(*)'/>",
+        "<xsl:value-of select='(//b/..) ! string() ! upper-case(.)'/>",
     ] {
         assert!(!both(content).1, "{content}");
     }
