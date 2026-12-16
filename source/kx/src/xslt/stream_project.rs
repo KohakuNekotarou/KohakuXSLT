@@ -834,8 +834,10 @@ pub(crate) struct StreamEach {
     /// Whether the content applies templates (Focus::Each).
     applies: bool,
     /// When the select takes a range of a path's items (Ranged): the path, evaluated on each cut in its place, and
-    /// the first and last positions taken (in the whole document's order).
+    /// the first and last positions taken (in the whole document's order, or among each parent's, Ranged::per_parent).
     range: Option<(Expr, usize, Option<usize>)>,
+    /// The depth of the elements selected when the positions are counted per parent.
+    per_parent: Option<usize>,
 }
 
 /// A select that takes a range of the items of a path folding_path accepts, by positions written as integers:
@@ -848,6 +850,65 @@ struct Ranged {
     target: Option<Target>,
     first: usize,
     last: Option<usize>,
+    /// For a parent_ranged select: the depth of the elements it selects (the document element's 1).
+    per_parent: Option<usize>,
+}
+
+/// A whole number written as an integer literal.
+fn integer(a: &Ast) -> Option<usize> {
+    (a.kind == AstKind::Integer).then(|| a.text.parse::<usize>().ok()).flatten()
+}
+
+/// The first and last positions a predicate p takes, when it is N, position() op N or position() = a to b (op one
+/// of the comparisons) with integer literals.
+fn positions(p: &Ast) -> Option<(usize, Option<usize>)> {
+    let position = |a: &Ast| a.kind == AstKind::FunctionCall && standard(a) && matches!(a.name.prefix.as_str(), "" | "fn") && a.name.local == "position" && a.children.is_empty();
+    if let Some(n) = integer(p) {
+        return Some((n, Some(n)));
+    }
+    if !(matches!(p.kind, AstKind::GeneralCompare | AstKind::ValueCompare) && p.children.len() == 2 && position(&p.children[0])) {
+        return None;
+    }
+    let b = &p.children[1];
+    Some(match (p.text.as_str(), integer(b)) {
+        ("lt" | "<", Some(n)) => (1, Some(n.checked_sub(1)?)),
+        ("le" | "<=", Some(n)) => (1, Some(n)),
+        ("eq" | "=", Some(n)) => (n, Some(n)),
+        ("gt" | ">", Some(n)) => (n.checked_add(1)?, None),
+        ("ge" | ">=", Some(n)) => (n, None),
+        ("=", None) if b.kind == AstKind::Range && b.children.len() == 2 => (integer(&b.children[0])?, Some(integer(&b.children[1])?)),
+        _ => return None,
+    })
+}
+
+/// A select that is a path of child steps from the document node with name tests, the last with one predicate that
+/// takes positions as positions() reads them and the others with none: a/b[position() lt 5]. The positions are
+/// among each parent's children the step selects, so they are counted per parent as the stream is read (the
+/// elements the path selects are all at one depth, each in a cut of its own). The path without the predicate, its
+/// target, and the positions.
+fn parent_ranged(ast: &Ast) -> Option<Ranged> {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return None,
+    };
+    let start = usize::from(matches!(steps.first()?.kind, AstKind::Root | AstKind::ContextItem));
+    let (last_step, before) = steps[start..].split_last()?;
+    let child = |s: &Ast| s.kind == AstKind::Step && s.axis == Axis::Child && s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard));
+    if !child(last_step) || !before.iter().all(|s| child(s) && s.children.is_empty()) || last_step.children.len() != 1 {
+        return None;
+    }
+    let (first, last) = positions(last_step.children[0].children.first()?)?;
+    if first < 1 || last.is_some_and(|l| l < first) {
+        return None;
+    }
+    let mut text = String::new();
+    for step in &steps[start..] {
+        text.push_str("/child::");
+        text.push_str(&step.test.as_ref()?.to_string());
+    }
+    let target = folding_path(&*parse_xpath(&text).ok()?)?;
+    Some(Ranged { text, target: Some(target), first, last, per_parent: Some(steps.len() - start) })
 }
 
 /// The path a ranged select counts the items of: Q of data(Q), else the expression itself.
@@ -860,8 +921,6 @@ fn atomized_path(ast: &Ast) -> &Ast {
 
 /// The Ranged select is, if it is one (text is its source, ast its tree).
 fn ranged(text: &str, ast: &Ast) -> Option<Ranged> {
-    let integer = |a: &Ast| (a.kind == AstKind::Integer).then(|| a.text.parse::<usize>().ok()).flatten();
-    let position = |a: &Ast| a.kind == AstKind::FunctionCall && standard(a) && matches!(a.name.prefix.as_str(), "" | "fn") && a.name.local == "position" && a.children.is_empty();
     let (path, end, closing, first, last) = match ast.kind {
         AstKind::FunctionCall if standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") => match (ast.name.local.as_str(), ast.children.len()) {
             ("head", 1) => (&ast.children[0], text.len(), ')', 1, Some(1)),
@@ -876,23 +935,7 @@ fn ranged(text: &str, ast: &Ast) -> Option<Ranged> {
             _ => return None,
         },
         AstKind::Postfix if ast.children.len() == 2 && ast.children[0].parenthesized && ast.children[1].kind == AstKind::Predicate => {
-            let p = ast.children[1].children.first()?;
-            let (first, last) = if let Some(n) = integer(p) {
-                (n, Some(n))
-            } else if matches!(p.kind, AstKind::GeneralCompare | AstKind::ValueCompare) && p.children.len() == 2 && position(&p.children[0]) {
-                let b = &p.children[1];
-                match (p.text.as_str(), integer(b)) {
-                    ("lt" | "<", Some(n)) => (1, Some(n.checked_sub(1)?)),
-                    ("le" | "<=", Some(n)) => (1, Some(n)),
-                    ("eq" | "=", Some(n)) => (n, Some(n)),
-                    ("gt" | ">", Some(n)) => (n.checked_add(1)?, None),
-                    ("ge" | ">=", Some(n)) => (n, None),
-                    ("=", None) if b.kind == AstKind::Range && b.children.len() == 2 => (integer(&b.children[0])?, Some(integer(&b.children[1])?)),
-                    _ => return None,
-                }
-            } else {
-                return None;
-            };
+            let (first, last) = positions(ast.children[1].children.first()?)?;
             (&ast.children[0], offset(text, &ast.children[1])?, ')', first, last)
         }
         _ => return None,
@@ -913,7 +956,7 @@ fn ranged(text: &str, ast: &Ast) -> Option<Ranged> {
     if atomized == std::ptr::eq(parsed_core, &*parsed) || same(core).is_none() || same(parsed_core) != same(core) {
         return None;
     }
-    Some(Ranged { text: inner.to_owned(), target: folding_path(core), first, last })
+    Some(Ranged { text: inner.to_owned(), target: folding_path(core), first, last, per_parent: None })
 }
 
 /// The byte offset in text of ast's first token (its line and column, counting code points from 1).
@@ -972,11 +1015,11 @@ impl Compiler {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         let (at, (target, ranged)) = self.shell_content(&content, true, &|s, c| s.each_hole_ranged(c, false).map(|t| (c, t)))?;
         let matcher = self.matcher(at, &target.text)?;
-        let range = match ranged {
-            Some(r) => Some((self.xpath(at, &r.text).ok()?, r.first, r.last)),
-            None => None,
+        let (range, per_parent) = match ranged {
+            Some(r) => (Some((self.xpath(at, &r.text).ok()?, r.first, r.last)), r.per_parent),
+            None => (None, None),
         };
-        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range })
+        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range, per_parent })
     }
 
     /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
@@ -1028,7 +1071,7 @@ impl Compiler {
         let (target, ranged) = match folding_path(&ast) {
             Some(t) => (t, None),
             None if !in_fork && !group => {
-                let mut r = ranged(select, &ast)?;
+                let mut r = ranged(select, &ast).or_else(|| parent_ranged(&ast))?;
                 (r.target.take()?, Some(r))
             }
             None => return None,
@@ -1372,9 +1415,22 @@ impl Transformer {
             Some((path, first, last)) => (path, *first, *last),
             None => (select, 1, None),
         };
+        // Positions counted per parent (StreamEach::per_parent): how many elements have started at each depth, so
+        // that the count at the parent's depth names the parent; the parent counted for, and its children so far;
+        // how many items have been given.
+        let mut started: Vec<u64> = Vec::new();
+        let (mut parent, mut among, mut given) = (u64::MAX, 0, 0);
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             if step != StreamStep::StartElement {
                 continue;
+            }
+            // The element's depth, taken before the cut reads past it.
+            let at = cursor.depth();
+            if each.per_parent.is_some() {
+                if started.len() <= at {
+                    started.resize(at + 1, 0);
+                }
+                started[at] += 1;
             }
             if let Some(locals) = &each.locals
                 && !cursor.local_name().is_some_and(|l| locals.iter().any(|x| x == l))
@@ -1387,6 +1443,24 @@ impl Transformer {
             let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
             let window = ctx.dc.filtered(cut.doc);
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
+            if let Some(depth) = each.per_parent {
+                let of = started[at - 1];
+                if of != parent {
+                    (parent, among) = (of, 0);
+                }
+                for item in self.eval(select, ctx)? {
+                    among += 1;
+                    if among < first || last.is_some_and(|l| among > l) {
+                        continue;
+                    }
+                    given += 1;
+                    // Under the document node or the document element, a parent that does not come again.
+                    if !work(self, item, given, ctx)? || (depth <= 2 && last == Some(among)) {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
             for item in self.eval(select, ctx)? {
                 position += 1;
                 if position < first {
