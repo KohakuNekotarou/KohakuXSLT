@@ -327,6 +327,19 @@ fn tests_of_an_ancestor_by_its_name_or_kind_are_projected() {
 }
 
 #[test]
+fn element_tests_without_a_type_are_taken_as_names() {
+    for (content, expected, read) in [
+        ("<xsl:value-of select='//element(item)/@id, /element()/element(sec)/@n'/>", "i1 i2 i3 i4 1 2", Read::Projected),
+        ("<xsl:value-of select='outermost(descendant::element()[name() = (\"item\", \"note\")]) ! name()'/>", "item item item note", Read::Projected),
+        ("<xsl:value-of select='count(//element(*))'/>", "10", Read::Folded),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), read), "{content}");
+    }
+    // One with a type is not.
+    assert_eq!(read_with("", "<xsl:value-of select='count(//element(item, xs:untyped))' xmlns:xs='http://www.w3.org/2001/XMLSchema'/>", DOC).1, Read::Whole);
+}
+
+#[test]
 fn functions_that_look_at_a_spine_alone_are_projected() {
     let functions = "<xsl:function name='p:depth' as='xs:integer' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='n'/>\
         <xsl:sequence select='if ($n/.. instance of document-node()) then 1 else p:depth($n/..) + 1'/></xsl:function>\

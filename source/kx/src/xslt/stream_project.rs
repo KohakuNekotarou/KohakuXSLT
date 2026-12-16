@@ -416,11 +416,13 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
     }
 }
 
-/// A step down to elements that a projection path can hold: child or descendant with a name test, or "//".
+/// A step down to elements that a projection path can hold: child or descendant with a name test, or "//". An
+/// element test with no type (element(), element(*), element(n)) selects what * or n does: a stream's elements are
+/// untyped.
 fn element_step(s: &Ast) -> bool {
     s.kind == AstKind::Step
         && match s.axis {
-            Axis::Child | Axis::Descendant => s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard)),
+            Axis::Child | Axis::Descendant => s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard) || (t.kind == NodeTestKind::Element && !t.has_type)),
             Axis::DescendantOrSelf => s.children.is_empty() && s.test.as_ref().is_some_and(|t| t.kind == NodeTestKind::AnyKind),
             _ => false,
         }
