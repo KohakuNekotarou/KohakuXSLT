@@ -302,6 +302,42 @@ fn an_iterate_over_a_path_down_runs_on_each_item_as_it_is_read() {
 }
 
 #[test]
+fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
+    let xs = "xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs'";
+    for (content, expected) in [
+        ("<xsl:for-each select='subsequence(//item, 2, 2)'><i p='{position()}'><xsl:value-of select='@id'/></i></xsl:for-each>".to_owned(), "<i p=\"1\">i2</i><i p=\"2\">i3</i>"),
+        ("<xsl:for-each select='head(doc/sec/item)'><xsl:value-of select='@id'/></xsl:for-each>".to_owned(), "i1"),
+        ("<xsl:for-each select='( //item )[position() lt 4]'><xsl:value-of select='@id'/></xsl:for-each>".to_owned(), "i1i2i3"),
+        ("<xsl:for-each select='(//item)[position() = 2 to 3]'><xsl:value-of select='position(), @id'/>;</xsl:for-each>".to_owned(), "1 i2;2 i3;"),
+        ("<xsl:for-each select='(//item)[3]'><xsl:value-of select='@id'/></xsl:for-each>".to_owned(), "i3"),
+        ("<xsl:for-each select='(//item)[position() ge 3]'><xsl:value-of select='@id'/></xsl:for-each>".to_owned(), "i3i4"),
+        ("<xsl:for-each select='subsequence(//item/@id (: the ids :), 3)'><xsl:value-of select='string(.)'/></xsl:for-each>".to_owned(), "i3i4"),
+        ("<xsl:for-each select='subsequence(doc/sec/item, 9)'><x/></xsl:for-each><end/>".to_owned(), "<end/>"),
+        (format!("<xsl:iterate select='subsequence(//item, 2)' {xs}><xsl:param name='n' as='xs:integer' select='0'/><xsl:on-completion><total n='{{$n}}'/></xsl:on-completion><xsl:value-of select='@id'/><xsl:next-iteration><xsl:with-param name='n' select='$n + 1'/></xsl:next-iteration></xsl:iterate>"), "i2i3i4<total n=\"3\"/>"),
+        ("<xsl:iterate select='(//item)[position() le 2]'><xsl:on-completion select='\"done\"'/><xsl:value-of select='@id'/></xsl:iterate>".to_owned(), "i1i2done"),
+    ] {
+        assert_eq!(read_with("", &content, DOC), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for content in [
+        // Positions within each parent, positions not written as integers, and groups.
+        "<xsl:for-each select='doc/sec/item[position() lt 2]'><xsl:value-of select='@id'/></xsl:for-each>",
+        "<xsl:for-each select='(//item)[last()]'><xsl:value-of select='@id'/></xsl:for-each>",
+        "<xsl:for-each select='subsequence(//item, 1 + 1)'><xsl:value-of select='@id'/></xsl:for-each>",
+        "<xsl:for-each select='subsequence(//item, 0, 2)'><xsl:value-of select='@id'/></xsl:for-each>",
+        "<xsl:for-each select='(//item)[position() = 3 to 2]'><xsl:value-of select='@id'/></xsl:for-each>",
+        "<xsl:for-each-group select='subsequence(//item, 1, 2)' group-adjacent='name()'><xsl:value-of select='count(current-group())'/></xsl:for-each-group>",
+    ] {
+        assert_ne!(read_with("", content, DOC).1, Read::Each, "{content}");
+    }
+    // A malformed document after the range is an error, as read whole.
+    let broken = "<doc><item id='a'/><item id='b'/><oops></doc>";
+    let content = "<xsl:for-each select='head(doc/item)'><xsl:value-of select='@id'/></xsl:for-each>";
+    let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert_eq!(eaches, 1);
+    assert!(streamed.contains("FODC0002"), "{streamed}");
+}
+
+#[test]
 fn a_for_each_group_over_a_path_down_groups_the_items_as_they_are_read() {
     for (content, expected) in [
         (

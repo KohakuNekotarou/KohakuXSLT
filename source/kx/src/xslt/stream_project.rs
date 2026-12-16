@@ -757,15 +757,97 @@ pub(crate) struct StreamEach {
     locals: Option<Vec<String>>,
     /// Whether the content applies templates (Focus::Each).
     applies: bool,
+    /// When the select takes a range of a path's items (Ranged): the path, evaluated on each cut in its place, and
+    /// the first and last positions taken (in the whole document's order).
+    range: Option<(Expr, usize, Option<usize>)>,
+}
+
+/// A select that takes a range of the items of a path folding_path accepts, by positions written as integers:
+/// head(P), subsequence(P, s) or subsequence(P, s, n), and (P)[N] or (P)[position() op N] or (P)[position() = a to b].
+/// The items are counted across the cuts (P's items in document order are the cuts' in turn), so the range is
+/// taken as the stream is read; P's own text is kept to compile in the select's place.
+struct Ranged {
+    text: String,
+    first: usize,
+    last: Option<usize>,
+}
+
+/// The Ranged select is, if it is one (text is its source, ast its tree).
+fn ranged(text: &str, ast: &Ast) -> Option<Ranged> {
+    let integer = |a: &Ast| (a.kind == AstKind::Integer).then(|| a.text.parse::<usize>().ok()).flatten();
+    let position = |a: &Ast| a.kind == AstKind::FunctionCall && standard(a) && matches!(a.name.prefix.as_str(), "" | "fn") && a.name.local == "position" && a.children.is_empty();
+    let (path, end, closing, first, last) = match ast.kind {
+        AstKind::FunctionCall if standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") => match (ast.name.local.as_str(), ast.children.len()) {
+            ("head", 1) => (&ast.children[0], text.len(), ')', 1, Some(1)),
+            ("subsequence", 2 | 3) => {
+                let start = integer(&ast.children[1]).filter(|&s| s >= 1)?;
+                let last = match ast.children.get(2) {
+                    Some(n) => Some(start.checked_add(integer(n).filter(|&n| n >= 1)? - 1)?),
+                    None => None,
+                };
+                (&ast.children[0], offset(text, &ast.children[1])?, ',', start, last)
+            }
+            _ => return None,
+        },
+        AstKind::Postfix if ast.children.len() == 2 && ast.children[0].parenthesized && ast.children[1].kind == AstKind::Predicate => {
+            let p = ast.children[1].children.first()?;
+            let (first, last) = if let Some(n) = integer(p) {
+                (n, Some(n))
+            } else if matches!(p.kind, AstKind::GeneralCompare | AstKind::ValueCompare) && p.children.len() == 2 && position(&p.children[0]) {
+                let b = &p.children[1];
+                match (p.text.as_str(), integer(b)) {
+                    ("lt" | "<", Some(n)) => (1, Some(n.checked_sub(1)?)),
+                    ("le" | "<=", Some(n)) => (1, Some(n)),
+                    ("eq" | "=", Some(n)) => (n, Some(n)),
+                    ("gt" | ">", Some(n)) => (n.checked_add(1)?, None),
+                    ("ge" | ">=", Some(n)) => (n, None),
+                    ("=", None) if b.kind == AstKind::Range && b.children.len() == 2 => (integer(&b.children[0])?, Some(integer(&b.children[1])?)),
+                    _ => return None,
+                }
+            } else {
+                return None;
+            };
+            (&ast.children[0], offset(text, &ast.children[1])?, ')', first, last)
+        }
+        _ => return None,
+    };
+    if first < 1 || last.is_some_and(|l| l < first) {
+        return None;
+    }
+    let before = text.get(offset(text, path)?..end)?.trim_end();
+    let inner = before.strip_suffix(closing)?.trim_end();
+    // The text kept must be the path itself (no comment or other text between it and what closes it).
+    let same = |a: &Ast| folding_path(a).map(|t| (t.text, t.local));
+    (same(path).is_some() && parse_xpath(inner).ok().as_deref().and_then(same) == same(path)).then(|| Ranged { text: inner.to_owned(), first, last })
+}
+
+/// The byte offset in text of ast's first token (its line and column, counting code points from 1).
+fn offset(text: &str, ast: &Ast) -> Option<usize> {
+    let (mut line, mut column) = (1, 1);
+    for (i, ch) in text.char_indices() {
+        if (line, column) == (ast.line, ast.column) {
+            return Some(i);
+        }
+        if ch == '\n' {
+            (line, column) = (line + 1, 1);
+        } else {
+            column += 1;
+        }
+    }
+    None
 }
 
 impl Compiler {
     /// The StreamEach e's content (an xsl:source-document's) is, if it is one.
     pub(super) fn stream_each(&mut self, e: u32) -> Option<StreamEach> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
-        let (at, target) = self.shell_content(&content, true, &|s, c| s.each_hole(c, false).map(|t| (c, t)))?;
+        let (at, (target, ranged)) = self.shell_content(&content, true, &|s, c| s.each_hole_ranged(c, false).map(|t| (c, t)))?;
         let matcher = self.xpath(at, &target.text).ok()?;
-        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at) })
+        let range = match ranged {
+            Some(r) => Some((self.xpath(at, &r.text).ok()?, r.first, r.last)),
+            None => None,
+        };
+        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range })
     }
 
     /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
@@ -779,6 +861,11 @@ impl Compiler {
     /// In an xsl:fork (in_fork), an xsl:for-each-group may also group by a key that stays within the item, and sort
     /// its groups: its population is then held, an item's cut each, and grouped once the stream has ended.
     fn each_hole(&self, c: u32, in_fork: bool) -> Option<Target> {
+        self.each_hole_ranged(c, in_fork).filter(|(_, r)| r.is_none()).map(|(t, _)| t)
+    }
+
+    /// Compiler::each_hole, and outside an xsl:fork, for an xsl:for-each or xsl:iterate, a select that is Ranged.
+    fn each_hole_ranged(&self, c: u32, in_fork: bool) -> Option<(Target, Option<Ranged>)> {
         let (iterate, group) = match self.name(c) {
             (XSLT_NAMESPACE, "for-each") => (false, false),
             (XSLT_NAMESPACE, "iterate") => (true, false),
@@ -807,7 +894,16 @@ impl Compiler {
                 return None;
             }
         }
-        let target = folding_path(&*parse_xpath(self.attribute(c, "select")?).ok()?)?;
+        let select = self.attribute(c, "select")?;
+        let ast = parse_xpath(select).ok()?;
+        let (target, ranged) = match folding_path(&ast) {
+            Some(t) => (t, None),
+            None if !in_fork && !group => {
+                let r = ranged(select, &ast)?;
+                (folding_path(&*parse_xpath(&r.text).ok()?)?, Some(r))
+            }
+            None => return None,
+        };
         let mut found = Vec::new();
         for child in self.children(c) {
             if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "sort") && !(group && in_fork) {
@@ -838,7 +934,7 @@ impl Compiler {
                 return None;
             }
         }
-        found.is_empty().then_some(target)
+        found.is_empty().then_some((target, ranged))
     }
 
     /// Whether an xsl:apply-templates c in a StreamEach's content gives the same on an item's cut as on the
@@ -1145,8 +1241,17 @@ impl Transformer {
     /// stream ends or work says to stop (an xsl:break).
     fn streamed_items(&self, cursor: &mut StreamCursor<'_>, select: &Expr, each: &StreamEach, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError, work: &mut ItemWork<'_>) -> Result<(), XPathError> {
         let mut position = 0;
+        let (select, first, last) = match &each.range {
+            Some((path, first, last)) => (path, *first, *last),
+            None => (select, 1, None),
+        };
+        // Past the range, the rest of the document is read, unprocessed (an error if not well-formed, as read whole).
+        let mut done = false;
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-            if step != StreamStep::StartElement {
+            if step != StreamStep::StartElement || done {
+                if done {
+                    ctx.dc.tick()?;
+                }
                 continue;
             }
             if let Some(locals) = &each.locals
@@ -1164,8 +1269,19 @@ impl Transformer {
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
             for item in self.eval(select, ctx)? {
                 position += 1;
-                if !work(self, item, position, ctx)? {
+                if position < first {
+                    continue;
+                }
+                if last.is_some_and(|l| position > l) {
+                    done = true;
+                    break;
+                }
+                if !work(self, item, position - first + 1, ctx)? {
                     return Ok(());
+                }
+                if last == Some(position) {
+                    done = true;
+                    break;
                 }
             }
         }
