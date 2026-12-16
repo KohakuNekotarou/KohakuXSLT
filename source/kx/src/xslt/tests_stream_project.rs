@@ -327,6 +327,21 @@ fn tests_of_an_ancestor_by_its_name_or_kind_are_projected() {
 }
 
 #[test]
+fn the_document_node_s_own_kind_name_and_position_are_projected() {
+    for (content, expected) in [
+        ("<xsl:value-of select='. instance of document-node(), position(), last(), doc/@a'/>", "true 1 1 1"),
+        ("<xsl:value-of select='name(), local-name(.), for $i in 1 to 2 return position(), count(//item)'/>", "  1 1 4"),
+        ("<out p='{position()}' d='{name((.) treat as document-node())}'><xsl:value-of select='//b'/></out>", "<out p=\"1\" d=\"\">two</out>"),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), Read::Projected), "{content}");
+    }
+    // The document node's string value, or the node itself, is still all of it.
+    for content in ["<xsl:value-of select='string(.), doc/@a'/>", "<xsl:copy-of select='., doc/@a'/>", "<out d='{(.) treat as document-node()}'/>"] {
+        assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
+    }
+}
+
+#[test]
 fn other_aggregates_are_projected_or_read_whole() {
     for (content, read) in [
         // Beside a path that is not folded.
@@ -343,7 +358,8 @@ fn other_aggregates_are_projected_or_read_whole() {
         // Inside a for-each, or in an instruction that is not a value-of or a sequence.
         ("<xsl:variable name='n' select='count(//item)'/><xsl:value-of select='$n'/>", Read::Projected),
         ("<xsl:for-each select='1 to 2'><xsl:value-of select='count(//item)'/></xsl:for-each>", Read::Whole),
-        ("<xsl:value-of select='count(.)'/>", Read::Whole),
+        // Of the document node itself, only that it is there (no paths: the projection is empty).
+        ("<xsl:value-of select='count(.)'/>", Read::Projected),
         ("<xsl:value-of select='count(/)'/>", Read::Whole),
     ] {
         assert_eq!(read_with("", content, DOC).1, read, "{content}");

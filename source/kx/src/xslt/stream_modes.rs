@@ -63,7 +63,7 @@ pub(super) fn passes_items(local: &str, i: usize) -> bool {
 const ATOMIC: &[&str] = &["data", "string", "name", "local-name", "namespace-uri", "node-name", "number", "string-length", "normalize-space", "boolean", "not", "count", "exists", "empty"];
 
 /// Functions whose zero-argument form gives only the context node's name.
-const NAMES: &[&str] = &["name", "local-name", "namespace-uri", "node-name"];
+pub(super) const NAMES: &[&str] = &["name", "local-name", "namespace-uri", "node-name"];
 
 /// Functions that look outside a node's subtree and ancestors, or tell trees apart.
 pub(super) const OUTSIDE: &[&str] = &[

@@ -29,7 +29,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, names_kind, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMES, NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, names_kind, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -351,11 +351,9 @@ fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> b
 /// projection keeps every kept element's ancestors, with their names).
 fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool, bare_up: bool) -> bool {
     match ast.kind {
-        AstKind::Root
-        | AstKind::ContextItem
-        | AstKind::DynamicCall
-        | AstKind::InlineFunction
-        | AstKind::NodeCompare => false,
+        AstKind::Root | AstKind::DynamicCall | AstKind::InlineFunction | AstKind::NodeCompare => false,
+        // The document node itself, where only its kind or name is asked (. instance of document-node(), name(.)).
+        AstKind::ContextItem => bare_up,
         // union, intersect and except of what the operands select: the projection holds the nodes each selects, in
         // the document's order, so the result has the same nodes in the same order (the default arm).
         AstKind::Arguments => literal_arguments(ast),
@@ -381,7 +379,12 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
                 paths.push(Target { text: String::new(), local: None, leaf: Some((leaf, true)), spines: None });
                 return true;
             }
-            if fn_namespace && (OUTSIDE.contains(&local) || (ast.children.is_empty() && (CONTEXT_DEFAULT.contains(&local) || NAMING.contains(&local))) || (local == "lang" && ast.children.len() == 1)) {
+            // xsl:source-document (or a rule for the document node, applied to it alone) makes it the only item of
+            // the focus: position() and last() are 1. A zero-argument naming function names it.
+            if fn_namespace && ast.children.is_empty() && (matches!(local, "position" | "last") || NAMES.contains(&local)) {
+                return true;
+            }
+            if fn_namespace && (OUTSIDE.contains(&local) || (ast.children.is_empty() && CONTEXT_DEFAULT.contains(&local)) || (local == "lang" && ast.children.len() == 1)) {
                 return false;
             }
             // The argument of a naming function, or one whose items are the value when that is only named, may end
