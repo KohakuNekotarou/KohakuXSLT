@@ -162,7 +162,7 @@ fn other_contents_are_read_whole() {
         "<xsl:value-of select='count(doc/sec/preceding-sibling::*)'/>",
         "<xsl:value-of select='string-join(doc/sec/.. ! string())'/>",
         "<xsl:value-of select='count(doc/sec[1]/following::item)'/>",
-        "<xsl:value-of select='count(//text())'/>",
+        "<xsl:value-of select='count(//text()[ancestor::b])'/>",
         "<xsl:value-of select='doc/sec[last()]/@n'/>",
         "<xsl:copy-of select='//item[last()]'/>",
         // Inside a for-each, the document again.
@@ -261,6 +261,32 @@ fn a_fold_whose_values_are_known_stops_reading() {
         let (streamed, _, folds, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
         assert_eq!(folds, 1, "{content}");
         assert!(streamed.contains("FODC0002"), "{content}: {streamed}");
+    }
+}
+
+#[test]
+fn aggregates_over_leaves_are_folded_at_each_leaf() {
+    let doc = "<doc>\n <a>7<b>y</b><!--c--></a>7\n <c> </c><?p x?>\n</doc>";
+    for (declarations, content, expected) in [
+        ("", "<xsl:value-of select='count(//text())'/>", "6"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:value-of select='count(//text())'/>", "3"),
+        ("", "<xsl:value-of select='count(.//text()[normalize-space()])'/>", "3"),
+        ("", "<xsl:value-of select='exists(//text())'/>", "true"),
+        ("", "<xsl:value-of select='sum(//text()[. = \"7\"])'/>", "7"),
+        ("", "<xsl:value-of select='empty(//comment())'/>|<xsl:value-of select='count(//comment())'/>", "false|1"),
+        ("", "<xsl:value-of select='count(//processing-instruction(p))'/>", "1"),
+    ] {
+        assert_eq!(read_with(declarations, content, doc), (expected.to_owned(), Read::Folded), "{content}");
+    }
+    // exists() stops at the first leaf: a malformed part past it goes unreported.
+    let broken = "<doc><a>x</a><oops></doc>";
+    let (streamed, _, folds, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'><xsl:value-of select='exists(//text())'/></xsl:source-document>"), broken);
+    assert_eq!((streamed.as_str(), folds), ("true", 1));
+    // Leaves and elements are not folded together, nor leaves of two kinds.
+    for content in ["<xsl:value-of select='count(//text())'/><xsl:value-of select='count(//b)'/>", "<xsl:value-of select='count(//text())'/><xsl:value-of select='count(//comment())'/>"] {
+        let (out, read) = read_with("", content, doc);
+        assert_ne!(read, Read::Folded, "{content}");
+        assert!(!out.is_empty(), "{content}");
     }
 }
 

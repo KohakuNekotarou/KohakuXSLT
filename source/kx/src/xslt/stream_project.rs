@@ -511,6 +511,9 @@ pub(super) struct FoldSite {
 pub(crate) struct Fold {
     calls: Vec<FoldCall>,
     locals: Option<Vec<String>>,
+    /// When every call's path selects leaves (leaf_path), the step that reads one: no element is cut, each call's
+    /// path evaluated on each such leaf's spine instead.
+    leaf: Option<StreamStep>,
 }
 
 /// A path from the document node that a spine is asked whether it selects a node of (a matcher). Where the path is
@@ -667,7 +670,8 @@ impl Compiler {
         // P's own text: what is inside the call's parentheses.
         let (open, close) = (select.find('(')?, select.rfind(')')?);
         let path = select.get(open + 1..close)?.to_owned();
-        let target = folding_path(&*parse_xpath(&path).ok()?)?;
+        let ast = parse_xpath(&path).ok()?;
+        let target = folding_path(&ast).or_else(|| leaf_path(&path, &ast))?;
         Some(FoldSite { at: c, kind, path, target })
     }
 
@@ -676,6 +680,11 @@ impl Compiler {
     pub(super) fn fold(&mut self, sites: Vec<FoldSite>) -> Option<Fold> {
         let mut calls = Vec::new();
         let mut locals = Some(Vec::new());
+        // Leaves and elements are not folded together: a cut element's leaves would not be read as steps.
+        let leaf = sites.first()?.target.leaf.as_ref().map(|l| l.0.clone());
+        if sites.iter().any(|s| s.target.leaf.as_ref().map(|l| &l.0) != leaf.as_ref()) {
+            return None;
+        }
         for site in sites {
             let select = self.folds.iter().find(|f| f.0 == site.at).map(|f| f.1).filter(|&a| a != 0)?;
             match (&mut locals, &site.target.local) {
@@ -702,7 +711,7 @@ impl Compiler {
             };
             calls.push(FoldCall { select, kind: site.kind, matcher, path, step, count, average });
         }
-        Some(Fold { calls, locals })
+        Some(Fold { calls, locals: locals.filter(|_| leaf.is_none()), leaf })
     }
 }
 
@@ -807,6 +816,11 @@ impl Transformer {
     pub(super) fn fold_stream(&self, cursor: &mut StreamCursor<'_>, fold: &Fold, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(Arc<Document>, Vec<Folded>), XPathError> {
         let empty = Projector::new(cursor);
         let mut folding = fold.start();
+        if let Some(leaf) = &fold.leaf {
+            self.fold_leaves(cursor, fold, leaf, &mut folding, ctx, unreadable)?;
+            let values = self.fold_values(fold, folding, ctx)?;
+            return Ok((Arc::new(empty.finish()), values));
+        }
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             ctx.dc.tick()?;
             if step != StreamStep::StartElement {
@@ -829,6 +843,41 @@ impl Transformer {
         }
         let values = self.fold_values(fold, folding, ctx)?;
         Ok((Arc::new(empty.finish()), values))
+    }
+
+    /// Folds into folding the items fold's calls' paths select on each leaf's spine (each leaf a step of the stream
+    /// reads, of kind leaf), as for a cut. A text node that whitespace stripping removes is not there.
+    fn fold_leaves(&self, cursor: &mut StreamCursor<'_>, fold: &Fold, leaf: &StreamStep, folding: &mut [Folding], ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
+        loop {
+            // The last leaf's spine is let go before the step, so that the cursor can reuse it.
+            ctx.item = None;
+            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+                return Ok(());
+            };
+            ctx.dc.tick()?;
+            if step != *leaf {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            let window = if step == StreamStep::Text && cursor.leaf_text().is_some_and(|t| t.chars().all(xmlchars::is_whitespace)) {
+                let count = spine.doc.node_count();
+                let doc = ctx.dc.filtered(spine.doc.clone());
+                if doc.node_count() < count {
+                    cursor.recycle(spine);
+                    continue;
+                }
+                doc
+            } else {
+                spine.doc.clone()
+            };
+            self.fold_window(fold, folding, &window, ctx)?;
+            ctx.item = None;
+            drop(window);
+            cursor.recycle(spine);
+            if fold.settled(folding) {
+                return Ok(());
+            }
+        }
     }
 
     /// Folds into folding the items fold's calls' paths select in window (a cut); an error a call raises is kept, to
@@ -2109,7 +2158,7 @@ impl Compiler {
                     };
                     if let Some(one) = held {
                         plans.push(BranchPlan::Run { at: one, target: self.each_hole(one, true)? });
-                    } else if let Some(site) = self.fold_site(x) {
+                    } else if let Some(site) = self.fold_site(x).filter(|s| s.target.leaf.is_none()) {
                         plans.push(BranchPlan::Fold(site));
                     } else if self.node_within(x, Reach::Spine) {
                         plans.push(BranchPlan::Spine);
