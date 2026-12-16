@@ -439,3 +439,18 @@ fn stylesheet_functions_and_attribute_sets_that_stay_within_a_cut_are_streamed()
         assert_eq!(read_with(declarations, content, DOC).1, Read::Whole, "{declarations} {content}");
     }
 }
+
+#[test]
+fn a_path_up_may_end_in_the_name_of_where_it_went() {
+    let label = "<xsl:function name='p:up'><xsl:param name='n'/><xsl:sequence select='concat($n/../name(), \"/\", $n/ancestor::doc/local-name())'/></xsl:function>";
+    for (content, expected) in [
+        ("<xsl:for-each select='//item'><xsl:value-of select='../name()'/>;</xsl:for-each>", "sec;sec;sec;note;"),
+        ("<xsl:for-each select='//item'><xsl:value-of select='p:up(.)'/>;</xsl:for-each>", "sec/doc;sec/doc;sec/doc;note/doc;"),
+    ] {
+        assert_eq!(read_with(label, content, DOC), (expected.to_owned(), Read::Each), "{content}");
+    }
+    // Not a name: the parent's value, or the name of a node beside.
+    for content in ["<xsl:for-each select='//item'><xsl:value-of select='../string()'/></xsl:for-each>", "<xsl:for-each select='//item'><xsl:value-of select='../preceding-sibling::*[1]/name()'/></xsl:for-each>"] {
+        assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
+    }
+}

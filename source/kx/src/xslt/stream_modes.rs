@@ -49,6 +49,9 @@ pub(crate) struct Shell {
 /// an upward step may be their argument.
 pub(super) const NAMING: &[&str] = &["name", "local-name", "namespace-uri", "node-name", "exists", "empty", "count", "boolean", "not"];
 
+/// Functions whose zero-argument form gives only the context node's name.
+const NAMES: &[&str] = &["name", "local-name", "namespace-uri", "node-name"];
+
 /// Functions that look outside a node's subtree and ancestors, or tell trees apart.
 pub(super) const OUTSIDE: &[&str] = &[
     "last",
@@ -139,6 +142,11 @@ pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, 
         if step.kind != AstKind::Step {
             if i == 0 && step.kind == AstKind::ContextItem {
                 continue;
+            }
+            // A last step that names the node it is on (an ancestor, or on a spine the node itself) reads only what
+            // its spine holds.
+            if i > 0 && i + 1 == steps.len() && step.kind == AstKind::FunctionCall && step.children.is_empty() && standard(step) && matches!(step.name.prefix.as_str(), "" | "fn") && NAMES.contains(&step.name.local.as_str()) {
+                return true;
             }
             // Another primary: what follows starts from its value.
             if !within_calling(step, reach, false, calls) {
