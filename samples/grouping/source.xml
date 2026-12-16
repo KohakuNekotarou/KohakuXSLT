@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A glossary of typesetting terms, in no order; reading is each term's reading in hiragana. -->
+<glossary title="組版用語集">
+  <term reading="るび"><name>ルビ</name><desc>文字の上や横に小さく添える読みがな。</desc></term>
+  <term reading="ぎょうおくり"><name>行送り</name><desc>ある行の基準から次の行の基準までの距離。</desc></term>
+  <term reading="あきぐみ"><name>アキ組み</name><desc>文字と文字の間を一定に空けて組むこと。</desc></term>
+  <term reading="はしら"><name>柱</name><desc>ページの余白に入れる章や節の名前。</desc></term>
+  <term reading="かーにんぐ"><name>カーニング</name><desc>特定の文字の組み合わせで字間を詰めること。</desc></term>
+  <term reading="わりちゅう"><name>割注</name><desc>本文の行の中に二行に割って入れる注。</desc></term>
+  <term reading="つめぐみ"><name>詰め組み</name><desc>文字と文字の間を詰めて組むこと。</desc></term>
+  <term reading="いんでんと"><name>インデント</name><desc>段落の行頭や行末を下げること。</desc></term>
+  <term reading="ぶらさげ"><name>ぶら下げ</name><desc>句読点を行末の外へ出して組むこと。</desc></term>
+  <term reading="のんぶる"><name>ノンブル</name><desc>ページ番号。</desc></term>
+  <term reading="だんらくすたいる"><name>段落スタイル</name><desc>段落の書式をまとめて名前を付けたもの。</desc></term>
+  <term reading="もじぐみ"><name>文字組み</name><desc>和文と欧文、約物などの間の空きの決まり。</desc></term>
+  <term reading="よこぐみ"><name>横組み</name><desc>文字を左から右へ並べ、行を上から下へ送る組み方。</desc></term>
+</glossary>

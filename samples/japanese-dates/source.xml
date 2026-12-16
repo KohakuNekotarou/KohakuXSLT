@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The history of a made-up company, with dates in ISO 8601. -->
+<history company="みどり文具">
+  <event date="1925-04-01">東京の神田に文具店を開く。</event>
+  <event date="1926-12-28">株式会社に改める。</event>
+  <event date="1964-10-01">大阪に営業所を置く。</event>
+  <event date="1989-01-08">社名を「みどり文具」に改める。</event>
+  <event date="2019-05-01">オンラインの販売を始める。</event>
+  <event date="2025-11-23">創業百周年の記念品を作る。</event>
+</history>

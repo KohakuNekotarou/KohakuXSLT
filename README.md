@@ -19,6 +19,8 @@ streaming and schema awareness. Not planned: XQuery.
 - `source/include/kx/` - what a plug-in includes: `kx_c.h`, the C interface, and `kx.h`, C++ functions inline
   over it.
 - `source/kxtest/` - the W3C test-suite runner; `source/kxrun/` - the command-line tool.
+- `samples/` - stylesheets for InDesign with their sources and expected results (JSON, grouping, the
+  Japanese calendar); `kxrun`'s tests run them.
 - `build/build.ps1` - builds and tests everything.
 
 The C++ processor this replaced is kept under the tag `cpp-m1c-t4`. The Rust one reached
