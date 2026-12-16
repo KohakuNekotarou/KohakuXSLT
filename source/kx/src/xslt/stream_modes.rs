@@ -141,8 +141,27 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
         AstKind::If => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, i == 0 || bare_up, calls)),
         AstKind::Sequence | AstKind::Union | AstKind::IntersectExcept => ast.children.iter().all(|c| within_calling(c, reach, bare_up, calls)),
         // An operand whose items the next one only names may end in an upward step.
-        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, named_next(ast, i, bare_up), calls)),
+        AstKind::SimpleMap => map_within(ast, 0, reach, bare_up, calls),
         _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
+    }
+}
+
+/// Whether a simple map's operands from the one at from on look no further than reach from the items the operand
+/// before them gives (the context item, for the first): each on its own, or all as the steps of one path, so that an
+/// operand going up gives ancestors that the ones after it read as a spine holds them (A ! ancestor::* ! @* as
+/// A/ancestor::*/@*).
+pub(super) fn map_within(map: &Ast, from: usize, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    let each = map.children.iter().enumerate().skip(from).all(|(i, c)| within_calling(c, reach, named_next(map, i, bare_up), calls));
+    each || {
+        let mut steps: Vec<&Ast> = Vec::new();
+        for c in &map.children[from..] {
+            match c.kind {
+                AstKind::ContextItem => {}
+                AstKind::Path if c.children.first().is_some_and(|f| f.kind != AstKind::Root) => steps.extend(c.children.iter().map(|x| &**x).filter(|x| x.kind != AstKind::ContextItem)),
+                _ => steps.push(c),
+            }
+        }
+        steps_within_calling(&steps, reach, bare_up, calls)
     }
 }
 

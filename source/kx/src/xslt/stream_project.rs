@@ -29,7 +29,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, motionless_pattern, named_next, motionless_predicate, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -372,10 +372,7 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
             _ => document_within(c, paths, calls),
         }),
         // Each operand after the first has the items of the one before as its focus.
-        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| {
-            let up = named_next(ast, i, bare_up);
-            if i == 0 { document_within_up(c, paths, calls, up) } else { within_calling(c, Reach::Snapshot, up, calls) }
-        }),
+        AstKind::SimpleMap => document_within_up(&ast.children[0], paths, calls, named_next(ast, 0, bare_up)) && map_within(ast, 1, Reach::Snapshot, bare_up, calls),
         _ => ast.children.iter().all(|c| document_within(c, paths, calls)),
     }
 }

@@ -447,6 +447,23 @@ fn a_test_takes_a_node_it_gives_by_whether_it_is_there() {
 }
 
 #[test]
+fn a_simple_map_going_up_reads_the_ancestors_as_their_spines_hold_them() {
+    let doc = "<a x='1'><b y='2'><c/><extra z='3'><extra/></extra></b></a>";
+    for (content, expected, read) in [
+        ("<xsl:value-of select='outermost(//extra) ! ancestor::* ! @* ! string()'/>", "1 2", Read::Projected),
+        ("<xsl:value-of select='//extra ! ancestor::* ! @*'/>", "1 2 1 2 3", Read::Projected),
+        ("<xsl:value-of select='//extra ! .. ! name()'/>", "b extra", Read::Projected),
+        ("<xsl:for-each select='//extra'><xsl:value-of select='ancestor::* ! @* ! (. + 1)'/>;</xsl:for-each>", "2 3;2 3 4;", Read::Each),
+    ] {
+        assert_eq!(read_with("", content, doc), (expected.to_owned(), read), "{content}");
+    }
+    // An ancestor's children, or its string value, are not on its spine.
+    for content in ["<xsl:copy-of select='//extra ! ancestor::b ! c'/>", "<xsl:value-of select='//extra ! ancestor::* ! string()'/>"] {
+        assert_eq!(read_with("", content, doc).1, Read::Whole, "{content}");
+    }
+}
+
+#[test]
 fn a_predicate_giving_a_string_filters_by_whether_it_is_empty() {
     let doc = "<doc><x n='a'>1</x><x n=''> </x><x>3</x></doc>";
     for (content, expected) in [
