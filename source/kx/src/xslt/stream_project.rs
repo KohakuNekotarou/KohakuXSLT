@@ -97,6 +97,8 @@ pub(super) struct Target {
     /// For a StreamEach whose items are leaves (leaf_path): the step that reads one, and whether every such leaf is
     /// selected (the select need not be evaluated); text is then the select itself.
     leaf: Option<(StreamStep, bool)>,
+    /// For a StreamEach whose items are given as their spines (spine_path): whether the select has no predicate.
+    spines: Option<bool>,
 }
 
 /// Where an expression's focus is: the document node, or an item of a sequence (for-each, a predicate, "!"); Each:
@@ -414,7 +416,7 @@ fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool
         text.push_str(&test);
     }
     let local = steps[last].test.as_ref().map(|t| t.name.local.clone()).filter(|l| !l.is_empty() && l != "*");
-    paths.push(Target { text, local, leaf: None });
+    paths.push(Target { text, local, leaf: None, spines: None });
     true
 }
 
@@ -505,6 +507,18 @@ impl Matcher {
     /// open elements' names: None where they do not decide it (the path has other steps, or the elements are too
     /// deep for the bits kept).
     fn on_names(&self, cursor: &StreamCursor<'_>) -> Option<bool> {
+        self.reached(cursor).map(|at| at & !1 != 0)
+    }
+
+    /// Whether the path selects the element whose start the cursor has just read (not one of its ancestors), from the
+    /// open elements' names: None where they do not decide it.
+    fn on_names_here(&self, cursor: &StreamCursor<'_>) -> Option<bool> {
+        let depth = cursor.depth();
+        self.reached(cursor).map(|at| at & (1u128 << depth) != 0)
+    }
+
+    /// The depths of the spine's nodes the path reaches (bit i: the node at depth i), from the open elements' names.
+    fn reached(&self, cursor: &StreamCursor<'_>) -> Option<u128> {
         let steps = self.names.as_ref()?;
         let depth = cursor.depth();
         if depth >= 127 {
@@ -515,7 +529,7 @@ impl Matcher {
         let mut at: u128 = 1;
         for (axis, name) in steps {
             if at == 0 {
-                return Some(false);
+                return Some(0);
             }
             let low = at.trailing_zeros();
             at = match (axis, name) {
@@ -525,7 +539,7 @@ impl Matcher {
                 _ => return None,
             };
         }
-        Some(at & !1 != 0)
+        Some(at)
     }
 }
 
@@ -718,7 +732,7 @@ fn folding_path(ast: &Ast) -> Option<Target> {
         text.push_str(&step.test.as_ref().map(|t| t.to_string()).unwrap_or_default());
     }
     let local = steps[last].test.as_ref().map(|t| t.name.local.clone()).filter(|l| !l.is_empty() && l != "*");
-    Some(Target { text, local, leaf: None })
+    Some(Target { text, local, leaf: None, spines: None })
 }
 
 /// A predicate that filters by a boolean or a string, by its kind at the top (never a number, which would be a position), and
@@ -896,6 +910,8 @@ pub(crate) struct StreamEach {
     per_parent: Option<usize>,
     /// When the items are leaves (leaf_path): the step that reads one, and whether every such leaf is selected.
     leaf: Option<(StreamStep, bool)>,
+    /// When the items are given as their spines, not cut (spine_path): whether the select has no predicate.
+    spines: Option<bool>,
 }
 
 /// A select that takes a range of the items of a path folding_path accepts, by positions written as integers:
@@ -980,6 +996,27 @@ fn outermost_path(ast: &Ast) -> Option<Target> {
     folding_path(&ast.children[0])
 }
 
+/// Whether a select is a path of element steps alone (folding_path's, with nothing after its last element step) whose
+/// predicates filter by what an element's spine holds (its name, attributes and ancestors'): evaluated on the spine of
+/// an element, it selects the element or not, as on the whole document. Some(whether it has no predicate).
+fn spine_path(ast: &Ast) -> Option<bool> {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return None,
+    };
+    let steps = match steps.split_first() {
+        Some((first, rest)) if matches!(first.kind, AstKind::Root | AstKind::ContextItem) => rest,
+        _ => &steps[..],
+    };
+    let last = steps.last()?;
+    if last.axis == Axis::DescendantOrSelf || !steps.iter().all(|s| element_step(s)) {
+        return None;
+    }
+    let fine = steps.iter().all(|s| s.children.iter().all(|p| p.children.first().is_some_and(|e| filter_predicate(e) && within(e, Reach::Spine, false))));
+    fine.then(|| steps.iter().all(|s| s.children.is_empty()))
+}
+
 /// The target of a select whose items are leaves, each known whole once its step is read: a text node, comment or
 /// processing instruction anywhere under the document node (//text(), .//comment(), /descendant::processing-instruction(n)),
 /// with predicates that filter by what the leaf and its ancestors hold. Evaluated on the leaf's spine (its ancestors
@@ -1007,7 +1044,7 @@ fn leaf_path(text: &str, ast: &Ast) -> Option<Target> {
     };
     let fine = last.kind == AstKind::Step && last.children.iter().all(|p| p.children.first().is_some_and(|e| filter_predicate(e)));
     let every = last.children.is_empty() && last.test.as_ref().is_some_and(|t| t.pi_target.is_empty());
-    fine.then(|| Target { text: text.to_owned(), local: None, leaf: Some((leaf, every)) })
+    fine.then(|| Target { text: text.to_owned(), local: None, leaf: Some((leaf, every)), spines: None })
 }
 
 /// The path a ranged select counts the items of: Q of data(Q), else the expression itself.
@@ -1118,7 +1155,7 @@ impl Compiler {
             Some(r) => (Some((self.xpath(at, &r.text).ok()?, r.first, r.last)), r.per_parent),
             None => (None, None),
         };
-        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range, per_parent, leaf: target.leaf })
+        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range, per_parent, leaf: target.leaf, spines: target.spines })
     }
 
     /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
@@ -1205,7 +1242,21 @@ impl Compiler {
                 return None;
             }
         }
-        found.is_empty().then_some((target, ranged))
+        if !found.is_empty() {
+            return None;
+        }
+        // Content that looks no further than the item's spine (its name, attributes and ancestors') is given the
+        // spine alone: the element is not cut, and the elements under it are read as they come.
+        let mut target = target;
+        if ranged.is_none() && !group && !self.applies_under(c) && let Some(plain) = spine_path(&ast) {
+            let within = self.children(c).into_iter().all(|x| {
+                (iterate && self.doc.kind_of(x) == NodeKind::Element && matches!(self.name(x), (XSLT_NAMESPACE, "param" | "on-completion"))) || self.element_spine_node(x)
+            });
+            if within {
+                target.spines = Some(plain);
+            }
+        }
+        Some((target, ranged))
     }
 
     /// Whether an xsl:apply-templates c in a StreamEach's content gives the same on an item's cut as on the
@@ -1522,6 +1573,9 @@ impl Transformer {
         if let Some((leaf, every)) = &each.leaf {
             return self.streamed_leaves(cursor, (!*every).then_some(select), leaf, ctx, unreadable, work);
         }
+        if let Some(plain) = each.spines {
+            return self.streamed_spines(cursor, select, each, plain, ctx, unreadable, work);
+        }
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             if step != StreamStep::StartElement {
                 continue;
@@ -1578,6 +1632,49 @@ impl Transformer {
 }
 
 impl Transformer {
+    /// The items of a StreamEach whose items are given as their spines (StreamEach::spines), each given to work with
+    /// its position as its start is read: the select (unless plain, when the path's names decide) evaluated on the
+    /// element's spine selects the element or not. The element is not cut: the elements under it come next.
+    #[allow(clippy::too_many_arguments)]
+    fn streamed_spines(&self, cursor: &mut StreamCursor<'_>, select: &Expr, each: &StreamEach, plain: bool, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError, work: &mut ItemWork<'_>) -> Result<(), XPathError> {
+        let mut position = 0;
+        loop {
+            // The last element's spine is let go before the step, so that the cursor can reuse it.
+            ctx.item = None;
+            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+                return Ok(());
+            };
+            if step != StreamStep::StartElement {
+                continue;
+            }
+            if let Some(locals) = &each.locals
+                && !cursor.local_name().is_some_and(|l| locals.iter().any(|x| x == l))
+            {
+                continue;
+            }
+            ctx.dc.tick()?;
+            let named = each.matcher.on_names_here(cursor);
+            if named == Some(false) {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            let selected = if plain && named == Some(true) {
+                true
+            } else {
+                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+                self.eval(select, ctx)?.iter().any(|i| matches!(i, Item::Node(n) if Arc::ptr_eq(&n.doc, &spine.doc) && n.index == spine.index))
+            };
+            if selected {
+                position += 1;
+                if !work(self, Item::Node(spine.clone()), position, ctx)? {
+                    return Ok(());
+                }
+            }
+            ctx.item = None;
+            cursor.recycle(spine);
+        }
+    }
+
     /// The items of a StreamEach whose items are leaves (leaf_path), each given to work with its position as its step
     /// is read: the select (None when it selects every such leaf) evaluated on the leaf's spine gives the leaf or
     /// nothing. A text node that whitespace stripping removes is not there.

@@ -379,6 +379,31 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
 }
 
 #[test]
+fn an_item_whose_content_looks_at_its_spine_alone_is_not_cut() {
+    let doc = "<doc a='0'><s n='1'><s n='2'><t/></s></s><s n='3'/></doc>";
+    for (content, expected) in [
+        ("<xsl:for-each select='//s'><xsl:value-of select='@n, name(..)'/>;</xsl:for-each>", "1 doc;2 s;3 doc;"),
+        ("<xsl:for-each select='//*'><xsl:value-of select='name()'/>.</xsl:for-each>", "doc.s.s.t.s."),
+        ("<xsl:for-each select='//s[@n != \"2\"]'><xsl:value-of select='@n'/>;</xsl:for-each>", "1;3;"),
+        ("<xsl:for-each select='/doc//s[ancestor::s/@n = 1]'><xsl:value-of select='@n'/></xsl:for-each>", "2"),
+        ("<xsl:iterate select='//s' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='t' select='0' as='xs:integer'/><xsl:on-completion select='$t'/><xsl:next-iteration><xsl:with-param name='t' select='$t + xs:integer(@n)'/></xsl:next-iteration></xsl:iterate>", "6"),
+        ("<xsl:for-each select='//s'><xsl:copy><xsl:copy-of select='@*'/></xsl:copy></xsl:for-each>", "<s n=\"1\"/><s n=\"2\"/><s n=\"3\"/>"),
+    ] {
+        assert_eq!(read_with("", content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    // The element is not cut, so the stream is read no further than the xsl:break: what is malformed after it inside
+    // the element goes unread.
+    let broken = "<doc><s n='1'><s n='2'/><oops></s></doc>";
+    let content = "<xsl:iterate select='//s'><xsl:choose><xsl:when test='@n = 2'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='@n'/></xsl:otherwise></xsl:choose></xsl:iterate>";
+    let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert_eq!((streamed.as_str(), eaches), ("1", 1));
+    // Content that looks below the item cuts it.
+    let content = "<xsl:iterate select='//s'><xsl:choose><xsl:when test='@n = 2'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='count(*)'/></xsl:otherwise></xsl:choose></xsl:iterate>";
+    let (streamed, _, _, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert!(streamed.contains("FODC0002"), "{streamed}");
+}
+
+#[test]
 fn a_predicate_giving_a_string_filters_by_whether_it_is_empty() {
     let doc = "<doc><x n='a'>1</x><x n=''> </x><x>3</x></doc>";
     for (content, expected) in [
