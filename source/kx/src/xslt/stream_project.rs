@@ -78,6 +78,9 @@ const PLAIN: &[&str] = &[
     "fallback",
     // Its branches are evaluated in turn, as an xsl:sequence's content is (each xsl:sequence or xsl:fallback).
     "fork",
+    // A map built of the entries its content gives; an entry's key and value are evaluated with its focus.
+    "map",
+    "map-entry",
     // Only in a streamed xsl:iterate (each_hole), the one place an xsl:iterate is let in.
     "next-iteration",
     "with-param",
@@ -196,6 +199,7 @@ impl Compiler {
                     // pattern is decided by its spine.
                     "group-by" | "group-adjacent" if group => parse_xpath(value).is_ok_and(|ast| (focus != Focus::Document || !reads_current(&ast)) && self.projected(&ast, Focus::Item, c, found)),
                     "group-starting-with" | "group-ending-with" if group => motionless_pattern(value),
+                    "key" if local == "map-entry" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     "select" | "test" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     _ => avt_parts(value, &mut |ast| self.projected(ast, focus, c, found)),
                 }

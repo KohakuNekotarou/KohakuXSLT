@@ -207,14 +207,14 @@ pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, 
                     return false;
                 }
                 at_context = false;
-                if !step.children.iter().all(|p| within_calling(p, reach, false, calls)) {
+                if !step.children.iter().all(|p| predicate_within(p, reach, calls)) {
                     return false;
                 }
             }
             Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf => {
                 went_up = true;
                 // An ancestor holds its attributes alone.
-                if !step.children.iter().all(|p| within_calling(p, Reach::Spine, false, calls)) {
+                if !step.children.iter().all(|p| predicate_within(p, Reach::Spine, calls)) {
                     return false;
                 }
             }
@@ -320,6 +320,24 @@ fn motionless_alternative(ast: &Ast) -> bool {
     })
 }
 
+/// Whether a step's predicate stays within reach. One that gives nodes alone (a step, or a path of steps) is only
+/// asked whether it gives any, so it may end in an upward step.
+fn predicate_within(p: &Ast, reach: Reach, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    match &p.children[..] {
+        [e] if p.kind == AstKind::Predicate && (e.kind == AstKind::Step || (e.kind == AstKind::Path && e.children.iter().all(|s| s.kind == AstKind::Step))) => within_calling(e, reach, true, calls),
+        _ => within_calling(p, reach, false, calls),
+    }
+}
+
+/// Whether an expression gives attributes alone: a path or step whose last step is on the attribute axis.
+fn attributes_selected(ast: &Ast) -> bool {
+    match ast.kind {
+        AstKind::Step => ast.axis == Axis::Attribute,
+        AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step && s.axis == Axis::Attribute),
+        _ => false,
+    }
+}
+
 /// A predicate of a motionless pattern: a boolean, by its kind at the top, that looks at the node's attributes and
 /// name (and its ancestors').
 pub(super) fn motionless_predicate(ast: &Ast) -> bool {
@@ -374,6 +392,22 @@ impl Compiler {
             if self.attribute(c, "select").is_none() {
                 return false;
             }
+        }
+        if xslt && local == "for-each"
+            && let Some(select) = self.attribute(c, "select")
+        {
+            // Its content's focus is each item selected: ancestors it climbs to are seen as a spine has them, and
+            // attributes whole.
+            let Ok(ast) = parse_xpath(select) else { return false };
+            let inner = if within_calling(&ast, reach, false, &calls) {
+                reach
+            } else if within_calling(&ast, reach, true, &calls) {
+                Reach::Spine
+            } else {
+                return false;
+            };
+            let inner = if inner == Reach::Spine && attributes_selected(&ast) { Reach::Snapshot } else { inner };
+            return self.children(c).into_iter().all(|child| self.node_within_calling(child, inner, calling && inner == reach));
         }
         let names = self.doc.names();
         let first = self.doc.first_attribute_of(c);

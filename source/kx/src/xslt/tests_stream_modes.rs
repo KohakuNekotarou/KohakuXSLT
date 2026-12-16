@@ -233,3 +233,29 @@ fn template_rules_may_call_functions_and_use_attribute_sets_that_stay_within_a_c
         assert!(!both(declarations, AT, DOC).1, "{declarations}");
     }
 }
+
+#[test]
+fn rules_may_go_through_their_node_s_ancestors_and_attributes() {
+    let streams = |rules: &str| both(rules, AT, DOC);
+    // Each ancestor's name and attributes, and each attribute's value, are in a spine.
+    let rule = "<xsl:template match='item'>[<xsl:for-each select='ancestor::*'><xsl:value-of select='name()'/>(<xsl:for-each select='@*'><xsl:value-of select='name(), .' separator='='/></xsl:for-each>)</xsl:for-each>]</xsl:template>";
+    assert_eq!(streams(rule), ("[doc(a=1)sec(n=1)][doc(a=1)sec(n=1)][doc(a=1)sec(n=2)]".to_owned(), true));
+    let shell = "<xsl:mode on-no-match='shallow-copy'/><xsl:template match='sec'><s><xsl:for-each select='@*'><xsl:attribute name='{name()}' select='.'/></xsl:for-each><xsl:apply-templates/></s></xsl:template>";
+    assert!(streams(shell).1);
+    // A predicate of nodes only asks whether there are any: it may go up from a child to the node.
+    let tested = "<xsl:template match='sec'>[<xsl:value-of select='count(item[parent::sec[@n]]), count(item[..//b])'/>]</xsl:template>";
+    assert!(!streams(tested).1);
+    let tested = "<xsl:template match='sec'>[<xsl:value-of select='count(item[parent::sec[@n]]), count(ancestor::*[parent::node()])'/>]</xsl:template>";
+    assert_eq!(streams(tested), ("[2 1][1 1]".to_owned(), true));
+    // An ancestor's string, or an ancestor's position in its parent.
+    for rules in [
+        "<xsl:template match='item'><xsl:for-each select='ancestor::*'><xsl:value-of select='string(.)'/></xsl:for-each></xsl:template>",
+        "<xsl:template match='item'><xsl:for-each select='..'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:for-each></xsl:template>",
+    ] {
+        assert!(!streams(rules).1, "{rules}");
+    }
+    // current() in the content is the attribute.
+    let current = "<xsl:mode on-no-match='shallow-copy'/><xsl:template match='sec'><s><xsl:for-each select='@*'><xsl:value-of select='name(current()), string(current())'/></xsl:for-each><xsl:apply-templates/></s></xsl:template>";
+    let (out, streamed) = streams(current);
+    assert!(streamed && out.contains("<s>n 1<item"), "{out}");
+}

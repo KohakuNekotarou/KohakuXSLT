@@ -634,3 +634,15 @@ fn predicates_on_attributes_look_at_the_attribute_and_current_is_the_instruction
         assert!(!out.is_empty() && out != "0", "{content}: {out}");
     }
 }
+
+#[test]
+fn maps_built_from_paths_are_read_from_a_projection() {
+    for (content, expected) in [
+        ("<xsl:variable name='m' as='map(*)'><xsl:map><xsl:for-each select='//item'><xsl:map-entry key='string(@id)' select='string(.)'/></xsl:for-each></xsl:map></xsl:variable><xsl:value-of select='count($m?*), $m(\"i4\")'/>", "4 four"),
+        ("<xsl:variable name='m' as='map(*)'><xsl:map><xsl:map-entry key='\"n\"' select='count(//sec)'/></xsl:map></xsl:variable><xsl:value-of select='$m?n'/>", "2"),
+    ] {
+        assert_eq!(both(content), (expected.to_owned(), true), "{content}");
+    }
+    // A key that looks beside its item.
+    assert!(!both("<xsl:variable name='m' as='map(*)'><xsl:map><xsl:for-each select='//item'><xsl:map-entry key='count(preceding::*)' select='1'/></xsl:for-each></xsl:map></xsl:variable><xsl:value-of select='count($m?*)'/>").1);
+}
