@@ -327,6 +327,34 @@ fn tests_of_an_ancestor_by_its_name_or_kind_are_projected() {
 }
 
 #[test]
+fn functions_that_look_at_a_spine_alone_are_projected() {
+    let functions = "<xsl:function name='p:depth' as='xs:integer' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='n'/>\
+        <xsl:sequence select='if ($n/.. instance of document-node()) then 1 else p:depth($n/..) + 1'/></xsl:function>\
+        <xsl:function name='p:outer'><xsl:param name='n'/>\
+        <xsl:sequence select='if ($n/ancestor::sec) then p:outer($n/ancestor::sec[1]) else $n'/></xsl:function>\
+        <xsl:function name='p:twice' as='xs:integer' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='x' as='xs:integer'/><xsl:sequence select='$x * 2'/></xsl:function>\
+        <xsl:function name='p:text'><xsl:param name='n'/><xsl:sequence select='string($n)'/></xsl:function>\
+        <xsl:function name='p:kids'><xsl:param name='n'/><xsl:sequence select='$n/..//item'/></xsl:function>\
+        <xsl:function name='p:in-sec'><xsl:param name='n'/><xsl:sequence select='$n[parent::sec]'/></xsl:function>";
+    for (content, expected) in [
+        // A function climbing from what it is given, by itself.
+        ("<xsl:value-of select='//b ! p:depth(.), //item ! p:depth(..)'/>", "4 2 2 2 3"),
+        // Its value an ancestor, of which only an attribute is read.
+        ("<xsl:value-of select='//item ! p:outer(.) ! @n, name(p:outer(//b))'/>", "1 1 2 2 sec"),
+        // A function of atomic values only.
+        ("<xsl:value-of select='//item ! p:twice(count(ancestor::*))'/>", "4 4 4 6"),
+        // One that also looks no further than a cut from what it is given: a step down from its value.
+        ("<xsl:value-of select='(//item) ! p:in-sec(.) / b, //item ! p:twice(1)'/>", "two 2 2 2 2"),
+    ] {
+        assert_eq!(read_with(functions, content, DOC), (expected.to_owned(), Read::Projected), "{content}");
+    }
+    // An ancestor's string value, or a step down from one, is not on a spine.
+    for content in ["<xsl:value-of select='//b ! p:text(..)'/>", "<xsl:value-of select='//item ! string(p:outer(.))'/>", "<xsl:value-of select='//b ! count(p:kids(.))'/>"] {
+        assert_eq!(read_with(functions, content, DOC).1, Read::Whole, "{content}");
+    }
+}
+
+#[test]
 fn the_document_node_s_own_kind_name_and_position_are_projected() {
     for (content, expected) in [
         ("<xsl:value-of select='. instance of document-node(), position(), last(), doc/@a'/>", "true 1 1 1"),

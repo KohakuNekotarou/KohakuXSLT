@@ -92,6 +92,40 @@ const VALUE_OF_CONTEXT: &[&str] = &["string", "data", "number", "normalize-space
 /// Functions a pattern's predicate may be at its top: they give a boolean.
 const BOOLEAN: &[&str] = &["not", "exists", "empty", "boolean", "starts-with", "ends-with", "contains", "matches", "lang", "true", "false"];
 
+/// What a stylesheet function call (or a variable reference) is to within_calling: stream_project::StreamCalls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Called {
+    /// Not one that is known to stream.
+    No,
+    /// A function whose body looks no further than a cut from what it is given: it may be called on a snapshot.
+    Cut,
+    /// A function whose body looks at what it is given only as a spine holds it (names, attributes, ancestors): an
+    /// argument for one of the parameters set in params may end in an upward step, and with node its value may be
+    /// an ancestor of what it was given (a node only its spine holds).
+    Spine { node: bool, params: u64 },
+    /// Both a Cut one and a Spine one.
+    Both { node: bool, params: u64 },
+    /// A variable reference to a parameter of the function being checked as a Spine one: a node only its spine
+    /// holds.
+    SpineParam,
+}
+
+/// Whether an expression's value is a node only its spine holds (as a step up gives): a reference to a parameter
+/// of a Spine function being checked, or a call of a Spine function that may give an ancestor.
+fn spine_value(ast: &Ast, calls: &dyn Fn(&Ast) -> Called) -> bool {
+    match ast.kind {
+        AstKind::VarRef => calls(ast) == Called::SpineParam,
+        AstKind::FunctionCall if !standard(ast) => matches!(calls(ast), Called::Spine { node: true, .. } | Called::Both { node: true, .. }),
+        AstKind::Postfix => spine_filter(ast, calls),
+        _ => false,
+    }
+}
+
+/// Whether ast filters a value only its spine holds with predicates alone ($n[parent::x]): its value is such a value.
+fn spine_filter(ast: &Ast, calls: &dyn Fn(&Ast) -> Called) -> bool {
+    ast.children.first().is_some_and(|c| spine_value(c, calls)) && ast.children[1..].iter().all(|c| c.kind == AstKind::Predicate)
+}
+
 /// How far an expression may look from the context item.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reach {
@@ -109,12 +143,12 @@ pub(super) fn standard(ast: &Ast) -> bool {
 /// Whether ast looks no further than reach from the context item. bare_up: a path ending in an upward step may be
 /// its whole value (it is the argument of a NAMING function, or what a simple map's next operand only names).
 pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
-    within_calling(ast, reach, bare_up, &|_| false)
+    within_calling(ast, reach, bare_up, &|_| Called::No)
 }
 
 /// within, where a call of a stylesheet function for which calls says yes (one whose body looks no further than a
 /// cut from what it is given: stream_project::StreamCalls) may be made on a cut, its arguments within reach.
-pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> Called) -> bool {
     match ast.kind {
         AstKind::Root | AstKind::DynamicCall => false,
         AstKind::Arguments => literal_arguments(ast),
@@ -122,7 +156,14 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
         AstKind::ContextItem => reach == Reach::Snapshot || bare_up,
         AstKind::FunctionCall => {
             if !standard(ast) {
-                return reach == Reach::Snapshot && calls(ast) && ast.children.iter().all(|c| within_calling(c, reach, false, calls));
+                let called = calls(ast);
+                let cut = matches!(called, Called::Cut | Called::Both { .. }) && reach == Reach::Snapshot && ast.children.iter().all(|c| within_calling(c, reach, false, calls));
+                return cut
+                    || match called {
+                        // Its value, when it may be an ancestor, is as a step up's: used where that is.
+                        Called::Spine { node, params } | Called::Both { node, params } => (!node || bare_up) && ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, i < 64 && params >> i & 1 == 1, calls)),
+                        _ => false,
+                    };
             }
             let local = ast.name.local.as_str();
             let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
@@ -136,6 +177,13 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
             ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, naming || (bare_up && fn_namespace && passes_items(local, i)), calls))
         }
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
+        // Filtered, its predicates see a node only its spine holds; what it gives is such nodes.
+        // (A Cut function's value is filtered as any other: its predicates may look below it.)
+        AstKind::Postfix if spine_filter(ast, calls) => {
+            (bare_up && ast.children[1..].iter().all(|c| within_calling(c, Reach::Spine, false, calls))) || ast.children.iter().all(|c| within_calling(c, reach, false, calls))
+        }
+        // A node only its spine holds, standing alone: as a path ending in a step up.
+        AstKind::VarRef if calls(ast) == Called::SpineParam => bare_up,
         // What the expression gives is what a branch or an operand gives; of the condition, only whether it is empty
         // (an upward path gives nodes) is asked.
         AstKind::If => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, i == 0 || bare_up, calls)),
@@ -172,7 +220,7 @@ pub(super) fn names_kind(ast: &Ast) -> bool {
 /// before them gives (the context item, for the first): each on its own, or all as the steps of one path, so that an
 /// operand going up gives ancestors that the ones after it read as a spine holds them (A ! ancestor::* ! @* as
 /// A/ancestor::*/@*).
-pub(super) fn map_within(map: &Ast, from: usize, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+pub(super) fn map_within(map: &Ast, from: usize, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> Called) -> bool {
     let each = map.children.iter().enumerate().skip(from).all(|(i, c)| within_calling(c, reach, named_next(map, i, bare_up), calls));
     each || {
         let mut steps: Vec<&Ast> = Vec::new();
@@ -213,9 +261,9 @@ pub(super) fn reads_current(ast: &Ast) -> bool {
 /// Whether a named function reference, called on what it is given, looks no further than that: a standard function
 /// of one argument or more that does not read the focus it is made with (lang) or look outside (OUTSIDE), or a
 /// stylesheet function calls says yes to.
-pub(super) fn reference_within(ast: &Ast, calls: &dyn Fn(&Ast) -> bool) -> bool {
+pub(super) fn reference_within(ast: &Ast, calls: &dyn Fn(&Ast) -> Called) -> bool {
     if !standard(ast) {
-        return calls(ast);
+        return matches!(calls(ast), Called::Cut | Called::Both { .. });
     }
     let local = ast.name.local.as_str();
     let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
@@ -224,14 +272,14 @@ pub(super) fn reference_within(ast: &Ast, calls: &dyn Fn(&Ast) -> bool) -> bool 
 
 /// A path's steps: from the context item they stay inside reach; an upward step is followed by attribute steps
 /// alone (or ends a path that bare_up allows); no step goes sideways.
-fn path_within(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+fn path_within(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> Called) -> bool {
     let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
     steps_within_calling(&steps, reach, bare_up, calls)
 }
 
 /// path_within for the steps of a path (or the steps after some of them), from the context item, with calls as
 /// within_calling has them.
-pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> Called) -> bool {
     // At the context item or its ancestors: a step down from there looks below the node (a spine has nothing there).
     let mut at_context = true;
     let mut went_up = false;
@@ -249,8 +297,16 @@ pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, 
             // node itself) after a step up: it may read only what a spine holds. A value that is not made of nodes is
             // no longer one that went up.
             let here = if went_up { Reach::Spine } else { reach };
-            if !within_calling(step, here, false, calls) {
+            // A value only its spine holds (a parameter of a Spine function, or such a function's call, unless it
+            // is also a Cut one that may be called here): what follows reads it as it would an ancestor.
+            let up = spine_value(step, calls) && !within_calling(step, here, false, calls);
+            if !within_calling(step, here, up, calls) {
                 return false;
+            }
+            if up {
+                went_up = true;
+                at_context = false;
+                continue;
             }
             if here == Reach::Spine && step.kind == AstKind::FunctionCall && standard(step) && matches!(step.name.prefix.as_str(), "" | "fn") && ATOMIC.contains(&step.name.local.as_str()) {
                 went_up = false;
@@ -417,16 +473,16 @@ impl Compiler {
         self.node_within_calling(c, reach, false)
     }
 
-    /// node_within, where at snapshot reach the functions and attribute sets StreamCalls has may be called and used
-    /// when calling says so.
+    /// node_within, where the functions and attribute sets StreamCalls has may be called and used when calling says
+    /// so (the ones that stream at snapshot reach, the Spine ones at any).
     fn node_within_calling(&self, c: u32, reach: Reach, calling: bool) -> bool {
-        let calling = calling && reach == Reach::Snapshot && self.stream_calls.is_some();
+        let calling = calling && self.stream_calls.is_some();
         let at = match self.doc.kind_of(c) {
             NodeKind::Element => c,
             NodeKind::Text => self.doc.parent_of(c),
             _ => return true,
         };
-        let calls = |call: &Ast| calling && self.called(call, at).is_some();
+        let calls = |call: &Ast| if calling { self.call_kind(call, at) } else { Called::No };
         let avt = |text: &str| avt_parts(text, &mut |ast| within_calling(ast, reach, false, &calls));
         if self.doc.kind_of(c) == NodeKind::Text {
             let text = self.doc.text_of(c);
@@ -458,7 +514,7 @@ impl Compiler {
                 return false;
             };
             let inner = if inner == Reach::Spine && attributes_selected(&ast) { Reach::Snapshot } else { inner };
-            return self.children(c).into_iter().all(|child| self.node_within_calling(child, inner, calling && inner == reach));
+            return self.children(c).into_iter().all(|child| self.node_within_calling(child, inner, calling));
         }
         let names = self.doc.names();
         let first = self.doc.first_attribute_of(c);
@@ -469,7 +525,7 @@ impl Compiler {
             if a_local == "use-attribute-sets" {
                 // The sets' attributes are evaluated with this focus: with calling, sets that StreamCalls has.
                 let sets = (xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE);
-                if !(calling && sets && self.sets_stream(c, value, false)) {
+                if !(calling && reach == Reach::Snapshot && sets && self.sets_stream(c, value, false)) {
                     return false;
                 }
                 continue;

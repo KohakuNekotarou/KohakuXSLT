@@ -29,14 +29,14 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMES, NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, names_kind, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{Called, NAMES, NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, names_kind, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
 use crate::tree::{Axis, Document, NodeKind, NodeRef};
 use crate::core::integer::Integer;
 use crate::xdm::array::ArrayItem;
-use crate::xdm::item::{Atomic, Item, Sequence};
+use crate::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use std::sync::Arc;
 use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
 use crate::xpath::parser::parse_xpath;
@@ -240,7 +240,7 @@ impl Compiler {
                     "key" if local == "map-entry" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     "select" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     // Taken by its effective boolean value: an item or ancestor it gives is there or not.
-                    "test" if focus != Focus::Document => parse_xpath(value).is_ok_and(|ast| within_calling(&ast, Reach::Snapshot, true, &|call| self.called(call, c).is_some())),
+                    "test" if focus != Focus::Document => parse_xpath(value).is_ok_and(|ast| within_calling(&ast, Reach::Snapshot, true, &|call| self.call_kind(call, c))),
                     "test" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     _ => avt_parts(value, &mut |ast| self.projected(ast, focus, c, found)),
                 }
@@ -307,11 +307,11 @@ impl Compiler {
     /// Whether an expression written at e evaluates the same on the projection with this focus.
     fn projected(&self, ast: &Ast, focus: Focus, e: u32, found: &mut Vec<(u32, Target)>) -> bool {
         match focus {
-            Focus::Item | Focus::Each => within_calling(ast, Reach::Snapshot, false, &|call| self.called(call, e).is_some()),
+            Focus::Item | Focus::Each => within_calling(ast, Reach::Snapshot, false, &|call| self.call_kind(call, e)),
             Focus::Document => {
                 // current() is the document node wherever it is, in a predicate too.
                 let mut paths = Vec::new();
-                let fine = !reads_current(ast) && document_within(ast, &mut paths, &|call| self.called(call, e).is_some());
+                let fine = !reads_current(ast) && document_within(ast, &mut paths, &|call| self.call_kind(call, e));
                 found.extend(paths.into_iter().map(|p| (e, p)));
                 fine
             }
@@ -343,13 +343,13 @@ fn upward(ast: &Ast) -> bool {
 
 /// Whether ast, with the document node as its focus, looks at the document only by covered paths (whose
 /// projection paths are added to paths).
-fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool) -> bool {
+fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> Called) -> bool {
     document_within_up(ast, paths, calls, false)
 }
 
 /// document_within, where with bare_up a covered path may end in an upward step (its items are only named: the
 /// projection keeps every kept element's ancestors, with their names).
-fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool, bare_up: bool) -> bool {
+fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> Called, bare_up: bool) -> bool {
     match ast.kind {
         AstKind::Root | AstKind::DynamicCall | AstKind::InlineFunction | AstKind::NodeCompare => false,
         // The document node itself, where only its kind or name is asked (. instance of document-node(), name(.)).
@@ -360,9 +360,16 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
         AstKind::NamedFunctionRef => reference_within(ast, calls),
         AstKind::FunctionCall => {
             // A stylesheet function's body looks no further than a cut from what it is given: the projection holds
-            // that of what its arguments select.
+            // that of what its arguments select. A Spine one's looks no further than their spines (which the
+            // projection keeps), and its value may be an ancestor, used where a step up's may be.
             if !standard(ast) {
-                return calls(ast) && ast.children.iter().all(|c| document_within(c, paths, calls));
+                let called = calls(ast);
+                let cut = matches!(called, Called::Cut | Called::Both { .. }) && ast.children.iter().all(|c| document_within(c, paths, calls));
+                return cut
+                    || match called {
+                        Called::Spine { node, params } | Called::Both { node, params } => (!node || bare_up) && ast.children.iter().enumerate().all(|(i, c)| document_within_up(c, paths, calls, i < 64 && params >> i & 1 == 1)),
+                        _ => false,
+                    };
             }
             let local = ast.name.local.as_str();
             let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
@@ -420,7 +427,7 @@ fn element_step(s: &Ast) -> bool {
 }
 
 /// Whether a path, from the document node, is covered by a projection path (added to paths): see the module.
-fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool, bare_up: bool) -> bool {
+fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> Called, bare_up: bool) -> bool {
     let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
     let Some(first) = steps.first() else {
         return false;
@@ -1592,6 +1599,9 @@ pub(crate) struct StreamCalls {
     /// By function in scope: namespace URI, local name, arity, whether it streams and whether it is without an
     /// upward step.
     functions: Vec<(String, String, usize, bool, bool)>,
+    /// By function, as functions: when it is a Spine one (stream_modes::Called), whether its value may be a node
+    /// and which parameters take nodes.
+    spines: Vec<Option<(bool, u64)>>,
     /// By attribute set (its place in Compiler::set_names): whether it streams and whether it is without an upward
     /// step.
     sets: Vec<(bool, bool)>,
@@ -1613,6 +1623,7 @@ impl Compiler {
         let template_decls = self.template_decls.clone();
         let mut calls = StreamCalls {
             functions: functions.iter().map(|(name, arity, _, _)| (name.uri.clone(), name.local.clone(), *arity, true, true)).collect(),
+            spines: vec![None; functions.len()],
             sets: self.set_names.iter().map(|_| (true, true)).collect(),
             templates: template_decls.iter().map(|&(index, _, _)| (index, true, true)).collect(),
         };
@@ -1678,6 +1689,48 @@ impl Compiler {
                 }
             }
         }
+        // The Spine ones: assuming every function of that shape is one, those whose body is not are taken out until
+        // the rest all are.
+        let mut shapes = Vec::new();
+        for &(_, _, module, e) in &functions {
+            self.enter(module);
+            let shape = self.spine_shape(e);
+            shapes.push(shape);
+        }
+        for (i, shape) in shapes.iter().enumerate() {
+            calls.spines[i] = shape.as_ref().map(|(node, params, _, _, _)| (*node, *params));
+        }
+        loop {
+            self.stream_calls = Some(calls.clone());
+            let mut changed = false;
+            for (i, &(_, _, module, _)) in functions.iter().enumerate() {
+                let Some((node, _, names, select, at)) = &shapes[i] else { continue };
+                if calls.spines[i].is_none() {
+                    continue;
+                }
+                self.enter(module);
+                let kind = |ast: &Ast| {
+                    if ast.kind == AstKind::VarRef {
+                        let uri = if ast.name.braced {
+                            Some(ast.name.uri.clone())
+                        } else if ast.name.prefix.is_empty() {
+                            Some(String::new())
+                        } else {
+                            self.bindings(*at).into_iter().find(|(p, _)| *p == ast.name.prefix).map(|b| b.1)
+                        };
+                        return if uri.is_some_and(|u| names.iter().any(|n| n.uri == u && n.local == ast.name.local)) { Called::SpineParam } else { Called::No };
+                    }
+                    self.call_kind(ast, *at)
+                };
+                if !within_calling(select, Reach::Spine, *node, &kind) {
+                    calls.spines[i] = None;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         self.stream_calls = Some(calls);
         let (module, doc, module_name, base_uri) = back;
         self.module = module;
@@ -1698,6 +1751,46 @@ impl Compiler {
                     self.projected_node(c, Focus::Item, &mut Vec::new(), None)
                 }
             })
+    }
+
+    /// An xsl:function e of the shape a Spine one has (StreamCalls): parameters with no default, then one
+    /// xsl:sequence whose select binds no variable (no parameter is hidden) and compares no nodes. Gives whether its
+    /// value may be a node, which parameters may be nodes (by bit) and their names, the select and its element.
+    #[allow(clippy::type_complexity)]
+    fn spine_shape(&self, e: u32) -> Option<(bool, u64, Vec<QNameValue>, Ast, u32)> {
+        if self.compares_nodes_under(e) {
+            return None;
+        }
+        let node = |at: u32| !self.attribute(at, "as").is_some_and(atomic_type);
+        let mut params = 0u64;
+        let mut names = Vec::new();
+        let mut body = None;
+        for (i, c) in self.children(e).into_iter().filter(|&c| !self.blank(c)).enumerate() {
+            if self.doc.kind_of(c) != NodeKind::Element || body.is_some() || !self.children(c).into_iter().all(|x| self.blank(x)) {
+                return None;
+            }
+            match self.name(c) {
+                (XSLT_NAMESPACE, "param") if self.attribute(c, "select").is_none() => {
+                    if node(c) {
+                        if i >= 64 {
+                            return None;
+                        }
+                        params |= 1 << i;
+                        names.push(self.qname(c, self.attribute(c, "name")?).ok()?);
+                    }
+                }
+                (XSLT_NAMESPACE, "sequence") => {
+                    let select = parse_xpath(self.attribute(c, "select")?).ok()?;
+                    if binds(&select) {
+                        return None;
+                    }
+                    body = Some((select, c));
+                }
+                _ => return None,
+            }
+        }
+        let (select, at) = body?;
+        Some((node(e), params, names, *select, at))
     }
 
     /// Whether a named template's declaration e streams (StreamCalls): its parameters have no default and are not
@@ -1745,8 +1838,30 @@ impl Compiler {
         })
     }
 
+    /// What a call (or named reference) of a stylesheet function written at e is to within_calling, by StreamCalls.
+    pub(super) fn call_kind(&self, call: &Ast, e: u32) -> Called {
+        let (Some(calls), Some(i)) = (&self.stream_calls, self.function_index(call, e)) else {
+            return Called::No;
+        };
+        match (calls.functions[i].3, calls.spines[i]) {
+            (true, Some((node, params))) => Called::Both { node, params },
+            (true, None) => Called::Cut,
+            (false, Some((node, params))) => Called::Spine { node, params },
+            (false, None) => Called::No,
+        }
+    }
+
     /// The function a call written at e is of, when StreamCalls has it as streaming.
     pub(super) fn called(&self, call: &Ast, e: u32) -> Option<&(String, String, usize, bool, bool)> {
+        let calls = self.stream_calls.as_ref()?;
+        self.function_index(call, e).map(|i| &calls.functions[i]).filter(|f| f.3)
+    }
+
+    /// Where in StreamCalls the function a call (or named reference) written at e is of.
+    fn function_index(&self, call: &Ast, e: u32) -> Option<usize> {
+        if !matches!(call.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef) {
+            return None;
+        }
         let calls = self.stream_calls.as_ref()?;
         let uri = if call.name.braced {
             call.name.uri.clone()
@@ -1757,7 +1872,7 @@ impl Compiler {
         };
         // A reference's arity is written after its "#".
         let arity = if call.kind == AstKind::NamedFunctionRef { call.text.parse().ok()? } else { call.children.len() };
-        calls.functions.iter().find(|f| f.3 && f.0 == uri && f.1 == call.name.local && f.2 == arity)
+        calls.functions.iter().position(|f| f.0 == uri && f.1 == call.name.local && f.2 == arity)
     }
 
     /// Whether every attribute set a use-attribute-sets value written at e names streams (StreamCalls); with flat, is
@@ -2478,4 +2593,9 @@ impl Transformer {
         }
         Ok(())
     }
+}
+
+/// Whether an expression binds a variable (for, let, some, every, or an inline function's parameters).
+fn binds(ast: &Ast) -> bool {
+    matches!(ast.kind, AstKind::For | AstKind::Let | AstKind::Some | AstKind::Every | AstKind::InlineFunction) || ast.children.iter().any(|c| binds(c))
 }
