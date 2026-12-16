@@ -29,7 +29,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, map_within, motionless_pattern, named_next, motionless_predicate, names_kind, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -391,6 +391,9 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
         }
         AstKind::Step | AstKind::Path => covered_path(ast, paths, calls, bare_up),
         AstKind::If => ast.children.iter().enumerate().all(|(i, c)| document_within_up(c, paths, calls, i == 0 || bare_up)),
+        // As within has them: instance of asks only kinds and names, treat as gives its operand.
+        AstKind::InstanceOf if names_kind(ast) => ast.children.iter().all(|c| document_within_up(c, paths, calls, true)),
+        AstKind::TreatAs if names_kind(ast) => ast.children.iter().all(|c| document_within_up(c, paths, calls, bare_up)),
         AstKind::Sequence | AstKind::Union | AstKind::IntersectExcept => ast.children.iter().all(|c| document_within_up(c, paths, calls, bare_up)),
         AstKind::Postfix => ast.children.iter().enumerate().all(|(i, c)| match c.kind {
             // A predicate's focus is the item it filters.

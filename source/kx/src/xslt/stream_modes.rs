@@ -145,8 +145,27 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
         AstKind::NodeCompare => ast.children.iter().all(|c| within_calling(c, reach, true, calls)),
         // An operand whose items the next one only names may end in an upward step.
         AstKind::SimpleMap => map_within(ast, 0, reach, bare_up, calls),
+        // instance of asks only an item's kind and name, which a spine holds of an ancestor, and treat as gives its
+        // operand: either may end in an upward step (unless the type looks into a document node's content).
+        AstKind::InstanceOf if names_kind(ast) => ast.children.iter().all(|c| within_calling(c, reach, true, calls)),
+        AstKind::TreatAs if names_kind(ast) => ast.children.iter().all(|c| within_calling(c, reach, bare_up, calls)),
+        // A predicate that is a path of steps asks only whether it selects a node: it may end in an upward step
+        // ([parent::x], [..]); a spine holds the ancestors' names.
+        AstKind::Predicate => match &ast.children[..] {
+            [e] if e.kind == AstKind::Step || (e.kind == AstKind::Path && e.children.iter().all(|s| s.kind == AstKind::Step)) => within_calling(e, reach, true, calls),
+            _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
+        },
         _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
     }
+}
+
+/// Whether an instance of or treat as asks of its operand's nodes only their kind and name: its type does not
+/// test what is in a document node (document-node(element(x))), which a spine does not hold whole.
+pub(super) fn names_kind(ast: &Ast) -> bool {
+    ast.seq_type.as_ref().is_some_and(|t| {
+        let text: String = t.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+        text.split("document-node(").skip(1).all(|rest| rest.starts_with(')'))
+    })
 }
 
 /// Whether a simple map's operands from the one at from on look no further than reach from the items the operand
@@ -248,14 +267,14 @@ pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, 
                     return false;
                 }
                 at_context = false;
-                if !step.children.iter().all(|p| predicate_within(p, reach, calls)) {
+                if !step.children.iter().all(|p| within_calling(p, reach, false, calls)) {
                     return false;
                 }
             }
             Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf => {
                 went_up = true;
                 // An ancestor holds its attributes alone.
-                if !step.children.iter().all(|p| predicate_within(p, Reach::Spine, calls)) {
+                if !step.children.iter().all(|p| within_calling(p, Reach::Spine, false, calls)) {
                     return false;
                 }
             }
@@ -359,15 +378,6 @@ fn motionless_alternative(ast: &Ast) -> bool {
             && s.test.as_ref().is_some_and(|t| !matches!(t.kind, NodeTestKind::SchemaElement | NodeTestKind::SchemaAttribute))
             && s.children.iter().all(|p| p.children.first().is_some_and(|e| motionless_predicate(e)))
     })
-}
-
-/// Whether a step's predicate stays within reach. One that gives nodes alone (a step, or a path of steps) is only
-/// asked whether it gives any, so it may end in an upward step.
-fn predicate_within(p: &Ast, reach: Reach, calls: &dyn Fn(&Ast) -> bool) -> bool {
-    match &p.children[..] {
-        [e] if p.kind == AstKind::Predicate && (e.kind == AstKind::Step || (e.kind == AstKind::Path && e.children.iter().all(|s| s.kind == AstKind::Step))) => within_calling(e, reach, true, calls),
-        _ => within_calling(p, reach, false, calls),
-    }
 }
 
 /// Whether an expression gives attributes alone: a path or step whose last step is on the attribute axis.

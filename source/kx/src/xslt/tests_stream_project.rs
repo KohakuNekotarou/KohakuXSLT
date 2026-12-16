@@ -307,6 +307,26 @@ fn the_first_leaf_of_a_kind_is_kept_in_the_projection() {
 }
 
 #[test]
+fn tests_of_an_ancestor_by_its_name_or_kind_are_projected() {
+    let functions = "<xsl:function name='p:in-sec'><xsl:param name='n'/><xsl:sequence select='$n[parent::sec]'/></xsl:function>";
+    for (content, expected) in [
+        // A predicate that is a path ending in an upward step asks only whether there is such an ancestor.
+        ("<xsl:value-of select='//item[parent::sec]/@id'/>", "i1 i2 i3"),
+        ("<xsl:value-of select='(//item)[ancestor::note]/@id, //b[../../self::sec]'/>", "i4 two"),
+        ("<xsl:value-of select='(//item) ! p:in-sec(.) / @id'/>", "i1 i2 i3"),
+        // instance of asks an ancestor's kind and name; treat as gives it on to what names it.
+        ("<xsl:value-of select='(//item ! ..) instance of element(sec)+, (//b ! ancestor::*) instance of element(item)*'/>", "false false"),
+        ("<xsl:value-of select='(doc/sec/item ! ..) instance of element(sec)+, (//b/..) instance of element()'/>", "true true"),
+        ("<xsl:value-of select='((//b ! ancestor::*) treat as element()+) ! name()'/>", "doc sec item"),
+    ] {
+        assert_eq!(read_with(functions, content, DOC), (expected.to_owned(), Read::Projected), "{content}");
+    }
+    // A type that looks into a document node's content is not asked of a spine.
+    assert_eq!(read_with("", "<xsl:value-of select='(//b/ancestor::node()) instance of document-node(element(doc))+'/>", DOC), ("false".to_owned(), Read::Whole));
+    assert_eq!(read_with("", "<xsl:value-of select='(//b/ancestor::node()) instance of document-node()+'/>", DOC), ("false".to_owned(), Read::Projected));
+}
+
+#[test]
 fn other_aggregates_are_projected_or_read_whole() {
     for (content, read) in [
         // Beside a path that is not folded.
