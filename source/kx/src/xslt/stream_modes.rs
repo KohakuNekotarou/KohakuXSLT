@@ -49,6 +49,16 @@ pub(crate) struct Shell {
 /// an upward step may be their argument.
 pub(super) const NAMING: &[&str] = &["name", "local-name", "namespace-uri", "node-name", "exists", "empty", "count", "boolean", "not"];
 
+/// Whether a standard function's value is made of the items its argument i gives, unchanged (some of them, in
+/// some order): when that value is only named or tested, so may the argument's items be.
+pub(super) fn passes_items(local: &str, i: usize) -> bool {
+    match local {
+        "head" | "tail" | "reverse" | "unordered" | "one-or-more" | "zero-or-one" | "exactly-one" | "remove" | "subsequence" | "outermost" | "innermost" => i == 0,
+        "insert-before" => i == 0 || i == 2,
+        _ => false,
+    }
+}
+
 /// Functions whose zero-argument form gives only the context node's name.
 const NAMES: &[&str] = &["name", "local-name", "namespace-uri", "node-name"];
 
@@ -120,7 +130,7 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
                 return false;
             }
             let naming = fn_namespace && NAMING.contains(&local);
-            ast.children.iter().all(|c| within_calling(c, reach, naming, calls))
+            ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, naming || (bare_up && fn_namespace && passes_items(local, i)), calls))
         }
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
         // What the expression gives is what a branch or an operand gives; of the condition, only whether it is empty

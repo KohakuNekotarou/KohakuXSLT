@@ -142,7 +142,7 @@ fn other_contents_are_read_whole() {
         "<xsl:value-of select='doc/sec[1] is doc/sec[1]'/>",
         // Beside, or up to what is not kept whole.
         "<xsl:value-of select='count(doc/sec/preceding-sibling::*)'/>",
-        "<xsl:value-of select='count(doc/sec/..)'/>",
+        "<xsl:value-of select='string-join(doc/sec/.. ! string())'/>",
         "<xsl:value-of select='count(doc/sec[1]/following::item)'/>",
         "<xsl:value-of select='count(//text())'/>",
         "<xsl:value-of select='doc/sec[last()]/@n'/>",
@@ -645,4 +645,18 @@ fn maps_built_from_paths_are_read_from_a_projection() {
     }
     // A key that looks beside its item.
     assert!(!both("<xsl:variable name='m' as='map(*)'><xsl:map><xsl:for-each select='//item'><xsl:map-entry key='count(preceding::*)' select='1'/></xsl:for-each></xsl:map></xsl:variable><xsl:value-of select='count($m?*)'/>").1);
+}
+
+#[test]
+fn ancestors_that_pass_through_head_and_the_like_and_are_only_named_are_read_from_a_projection() {
+    for (content, expected) in [
+        ("<xsl:value-of select='head(//b/ancestor::*) ! name()'/>", "doc"),
+        ("<xsl:value-of select='reverse(//item[@id = \"i4\"]/ancestor::*) ! local-name()'/>", "note sec doc"),
+        ("<xsl:value-of select='insert-before(subsequence(//b/ancestor::*, 2), 1, //b/..) ! name()'/>", "item sec item"),
+        ("<xsl:value-of select='count(//item/..), exists(tail(//b/..))'/>", "3 false"),
+    ] {
+        assert_eq!(both(content), (expected.to_owned(), true), "{content}");
+    }
+    // Ancestors whose strings are read after head().
+    assert!(!both("<xsl:value-of select='head(//b/ancestor::sec) ! string()'/>").1);
 }

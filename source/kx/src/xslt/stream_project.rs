@@ -29,7 +29,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, motionless_pattern, named_next, motionless_predicate, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, motionless_pattern, named_next, motionless_predicate, passes_items, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -285,7 +285,10 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
             if fn_namespace && (OUTSIDE.contains(&local) || (ast.children.is_empty() && (CONTEXT_DEFAULT.contains(&local) || NAMING.contains(&local))) || (local == "lang" && ast.children.len() == 1)) {
                 return false;
             }
-            ast.children.iter().all(|c| document_within(c, paths, calls))
+            // The argument of a naming function, or one whose items are the value when that is only named, may end
+            // in an upward step.
+            let naming = fn_namespace && NAMING.contains(&local);
+            ast.children.iter().enumerate().all(|(i, c)| document_within_up(c, paths, calls, naming || (bare_up && fn_namespace && passes_items(local, i))))
         }
         AstKind::Step | AstKind::Path => covered_path(ast, paths, calls, bare_up),
         AstKind::If => ast.children.iter().enumerate().all(|(i, c)| document_within_up(c, paths, calls, i == 0 || bare_up)),
