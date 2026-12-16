@@ -282,12 +282,12 @@ impl Compiler {
     }
 
     /// Whether an xsl:apply-templates c gives the same on the projection: it has a select (at the document node; at
-    /// an item the children are all kept) that reads the document by covered paths or stays within the item, no
-    /// parameters and no sort, and its mode is named (not #current). The rules it may apply must each look no
+    /// an item the children are all kept) that reads the document by covered paths or stays within the item, only
+    /// grounded parameters (applied_params) and no sort, and its mode is named (not #current). The rules it may apply must each look no
     /// further than a snapshot of the node, which is checked when the document is read (Projection::applies).
     fn projected_applies(&self, c: u32, focus: Focus, found: &mut Vec<(u32, Target)>) -> bool {
         self.attribute(c, "mode").is_none_or(|m| m.trim_matches(xmlchars::is_whitespace) != "#current")
-            && self.children(c).into_iter().all(|x| self.blank(x))
+            && self.applied_params(c, focus, found)
             && match self.attribute(c, "select") {
                 None => focus != Focus::Document,
                 Some(v) => parse_xpath(v).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
@@ -1405,12 +1405,28 @@ impl Compiler {
     }
 
     /// Whether an xsl:apply-templates c in a StreamEach's content gives the same on an item's cut as on the
-    /// document: its select stays within the item, it has no parameters and no sort, and its mode is named (not
-    /// #current). The templates it may apply are checked when the document is read (Transformer::each_streams).
+    /// document: its select stays within the item, it has no sort and only grounded parameters (applied_params),
+    /// and its mode is named (not #current). The templates it may apply are checked when the document is read
+    /// (Transformer::each_streams).
     fn each_applies(&self, c: u32) -> bool {
         self.attribute(c, "mode").is_none_or(|m| m.trim_matches(xmlchars::is_whitespace) != "#current")
             && self.attribute(c, "select").is_none_or(|v| parse_xpath(v).is_ok_and(|ast| within(&ast, Reach::Snapshot, false)))
-            && self.children(c).into_iter().all(|x| self.blank(x))
+            && self.applied_params(c, Focus::Each, &mut Vec::new())
+    }
+
+    /// Whether what is under an xsl:apply-templates c is only xsl:with-param whose values hold no node of the
+    /// streamed document (grounded_value: a template given one cannot look from it beyond what it is applied to),
+    /// each evaluated the same on the projection with this focus.
+    fn applied_params(&self, c: u32, focus: Focus, found: &mut Vec<(u32, Target)>) -> bool {
+        self.children(c).into_iter().all(|x| {
+            if self.doc.kind_of(x) != NodeKind::Element {
+                return self.blank(x);
+            }
+            if self.name(x) != (XSLT_NAMESPACE, "with-param") || !self.grounded_value(x, &[], &[]) {
+                return false;
+            }
+            self.attribute(x, "select").is_none_or(|v| parse_xpath(v).is_ok_and(|ast| self.projected(&ast, focus, x, found))) && self.children(x).into_iter().all(|y| self.projected_node(y, focus, found, None))
+        })
     }
 
     /// Whether an element under c is an xsl:apply-templates.
@@ -1735,7 +1751,7 @@ fn grounded_expr(ast: &Ast, scope: &[(String, usize)], fine: &[bool]) -> bool {
         AstKind::Integer | AstKind::Decimal | AstKind::Double | AstKind::String | AstKind::Empty => true,
         AstKind::Or | AstKind::And | AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::NodeCompare | AstKind::Concat | AstKind::Range | AstKind::Additive | AstKind::Multiplicative | AstKind::Unary | AstKind::InstanceOf | AstKind::CastableAs | AstKind::CastAs => true,
         AstKind::VarRef => ast.name.prefix.is_empty() && scope.iter().rev().find(|(n, _)| *n == ast.name.local).is_some_and(|(_, i)| fine[*i]),
-        AstKind::FunctionCall => matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "copy-of" && ast.children.len() <= 1,
+        AstKind::FunctionCall => !ast.name.braced && matches!(ast.name.prefix.as_str(), "" | "fn") && ((ast.name.local == "copy-of" && ast.children.len() <= 1) || ATOMIC_FUNCTIONS.contains(&ast.name.local.as_str())),
         AstKind::Sequence | AstKind::Union => all(&ast.children),
         AstKind::IntersectExcept => ast.children.first().is_some_and(|c| grounded_expr(c, scope, fine)),
         AstKind::If => all(&ast.children[1..]),
@@ -1746,6 +1762,13 @@ fn grounded_expr(ast: &Ast, scope: &[(String, usize)], fine: &[bool]) -> bool {
         _ => false,
     }
 }
+
+/// Standard functions whose result is atomic, whatever they are given.
+const ATOMIC_FUNCTIONS: &[&str] = &[
+    "string", "data", "number", "boolean", "not", "true", "false", "exists", "empty", "count", "sum", "avg", "min", "max", "position", "name", "local-name", "namespace-uri", "node-name", "concat",
+    "string-join", "normalize-space", "upper-case", "lower-case", "substring", "substring-before", "substring-after", "string-length", "contains", "starts-with", "ends-with", "translate", "replace", "tokenize",
+    "matches", "round", "floor", "ceiling", "abs", "format-number", "format-integer", "compare", "codepoints-to-string", "string-to-codepoints",
+];
 
 /// The atomic types a streamed xsl:iterate's parameter may declare.
 const ATOMIC: &[&str] = &["string", "boolean", "decimal", "integer", "double", "float", "anyAtomicType", "untypedAtomic", "date", "dateTime", "time", "duration", "dayTimeDuration", "yearMonthDuration", "anyURI", "QName", "long", "int", "nonNegativeInteger", "positiveInteger"];

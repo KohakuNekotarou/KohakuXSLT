@@ -723,13 +723,23 @@ fn templates_applied_to_each_item_run_on_its_cut_when_every_rule_can() {
     ] {
         assert_eq!(read_with(rules, content, DOC), (expected.to_owned(), Read::Each), "{content}");
     }
+    // Parameters whose values hold no node of the document: atomic values, copies, new trees; tunnel ones too.
+    let given = "<xsl:template match='item' mode='p'><xsl:param name='n'/><xsl:param name='c'/><xsl:param name='t' tunnel='yes'/><xsl:param name='r'/>[<xsl:value-of select='$n, @id, exists($c/..), $t, name($r/*)'/>]<xsl:apply-templates mode='p'/></xsl:template><xsl:template match='b' mode='p'><xsl:param name='t' tunnel='yes'/>(<xsl:value-of select='$t'/>)</xsl:template>";
+    let content = "<xsl:for-each select='//item'><xsl:apply-templates select='.' mode='p'><xsl:with-param name='n' select='position() * 10'/><xsl:with-param name='c' select='copy-of(.)'/><xsl:with-param name='t' select='string(@id)' tunnel='yes'/><xsl:with-param name='r'><x/></xsl:with-param></xsl:apply-templates></xsl:for-each>";
+    assert_eq!(read_with(given, content, DOC), ("[10 i1 false i1 x]one[20 i2 false i2 x](i2)[30 i3 false i3 x][40 i4 false i4 x]four".to_owned(), Read::Each));
+    // At the document node, on a projection.
+    let content = "<xsl:apply-templates select='//item' mode='p'><xsl:with-param name='t' select='concat(\"t\", count(//sec))' tunnel='yes'/></xsl:apply-templates>";
+    assert_eq!(read_with(given, content, DOC).1, Read::Projected);
     for (declarations, content) in [
         // A rule whose pattern looks under the node.
         (format!("{rules}<xsl:template match='item[b]' priority='9'>X</xsl:template>"), "<xsl:for-each select='//item'><xsl:apply-templates select='.'/></xsl:for-each>"),
         // A rule that looks beside the node.
         (format!("{rules}<xsl:template match='i' mode='m'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>"), "<xsl:for-each select='//item'><xsl:apply-templates select='.'/></xsl:for-each>"),
         (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.' mode='#current'/></xsl:for-each>"),
-        (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.'><xsl:with-param name='p' select='1'/></xsl:apply-templates></xsl:for-each>"),
+        // A parameter that gives a node of the document.
+        (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.'><xsl:with-param name='p' select='.'/></xsl:apply-templates></xsl:for-each>"),
+        (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.'><xsl:with-param name='p' select='(1, *)'/></xsl:apply-templates></xsl:for-each>"),
+        (rules.to_owned(), "<xsl:for-each select='//item'><xsl:apply-templates select='.'><xsl:with-param name='p' as='element()'><xsl:sequence select='.'/></xsl:with-param></xsl:apply-templates></xsl:for-each>"),
     ] {
         assert_eq!(read_with(&declarations, content, DOC).1, Read::Whole, "{declarations} {content}");
     }
