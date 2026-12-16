@@ -199,6 +199,12 @@ impl Compiler {
         if xslt && matches!(local, "for-each" | "iterate") && focus == Focus::Each && self.attribute(c, "select").and_then(|v| parse_xpath(v).ok()).is_some_and(|ast| upward(&ast)) {
             return self.children(c).into_iter().all(|x| self.element_spine_node(x));
         }
+        // An xsl:for-each-group over them: the ancestors are all there, so they are grouped as on the document; its
+        // content looks no further than an ancestor's spine, and at a group's ancestors no further than their
+        // attributes (spine_group).
+        if xslt && local == "for-each-group" && focus == Focus::Each && self.attribute(c, "select").and_then(|v| parse_xpath(v).ok()).is_some_and(|ast| upward(&ast)) {
+            return self.spine_group(c);
+        }
         // Groups of the items selected, or (at a streamed item) of a group's items (current-group(), held whole), as
         // on the document.
         let group = xslt && local == "for-each-group";
@@ -280,6 +286,65 @@ impl Compiler {
         }
     }
 
+    /// Whether an xsl:for-each-group c over the item's ancestors gives the same on a cut: it groups by a key (or
+    /// adjacent keys) that looks no further than an ancestor's spine, or by position(), or starting or ending with
+    /// a motionless pattern; its other attributes are not evaluated; its content is element_spine_node, and uses
+    /// current-group() only as group_use lets it (the ancestors' attributes, or whether there are any and how many).
+    fn spine_group(&self, c: u32) -> bool {
+        let names = self.doc.names();
+        let first = self.doc.first_attribute_of(c);
+        let mut grouped = 0;
+        for a in first..first + self.doc.attribute_count_of(c) {
+            let name = self.doc.attribute_name(a);
+            let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
+            let value = self.doc.attribute_value(a);
+            let fine = match a_local {
+                _ if !a_uri.is_empty() => !value.contains(['{', '}']),
+                "select" => true,
+                "group-by" | "group-adjacent" => {
+                    grouped += 1;
+                    parse_xpath(value).is_ok_and(|ast| within(&ast, Reach::Spine, false) || (ast.kind == AstKind::FunctionCall && ast.children.is_empty() && standard(&ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "position"))
+                }
+                "group-starting-with" | "group-ending-with" => {
+                    grouped += 1;
+                    motionless_pattern(value)
+                }
+                _ => !value.contains(['{', '}']),
+            };
+            if !fine {
+                return false;
+            }
+        }
+        grouped == 1 && self.children(c).into_iter().all(|x| self.element_spine_node(x)) && self.exprs_under(c, &mut |ast| group_use(ast))
+    }
+
+    /// Whether check says yes to every expression under e (its descendants' attributes and text, not e's own); one
+    /// that cannot be read counts as a no.
+    fn exprs_under(&self, e: u32, check: &mut dyn FnMut(&Ast) -> bool) -> bool {
+        self.children(e).into_iter().all(|x| match self.doc.kind_of(x) {
+            NodeKind::Text => {
+                let text = self.doc.text_of(x);
+                !text.contains(['{', '}']) || !self.expands_text(e) || avt_parts(text, check)
+            }
+            NodeKind::Element => {
+                let xslt = self.name(x).0 == XSLT_NAMESPACE;
+                let names = self.doc.names();
+                let first = self.doc.first_attribute_of(x);
+                let attributes = (first..first + self.doc.attribute_count_of(x)).all(|a| {
+                    let name = self.doc.attribute_name(a);
+                    let value = self.doc.attribute_value(a);
+                    if xslt && names.uri(name.fp).is_empty() && matches!(names.local(name.fp), "select" | "test") {
+                        parse_xpath(value).is_ok_and(|ast| check(&ast))
+                    } else {
+                        avt_parts(value, check)
+                    }
+                });
+                attributes && self.exprs_under(x, check)
+            }
+            _ => true,
+        })
+    }
+
     /// The focus of an instruction's content (and of the attribute sets it uses), the instruction's own being focus:
     /// a for-each's content, a for-each-group's and a copy's with a select have the items selected (a group's first)
     /// as their focus.
@@ -317,6 +382,25 @@ impl Compiler {
             }
         }
     }
+}
+
+/// Whether ast uses current-group() (in the content of a group of a cut's ancestors) only for its items'
+/// attributes (current-group()/@x), or to ask whether it has any items or how many (count(current-group())): what a
+/// spine holds of them.
+fn group_use(ast: &Ast) -> bool {
+    fn group(a: &Ast) -> bool {
+        matches!(a.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef) && standard(a) && matches!(a.name.prefix.as_str(), "" | "fn") && a.name.local == "current-group"
+    }
+    if group(ast) {
+        return false;
+    }
+    if ast.kind == AstKind::Path && ast.children.first().is_some_and(|f| group(f) && f.children.is_empty()) && ast.children.len() > 1 && ast.children[1..].iter().all(|s| s.kind == AstKind::Step && s.axis == Axis::Attribute) {
+        return ast.children[1..].iter().all(|s| s.children.iter().all(|p| group_use(p)));
+    }
+    if ast.kind == AstKind::FunctionCall && standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && NAMING.contains(&ast.name.local.as_str()) && ast.children.len() == 1 && group(&ast.children[0]) && ast.children[0].children.is_empty() {
+        return true;
+    }
+    ast.children.iter().all(|c| group_use(c))
 }
 
 /// Whether ast is a path of ancestor, ancestor-or-self or parent steps with an element name test (a name or a
@@ -1337,7 +1421,7 @@ impl Compiler {
                 (None, Some(pattern), None) | (None, None, Some(pattern)) => motionless_pattern(pattern),
                 _ => false,
             };
-            if !fine || self.climbs_under(c) {
+            if !fine || self.group_climbs(c) {
                 return None;
             }
         }
@@ -1611,6 +1695,18 @@ impl Compiler {
     /// Whether an expression anywhere under c (its descendants' attributes and text, not c's own) has an upward step;
     /// one that cannot be read counts as one.
     fn climbs_under(&self, c: u32) -> bool {
+        self.climbs_under_at(c, false)
+    }
+
+    /// climbs_under for a group's content (item: its focus is the group's first item, from one cut): there, an
+    /// xsl:for-each, xsl:for-each-group or xsl:iterate may go up to that item's ancestors (upward), whose content
+    /// is then checked as climbs_under checks it. The focus stays the group's item under a literal result element,
+    /// xsl:element, xsl:if, xsl:choose and an xsl:copy with no select.
+    fn group_climbs(&self, c: u32) -> bool {
+        self.climbs_under_at(c, true)
+    }
+
+    fn climbs_under_at(&self, c: u32, item: bool) -> bool {
         self.children(c).into_iter().any(|x| match self.doc.kind_of(x) {
             NodeKind::Text => {
                 let text = self.doc.text_of(x);
@@ -1621,6 +1717,8 @@ impl Compiler {
                 if xslt && self.name(x).1 == "call-template" && !self.called_template(x).is_some_and(|t| t.1) {
                     return true;
                 }
+                let up = item && xslt && matches!(self.name(x).1, "for-each" | "for-each-group" | "iterate") && self.attribute(x, "select").and_then(|v| parse_xpath(v).ok()).is_some_and(|ast| upward(&ast));
+                let keeps = item && (!xslt || matches!(self.name(x).1, "element" | "if" | "choose" | "when" | "otherwise") || (self.name(x).1 == "copy" && self.attribute(x, "select").is_none()));
                 let names = self.doc.names();
                 let first = self.doc.first_attribute_of(x);
                 let attributes = (first..first + self.doc.attribute_count_of(x)).any(|a| {
@@ -1629,13 +1727,15 @@ impl Compiler {
                     let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
                     if a_local == "use-attribute-sets" && ((xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE)) {
                         !self.sets_stream(x, value, true)
+                    } else if up && a_uri.is_empty() && a_local == "select" {
+                        false
                     } else if xslt && a_uri.is_empty() && matches!(a_local, "select" | "test") {
                         parse_xpath(value).is_ok_and(|ast| self.climbs(&ast, x)) || parse_xpath(value).is_err()
                     } else {
                         !avt_parts(value, &mut |ast| !self.climbs(ast, x))
                     }
                 });
-                attributes || self.climbs_under(x)
+                attributes || self.climbs_under_at(x, keeps)
             }
             _ => false,
         })

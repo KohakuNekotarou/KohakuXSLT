@@ -747,6 +747,32 @@ fn an_item_s_ancestors_may_be_gone_through_as_the_stream_is_read() {
 }
 
 #[test]
+fn an_item_s_ancestors_may_be_grouped_as_the_stream_is_read() {
+    let doc = "<doc xmlns:q='urn:q' a='1'><z n='z1' q:m='2'><x n='1'><x n='2'/></x></z><x n='3'><b/></x></doc>";
+    for (content, expected) in [
+        // xslt30-test si-group-A12, B12 and C12: in a group of streamed items, the group's item's ancestors.
+        ("<xsl:for-each-group group-adjacent='position()' select='outermost(//x)'><xsl:for-each-group group-adjacent='position()' select='ancestor::*'><xsl:copy><xsl:copy-of select='current-group()/@*'/></xsl:copy></xsl:for-each-group></xsl:for-each-group>", "<doc xmlns:q=\"urn:q\" a=\"1\"/><z xmlns:q=\"urn:q\" n=\"z1\" q:m=\"2\"/><doc xmlns:q=\"urn:q\" a=\"1\"/>"),
+        ("<xsl:for-each select='//x'><xsl:for-each-group group-by='name()' select='ancestor-or-self::*'><xsl:value-of select='current-grouping-key()'/>:<xsl:value-of select='count(current-group())'/>;</xsl:for-each-group>|</xsl:for-each>", "doc:1;z:1;x:1;|doc:1;z:1;x:2;|doc:1;x:1;|"),
+        ("<xsl:for-each select='//x'><xsl:for-each-group group-starting-with='z' select='ancestor-or-self::*'><xsl:value-of select='count(current-group())'/>,</xsl:for-each-group>;</xsl:for-each>", "1,2,;1,3,;2,;"),
+        ("<xsl:for-each select='//x'><xsl:for-each-group group-adjacent='exists(@n)' select='ancestor-or-self::*'>[<xsl:value-of select='current-group()/@n'/>]</xsl:for-each-group>;</xsl:for-each>", "[][z1 1];[][z1 1 2];[][3];"),
+    ] {
+        assert_eq!(read_with("", content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for content in [
+        // Looking below the ancestors grouped, sorting them, or grouping by their string values.
+        "<xsl:for-each select='//x'><xsl:for-each-group group-by='name()' select='ancestor::*'><xsl:copy-of select='current-group()/*'/></xsl:for-each-group></xsl:for-each>",
+        "<xsl:for-each select='//x'><xsl:for-each-group group-by='name()' select='ancestor::*'><xsl:sort select='name()'/><xsl:value-of select='name()'/></xsl:for-each-group></xsl:for-each>",
+        "<xsl:for-each select='//x'><xsl:for-each-group group-by='string(.)' select='ancestor::*'><xsl:value-of select='name()'/></xsl:for-each-group></xsl:for-each>",
+        "<xsl:for-each select='//x'><xsl:for-each-group group-by='name()' select='ancestor::*'><xsl:value-of select='current-group()'/></xsl:for-each-group></xsl:for-each>",
+        // In a group of streamed items, going up from anything but the group's item.
+        "<xsl:for-each-group group-adjacent='1' select='//x'><xsl:value-of select='../@n'/></xsl:for-each-group>",
+        "<xsl:for-each-group group-adjacent='1' select='//x'><xsl:for-each select='current-group()'><xsl:for-each select='ancestor::*'><xsl:value-of select='name()'/></xsl:for-each></xsl:for-each></xsl:for-each-group>",
+    ] {
+        assert_ne!(read_with("", content, doc).1, Read::Each, "{content}");
+    }
+}
+
+#[test]
 fn the_outermost_or_innermost_of_a_path_is_taken_as_the_stream_is_read() {
     let nested = "<doc><x n='1'><x n='2'><x n='3'/></x><y/><x n='4'/></x><z><x n='5'/></z><x n='6'><b/></x></doc>";
     for (content, expected) in [
