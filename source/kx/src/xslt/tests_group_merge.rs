@@ -107,12 +107,15 @@ fn group_static_errors() {
 
 #[test]
 fn current_group_scope() {
-    // Section 14.2: a called template or a template rule sees the current group and the grouping key.
-    let named = "<xsl:template name='n'><xsl:value-of select='count(current-group())'/></xsl:template>";
-    let call = format!("{named}<xsl:template name='xsl:initial-template'><xsl:for-each-group select='1 to 5' group-by='. mod 2'><xsl:call-template name='n'/>;</xsl:for-each-group></xsl:template>");
-    assert_eq!(run_xsl(&sheet(&call), None), "3;2;");
+    // Sections 14.2 and 14.2.2: a called template or a template rule sees neither the current group nor the grouping
+    // key (the W3C tests si-fork-113 to 115), though what passes it a value still sees them.
+    let named = "<xsl:template name='n'><xsl:param name='p'/><xsl:value-of select='$p'/><xsl:value-of select='count(current-group())'/></xsl:template>";
+    let call = format!("{named}<xsl:template name='xsl:initial-template'><xsl:for-each-group select='1 to 5' group-by='. mod 2'><xsl:call-template name='n'><xsl:with-param name='p' select='count(current-group())'/></xsl:call-template>;</xsl:for-each-group></xsl:template>");
+    assert_eq!(run_xsl(&sheet(&call), None), "XTDE1061");
+    let passed = "<xsl:template name='n'><xsl:param name='p'/><xsl:value-of select='$p'/></xsl:template><xsl:template name='xsl:initial-template'><xsl:for-each-group select='1 to 5' group-by='. mod 2'><xsl:call-template name='n'><xsl:with-param name='p' select='count(current-group())'/></xsl:call-template>;</xsl:for-each-group></xsl:template>";
+    assert_eq!(run_xsl(&sheet(passed), None), "3;2;");
     let rule = "<xsl:template match='.[. instance of xs:integer]'><xsl:value-of select='current-grouping-key()'/></xsl:template><xsl:template name='xsl:initial-template'><xsl:for-each-group select='1 to 5' group-by='. mod 2'><xsl:apply-templates select='current-group()[1]'/>;</xsl:for-each-group></xsl:template>";
-    assert_eq!(run_xsl(&sheet(rule), None), "1;0;");
+    assert_eq!(run_xsl(&sheet(rule), None), "XTDE1071");
     // A stylesheet function sees neither (XTDE1061, XTDE1071), nor does a dynamic call of current-group#0.
     let function = |f: &str| run_xsl(&sheet(&format!("<xsl:function name='f:f'><xsl:sequence select='{f}'/></xsl:function><xsl:template name='xsl:initial-template'><xsl:for-each-group select='1 to 5' group-by='. mod 2'><xsl:value-of select='f:f()'/></xsl:for-each-group></xsl:template>")), None);
     assert_eq!(function("count(current-group())"), "XTDE1061");

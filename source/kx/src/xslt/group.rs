@@ -377,13 +377,15 @@ impl Transformer {
     }
 
     /// Runs work as an invocation construct other than a function call runs what it invokes (sections 14.2, 15.6,
-    /// 17.2): with the current group and the captured substrings, without a current merge group.
+    /// 17.2): with the captured substrings, without a current group (and grouping key) or a current merge group.
+    /// The W3C tests si-fork-113 to 115 call a template and apply one inside xsl:for-each-group and expect
+    /// current-group() and current-grouping-key() to be absent there.
     pub(super) fn invoking<T>(&self, ctx: &mut Ctx<'_>, work: impl FnOnce(&Self, &mut Ctx<'_>) -> Result<T, XPathError>) -> Result<T, XPathError> {
         let d = ctx.state.dynamic();
-        if d.merge.is_none() {
+        if d.merge.is_none() && d.group.is_none() {
             return work(self, ctx);
         }
-        self.with_dynamic(Dynamic { merge: None, ..d }, ctx, work)
+        self.with_dynamic(Dynamic { merge: None, group: None, ..d }, ctx, work)
     }
 
     /// Runs work with none of the XSLT parts of the dynamic context (Dynamic): a stylesheet function's body, a global
