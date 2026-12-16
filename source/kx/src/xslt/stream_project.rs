@@ -1204,7 +1204,8 @@ impl Compiler {
 
     /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
     /// xsl:iterate's parameters are evaluated at the document node and must not look at it; they carry values from
-    /// one item to the next, so each declares an atomic type (no node of one cut is carried to another);
+    /// one item to the next, so each declares an atomic type or is only given copies (grounded_params: no node of
+    /// one cut is carried to another);
     /// xsl:on-completion has no focus. An xsl:for-each-group groups adjacent items, or starting or ending with a
     /// motionless pattern (decided on a cut as on the document); its group-adjacent key stays within the item; a group
     /// holds items of several cuts, so nothing in its content goes up from a node (each cut has its own copies of
@@ -1257,6 +1258,7 @@ impl Compiler {
             None => return None,
         };
         let mut found = Vec::new();
+        let grounded = if iterate { self.grounded_params(c) } else { Vec::new() };
         for child in self.children(c) {
             if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "sort") && !(group && in_fork) {
                 return None;
@@ -1264,7 +1266,7 @@ impl Compiler {
             if iterate && self.doc.kind_of(child) == NodeKind::Element {
                 match self.name(child) {
                     (XSLT_NAMESPACE, "param") => {
-                        if !(self.node_within(child, Reach::Spine) && self.attribute(child, "as").is_some_and(atomic_type)) {
+                        if !(self.node_within(child, Reach::Spine) && (self.attribute(child, "as").is_some_and(atomic_type) || grounded.contains(&child))) {
                             return None;
                         }
                         continue;
@@ -1306,6 +1308,100 @@ impl Compiler {
             }
         }
         Some((target, ranged))
+    }
+
+    /// The parameters of an xsl:iterate c whose values hold no node of the streamed document, whatever their type:
+    /// each value it is given (its default, and every xsl:with-param of an xsl:next-iteration in c) is grounded
+    /// (grounded_expr), as is every local variable such a value refers to. A node such a parameter carries from one
+    /// item to the next is a copy, the same on an item's cut as on the document.
+    fn grounded_params(&self, c: u32) -> Vec<u32> {
+        let mut decls: Vec<Grounding> = Vec::new();
+        let mut passed: Passed = Vec::new();
+        let mut scope: Scope = Vec::new();
+        for child in self.children(c) {
+            if self.doc.kind_of(child) != NodeKind::Element {
+                continue;
+            }
+            if self.name(child) == (XSLT_NAMESPACE, "param") {
+                let Some(name) = self.attribute(child, "name").filter(|n| !n.contains(':')).map(str::to_owned) else {
+                    continue;
+                };
+                decls.push(Grounding { element: child, param: true, scope: scope.clone() });
+                scope.push((name, decls.len() - 1));
+            } else if self.name(child) != (XSLT_NAMESPACE, "on-completion") {
+                self.ground_walk(child, &mut scope, &mut decls, &mut passed);
+            }
+        }
+        let mut fine = vec![true; decls.len()];
+        loop {
+            let mut changed = false;
+            for i in 0..decls.len() {
+                if !fine[i] {
+                    continue;
+                }
+                let d = &decls[i];
+                let mut ok = self.grounded_value(d.element, &d.scope, &fine);
+                if ok && d.param {
+                    let name = self.attribute(d.element, "name").unwrap_or_default();
+                    ok = passed.iter().filter(|(n, _, _)| n == name).all(|(_, w, scope)| self.grounded_value(*w, scope, &fine));
+                }
+                if !ok {
+                    fine[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // A parameter passed under a prefixed name is not known.
+        if passed.iter().any(|(n, _, _)| n.contains(':')) {
+            return Vec::new();
+        }
+        decls.iter().zip(fine).filter(|(d, f)| d.param && *f).map(|(d, _)| d.element).collect()
+    }
+
+    /// Under grounded_params: e and what follows it see scope; an xsl:variable joins it for its following siblings,
+    /// the xsl:with-param of an xsl:next-iteration are noted. A nested xsl:iterate is left alone.
+    fn ground_walk(&self, e: u32, scope: &mut Scope, decls: &mut Vec<Grounding>, passed: &mut Passed) {
+        match self.name(e) {
+            (XSLT_NAMESPACE, "iterate") => {}
+            (XSLT_NAMESPACE, "variable") => {
+                if let Some(name) = self.attribute(e, "name") {
+                    decls.push(Grounding { element: e, param: false, scope: scope.clone() });
+                    scope.push((name.to_owned(), decls.len() - 1));
+                }
+            }
+            (XSLT_NAMESPACE, "next-iteration") => {
+                for w in self.children(e) {
+                    if self.doc.kind_of(w) == NodeKind::Element && self.name(w) == (XSLT_NAMESPACE, "with-param") {
+                        passed.push((self.attribute(w, "name").unwrap_or_default().to_owned(), w, scope.clone()));
+                    }
+                }
+            }
+            _ => {
+                let mut inner = scope.clone();
+                for x in self.children(e) {
+                    if self.doc.kind_of(x) == NodeKind::Element {
+                        self.ground_walk(x, &mut inner, decls, passed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the value an xsl:param, xsl:variable or xsl:with-param e gives holds no node of the streamed
+    /// document: it is atomic by its type, or its select is grounded_expr, or it has no select and either no content
+    /// (the empty sequence, or a string) or no type (its content builds a new tree).
+    fn grounded_value(&self, e: u32, scope: &[(String, usize)], fine: &[bool]) -> bool {
+        let declared = self.attribute(e, "as");
+        if declared.is_some_and(atomic_type) {
+            return true;
+        }
+        match self.attribute(e, "select") {
+            Some(select) => self.children(e).into_iter().all(|x| self.blank(x)) && parse_xpath(select).is_ok_and(|ast| grounded_expr(&ast, scope, fine)),
+            None => declared.is_none() || self.children(e).into_iter().all(|x| self.blank(x)),
+        }
     }
 
     /// Whether an xsl:apply-templates c in a StreamEach's content gives the same on an item's cut as on the
@@ -1598,6 +1694,40 @@ fn atomic_type(text: &str) -> bool {
     let t = text.trim_matches(xmlchars::is_whitespace);
     let t = t.strip_suffix(['?', '*', '+']).unwrap_or(t).trim_end_matches(xmlchars::is_whitespace);
     t.strip_prefix("xs:").is_some_and(|n| ATOMIC.contains(&n))
+}
+
+/// The declarations in scope under Compiler::grounded_params: each name and its Grounding's index.
+type Scope = Vec<(String, usize)>;
+
+/// The xsl:with-param of xsl:next-iteration under Compiler::grounded_params: the name, the element and its Scope.
+type Passed = Vec<(String, u32, Scope)>;
+
+/// A variable or parameter under Compiler::grounded_params, and the declarations in scope where its value is given.
+struct Grounding {
+    element: u32,
+    param: bool,
+    scope: Scope,
+}
+
+/// Whether ast gives no node of the streamed document: copies (copy-of), atomic values (literals, arithmetic,
+/// comparisons), variables in scope that are grounded (fine, by the last declaration of the name), and what is
+/// selected from or filtered out of such values.
+fn grounded_expr(ast: &Ast, scope: &[(String, usize)], fine: &[bool]) -> bool {
+    let all = |children: &[Box<Ast>]| children.iter().all(|c| grounded_expr(c, scope, fine));
+    match ast.kind {
+        AstKind::Integer | AstKind::Decimal | AstKind::Double | AstKind::String | AstKind::Empty => true,
+        AstKind::Or | AstKind::And | AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::NodeCompare | AstKind::Concat | AstKind::Range | AstKind::Additive | AstKind::Multiplicative | AstKind::Unary | AstKind::InstanceOf | AstKind::CastableAs | AstKind::CastAs => true,
+        AstKind::VarRef => ast.name.prefix.is_empty() && scope.iter().rev().find(|(n, _)| *n == ast.name.local).is_some_and(|(_, i)| fine[*i]),
+        AstKind::FunctionCall => matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "copy-of" && ast.children.len() <= 1,
+        AstKind::Sequence | AstKind::Union => all(&ast.children),
+        AstKind::IntersectExcept => ast.children.first().is_some_and(|c| grounded_expr(c, scope, fine)),
+        AstKind::If => all(&ast.children[1..]),
+        AstKind::TreatAs => all(&ast.children),
+        AstKind::Postfix => grounded_expr(&ast.children[0], scope, fine) && ast.children[1..].iter().all(|c| c.kind == AstKind::Predicate),
+        // Steps from a grounded value stay in its trees.
+        AstKind::Path => grounded_expr(&ast.children[0], scope, fine) && ast.children[1..].iter().all(|c| c.kind == AstKind::Step || (c.kind == AstKind::Postfix && c.children[0].kind == AstKind::Step)),
+        _ => false,
+    }
 }
 
 /// The atomic types a streamed xsl:iterate's parameter may declare.
