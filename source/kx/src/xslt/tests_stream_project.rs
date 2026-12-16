@@ -333,7 +333,8 @@ fn a_for_each_group_over_a_path_down_groups_the_items_as_they_are_read() {
         // A pattern that looks under the node is not decided as it starts.
         "<xsl:for-each-group select='//item' group-starting-with='item[b]'><xsl:value-of select='@id'/></xsl:for-each-group>",
     ] {
-        assert_eq!(read_with("", content, DOC).1, Read::Whole, "{content}");
+        // Not as the items are read (a projection may hold them).
+        assert!(matches!(read_with("", content, DOC).1, Read::Whole | Read::Projected), "{content}");
     }
 }
 
@@ -385,11 +386,11 @@ fn forks_whose_branches_group_iterate_or_fold_are_run_on_one_reading() {
         ("<xsl:fork><xsl:sequence><xsl:for-each select='//sec'><xsl:value-of select='@n'/></xsl:for-each></xsl:sequence><xsl:sequence><xsl:for-each-group select='//item' group-by='string-length(@id)'><xsl:sort select='count(current-group())' order='descending'/>(<xsl:value-of select='current-grouping-key(), count(current-group())'/>)</xsl:for-each-group></xsl:sequence></xsl:fork>", "12(2 4)", Read::Fork),
         // An iterate that breaks off while another branch goes on; its on-completion is not run.
         ("<xsl:fork xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:sequence><xsl:iterate select='//item'><xsl:param name='n' select='0' as='xs:integer'/><xsl:on-completion>done</xsl:on-completion><xsl:choose><xsl:when test='$n = 2'><xsl:break select='\"stop\"'/></xsl:when><xsl:otherwise><xsl:value-of select='@id'/><xsl:next-iteration><xsl:with-param name='n' select='$n + 1'/></xsl:next-iteration></xsl:otherwise></xsl:choose></xsl:iterate></xsl:sequence><xsl:sequence><xsl:iterate select='//sec'><xsl:on-completion>done</xsl:on-completion><xsl:value-of select='@n'/></xsl:iterate></xsl:sequence><xsl:sequence select='count(//note)'/></xsl:fork>", "i1i2stop12done1", Read::Fork),
-        // Groups that hold items whose nodes nest: the cuts are the outer sec's.
-        ("<xsl:fork><xsl:for-each-group select='//sec | //sec//item' group-by='name()'><xsl:value-of select='current-grouping-key(), count(current-group())'/>;</xsl:for-each-group></xsl:fork>", "sec 2;item 4;", Read::Whole),
+        // Groups that hold items whose nodes nest: not as they are read, from a projection.
+        ("<xsl:fork><xsl:for-each-group select='//sec | //sec//item' group-by='name()'><xsl:value-of select='current-grouping-key(), count(current-group())'/>;</xsl:for-each-group></xsl:fork>", "sec 2;item 4;", Read::Projected),
         ("<xsl:fork><xsl:sequence><xsl:for-each select='//sec'><xsl:value-of select='@n'/></xsl:for-each></xsl:sequence><xsl:sequence><xsl:for-each select='//item'><xsl:value-of select='@id'/></xsl:for-each></xsl:sequence></xsl:fork>", "12i1i2i3i4", Read::Fork),
-        // A group whose content goes up from its items: read whole.
-        ("<xsl:fork><xsl:for-each-group select='//item' group-by='@id'><xsl:value-of select='../@n'/></xsl:for-each-group></xsl:fork>", "112", Read::Whole),
+        // A group whose content goes up from its items: not as they are read, from a projection.
+        ("<xsl:fork><xsl:for-each-group select='//item' group-by='@id'><xsl:value-of select='../@n'/></xsl:for-each-group></xsl:fork>", "112", Read::Projected),
         // A branch the stream cannot give: read whole.
         ("<xsl:fork><xsl:sequence select='//item[last()]/@id'/><xsl:for-each-group select='//item' group-by='1'>x</xsl:for-each-group></xsl:fork>", "XTSE0010", Read::Whole),
         ("<xsl:fork><xsl:sequence><xsl:for-each select='//item'><xsl:value-of select='@id'/></xsl:for-each></xsl:sequence><xsl:sequence select='string-join(//sec/@n, \"-\")'/></xsl:fork>", "i1i2i3i41-2", Read::Projected),
@@ -425,8 +426,6 @@ fn stylesheet_functions_and_attribute_sets_that_stay_within_a_cut_are_streamed()
         ("<xsl:function name='p:f'><xsl:param name='n'/><xsl:sequence select='count($n/following-sibling::*)'/></xsl:function><xsl:function name='p:g'><xsl:param name='n'/><xsl:sequence select='p:f($n)'/></xsl:function>", "<xsl:for-each select='//item'><xsl:value-of select='p:g(.)'/></xsl:for-each>"),
         // One that puts nodes together.
         ("<xsl:function name='p:f'><xsl:param name='n'/><xsl:sequence select='count($n | $n/*)'/></xsl:function>", "<xsl:for-each select='//item'><xsl:value-of select='p:f(.)'/></xsl:for-each>"),
-        // A group's content calling one that goes up (each cut has its own ancestors).
-        (functions, "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:value-of select='current-group() ! p:label(.)'/></xsl:for-each-group>"),
         // An attribute set that looks beside the node, and one used at the document node.
         ("<xsl:attribute-set name='p:s'><xsl:attribute name='c' select='count(preceding-sibling::*)'/></xsl:attribute-set>", "<xsl:for-each select='//item'><i xsl:use-attribute-sets='p:s'/></xsl:for-each>"),
         (functions, "<out xsl:use-attribute-sets='p:ids'><xsl:value-of select='count(//item)'/></out>"),
@@ -435,6 +434,10 @@ fn stylesheet_functions_and_attribute_sets_that_stay_within_a_cut_are_streamed()
     ] {
         assert_eq!(read_with(declarations, content, DOC).1, Read::Whole, "{declarations} {content}");
     }
+    // A group's content calling one that goes up: not as the items are read (each cut has its own ancestors), from
+    // a projection, which holds the ancestors.
+    let content = "<xsl:for-each-group select='//item' group-adjacent='1'><xsl:value-of select='current-group() ! p:label(.)'/></xsl:for-each-group>";
+    assert_eq!(read_with(functions, content, DOC).1, Read::Projected);
 }
 
 #[test]
@@ -539,6 +542,27 @@ fn maps_and_arrays_are_called_with_literal_keys_on_a_projection() {
         "<xsl:value-of select='doc/sec[1] => $side()'/>",
     ] {
         assert!(!both_with(side, content, DOC).1, "{content}");
+    }
+}
+
+#[test]
+fn groups_of_what_paths_select_are_made_on_a_projection() {
+    for (content, expected, read) in [
+        ("<xsl:for-each-group select='//item' group-by='../@n'><g n='{current-grouping-key()}' c='{count(current-group())}'><xsl:value-of select='current-group()/@id'/></g></xsl:for-each-group>", "<g n=\"1\" c=\"2\">i1 i2</g><g n=\"2\" c=\"1\">i3</g>", Read::Projected),
+        ("<xsl:for-each-group select='doc/sec/item[position() lt 3]' group-adjacent='exists(b)'><xsl:value-of select='position(), current-group()/@id'/>;</xsl:for-each-group>", "1 i1;2 i2;3 i3;", Read::Projected),
+        ("<xsl:for-each-group select='//item' group-starting-with='item[@id = \"i3\"]'><xsl:sort select='current-group()[1]/@id' order='descending'/><xsl:value-of select='current-group()/@id'/>;</xsl:for-each-group>", "i3 i4;i1 i2;", Read::Projected),
+        ("<xsl:fork><xsl:for-each-group select='//item, doc/sec' group-by='name()'><xsl:value-of select='current-grouping-key(), count(current-group())'/>;</xsl:for-each-group></xsl:fork>", "item 4;sec 2;", Read::Projected),
+        // "." matches every item: each group ends at its one item, as the stream is read.
+        ("<xsl:for-each-group select='doc/sec' group-ending-with='.'><xsl:value-of select='@n'/></xsl:for-each-group>", "12", Read::Each),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), read), "{content}");
+    }
+    // A key that is the document node (current()), or a group that looks beside its items.
+    for content in [
+        "<xsl:for-each-group select='//item' group-by='count(current()//sec)'><xsl:value-of select='current-grouping-key()'/></xsl:for-each-group>",
+        "<xsl:for-each-group select='//item' group-by='@id'><xsl:value-of select='count(current-group()/following-sibling::*)'/></xsl:for-each-group>",
+    ] {
+        assert!(!both(content).1, "{content}");
     }
 }
 

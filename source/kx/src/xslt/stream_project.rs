@@ -154,9 +154,10 @@ impl Compiler {
         if xslt && local == "apply-templates" && focus == Focus::Each {
             return self.each_applies(c);
         }
-        // A group of a group's items (current-group(), held whole), as on the document.
-        let nested_group = xslt && local == "for-each-group" && focus == Focus::Each;
-        if xslt && !nested_group && !PLAIN.contains(&local) {
+        // Groups of the items selected, or (at a streamed item) of a group's items (current-group(), held whole), as
+        // on the document.
+        let group = xslt && local == "for-each-group";
+        if xslt && !group && !PLAIN.contains(&local) {
             return false;
         }
         if focus == Focus::Document
@@ -187,9 +188,10 @@ impl Compiler {
                     _ if local == "sort" && a_local != "select" => !value.contains(['{', '}']),
                     // A sort key's focus is the item sorted.
                     "select" if local == "sort" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, Focus::Item, c, found)),
-                    // A grouping key's focus is the item grouped; a pattern is decided by its spine.
-                    "group-by" | "group-adjacent" if nested_group => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, Focus::Item, c, found)),
-                    "group-starting-with" | "group-ending-with" if nested_group => motionless_pattern(value),
+                    // A grouping key's focus is the item grouped (at the document node, current() is not it); a
+                    // pattern is decided by its spine.
+                    "group-by" | "group-adjacent" if group => parse_xpath(value).is_ok_and(|ast| (focus != Focus::Document || !reads_current(&ast)) && self.projected(&ast, Focus::Item, c, found)),
+                    "group-starting-with" | "group-ending-with" if group => motionless_pattern(value),
                     "select" | "test" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     _ => avt_parts(value, &mut |ast| self.projected(ast, focus, c, found)),
                 }
@@ -207,10 +209,11 @@ impl Compiler {
     }
 
     /// The focus of an instruction's content (and of the attribute sets it uses), the instruction's own being focus:
-    /// a for-each's content and a copy's with a select have the items selected as their focus.
+    /// a for-each's content, a for-each-group's and a copy's with a select have the items selected (a group's first)
+    /// as their focus.
     fn content_focus(&self, c: u32, focus: Focus) -> Focus {
         match self.name(c) {
-            (XSLT_NAMESPACE, "for-each") if focus != Focus::Each => Focus::Item,
+            (XSLT_NAMESPACE, "for-each" | "for-each-group") if focus != Focus::Each => Focus::Item,
             (XSLT_NAMESPACE, "copy") if self.attribute(c, "select").is_some() => Focus::Item,
             _ => focus,
         }

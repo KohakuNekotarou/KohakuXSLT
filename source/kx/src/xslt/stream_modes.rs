@@ -275,9 +275,9 @@ pub(super) fn avt_parts(text: &str, check: &mut dyn FnMut(&Ast) -> bool) -> bool
     }
 }
 
-/// Whether a pattern (its text) is decided by what a streamed node's spine holds: alternatives of paths whose steps
-/// go down from the root or are attribute and self steps, with predicates that are boolean tests of attributes and
-/// names (no position).
+/// Whether a pattern (its text) is decided by what a streamed node's spine holds: alternatives of "." or of paths
+/// whose steps go down from the root or are attribute and self steps, with predicates that are boolean tests of
+/// attributes and names (no position).
 pub(crate) fn motionless_pattern(text: &str) -> bool {
     let Ok(ast) = parse_xpath(text) else {
         return false;
@@ -288,7 +288,8 @@ pub(crate) fn motionless_pattern(text: &str) -> bool {
 
 fn motionless_alternative(ast: &Ast) -> bool {
     let steps: Vec<&Ast> = match ast.kind {
-        AstKind::Root => return true,
+        // "." matches every item, whatever it holds.
+        AstKind::Root | AstKind::ContextItem => return true,
         AstKind::Step => vec![ast],
         AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
         _ => return false,
