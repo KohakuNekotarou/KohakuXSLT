@@ -7,13 +7,27 @@ use super::document::{AttributeEntry, Document, NameTable, NamespaceBinding, Nod
 use crate::core::error::XmlError;
 use crate::xml::{DtdInfo, Name, NamespaceDecl, ParseOptions, Receiver, UnparsedEntity, parse_xml_bytes};
 
+#[derive(Clone)]
 struct Open {
     index: u32,
     last_child: u32,
 }
 
+/// Names a builder has looked up, with their codes: carried from tree to tree of one stream (tree::stream), whose
+/// trees' tables each start from the one before, so that a code found once holds for the next. A short list, looked
+/// through in order: no hash is computed for a name in it.
+#[derive(Default)]
+pub(crate) struct NameMemo {
+    entries: Vec<(String, String, String, NodeName)>,
+}
+
+/// The most names a NameMemo holds.
+const MEMO_ENTRIES: usize = 32;
+
 pub struct TreeBuilder {
     doc: Document,
+    /// Names looked up before, when the builder was given them (with_names_memo).
+    memo: Option<NameMemo>,
     open: Vec<Open>,
     pending_text: String,
     /// The byte ranges of pending_text whose output escaping is disabled.
@@ -29,7 +43,7 @@ pub struct TreeBuilder {
 
 impl Default for TreeBuilder {
     fn default() -> Self {
-        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false, next_line: 0 }
+        Self { doc: Document::new(), memo: None, open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false, next_line: 0 }
     }
 }
 
@@ -39,6 +53,14 @@ impl TreeBuilder {
     pub(crate) fn with_names(names: Arc<NameTable>) -> Self {
         let mut b = Self::default();
         b.doc.names = names;
+        b
+    }
+
+    /// TreeBuilder::with_names, with the names memo has: every code in it must be the same in names (names is the
+    /// table they were found in, or one copied from it). The memo comes back with the document (into_parts).
+    pub(crate) fn with_names_memo(names: Arc<NameTable>, memo: NameMemo) -> Self {
+        let mut b = Self::with_names(names);
+        b.memo = Some(memo);
         b
     }
 
@@ -76,6 +98,31 @@ impl TreeBuilder {
     /// The document built so far, as it is (no limit checked): for a tree of part of a stream (tree::stream).
     pub(crate) fn into_document(self) -> Document {
         self.doc
+    }
+
+    /// A copy of the builder as it is, its document a document of its own, with memo (whose codes must hold in its
+    /// names, as with_names_memo says).
+    pub(crate) fn fork(&self, memo: Option<NameMemo>) -> Self {
+        Self {
+            doc: self.doc.copy(),
+            memo,
+            open: self.open.clone(),
+            pending_text: self.pending_text.clone(),
+            pending_marks: self.pending_marks.clone(),
+            held_space: self.held_space.clone(),
+            too_large: self.too_large,
+            next_line: self.next_line,
+        }
+    }
+
+    /// Whether the document's names are the table names (not a copy).
+    pub(crate) fn shares_names(&self, names: &Arc<NameTable>) -> bool {
+        Arc::ptr_eq(&self.doc.names, names)
+    }
+
+    /// TreeBuilder::into_document, and the memo the builder was given, with the names looked up since.
+    pub(crate) fn into_parts(self) -> (Document, NameMemo) {
+        (self.doc, self.memo.unwrap_or_default())
     }
 
     /// The bytes the document holds so far (Document::bytes), with the characters that are not in a node yet.
@@ -184,7 +231,18 @@ impl TreeBuilder {
     }
 
     fn intern(&mut self, name: Name<'_>) -> NodeName {
-        NodeName { fp: self.doc.name_code(name.uri, name.local), prefix: self.doc.prefix_code(name.prefix) }
+        if let Some(memo) = &self.memo
+            && let Some((_, _, _, code)) = memo.entries.iter().find(|(p, u, l, _)| l == name.local && u == name.uri && p == name.prefix)
+        {
+            return *code;
+        }
+        let code = NodeName { fp: self.doc.name_code(name.uri, name.local), prefix: self.doc.prefix_code(name.prefix) };
+        if let Some(memo) = &mut self.memo
+            && memo.entries.len() < MEMO_ENTRIES
+        {
+            memo.entries.push((name.prefix.to_owned(), name.uri.to_owned(), name.local.to_owned(), code));
+        }
+        code
     }
 }
 

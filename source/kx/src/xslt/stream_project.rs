@@ -40,6 +40,9 @@ use crate::xdm::item::{Atomic, Item, Sequence};
 use std::sync::Arc;
 use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
 use crate::xpath::parser::parse_xpath;
+use crate::core::error::Place;
+use crate::xml::OwnedName;
+use crate::xpath::node_test::{NameMatcher, NameMode, NodeTestCKind, resolve_node_test};
 
 /// Functions whose form with no argument reads the context item (or, for lang, whose one-argument form does).
 const CONTEXT_DEFAULT: &[&str] = &["string", "data", "number", "normalize-space", "string-length", "generate-id", "base-uri", "document-uri", "root", "has-children", "path", "nilled", "current", "copy-of", "snapshot"];
@@ -106,7 +109,7 @@ enum Focus {
 /// The paths the projection keeps the elements of, compiled where they were written: each from the document node,
 /// selecting elements, without predicates.
 pub(crate) struct Projection {
-    pub(super) paths: Vec<Expr>,
+    pub(super) paths: Vec<Matcher>,
     /// The local names the paths' last steps select, when every one names it: an element with another is not
     /// selected, and the paths need not be evaluated for it.
     locals: Option<Vec<String>>,
@@ -136,7 +139,7 @@ impl Compiler {
                 continue;
             }
             match self.xpath(at, &text) {
-                Ok(p) => paths.push(p),
+                Ok(expr) => paths.push(Matcher { expr, names: self.element_names(at, &text) }),
                 Err(_) => return Ok(None),
             }
             seen.push(text);
@@ -377,13 +380,11 @@ impl Transformer {
                     {
                         continue;
                     }
-                    let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
-                    (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
                     let mut kept = false;
                     for path in &projection.paths {
                         // An ancestor the path selected would have been kept whole: what it selects on the spine is
                         // the element itself.
-                        if !self.eval(path, ctx)?.is_empty() {
+                        if self.selects(path, cursor, ctx, unreadable)? {
                             kept = true;
                             break;
                         }
@@ -438,11 +439,65 @@ pub(crate) struct Fold {
     locals: Option<Vec<String>>,
 }
 
+/// A path from the document node that a spine is asked whether it selects a node of (a matcher). Where the path is
+/// element steps alone, with names and no predicates, that is decided on the names of the stream's open elements,
+/// with no spine made.
+pub(super) struct Matcher {
+    expr: Expr,
+    names: Option<Vec<(Axis, Option<NameMatcher>)>>,
+}
+
+impl Matcher {
+    /// Whether the path selects a node of the spine of the element whose start the cursor has just read, from the
+    /// open elements' names: None where they do not decide it (the path has other steps, or the elements are too
+    /// deep for the bits kept).
+    fn on_names(&self, cursor: &StreamCursor<'_>) -> Option<bool> {
+        let steps = self.names.as_ref()?;
+        let open: Vec<&OwnedName> = cursor.open_names().collect();
+        if open.len() >= 127 {
+            return None;
+        }
+        // Bit i of at: the steps so far reach the node at depth i (0: the document node; i: the ith open element).
+        let all: u128 = (1u128 << (open.len() + 1)) - 1;
+        let mut at: u128 = 1;
+        for (axis, name) in steps {
+            if at == 0 {
+                return Some(false);
+            }
+            let low = at.trailing_zeros();
+            at = match (axis, name) {
+                (Axis::DescendantOrSelf, _) => (!0u128 << low) & all,
+                (Axis::Child, Some(name)) => (at << 1) & passing(name, &open),
+                (Axis::Descendant, Some(name)) => (!0u128 << (low + 1)) & passing(name, &open),
+                _ => return None,
+            };
+        }
+        Some(at & !1 != 0)
+    }
+}
+
+/// The bits of the open elements' depths (1 for the first) whose names pass.
+fn passing(name: &NameMatcher, open: &[&OwnedName]) -> u128 {
+    let mut bits = 0u128;
+    for (i, e) in open.iter().enumerate() {
+        let passes = match name.mode {
+            NameMode::Any => true,
+            NameMode::Exact => e.local == name.local && e.uri == name.uri,
+            NameMode::AnyLocal => e.uri == name.uri,
+            NameMode::AnyUri => e.local == name.local,
+        };
+        if passes {
+            bits |= 1u128 << (i + 1);
+        }
+    }
+    bits
+}
+
 struct FoldCall {
     /// The address of the folded instruction's select (XsltState::folded).
     select: usize,
     kind: FoldKind,
-    matcher: Expr,
+    matcher: Matcher,
     path: Expr,
     /// For Sum, Min, Max and Avg: the function over the value so far and the new items (an array of the two as the
     /// context item), giving the value so far. For Avg also how many items there are so far, the same way, and the
@@ -464,10 +519,10 @@ impl Fold {
         self.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new() }).collect()
     }
 
-    /// Whether an element whose start the context item's spine ends with is one a call's path selects in.
-    fn matches(&self, s: &Transformer, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
+    /// Whether the element whose start the cursor has just read is one a call's path selects in.
+    fn matches(&self, s: &Transformer, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<bool, XPathError> {
         for call in &self.calls {
-            if !s.eval(&call.matcher, ctx)?.is_empty() {
+            if s.selects(&call.matcher, cursor, ctx, unreadable)? {
                 return Ok(true);
             }
         }
@@ -535,7 +590,7 @@ impl Compiler {
                 (_, Some(_)) => {}
                 (_, None) => locals = None,
             }
-            let matcher = self.xpath(site.at, &site.target.text).ok()?;
+            let matcher = self.matcher(site.at, &site.target.text)?;
             let path = self.xpath(site.at, &site.path).ok()?;
             let function = match site.kind {
                 FoldKind::Sum | FoldKind::Avg => Some("sum"),
@@ -638,6 +693,19 @@ struct Folding {
 }
 
 impl Transformer {
+    /// Whether matcher selects a node of the spine of the element whose start the cursor has just read: on the open
+    /// elements' names where they decide it, else on the spine (made once a step), the context item then its
+    /// document node.
+    fn selects(&self, matcher: &Matcher, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<bool, XPathError> {
+        if let Some(selected) = matcher.on_names(cursor) {
+            ctx.dc.tick()?;
+            return Ok(selected);
+        }
+        let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+        Ok(!self.eval(&matcher.expr, ctx)?.is_empty())
+    }
+
     /// The values of the Fold's calls over the stream the cursor reads (its document's start the last step), each
     /// with its select's address, and a document node with nothing in it.
     pub(super) fn fold_stream(&self, cursor: &mut StreamCursor<'_>, fold: &Fold, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(Arc<Document>, Vec<Folded>), XPathError> {
@@ -653,9 +721,7 @@ impl Transformer {
             {
                 continue;
             }
-            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
-            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
-            if !fold.matches(self, ctx)? {
+            if !fold.matches(self, cursor, ctx, unreadable)? {
                 continue;
             }
             let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
@@ -753,7 +819,7 @@ fn pair(a: Sequence, b: Sequence) -> Item {
 /// evaluated on the cut and the for-each's content run on each item it gives, as the whole document would give them,
 /// in document order (the cuts are disjoint, as for Fold). Nothing of the document is kept past an item.
 pub(crate) struct StreamEach {
-    matcher: Expr,
+    matcher: Matcher,
     locals: Option<Vec<String>>,
     /// Whether the content applies templates (Focus::Each).
     applies: bool,
@@ -838,11 +904,45 @@ fn offset(text: &str, ast: &Ast) -> Option<usize> {
 }
 
 impl Compiler {
+    /// The Matcher of a target's path (Target::text) written at at.
+    fn matcher(&mut self, at: u32, text: &str) -> Option<Matcher> {
+        let expr = self.xpath(at, text).ok()?;
+        Some(Matcher { expr, names: self.element_names(at, text) })
+    }
+
+    /// A path from the document node of element steps with names (or "//") and no predicates, as its axes and
+    /// names resolved at at; None for any other.
+    fn element_names(&self, at: u32, text: &str) -> Option<Vec<(Axis, Option<NameMatcher>)>> {
+        let ast = parse_xpath(text).ok()?;
+        if ast.kind != AstKind::Path || ast.children.first()?.kind != AstKind::Root {
+            return None;
+        }
+        let sc = self.static_context(at).ok()?;
+        let mut out = Vec::new();
+        for step in &ast.children[1..] {
+            if !element_step(step) || !step.children.is_empty() {
+                return None;
+            }
+            let name = match step.axis {
+                Axis::DescendantOrSelf => None,
+                _ => {
+                    let test = resolve_node_test(step.test.as_ref()?, &sc, true, Place::default()).ok()?;
+                    if test.kind != NodeTestCKind::Principal {
+                        return None;
+                    }
+                    Some(test.name)
+                }
+            };
+            out.push((step.axis, name));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// The StreamEach e's content (an xsl:source-document's) is, if it is one.
     pub(super) fn stream_each(&mut self, e: u32) -> Option<StreamEach> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         let (at, (target, ranged)) = self.shell_content(&content, true, &|s, c| s.each_hole_ranged(c, false).map(|t| (c, t)))?;
-        let matcher = self.xpath(at, &target.text).ok()?;
+        let matcher = self.matcher(at, &target.text)?;
         let range = match ranged {
             Some(r) => Some((self.xpath(at, &r.text).ok()?, r.first, r.last)),
             None => None,
@@ -1259,9 +1359,7 @@ impl Transformer {
             {
                 continue;
             }
-            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
-            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
-            if self.eval(&each.matcher, ctx)?.is_empty() {
+            if !self.selects(&each.matcher, cursor, ctx, unreadable)? {
                 continue;
             }
             let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
@@ -1316,7 +1414,7 @@ pub(crate) struct StreamFork {
     /// Whether each branch, in its order, is run as the stream is read.
     runs: Vec<bool>,
     /// The run branches' matchers, in their order.
-    matchers: Vec<Expr>,
+    matchers: Vec<Matcher>,
     locals: Option<Vec<String>>,
     fold: Option<Fold>,
     /// Whether a run branch's content applies templates (Focus::Each).
@@ -1383,7 +1481,7 @@ impl Compiler {
             match plan {
                 BranchPlan::Run { at, target } => {
                     runs.push(true);
-                    matchers.push(self.xpath(at, &target.text).ok()?);
+                    matchers.push(self.matcher(at, &target.text)?);
                     add(&mut locals, target.local.as_ref());
                     applies |= self.applies_under(at);
                 }
@@ -1573,11 +1671,9 @@ impl Transformer {
                 // well-formed, as read whole).
                 continue;
             }
-            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
-            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
             let mut matched = false;
             for ((_, run), matcher) in running.iter().zip(&fork.matchers) {
-                if !run.done() && !self.eval(matcher, ctx)?.is_empty() {
+                if !run.done() && self.selects(matcher, cursor, ctx, unreadable)? {
                     matched = true;
                     break;
                 }
@@ -1585,7 +1681,7 @@ impl Transformer {
             if !matched
                 && let (Some(fold), Some(_)) = (&fork.fold, &folding)
             {
-                matched = fold.matches(self, ctx)?;
+                matched = fold.matches(self, cursor, ctx, unreadable)?;
             }
             if !matched {
                 continue;

@@ -244,6 +244,26 @@ fn empty_names() -> Arc<NameTable> {
 impl Document {
     pub const NONE: u32 = u32::MAX;
 
+    /// A copy of the document as it is: a document of its own (a new number; its IDs found afresh).
+    pub(crate) fn copy(&self) -> Document {
+        Document {
+            number: new_document_number(),
+            base_uri: self.base_uri.clone(),
+            document_uri: self.document_uri.clone(),
+            names: self.names.clone(),
+            nodes: self.nodes.clone(),
+            attributes: self.attributes.clone(),
+            namespaces: self.namespaces.clone(),
+            text: self.text.clone(),
+            unescaped: self.unescaped.clone(),
+            ids: OnceLock::new(),
+            entity_bases: self.entity_bases.clone(),
+            lines: self.lines.clone(),
+            unparsed_entities: self.unparsed_entities.clone(),
+            streamed: self.streamed.clone(),
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             number: new_document_number(),

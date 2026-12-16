@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use super::builder::TreeBuilder;
+use super::builder::{NameMemo, TreeBuilder};
 use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document_number};
 use crate::core::error::XmlError;
 use crate::core::uri::resolve_reference;
@@ -85,6 +85,21 @@ pub struct StreamCursor<'a> {
     /// The names the trees made from the stream so far hold: each new tree starts from them, so a name is entered
     /// once and not once a tree. Dropped when it grows past NAMES_KEPT.
     names: Arc<NameTable>,
+    /// Names looked up in names (or a table it was copied from) by the trees made so far, with their codes.
+    memo: NameMemo,
+    /// The starts of the spines made, one for each depth, the shallowest first: each copied for the next spine with
+    /// the same ancestors, or made longer for a deeper one.
+    prefixes: Vec<SpinePrefix>,
+}
+
+/// The start of a spine (StreamCursor::spine): a builder holding the document node and the ancestors of the spine's
+/// last node, and their serials. Copied for each spine of a node with the same ancestors instead of made again.
+struct SpinePrefix {
+    /// How many elements it holds, and the serial of the last (0 for none).
+    depth: usize,
+    last: u64,
+    builder: TreeBuilder,
+    serials: Vec<u64>,
 }
 
 /// The most bytes of names a cursor keeps for its next trees (NameTable::bytes): a stream with ever new names
@@ -109,6 +124,8 @@ impl<'a> StreamCursor<'a> {
             next_serial: 0,
             spine: None,
             names: Arc::new(NameTable::default()),
+            memo: NameMemo::default(),
+            prefixes: Vec::new(),
         }
     }
 
@@ -117,9 +134,22 @@ impl<'a> StreamCursor<'a> {
         TreeBuilder::with_names(self.names.clone())
     }
 
-    /// The names of a tree just made kept for the next ones, while they are few enough.
-    fn keep_names(&mut self, doc: &Document) {
-        self.names = if doc.names.bytes() <= NAMES_KEPT { doc.names.clone() } else { Arc::new(NameTable::default()) };
+    /// A builder for a tree whose names are kept for the next ones (done): the names looked up before go with it.
+    fn keeping_builder(&mut self) -> TreeBuilder {
+        TreeBuilder::with_names_memo(self.names.clone(), std::mem::take(&mut self.memo))
+    }
+
+    /// The tree a keeping_builder made, its names kept for the next trees while they are few enough (with the
+    /// names looked up, whose codes hold in them).
+    fn done(&mut self, b: TreeBuilder) -> Document {
+        let (doc, memo) = b.into_parts();
+        if doc.names.bytes() <= NAMES_KEPT {
+            self.names = doc.names.clone();
+            self.memo = memo;
+        } else {
+            self.names = Arc::new(NameTable::default());
+        }
+        doc
     }
 
     /// The stream's number: the order number (Document::order_number) of every spine made from it.
@@ -140,6 +170,12 @@ impl<'a> StreamCursor<'a> {
     /// The local name of the innermost open element, if any.
     pub fn local_name(&self) -> Option<&str> {
         self.open.last().map(|e| e.name.local.as_str())
+    }
+
+    /// The names of the open elements, the document element's first: after an element's start step, the last is
+    /// the element's own.
+    pub fn open_names(&self) -> impl Iterator<Item = &OwnedName> {
+        self.open.iter().map(|e| &e.name)
     }
 
     /// How many elements are open (the document element's start read and its end not: 1).
@@ -295,10 +331,13 @@ impl<'a> StreamCursor<'a> {
         if self.last.is_none() {
             return Err(unexpected("a spine asked for before the first step"));
         }
-        let mut b = self.builder();
-        let mut serials = vec![0];
-        b.start_document(&self.base_uri);
-        for e in self.spine_elements() {
+        // The ancestors of the spine's last node: the elements but the last, or all of them before a leaf.
+        let count = self.open.len() + usize::from(self.closed.is_some());
+        let ancestors = if self.leaf.is_some() { count } else { count.saturating_sub(1) };
+        let (mut b, mut serials) = self.spine_start(ancestors);
+        if self.leaf.is_none()
+            && let Some(e) = self.spine_elements().nth(ancestors)
+        {
             start(&mut b, e, &e.declared);
             serials.push(e.serial);
         }
@@ -307,13 +346,49 @@ impl<'a> StreamCursor<'a> {
             serials.push(*serial);
         }
         b.flush();
-        let mut doc = b.into_document();
-        self.keep_names(&doc);
+        let mut doc = self.done(b);
         let last = (doc.nodes.len() - 1) as u32;
         doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials }));
         let node = NodeRef::node(&Arc::new(doc), last);
         self.spine = Some(node.clone());
         Ok(node)
+    }
+
+    /// A builder holding the document node and the first ancestors elements of the spine, with their serials, the
+    /// names looked up before going with it (keeping_builder): a copy of a start made before that holds the same
+    /// elements, or the deepest that holds some of them with the rest added (kept for the next spines), as long as
+    /// its names are still the cursor's.
+    fn spine_start(&mut self, ancestors: usize) -> (TreeBuilder, Vec<u64>) {
+        let serial_at = |c: &Self, depth: usize| if depth == 0 { 0 } else { c.spine_elements().nth(depth - 1).map_or(0, |e| e.serial) };
+        // The starts still on the spine's ancestors, with the cursor's names.
+        let mut held = 0;
+        while held < self.prefixes.len() {
+            let p = &self.prefixes[held];
+            if p.depth > ancestors || p.last != serial_at(self, p.depth) || !p.builder.shares_names(&self.names) {
+                break;
+            }
+            held += 1;
+        }
+        self.prefixes.truncate(held);
+        if let Some(p) = self.prefixes.last()
+            && p.depth == ancestors
+        {
+            return (p.builder.fork(Some(std::mem::take(&mut self.memo))), p.serials.clone());
+        }
+        let (mut b, mut serials, from) = match self.prefixes.last() {
+            Some(p) => (p.builder.fork(Some(std::mem::take(&mut self.memo))), p.serials.clone(), p.depth),
+            None => {
+                let mut b = self.keeping_builder();
+                b.start_document(&self.base_uri);
+                (b, vec![0], 0)
+            }
+        };
+        for e in self.spine_elements().take(ancestors).skip(from) {
+            start(&mut b, e, &e.declared);
+            serials.push(e.serial);
+        }
+        self.prefixes.push(SpinePrefix { depth: ancestors, last: serial_at(self, ancestors), builder: b.fork(None), serials: serials.clone() });
+        (b, serials)
     }
 
     /// The base URI the current element's parent gives (or the current leaf's): the document's, then each open
@@ -359,7 +434,7 @@ impl<'a> StreamCursor<'a> {
 
     fn cut_into(&mut self, snapshot: bool, mut also: Option<&mut TreeBuilder>) -> Result<(Cut, u32), XmlError> {
         let step = self.last.clone().ok_or_else(|| unexpected("a cut asked for before the first step"))?;
-        let mut b = self.builder();
+        let mut b = self.keeping_builder();
         let mut serials = Vec::new();
         // The ancestors are the open elements but, after a start step, the last, which is the cut's own element;
         // after an end step, the element closed is.
@@ -391,15 +466,18 @@ impl<'a> StreamCursor<'a> {
             }
             StreamStep::StartElement | StreamStep::EndElement => {
                 let own = if step == StreamStep::StartElement { self.open.last() } else { self.closed.as_ref() };
-                let Some(e) = own.cloned() else {
+                let Some(e) = own else {
                     return Err(unexpected("no element to cut"));
                 };
-                let declared = if snapshot { e.declared.clone() } else { in_scope(&self.open[..ancestors], &e) };
-                start(&mut b, &e, &declared);
+                if snapshot {
+                    start(&mut b, e, &e.declared);
+                } else {
+                    start(&mut b, e, &in_scope(&self.open[..ancestors], e));
+                }
                 serials.push(e.serial);
                 if step == StreamStep::StartElement {
                     if let Some(also) = also.as_deref_mut() {
-                        start(also, &e, &e.declared);
+                        start(also, e, &e.declared);
                     }
                     self.read_subtree(&mut b, also, &mut serials)?;
                 }
@@ -409,8 +487,7 @@ impl<'a> StreamCursor<'a> {
             StreamStep::EndDocument => {}
         }
         b.flush();
-        let doc = b.into_document();
-        self.keep_names(&doc);
+        let doc = self.done(b);
         Ok((Cut { doc: Arc::new(doc), serials }, node))
     }
 
@@ -422,10 +499,10 @@ impl<'a> StreamCursor<'a> {
             let step = self.next_step()?.ok_or_else(|| unexpected("the stream ended inside a node being cut"))?;
             match step {
                 StreamStep::StartElement => {
-                    let e = self.open.last().cloned().ok_or_else(|| unexpected("no element open"))?;
-                    start(b, &e, &e.declared);
+                    let e = self.open.last().ok_or_else(|| unexpected("no element open"))?;
+                    start(b, e, &e.declared);
                     if let Some(also) = also.as_deref_mut() {
-                        start(also, &e, &e.declared);
+                        start(also, e, &e.declared);
                     }
                     serials.push(e.serial);
                     inner += 1;
@@ -476,8 +553,8 @@ impl Projector {
             return Err(unexpected("an element kept that has not just started"));
         }
         self.open_ancestors(cursor);
-        let e = cursor.open[cursor.open.len() - 1].clone();
-        start(&mut self.b, &e, &e.declared);
+        let e = &cursor.open[cursor.open.len() - 1];
+        start(&mut self.b, e, &e.declared);
         let mut serials = Vec::new();
         cursor.read_subtree(&mut self.b, None, &mut serials)?;
         self.b.end_element();
