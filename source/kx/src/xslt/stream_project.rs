@@ -1509,6 +1509,59 @@ impl Compiler {
         }
     }
 
+    /// Whether an xsl:with-param x inside an xsl:source-document gives no node of the streamed document
+    /// (grounded_value), its variable references taken as grounded when they name a variable or parameter declared
+    /// outside every xsl:source-document around x: the document is opened inside, so none of those holds its nodes.
+    fn grounded_param(&self, x: u32) -> bool {
+        let Some(inside) = self.declared_inside(x) else {
+            return self.grounded_value(x, &[], &[]);
+        };
+        let mut outside: Vec<(String, usize)> = Vec::new();
+        if let Some(ast) = self.attribute(x, "select").and_then(|v| parse_xpath(v).ok()) {
+            var_names(&ast, &mut |name| {
+                if !inside.iter().any(|n| n == name) && !outside.iter().any(|(n, _)| n == name) {
+                    outside.push((name.to_owned(), 0));
+                }
+            });
+        }
+        self.grounded_value(x, &outside, &[true])
+    }
+
+    /// The names of the xsl:variable and xsl:param elements in scope at e that are declared inside an
+    /// xsl:source-document around e (preceding siblings of e or of its ancestors, below such an element); None when
+    /// no xsl:source-document is around e.
+    fn declared_inside(&self, e: u32) -> Option<Vec<String>> {
+        let opened = |mut p: u32| {
+            while p != Document::NONE && self.doc.kind_of(p) == NodeKind::Element {
+                if self.name(p) == (XSLT_NAMESPACE, "source-document") {
+                    return true;
+                }
+                p = self.doc.parent_of(p);
+            }
+            false
+        };
+        let mut names = Vec::new();
+        let mut n = e;
+        let mut any = false;
+        loop {
+            let p = self.doc.parent_of(n);
+            if p == Document::NONE || self.doc.kind_of(p) != NodeKind::Element || !opened(p) {
+                break;
+            }
+            any = true;
+            for y in self.children(p) {
+                if y == n {
+                    break;
+                }
+                if self.doc.kind_of(y) == NodeKind::Element && matches!(self.name(y), (XSLT_NAMESPACE, "variable" | "param")) {
+                    names.push(self.attribute(y, "name").unwrap_or("").trim_matches(xmlchars::is_whitespace).to_owned());
+                }
+            }
+            n = p;
+        }
+        any.then_some(names)
+    }
+
     /// Whether an xsl:apply-templates c in a StreamEach's content gives the same on an item's cut as on the
     /// document: its select stays within the item, it has no sort and only grounded parameters (applied_params),
     /// and its mode is named (not #current). The templates it may apply are checked when the document is read
@@ -1527,7 +1580,7 @@ impl Compiler {
             if self.doc.kind_of(x) != NodeKind::Element {
                 return self.blank(x);
             }
-            if self.name(x) != (XSLT_NAMESPACE, "with-param") || !self.grounded_value(x, &[], &[]) {
+            if self.name(x) != (XSLT_NAMESPACE, "with-param") || !self.grounded_param(x) {
                 return false;
             }
             self.attribute(x, "select").is_none_or(|v| parse_xpath(v).is_ok_and(|ast| self.projected(&ast, focus, x, found))) && self.children(x).into_iter().all(|y| self.projected_node(y, focus, found, None))
@@ -1545,7 +1598,7 @@ impl Compiler {
             }
             self.name(x) == (XSLT_NAMESPACE, "with-param")
                 && self.attribute(x, "tunnel").is_some_and(|t| matches!(t.trim_matches(xmlchars::is_whitespace), "yes" | "true" | "1"))
-                && self.grounded_value(x, &[], &[])
+                && self.grounded_param(x)
                 && self.node_within(x, Reach::Spine)
         })
     }
@@ -1989,6 +2042,16 @@ fn grounded_expr(ast: &Ast, scope: &[(String, usize)], fine: &[bool]) -> bool {
         // Steps from a grounded value stay in its trees.
         AstKind::Path => grounded_expr(&ast.children[0], scope, fine) && ast.children[1..].iter().all(|c| c.kind == AstKind::Step || (c.kind == AstKind::Postfix && c.children[0].kind == AstKind::Step)),
         _ => false,
+    }
+}
+
+/// Calls f with the name of each variable reference without a prefix in ast.
+fn var_names(ast: &Ast, f: &mut dyn FnMut(&str)) {
+    if ast.kind == AstKind::VarRef && ast.name.prefix.is_empty() && !ast.name.braced {
+        f(&ast.name.local);
+    }
+    for c in &ast.children {
+        var_names(c, f);
     }
 }
 

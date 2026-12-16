@@ -340,6 +340,19 @@ fn element_tests_without_a_type_are_taken_as_names() {
 }
 
 #[test]
+fn parameters_from_variables_declared_outside_the_document_are_grounded() {
+    let rules = "<xsl:param name='g' select='5'/><xsl:template match='item'><xsl:param name='a'/><xsl:param name='b'/><i id='{@id}' a='{$a}' b='{$b}'/></xsl:template>";
+    let apply = "<xsl:apply-templates select='//item'><xsl:with-param name='a' select='$v'/><xsl:with-param name='b' select='$g + 1'/></xsl:apply-templates>";
+    let at = |inner: &str, streamable: &str| run(rules, &format!("<xsl:variable name='v' select='7'/><xsl:source-document href='{D}' streamable='{streamable}'>{inner}{apply}</xsl:source-document>"), DOC);
+    let expected = "<i id=\"i1\" a=\"7\" b=\"6\"/><i id=\"i2\" a=\"7\" b=\"6\"/><i id=\"i3\" a=\"7\" b=\"6\"/><i id=\"i4\" a=\"7\" b=\"6\"/>";
+    assert_eq!(at("", "yes"), (expected.to_owned(), 1, 0, 0));
+    assert_eq!(at("", "no").0, expected);
+    // A variable of the same name declared inside the document is no such variable.
+    let (out, projections, _, _) = at("<xsl:variable name='v' select='//sec[1]'/>", "yes");
+    assert_eq!((out.as_str(), projections), (at("<xsl:variable name='v' select='//sec[1]'/>", "no").0.as_str(), 0));
+}
+
+#[test]
 fn functions_that_look_at_a_spine_alone_are_projected() {
     let functions = "<xsl:function name='p:depth' as='xs:integer' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='n'/>\
         <xsl:sequence select='if ($n/.. instance of document-node()) then 1 else p:depth($n/..) + 1'/></xsl:function>\
