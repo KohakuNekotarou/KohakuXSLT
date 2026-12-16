@@ -223,6 +223,30 @@ fn folds_give_the_errors_and_types_the_whole_document_gives() {
 }
 
 #[test]
+fn a_fold_whose_values_are_known_stops_reading() {
+    // exists() and empty() are known at their first item: the rest is not read, so a malformed part past it goes
+    // unreported (chapter 2, streamed validation). Read whole, the document is an error.
+    let broken = "<doc><a/><b/><oops></doc>";
+    for (content, expected) in [
+        ("<xsl:value-of select='exists(doc/a)'/>", "true"),
+        ("<xsl:value-of select='empty(//b)'/>", "false"),
+        ("<xsl:value-of select='exists(doc/a)'/>|<xsl:value-of select='empty(doc/b)'/>", "true|false"),
+    ] {
+        let (streamed, _, folds, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+        let (whole, _, _, _) = run("", &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), broken);
+        assert_eq!((streamed.as_str(), folds), (expected, 1), "{content}");
+        assert!(whole.contains("FODC0002"), "{whole}");
+    }
+    // A value not yet known keeps the reading going: count(), sum() and the like, and exists() or empty() with no
+    // item found yet.
+    for content in ["<xsl:value-of select='exists(doc/a)'/><xsl:value-of select='count(doc/b)'/>", "<xsl:value-of select='exists(doc/c)'/>", "<xsl:value-of select='empty(doc/c)'/>"] {
+        let (streamed, _, folds, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+        assert_eq!(folds, 1, "{content}");
+        assert!(streamed.contains("FODC0002"), "{content}: {streamed}");
+    }
+}
+
+#[test]
 fn other_aggregates_are_projected_or_read_whole() {
     for (content, read) in [
         // Beside a path that is not folded.

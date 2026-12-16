@@ -519,6 +519,13 @@ impl Fold {
         self.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new() }).collect()
     }
 
+    /// Whether every call's value is known whatever the rest of the stream holds: an Exists or Empty that has found an
+    /// item, or a call that has failed. The rest of the document then need not be read (chapter 2, streamed
+    /// validation), as exists() and empty() may stop at their first item (XPath 3.1 section 2.3.4).
+    fn settled(&self, folding: &[Folding]) -> bool {
+        self.calls.iter().zip(folding).all(|(call, f)| f.failed.is_some() || (matches!(call.kind, FoldKind::Exists | FoldKind::Empty) && f.n > 0))
+    }
+
     /// Whether the element whose start the cursor has just read is one a call's path selects in.
     fn matches(&self, s: &Transformer, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<bool, XPathError> {
         for call in &self.calls {
@@ -727,6 +734,9 @@ impl Transformer {
             let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
             let window = ctx.dc.filtered(cut.doc);
             self.fold_window(fold, &mut folding, &window, ctx)?;
+            if fold.settled(&folding) {
+                break;
+            }
         }
         let values = self.fold_values(fold, folding, ctx)?;
         Ok((Arc::new(empty.finish()), values))
