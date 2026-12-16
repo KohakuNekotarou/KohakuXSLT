@@ -260,6 +260,83 @@ fn a_step_of_nodes_as_a_predicate_asks_whether_there_is_one() {
 }
 
 #[test]
+fn following_and_preceding_asked_again_and_again_answer_as_their_walks_do() {
+    // Asked from many origins, a plain step on following or preceding finds its nodes in one pass and answers from
+    // their bounds. From every kind of origin, before and after it has done so (the second round asks it again),
+    // its answers are the counts' (which walk the whole axis).
+    let xml = "<r xmlns:p='urn:p'><?pi x?><s k='1'><a/>t<x id='1'><y/></x><!--c--></s><x><z/></x><s><a j='2'><x/></a>\
+               <b>u<x id='2'/></b></s><x><y><z/></y></x><a/>v<?pi y?></r>";
+    for step in [
+        "following::x",
+        "preceding::x",
+        "following::*",
+        "preceding::*",
+        "following::node()",
+        "preceding::node()",
+        "following::text()",
+        "preceding::comment()",
+        "following::processing-instruction()",
+        "preceding::processing-instruction('pi')",
+        "following::nothing",
+        "following::x/@id",
+        "preceding::x/@id",
+        "following::x/y",
+        "preceding::x/descendant::z",
+        "following::x/following::y",
+        "preceding::*/@*",
+        "following::x[1]/@id",
+        "preceding::x[2]/y",
+        "following::s/a/x",
+        "following::x/..",
+    ] {
+        let origins = "(//node() | //@* | //*/namespace::*)";
+        let by_existence = run_on(xml, &format!("for $round in 1 to 2, $n in {origins} return exists($n[{step}])"));
+        let by_count = run_on(xml, &format!("for $round in 1 to 2, $n in {origins} return exists($n[count({step}) > 0])"));
+        assert_eq!(by_existence, by_count, "{step}");
+        let as_a_boolean = run_on(xml, &format!("for $round in 1 to 2, $n in {origins} return boolean($n/({step}))"));
+        assert_eq!(as_a_boolean, by_count, "boolean of {step}");
+    }
+    // What a step learned of one document says nothing of another.
+    let documents = "(parse-xml('<r><a/><a/><a/><x/></r>'), parse-xml('<r><x/><a/><a/><a/></r>'))";
+    assert_eq!(
+        run_on("<r/>", &format!("for $d in ({documents}, reverse({documents})), $i in 1 to 3 return count($d//a[following::x])")),
+        "integer 3, integer 3, integer 3, integer 0, integer 0, integer 0, \
+         integer 0, integer 0, integer 0, integer 3, integer 3, integer 3"
+    );
+}
+
+#[test]
+fn a_step_whose_nodes_are_far_or_none_is_asked_in_one_pass() {
+    // The nodes a step is after are far from every origin, or there are none: each walk would cross the document,
+    // the square of its size in all.
+    let n = if cfg!(debug_assertions) { 5_000 } else { 100_000 };
+    let started = Instant::now();
+    let mut last = String::from("<r>");
+    for _ in 0..n - 1 {
+        last.push_str("<a/>");
+    }
+    last.push_str("<x/></r>");
+    let mut pairs = String::from("<r>");
+    for _ in 0..n / 2 {
+        pairs.push_str("<a/><x/>");
+    }
+    pairs.push_str("</r>");
+    for (xml, expression, expected) in [
+        (&last, "count(//a[following::x])", n - 1),
+        (&last, "count(//a[following::x/@id])", 0),
+        (&last, "count(//a[preceding::x])", 0),
+        (&last, "count(//x[preceding::a])", 1),
+        (&last, "count(//a[preceding::a/@id])", 0),
+        (&pairs, "count(//a[following::x/@id])", 0),
+        (&pairs, "count(//x[preceding::a/self::a])", n / 2),
+    ] {
+        let setup = EvalSetup { xml: xml.clone(), limits: Limits { time_limit_ms: 60_000, ..Limits::default() }, ..EvalSetup::default() };
+        assert_eq!(run_with(expression, &setup), format!("integer {expected}"), "{expression}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_step_asked_whether_it_has_a_node_walks_no_further_than_the_first() {
     // Every element has following elements: walking to the end of the document for each would take time with the
     // square of its size (hours here; the time limit ends it).

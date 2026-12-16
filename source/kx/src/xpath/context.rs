@@ -260,6 +260,9 @@ pub struct DynamicContext {
     current: Option<DateTimeValue>,
     /// The regular expressions compiled so far, by (pattern, flags): a few, emptied when full.
     regexes: HashMap<(String, String), Arc<Regex>>,
+    /// What axis steps asked again and again whether a node is down them learned, by the step's number: a few,
+    /// emptied when full.
+    reaches: HashMap<u64, Reach>,
     /// What fn:doc and the other functions that read may read (files only, unless the host says otherwise).
     pub resources: Arc<Resources>,
     /// What fn:doc has read (or failed to), by absolute URI: the same URI is the same answer from then on.
@@ -326,6 +329,21 @@ pub type DocumentFilter = Arc<dyn Fn(Arc<Document>) -> Arc<Document> + Send + Sy
 
 /// The most compiled regular expressions a dynamic context keeps.
 const REGEXES_KEPT: usize = 64;
+/// The most axis steps' reaches a dynamic context keeps.
+const REACHES_KEPT: usize = 64;
+
+/// What one axis step on following or preceding, asked whether a node is down it, has learned of one document
+/// (expr_path's AxisStep::reach): how many nodes its walks have passed there, and, once that is as many as the
+/// document holds, the bounds of the nodes it is after, found in one pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reach {
+    /// The document's number (Document::document_number); another's starts a new reach.
+    pub document: u64,
+    pub walked: u64,
+    /// The last of those nodes' indexes (0 for none: the root is on neither axis) and the least of the indexes
+    /// just past their subtrees (u32::MAX for none).
+    pub bounds: Option<(u32, u32)>,
+}
 /// The most collations a dynamic context keeps.
 const COLLATIONS_KEPT: usize = 64;
 
@@ -638,6 +656,21 @@ impl DynamicContext {
         }
         self.regexes.insert(key, regex.clone());
         Ok(regex)
+    }
+
+    /// What the axis step numbered step has learned of document (by its number); a new reach when nothing.
+    pub(crate) fn reach(&self, step: u64, document: u64) -> Reach {
+        match self.reaches.get(&step) {
+            Some(reach) if reach.document == document => *reach,
+            _ => Reach { document, ..Reach::default() },
+        }
+    }
+
+    pub(crate) fn set_reach(&mut self, step: u64, reach: Reach) {
+        if self.reaches.len() >= REACHES_KEPT && !self.reaches.contains_key(&step) {
+            self.reaches.clear();
+        }
+        self.reaches.insert(step, reach);
     }
 
     /// The collation absolute_uri names (FOCH0002 when there is none), from the ones kept when it is there.
