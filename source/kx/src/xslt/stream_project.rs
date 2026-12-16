@@ -55,6 +55,9 @@ const PLAIN: &[&str] = &[
     "otherwise",
     "variable",
     "element",
+    // A copy of its context item (at the document node, of the document node), or of the item its select gives,
+    // whose content has that item as its focus.
+    "copy",
     "attribute",
     "comment",
     "processing-instruction",
@@ -107,7 +110,8 @@ impl Compiler {
     /// The Projection e's content (an xsl:source-document's) can be evaluated on, if there is one.
     pub(super) fn projection(&mut self, e: u32) -> Result<Option<Projection>, XPathError> {
         let mut found: Vec<(u32, Target)> = Vec::new();
-        if !self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Document, &mut found, None)) || found.is_empty() {
+        // Content that reads no path keeps none: the projection is the document node alone.
+        if !self.children(e).into_iter().all(|c| self.projected_node(c, Focus::Document, &mut found, None)) {
             return Ok(None);
         }
         let mut paths = Vec::new();
@@ -170,7 +174,7 @@ impl Compiler {
                 // The sets' attributes are evaluated with this focus: at an item, sets that StreamCalls has; at the
                 // document node, none (a set's body may look at its focus, which the projection does not hold).
                 let sets = (xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE);
-                if !sets || focus == Focus::Document || !self.sets_stream(c, value, false) {
+                if !sets || self.content_focus(c, focus) == Focus::Document || !self.sets_stream(c, value, false) {
                     return false;
                 }
                 continue;
@@ -196,8 +200,18 @@ impl Compiler {
                 return false;
             }
         }
-        let inner = if xslt && local == "for-each" && focus != Focus::Each { Focus::Item } else { focus };
+        let inner = self.content_focus(c, focus);
         self.children(c).into_iter().all(|child| self.projected_node(child, inner, found, sites.as_deref_mut()))
+    }
+
+    /// The focus of an instruction's content (and of the attribute sets it uses), the instruction's own being focus:
+    /// a for-each's content and a copy's with a select have the items selected as their focus.
+    fn content_focus(&self, c: u32, focus: Focus) -> Focus {
+        match self.name(c) {
+            (XSLT_NAMESPACE, "for-each") if focus != Focus::Each => Focus::Item,
+            (XSLT_NAMESPACE, "copy") if self.attribute(c, "select").is_some() => Focus::Item,
+            _ => focus,
+        }
     }
 
     /// Whether an expression written at e evaluates the same on the projection with this focus.

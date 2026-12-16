@@ -155,8 +155,6 @@ fn other_contents_are_read_whole() {
         "<xsl:call-template name='t'/><xsl:value-of select='count(//item)'/>",
         "<xsl:number value='count(//item)'/>",
         "<out xsl:use-attribute-sets='s'><xsl:value-of select='count(//item)'/></out>",
-        // Nothing read from the document.
-        "<out>x</out>",
     ] {
         let declarations = "<xsl:template name='t'>t</xsl:template><xsl:template match='*' mode='m'>m</xsl:template><xsl:attribute-set name='s'><xsl:attribute name='a' select='1'/></xsl:attribute-set>";
         assert!(!both_with(declarations, content, DOC).1, "{content}");
@@ -476,4 +474,24 @@ fn unions_intersections_and_differences_of_paths_down_are_read_from_a_projection
     for content in ["<xsl:value-of select='//item[1] is //item[1]'/>", "<xsl:value-of select='count(/ | //item)'/>"] {
         assert!(!both(content).1, "{content}");
     }
+}
+
+#[test]
+fn copies_are_built_on_the_projection() {
+    let doc = "<doc xmlns:q='urn:q'><x q:a='1'>one</x><y/><x xml:space='preserve'> <z/> </x></doc>";
+    for (content, expected) in [
+        ("<xsl:for-each select='doc/x'><xsl:copy><xsl:value-of select='.'/></xsl:copy></xsl:for-each>", "<x xmlns:q=\"urn:q\">one</x><x xmlns:q=\"urn:q\">  </x>"),
+        ("<xsl:for-each select='doc/x'><xsl:copy copy-namespaces='no'><xsl:copy-of select='@*'/></xsl:copy></xsl:for-each>", "<x xmlns:q=\"urn:q\" q:a=\"1\"/><x xml:space=\"preserve\"/>"),
+        ("<e><xsl:for-each select='doc/x/@*'><xsl:copy/></xsl:for-each></e>", "<e xmlns:q=\"urn:q\" q:a=\"1\" xml:space=\"preserve\"/>"),
+        ("<xsl:copy select='doc/x[1]'><n><xsl:value-of select='name(), count(*)'/></n></xsl:copy>", "<x xmlns:q=\"urn:q\"><n>x 0</n></x>"),
+        ("<xsl:copy select='doc/x[2]' use-attribute-sets='s'/>", "<x xmlns:q=\"urn:q\" a=\"x\"/>"),
+        // The document node copied, its content at the document node.
+        ("<xsl:variable name='d'><xsl:copy><e n='{count(doc/x)}'/></xsl:copy></xsl:variable><xsl:value-of select='$d/e/@n, $d instance of document-node()'/>", "2 true"),
+        // Nothing read from the document: the projection keeps no element.
+        ("<out>x</out>", "<out>x</out>"),
+    ] {
+        assert_eq!(both_with("<xsl:attribute-set name='s'><xsl:attribute name='a' select='name()'/></xsl:attribute-set>", content, doc), (expected.to_owned(), true), "{content}");
+    }
+    // A copy whose content goes beyond the item it copies.
+    assert!(!both_with("", "<xsl:copy select='doc/x[1]'><xsl:value-of select='count(../y)'/></xsl:copy>", doc).1);
 }
