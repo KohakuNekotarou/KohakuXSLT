@@ -39,10 +39,12 @@ type R = Result<(), XPathError>;
 
 /// A template whose body only wraps the processing of the node's children: its xsl:apply-templates, inside
 /// literal result elements, xsl:copy and xsl:element, selects the children (with attributes: the attributes,
-/// then the children), and all else it holds is decided by the node's spine.
+/// then the children), and all else it holds is decided by the node's spine. With copy, an xsl:copy-of that copies
+/// the children (Compiler::copies_children) is there in place of the xsl:apply-templates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shell {
     pub attributes: bool,
+    pub copy: bool,
 }
 
 /// Functions that give nothing but what their node arguments' names, kinds and existence decide: a path ending in
@@ -736,8 +738,11 @@ impl Compiler {
     }
 
     /// A template shell's hole: an xsl:apply-templates with no parameters and no sort, to the children, or to the
-    /// attributes and the children.
+    /// attributes and the children; or an xsl:copy-of that copies the children.
     fn template_hole(&self, c: u32) -> Option<Shell> {
+        if self.name(c).1 == "copy-of" {
+            return self.copies_children(c).then_some(Shell { attributes: false, copy: true });
+        }
         if self.name(c).1 != "apply-templates" || self.children(c).into_iter().any(|x| !self.blank(x)) {
             return None;
         }
@@ -749,7 +754,7 @@ impl Compiler {
                 _ => return None,
             },
         };
-        Some(Shell { attributes })
+        Some(Shell { attributes, copy: false })
     }
 }
 
@@ -1045,8 +1050,11 @@ impl Transformer {
             Some((place, r)) => {
                 let template = &s.templates[s.rules[r].template];
                 let document = spine.kind() == NodeKind::Document;
-                let hole = template.shell.filter(|_| template.as_type.is_none()).and_then(|shell| hole_of(&template.body, document).map(|h| (shell, h)));
-                let fits = hole.filter(|(_, h)| matches!(h, Instr::ApplyTemplates { mode: m, params, sort, .. } if params.is_empty() && sort.is_empty() && match m { ModeRef::Current => true, ModeRef::Mode(m) => *m == mode }));
+                let hole = template.shell.filter(|_| template.as_type.is_none()).and_then(|shell| {
+                    let hole = if shell.copy { hole_where(&template.body, document, |i| matches!(i, Instr::CopyOf { children: true, .. })) } else { hole_of(&template.body, document) };
+                    hole.map(|h| (shell, h))
+                });
+                let fits = hole.filter(|(shell, h)| shell.copy || matches!(h, Instr::ApplyTemplates { mode: m, params, sort, .. } if params.is_empty() && sort.is_empty() && match m { ModeRef::Current => true, ModeRef::Mode(m) => *m == mode }));
                 let Some((shell, hole)) = fits else {
                     return self.stream_cut(cursor, mode, position, ctx, out, unreadable);
                 };
@@ -1067,6 +1075,10 @@ impl Transformer {
                         // Shell and hole_of make sure the body reaches its xsl:apply-templates and writes to this Out.
                         break 'rule Err(XPathError::new("FOER0000", "a streamed template rule did not reach its xsl:apply-templates"));
                     };
+                    if let Instr::CopyOf { base, .. } = hole {
+                        // The children copied as they are read.
+                        break 'rule self.stream_copy(cursor, None, base, ctx, out, unreadable).and_then(|()| replay(tail, out));
+                    }
                     let offset = match shell.attributes {
                         true => match self.apply_attributes(&spine, mode, &tunnel, ctx, out) {
                             Ok(n) => n,
@@ -1252,11 +1264,11 @@ impl Transformer {
     }
 
     /// A deep copy of the element whose start the cursor's last step read (spine: the built-in deep-copy rule), or with
-    /// None of the children of the document node the cursor is at (an xsl:copy-of, Applied::Copied), written as the
+    /// None of the children of the node the cursor is at (an xsl:copy-of, Applied::Copied or Shell::copy), written as the
     /// stream is read rather than from a cut: each element started, with its in-scope namespaces and attributes, as
     /// its start tag is read, each leaf copied as it comes and each element ended at its end tag. Whitespace stripping
     /// drops text as it would from a cut. base: the base URI of the instruction copying. The cursor is left at the
-    /// element's end, or the document's.
+    /// end of the element copied, or of the node whose children are.
     #[allow(clippy::too_many_arguments)]
     fn stream_copy(&self, cursor: &mut StreamCursor<'_>, spine: Option<&NodeRef>, base: &str, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let start = |node: &NodeRef, out: &mut dyn Out| -> Result<(), XPathError> {
@@ -1286,8 +1298,9 @@ impl Transformer {
                         return Ok(());
                     }
                 }
+                // With no spine, the end of the node whose children are copied.
+                StreamStep::EndElement | StreamStep::EndDocument if depth == 0 && spine.is_none() => return Ok(()),
                 StreamStep::EndElement => return Err(unreadable("an element ends outside any element".to_owned())),
-                StreamStep::EndDocument if depth == 0 && spine.is_none() => return Ok(()),
                 StreamStep::EndDocument => return Err(unreadable("the document ends inside an element".to_owned())),
                 StreamStep::StartDocument => return Err(unreadable("a document starts inside a document".to_owned())),
                 StreamStep::StartElement => {

@@ -334,6 +334,26 @@ fn the_content_may_copy_the_children_as_they_are_read() {
 }
 
 #[test]
+fn template_rules_may_copy_the_children_as_they_are_read() {
+    let doc = "<doc xmlns:p='urn:p'><sec n='1'>\n  <item p:x='y'>one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n='2'/></doc>";
+    let before = CUTS.with(|n| n.get());
+    for (rules, expected) in [
+        (
+            "<xsl:template match='sec'><section n='{@n}'>[<xsl:copy-of select='node()'/>]</section></xsl:template>",
+            "<section n=\"1\">[\n  <item xmlns:p=\"urn:p\" p:x=\"y\">one<?pi data?></item>\n  <item xmlns:p=\"urn:p\"><b>two</b> <!--c--></item>]</section><section n=\"2\">[]</section>",
+        ),
+        (
+            "<xsl:template match='doc'><xsl:copy><xsl:copy-of select='child::node()'/></xsl:copy><end/></xsl:template>",
+            "<doc xmlns:p=\"urn:p\"><sec n=\"1\">\n  <item p:x=\"y\">one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n=\"2\"/></doc><end/>",
+        ),
+        ("<xsl:template match='/'><all><xsl:copy-of select='node()'/></all></xsl:template>", "<all><doc xmlns:p=\"urn:p\"><sec n=\"1\">\n  <item p:x=\"y\">one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n=\"2\"/></doc></all>"),
+    ] {
+        assert_eq!(both(rules, "<xsl:apply-templates select='.'/>", doc), (expected.to_owned(), true), "{rules}");
+    }
+    assert_eq!(CUTS.with(|n| n.get()), before);
+}
+
+#[test]
 fn other_contents_are_read_whole() {
     for content in [
         // Looking below the document node beside the hole.
