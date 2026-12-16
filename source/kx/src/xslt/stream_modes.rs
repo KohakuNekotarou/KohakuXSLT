@@ -406,9 +406,9 @@ pub(super) fn avt_parts(text: &str, check: &mut dyn FnMut(&Ast) -> bool) -> bool
     }
 }
 
-/// Whether a pattern (its text) is decided by what a streamed node's spine holds: alternatives of "." or of paths
-/// whose steps go down from the root or are attribute and self steps, with predicates that are boolean tests of
-/// attributes and names (no position).
+/// Whether a pattern (its text) is decided by what a streamed node's spine holds: alternatives of "." (with such
+/// predicates) or of paths whose steps go down from the root or are attribute and self steps, with predicates that
+/// are boolean tests of attributes and names (no position).
 pub(crate) fn motionless_pattern(text: &str) -> bool {
     let Ok(ast) = parse_xpath(text) else {
         return false;
@@ -423,6 +423,11 @@ fn motionless_alternative(ast: &Ast) -> bool {
         AstKind::Root | AstKind::ContextItem => return true,
         AstKind::Step => vec![ast],
         AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        // ".[p]": the item itself, filtered by predicates such as an instance-of test of its kind.
+        AstKind::Postfix => {
+            return ast.children.first().is_some_and(|c| c.kind == AstKind::ContextItem)
+                && ast.children[1..].iter().all(|p| p.kind == AstKind::Predicate && p.children.first().is_some_and(|e| motionless_predicate(e)));
+        }
         _ => return false,
     };
     steps.iter().enumerate().all(|(i, s)| {
@@ -450,6 +455,7 @@ fn attributes_selected(ast: &Ast) -> bool {
 pub(super) fn motionless_predicate(ast: &Ast) -> bool {
     let boolean = match ast.kind {
         AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::And | AstKind::Or | AstKind::String => true,
+        AstKind::InstanceOf => names_kind(ast),
         AstKind::FunctionCall => standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && BOOLEAN.contains(&ast.name.local.as_str()),
         AstKind::Step => ast.axis == Axis::Attribute,
         AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step && s.axis == Axis::Attribute),

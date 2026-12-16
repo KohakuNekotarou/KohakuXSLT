@@ -140,6 +140,27 @@ fn rules_of_modes_that_are_not_reached_do_not_stop_a_stream() {
 }
 
 #[test]
+fn rules_that_filter_the_item_by_its_kind_are_motionless() {
+    let apply = "<xsl:apply-templates mode='s'/>";
+    let xs = "xmlns:xs='http://www.w3.org/2001/XMLSchema'";
+    // ".[p]" with an instance-of test of the item's kind or name, as a path's predicate may be.
+    let rules = format!(
+        "<xsl:template match='.[. instance of element(item)]' mode='s'>[<xsl:value-of select='@id'/>]</xsl:template>\
+        <xsl:template match='.[. instance of xs:integer]' mode='s' {xs}>#</xsl:template>"
+    );
+    assert_eq!(both(&rules, apply, DOC), ("[i1][i2][i3]".to_owned(), true));
+    // A test of what is under the node, a position or a value is no such test.
+    for under in [
+        "<xsl:template match='.[. instance of document-node(element(doc))]' mode='s'>d</xsl:template>".to_owned(),
+        "<xsl:template match='.[1]' mode='s'>f</xsl:template>".to_owned(),
+        "<xsl:template match='.[. instance of element(item) and . = \"one\"]' mode='s'>o</xsl:template>".to_owned(),
+        format!("<xsl:template match='.[. instance of xs:integer]' mode='s' {xs}><xsl:value-of select='count(../*)'/></xsl:template>"),
+    ] {
+        assert!(!both(&under, apply, DOC).1, "{under}");
+    }
+}
+
+#[test]
 fn a_shell_that_looks_below_the_node_is_given_the_whole_node() {
     // The rule for sec reads its children (string(.)) beside xsl:apply-templates: sec is cut whole and the rule run
     // on the cut; the rest is still streamed.
