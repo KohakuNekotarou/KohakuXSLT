@@ -28,7 +28,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -221,8 +221,9 @@ impl Compiler {
         match focus {
             Focus::Item | Focus::Each => within_calling(ast, Reach::Snapshot, false, &|call| self.called(call, e).is_some()),
             Focus::Document => {
+                // current() is the document node wherever it is, in a predicate too.
                 let mut paths = Vec::new();
-                let fine = document_within(ast, &mut paths, &|call| self.called(call, e).is_some());
+                let fine = !reads_current(ast) && document_within(ast, &mut paths, &|call| self.called(call, e).is_some());
                 found.extend(paths.into_iter().map(|p| (e, p)));
                 fine
             }
@@ -577,7 +578,7 @@ fn filter_predicate(ast: &Ast) -> bool {
         AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step),
         _ => false,
     };
-    boolean && within(ast, Reach::Snapshot, false) && !mentions_position(ast)
+    boolean && within(ast, Reach::Snapshot, false) && !mentions_position(ast) && !reads_current(ast)
 }
 
 /// Functions a filter predicate may be at its top: they give a boolean.

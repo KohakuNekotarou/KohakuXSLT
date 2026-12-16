@@ -518,3 +518,32 @@ fn function_references_and_secondary_results_are_read_from_a_projection() {
         assert!(!both_with(add, content, DOC).1, "{content}");
     }
 }
+
+#[test]
+fn predicates_on_attributes_look_at_the_attribute_and_current_is_the_instruction_s_item() {
+    for (content, expected) in [
+        ("<xsl:value-of select='//item/@id[. = (\"i2\", \"i4\")]'/>", "i2 i4"),
+        ("<xsl:value-of select='doc/sec/item/@id[ends-with(., \"3\")]'/>", "i3"),
+        ("<xsl:value-of select='doc/sec/@n[name(..) = \"sec\"][. = 2]'/>", "2"),
+        ("<xsl:value-of select='doc/sec/item/@id[../../@n = 2]'/>", "i3"),
+        ("<xsl:value-of select='count(//item/@id[string-length(.) = 2])'/>", "4"),
+        ("<xsl:for-each select='doc/sec'><xsl:value-of select='item/@id[current()/@n = 1]'/>;</xsl:for-each>", "i1 i2;;"),
+    ] {
+        assert_eq!(both(content), (expected.to_owned(), true), "{content}");
+    }
+    // At the document node, current() in a predicate is the document node: read whole, in every shape; and a
+    // predicate that looks down from the attribute's element.
+    for content in [
+        "<xsl:value-of select='count(doc/sec[exists(current()//other)])'/>",
+        "<xsl:value-of select='doc/sec[exists(current()//other)]/@n'/>",
+        "<xsl:for-each select='doc/sec[exists(current()//other)]'><xsl:value-of select='@n'/></xsl:for-each>",
+        "<xsl:iterate select='doc/sec[exists(current()//other)]'><xsl:value-of select='@n'/></xsl:iterate>",
+        "<xsl:fork><xsl:sequence select='count(doc/sec[exists(current()//other)])'/><xsl:sequence select='count(//item)'/></xsl:fork>",
+        "<xsl:value-of select='//item/@id[current()//other]'/>",
+        "<xsl:value-of select='doc/sec/@n[../item/@id = \"i3\"]'/>",
+    ] {
+        let (out, read) = both(content);
+        assert!(!read, "{content}");
+        assert!(!out.is_empty() && out != "0", "{content}: {out}");
+    }
+}

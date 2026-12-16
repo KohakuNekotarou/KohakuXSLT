@@ -126,6 +126,12 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
     }
 }
 
+/// Whether an expression calls fn:current (or refers to it): in a predicate, the instruction's context item, not the
+/// item filtered.
+pub(super) fn reads_current(ast: &Ast) -> bool {
+    (matches!(ast.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef) && standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "current") || ast.children.iter().any(|c| reads_current(c))
+}
+
 /// Whether a named function reference, called on what it is given, looks no further than that: a standard function
 /// of one argument or more that does not read the focus it is made with (lang) or look outside (OUTSIDE), or a
 /// stylesheet function calls says yes to.
@@ -189,8 +195,10 @@ pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, 
                 }
             }
             Axis::Attribute | Axis::Namespace => {
+                // The attribute (or namespace node) a predicate filters is all there, with its element's names and
+                // attributes and its ancestors', as on a snapshot; current() is still the node the path is from.
                 let after = if went_up || at_context { Reach::Spine } else { reach };
-                if !step.children.iter().all(|p| within_calling(p, after, false, calls)) {
+                if !step.children.iter().all(|p| within_calling(p, Reach::Snapshot, false, calls) && (after == Reach::Snapshot || !reads_current(p))) {
                     return false;
                 }
                 at_context = false;
