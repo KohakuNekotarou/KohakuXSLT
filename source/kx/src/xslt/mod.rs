@@ -33,6 +33,7 @@ mod patterns;
 mod record;
 mod result_document;
 mod source_document;
+mod stream_merge;
 mod stream_modes;
 mod stream_project;
 mod sort;
@@ -99,6 +100,8 @@ mod tests_result_document;
 mod tests_source_document;
 #[cfg(test)]
 mod tests_burst;
+#[cfg(test)]
+mod tests_stream_merge;
 #[cfg(test)]
 mod tests_stream_modes;
 #[cfg(test)]

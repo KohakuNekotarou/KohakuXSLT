@@ -123,7 +123,7 @@ impl ForEachGroup {
 }
 
 /// Where a merge source's input sequences come from (section 15.3).
-enum Anchors {
+pub(super) enum Anchors {
     /// Neither for-each-item nor for-each-source: one, select in the focus of xsl:merge.
     None,
     /// for-each-item: one for each anchor item.
@@ -135,24 +135,31 @@ enum Anchors {
 /// An xsl:merge-source (section 15.3).
 pub(crate) struct MergeSource {
     /// The package it is in, by its number: for-each-source reads as that package strips whitespace.
-    instance: usize,
+    pub(super) instance: usize,
     name: Option<String>,
-    anchors: Anchors,
-    select: Expr,
-    sort_before_merge: bool,
-    keys: Vec<SortKey>,
-    base_uri: String,
+    pub(super) anchors: Anchors,
+    /// With streamable="yes", the select as the argument of fn:snapshot (section 15.4).
+    pub(super) select: Expr,
+    pub(super) sort_before_merge: bool,
+    pub(super) keys: Vec<SortKey>,
+    pub(super) base_uri: String,
     /// for-each-source: the accumulators use-accumulators makes applicable to the documents, and streamable.
-    accumulators: super::accumulators::Applicable,
-    streamable: bool,
+    pub(super) accumulators: super::accumulators::Applicable,
+    pub(super) streamable: bool,
+    /// Some when each document may be read as a stream (stream_merge): the select as written, a plain path down
+    /// from the document node.
+    pub(super) path: Option<Expr>,
+    /// Whether the path's steps are all child steps: then no element it selects is inside another, and each cut is
+    /// already the snapshot of the element it is cut for (the path is evaluated on it, not the select).
+    pub(super) shallow: bool,
 }
 
 /// An xsl:merge instruction (section 15.2).
 pub(crate) struct Merge {
-    sources: Vec<MergeSource>,
+    pub(super) sources: Vec<MergeSource>,
     /// The sources' names, in order (current-merge-group looks them up).
-    names: Arc<Vec<Option<String>>>,
-    action: Body,
+    pub(super) names: Arc<Vec<Option<String>>>,
+    pub(super) action: Body,
 }
 
 /// Content xsl:merge or xsl:merge-source does not take (XTSE0010).
@@ -228,6 +235,13 @@ impl Compiler {
                 return Err(static_error("XTSE3190", format!("two xsl:merge-source elements of an xsl:merge are named {n}")));
             }
         }
+        // A source read as a stream gives its items as it is read, so the number of groups is not known until the
+        // end: an action that may ask for last() reads them whole.
+        if self.may_ask_for_last(action) {
+            for s in &mut sources {
+                s.path = None;
+            }
+        }
         let action = self.body(action)?;
         Ok(Instr::Merge(Box::new(Merge { sources, names: Arc::new(names), action })))
     }
@@ -252,8 +266,8 @@ impl Compiler {
             return Err(static_error("XTSE3195", "xsl:merge-source has for-each-item with for-each-source, use-accumulators or streamable, or use-accumulators without for-each-source"));
         }
         let accumulators = self.applicable(s)?;
-        // streamable="yes" is taken and the input read whole (the processor does not stream), with the accumulators a
-        // streamed one has (Transformer::read_source).
+        // streamable="yes": the select's items are snapshots (section 15.4), whether the input is read as a stream
+        // (stream_merge) or whole, with the accumulators a streamed one has (Transformer::read_source).
         let streamable = self.yes_no(s, "streamable", false)?;
         let sort_before_merge = self.yes_no(s, "sort-before-merge", false)?;
         let anchors = match (self.optional_xpath(s, "for-each-item")?, self.optional_xpath(s, "for-each-source")?) {
@@ -261,7 +275,27 @@ impl Compiler {
             (None, Some(uris)) => Anchors::Sources(uris),
             (None, None) => Anchors::None,
         };
-        let select = self.required_xpath(s, "select")?;
+        let mut select = self.required_xpath(s, "select")?;
+        let mut path = None;
+        let mut shallow = false;
+        if streamable {
+            let text = self.attribute(s, "select").unwrap_or_default().to_owned();
+            let none = matches!(&accumulators, super::accumulators::Applicable::Only(list) if list.is_empty());
+            let ast = crate::xpath::parser::parse_xpath(&text).ok().filter(|a| super::source_document::downward_path(a));
+            if let Some(ast) = ast
+                && matches!(anchors, Anchors::Sources(_))
+                && self.instance == 0
+                && none
+                && !sort_before_merge
+            {
+                shallow = match ast.kind {
+                    crate::xpath::ast::AstKind::Path => ast.children.iter().all(|c| c.kind == crate::xpath::ast::AstKind::Root || c.axis == crate::tree::axis::Axis::Child),
+                    _ => ast.axis == crate::tree::axis::Axis::Child,
+                };
+                path = Some(select);
+            }
+            select = self.xpath(s, &format!("Q{{http://www.w3.org/2005/xpath-functions}}snapshot(({text}))"))?;
+        }
         const CONTENT: &str = "xsl:merge-source holds xsl:merge-key elements, one at least";
         let mut key_elements = Vec::new();
         for child in self.children(s) {
@@ -276,7 +310,7 @@ impl Compiler {
             return Err(wrong_content(CONTENT));
         }
         let keys = self.key_specification(&key_elements, "XTSE3200")?;
-        Ok(MergeSource { instance: self.instance, name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable })
+        Ok(MergeSource { instance: self.instance, name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable, path, shallow })
     }
 }
 
@@ -317,7 +351,7 @@ struct Entry {
 }
 
 /// The order of two items' merge key values: the components major to minor.
-fn compare_keys(a: &SortValues, b: &SortValues, orders: &[KeyOrder], implicit_timezone: i16) -> Result<Ordering, XPathError> {
+pub(super) fn compare_keys(a: &SortValues, b: &SortValues, orders: &[KeyOrder], implicit_timezone: i16) -> Result<Ordering, XPathError> {
     for (k, order) in orders.iter().enumerate() {
         match compare_values(&a[k], &b[k], order, implicit_timezone).map_err(incomparable)? {
             Ordering::Equal => {}
@@ -328,7 +362,7 @@ fn compare_keys(a: &SortValues, b: &SortValues, orders: &[KeyOrder], implicit_ti
 }
 
 /// Merge keys that do not compare (XTTE2230).
-fn incomparable(e: XPathError) -> XPathError {
+pub(super) fn incomparable(e: XPathError) -> XPathError {
     if e.code == "XTDE1030" { XPathError::new("XTTE2230", format!("merge key values cannot be compared: {}", e.message)) } else { e }
 }
 
@@ -644,7 +678,7 @@ impl Transformer {
     }
 
     /// The input sequences of a merge source (section 15.3).
-    fn merge_inputs(&self, source: &MergeSource, ctx: &mut Ctx<'_>) -> Result<Vec<Sequence>, XPathError> {
+    pub(super) fn merge_inputs(&self, source: &MergeSource, ctx: &mut Ctx<'_>) -> Result<Vec<Sequence>, XPathError> {
         let anchors = match &source.anchors {
             Anchors::None => return Ok(vec![self.eval(&source.select, ctx)?]),
             Anchors::Items(items) => self.eval(items, ctx)?,
@@ -683,7 +717,6 @@ impl Transformer {
     }
 
     fn merge_in(&self, m: &Merge, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
-        let tz = ctx.dc.implicit_timezone;
         let mut orders = Vec::with_capacity(m.sources.len());
         let mut attributes = Vec::with_capacity(m.sources.len());
         for source in &m.sources {
@@ -697,19 +730,42 @@ impl Transformer {
         if attributes.iter().any(|a| *a != attributes[0]) {
             return Err(XPathError::new("XTDE2210", "corresponding xsl:merge-key elements of the merge sources have different lang, order, collation, case-order or data-type"));
         }
+        let mut whole = Vec::new();
+        if m.sources.iter().any(|s| s.path.is_some()) {
+            let fed = self.merge_feeds(m, ctx)?;
+            if fed.iter().any(|f| matches!(f, super::stream_merge::Fed::Stream { .. })) {
+                return self.merge_streamed(m, &orders, fed, ctx, out);
+            }
+            for f in fed {
+                if let super::stream_merge::Fed::Whole { source, items } = f {
+                    whole.push((source, items));
+                }
+            }
+        } else {
+            for (k, source) in m.sources.iter().enumerate() {
+                for input in self.merge_inputs(source, ctx)? {
+                    whole.push((k, input));
+                }
+            }
+        }
+        self.merge_whole(m, orders, whole, ctx, out)
+    }
+
+    /// xsl:merge of input sequences read whole, each with its merge source.
+    fn merge_whole(&self, m: &Merge, orders: Vec<Vec<KeyOrder>>, whole: Vec<(usize, Sequence)>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let tz = ctx.dc.implicit_timezone;
         let mut entries: Vec<Entry> = Vec::new();
         let mut values: Vec<SortValues> = Vec::new();
         let mut inputs = Vec::new();
-        for (k, source) in m.sources.iter().enumerate() {
-            for input in self.merge_inputs(source, ctx)? {
-                let start = entries.len();
-                for item in input {
-                    let v = self.with_focus(item.clone(), ctx, |s, ctx| s.sort_values(&source.keys, &orders[k], ctx))?;
-                    entries.push(Entry { source: k, item, key: v.iter().flatten().cloned().map(Item::Atomic).collect() });
-                    values.push(v);
-                }
-                inputs.push((start..entries.len(), source.sort_before_merge));
+        for (k, input) in whole {
+            let source = &m.sources[k];
+            let start = entries.len();
+            for item in input {
+                let v = self.with_focus(item.clone(), ctx, |s, ctx| s.sort_values(&source.keys, &orders[k], ctx))?;
+                entries.push(Entry { source: k, item, key: v.iter().flatten().cloned().map(Item::Atomic).collect() });
+                values.push(v);
             }
+            inputs.push((start..entries.len(), source.sort_before_merge));
         }
         let orders = orders.into_iter().next().unwrap_or_default();
         for k in 0..orders.len() {

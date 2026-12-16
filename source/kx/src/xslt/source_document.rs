@@ -223,7 +223,7 @@ fn is_for_each(instruction: &Instr) -> bool {
 
 /// Whether ast is a path from the document node down: an optional root, then one or more child or descendant steps
 /// with an element name test (a name or a wildcard) and no predicate; "//" (descendant-or-self::node()) between.
-fn downward_path(ast: &Ast) -> bool {
+pub(super) fn downward_path(ast: &Ast) -> bool {
     let steps: Vec<&Ast> = match ast.kind {
         AstKind::Step => vec![ast],
         AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
