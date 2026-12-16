@@ -28,7 +28,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -67,6 +67,8 @@ const PLAIN: &[&str] = &[
     "on-empty",
     "on-non-empty",
     "document",
+    // A secondary result built as the principal one is (its content has the same focus).
+    "result-document",
     "assert",
     "try",
     "catch",
@@ -235,12 +237,12 @@ fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> b
         AstKind::Root
         | AstKind::ContextItem
         | AstKind::DynamicCall
-        | AstKind::NamedFunctionRef
         | AstKind::Arguments
         | AstKind::InlineFunction
         | AstKind::NodeCompare => false,
         // union, intersect and except of what the operands select: the projection holds the nodes each selects, in
         // the document's order, so the result has the same nodes in the same order (the default arm).
+        AstKind::NamedFunctionRef => reference_within(ast, calls),
         AstKind::FunctionCall => {
             // A stylesheet function's body looks no further than a cut from what it is given: the projection holds
             // that of what its arguments select.
@@ -952,7 +954,9 @@ impl Compiler {
         } else {
             self.bindings(e).into_iter().find(|(p, _)| *p == call.name.prefix)?.1
         };
-        calls.functions.iter().find(|f| f.3 && f.0 == uri && f.1 == call.name.local && f.2 == call.children.len())
+        // A reference's arity is written after its "#".
+        let arity = if call.kind == AstKind::NamedFunctionRef { call.text.parse().ok()? } else { call.children.len() };
+        calls.functions.iter().find(|f| f.3 && f.0 == uri && f.1 == call.name.local && f.2 == arity)
     }
 
     /// Whether every attribute set a use-attribute-sets value written at e names streams (StreamCalls); with flat, is
@@ -975,7 +979,7 @@ impl Compiler {
     /// Whether an expression has a step to a parent or an ancestor, or calls a function that has one or that
     /// StreamCalls does not have (written at e).
     fn climbs(&self, ast: &Ast, e: u32) -> bool {
-        if ast.kind == AstKind::FunctionCall && !standard(ast) && !self.called(ast, e).is_some_and(|f| f.4) {
+        if matches!(ast.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef) && !standard(ast) && !self.called(ast, e).is_some_and(|f| f.4) {
             return true;
         }
         (ast.kind == AstKind::Step && matches!(ast.axis, Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf)) || ast.children.iter().any(|c| self.climbs(c, e))

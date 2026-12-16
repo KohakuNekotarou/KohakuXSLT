@@ -495,3 +495,26 @@ fn copies_are_built_on_the_projection() {
     // A copy whose content goes beyond the item it copies.
     assert!(!both_with("", "<xsl:copy select='doc/x[1]'><xsl:value-of select='count(../y)'/></xsl:copy>", doc).1);
 }
+
+#[test]
+fn function_references_and_secondary_results_are_read_from_a_projection() {
+    let add = "<xsl:function name='p:add'><xsl:param name='a'/><xsl:param name='b'/><xsl:sequence select='$a + $b'/></xsl:function><xsl:function name='p:up'><xsl:param name='n'/><xsl:sequence select='$n/..'/></xsl:function>";
+    for (content, expected) in [
+        ("<xsl:value-of select='fold-left(doc/sec/item/string-length(.), 0, p:add#2)'/>", "6"),
+        ("<xsl:value-of select='string-join(for-each(//item/@id, upper-case#1), \",\")'/>", "I1,I2,I3,I4"),
+        ("<xsl:value-of select='string-join(sort(//item, (), name#1)!@id, \",\")'/>", "i1,i2,i3,i4"),
+        ("<xsl:for-each select='doc/sec'><xsl:value-of select='fold-left(item/@id, \"\", concat#2)'/></xsl:for-each>", "i1i2i3"),
+        ("<xsl:result-document><r n='{count(//item)}'/></xsl:result-document>", "<r n=\"4\"/>"),
+    ] {
+        assert_eq!(both_with(add, content, DOC), (expected.to_owned(), true), "{content}");
+    }
+    // References that read their focus, look outside, or call a function that goes up.
+    for content in [
+        "<xsl:value-of select='count(for-each(//item, root#1))'/>",
+        "<xsl:value-of select='for-each(//item, lang#1)'/>",
+        "<xsl:value-of select='for-each(//item, p:up#1)/@n'/>",
+        "<xsl:value-of select='name#0()'/>",
+    ] {
+        assert!(!both_with(add, content, DOC).1, "{content}");
+    }
+}

@@ -103,7 +103,8 @@ pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
 /// cut from what it is given: stream_project::StreamCalls) may be made on a cut, its arguments within reach.
 pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
     match ast.kind {
-        AstKind::Root | AstKind::DynamicCall | AstKind::NamedFunctionRef | AstKind::Arguments => false,
+        AstKind::Root | AstKind::DynamicCall | AstKind::Arguments => false,
+        AstKind::NamedFunctionRef => reach == Reach::Snapshot && reference_within(ast, calls),
         AstKind::ContextItem => reach == Reach::Snapshot || bare_up,
         AstKind::FunctionCall => {
             if !standard(ast) {
@@ -123,6 +124,18 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
         _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
     }
+}
+
+/// Whether a named function reference, called on what it is given, looks no further than that: a standard function
+/// of one argument or more that does not read the focus it is made with (lang) or look outside (OUTSIDE), or a
+/// stylesheet function calls says yes to.
+pub(super) fn reference_within(ast: &Ast, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    if !standard(ast) {
+        return calls(ast);
+    }
+    let local = ast.name.local.as_str();
+    let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
+    ast.text.parse::<usize>().is_ok_and(|arity| arity > 0) && !(fn_namespace && (OUTSIDE.contains(&local) || local == "lang"))
 }
 
 /// A path's steps: from the context item they stay inside reach; an upward step is followed by attribute steps
