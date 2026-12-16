@@ -164,6 +164,11 @@ impl Compiler {
         if xslt && local == "apply-templates" {
             return if focus == Focus::Each { self.each_applies(c) } else { self.projected_applies(c, focus, found) };
         }
+        // At a streamed item, an xsl:for-each or xsl:iterate over the item's ancestors (or itself): a cut keeps the ancestors' names,
+        // namespaces and attributes, so content that looks no further than its node's spine gives the same.
+        if xslt && matches!(local, "for-each" | "iterate") && focus == Focus::Each && self.attribute(c, "select").and_then(|v| parse_xpath(v).ok()).is_some_and(|ast| upward(&ast)) {
+            return self.children(c).into_iter().all(|x| self.element_spine_node(x));
+        }
         // Groups of the items selected, or (at a streamed item) of a group's items (current-group(), held whole), as
         // on the document.
         let group = xslt && local == "for-each-group";
@@ -219,6 +224,29 @@ impl Compiler {
         self.children(c).into_iter().all(|child| self.projected_node(child, inner, found, sites.as_deref_mut()))
     }
 
+    /// Whether a node of content whose focus is an element (and all under it) looks no further than the element's
+    /// spine: as node_within at spine reach, where an xsl:copy with no select copies the element (its name and
+    /// namespaces) and runs its content, which must do the same; an xsl:sort is not taken.
+    fn element_spine_node(&self, x: u32) -> bool {
+        if self.doc.kind_of(x) != NodeKind::Element {
+            return self.node_within(x, Reach::Spine);
+        }
+        match self.name(x) {
+            (XSLT_NAMESPACE, "sort") => false,
+            (XSLT_NAMESPACE, "copy") if self.attribute(x, "select").is_none() => {
+                let names = self.doc.names();
+                let first = self.doc.first_attribute_of(x);
+                let plain = (first..first + self.doc.attribute_count_of(x)).all(|a| {
+                    let name = self.doc.attribute_name(a);
+                    let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
+                    a_uri == XSLT_NAMESPACE || (a_uri.is_empty() && matches!(a_local, "copy-namespaces" | "inherit-namespaces" | "use-when") && !self.doc.attribute_value(a).contains(['{', '}']))
+                });
+                plain && self.children(x).into_iter().all(|child| self.element_spine_node(child))
+            }
+            _ => self.node_within(x, Reach::Spine),
+        }
+    }
+
     /// The focus of an instruction's content (and of the attribute sets it uses), the instruction's own being focus:
     /// a for-each's content, a for-each-group's and a copy's with a select have the items selected (a group's first)
     /// as their focus.
@@ -256,6 +284,28 @@ impl Compiler {
             }
         }
     }
+}
+
+/// Whether ast is a path of ancestor, ancestor-or-self or parent steps with an element name test (a name or a
+/// wildcard) and no predicate, from the context item: the elements it selects are on the context item's spine.
+fn upward(ast: &Ast) -> bool {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return false,
+    };
+    let steps = match steps.split_first() {
+        Some((first, rest)) if first.kind == AstKind::ContextItem => rest,
+        _ => &steps[..],
+    };
+    // Only elements are given (a parent step that may give the document node, "..", is taken before another step).
+    !steps.is_empty()
+        && steps.iter().enumerate().all(|(i, s)| {
+            s.kind == AstKind::Step
+                && s.children.is_empty()
+                && matches!(s.axis, Axis::Ancestor | Axis::AncestorOrSelf | Axis::Parent)
+                && s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard) || (t.kind == NodeTestKind::AnyKind && s.axis == Axis::Parent && i + 1 < steps.len()))
+        })
 }
 
 /// Whether ast, with the document node as its focus, looks at the document only by covered paths (whose

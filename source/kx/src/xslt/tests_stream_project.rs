@@ -379,6 +379,30 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
 }
 
 #[test]
+fn an_item_s_ancestors_may_be_gone_through_as_the_stream_is_read() {
+    let doc = "<doc xmlns:q='urn:q' a='1'><z n='z1' q:m='2'><x n='1'><x n='2'/></x></z><x n='3'><b/></x></doc>";
+    for (content, expected) in [
+        // xslt30-test si-for-each-012, si-iterate-012.
+        ("<xsl:for-each select='outermost(//x)'><xsl:for-each select='ancestor::*'><xsl:copy><xsl:copy-of select='@*'/></xsl:copy></xsl:for-each></xsl:for-each>", "<doc xmlns:q=\"urn:q\" a=\"1\"/><z xmlns:q=\"urn:q\" n=\"z1\" q:m=\"2\"/><doc xmlns:q=\"urn:q\" a=\"1\"/>"),
+        ("<xsl:iterate select='//x'><xsl:for-each select='ancestor-or-self::*'><xsl:value-of select='name(), @n' separator='.'/>;</xsl:for-each>|</xsl:iterate>", "doc;z.z1;x.1;|doc;z.z1;x.1;x.2;|doc;x.3;|"),
+        ("<xsl:for-each select='outermost(//x)'><xsl:iterate select='ancestor::*'><xsl:param name='p' select='0'/><xsl:value-of select='name(), $p'/>;<xsl:next-iteration><xsl:with-param name='p' select='$p + 1'/></xsl:next-iteration></xsl:iterate></xsl:for-each>", "doc 0;z 1;doc 0;"),
+        ("<xsl:for-each select='//x'><xsl:for-each select='../parent::*'><xsl:value-of select='name()'/></xsl:for-each>;</xsl:for-each>", "doc;z;;"),
+    ] {
+        assert_eq!(read_with("", content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for content in [
+        // Looking below an ancestor, sorting the ancestors, or a predicate.
+        "<xsl:for-each select='//x'><xsl:for-each select='ancestor::*'><xsl:value-of select='count(*)'/></xsl:for-each></xsl:for-each>",
+        "<xsl:for-each select='//x'><xsl:for-each select='ancestor::*'><xsl:sort select='name()'/><xsl:value-of select='name()'/></xsl:for-each></xsl:for-each>",
+        "<xsl:for-each select='//x'><xsl:for-each select='ancestor::*[1]'><xsl:value-of select='name()'/></xsl:for-each></xsl:for-each>",
+        // position() and last() at an ancestor are not taken.
+        "<xsl:for-each select='//x'><xsl:for-each select='ancestor::*'><xsl:value-of select='last()'/></xsl:for-each></xsl:for-each>",
+    ] {
+        assert_ne!(read_with("", content, doc).1, Read::Each, "{content}");
+    }
+}
+
+#[test]
 fn the_outermost_or_innermost_of_a_path_is_taken_as_the_stream_is_read() {
     let nested = "<doc><x n='1'><x n='2'><x n='3'/></x><y/><x n='4'/></x><z><x n='5'/></z><x n='6'><b/></x></doc>";
     for (content, expected) in [
