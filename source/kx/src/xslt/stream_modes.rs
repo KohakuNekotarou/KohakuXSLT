@@ -237,10 +237,6 @@ pub(super) fn avt_parts(text: &str, check: &mut dyn FnMut(&Ast) -> bool) -> bool
     }
 }
 
-fn expression_within(text: &str, reach: Reach) -> bool {
-    parse_xpath(text).is_ok_and(|ast| within(&ast, reach, false))
-}
-
 /// Whether a pattern (its text) is decided by what a streamed node's spine holds: alternatives of paths whose steps
 /// go down from the root or are attribute and self steps, with predicates that are boolean tests of attributes and
 /// names (no position).
@@ -287,19 +283,31 @@ impl Compiler {
     /// Whether the template e (an xsl:template) gives the same result with a snapshot of a node as its context item
     /// as with the node: nothing in it looks beside the node, above it but at names and attributes, or at what
     /// tells trees apart; nothing it calls is out of sight (named templates, stylesheet functions, attribute sets).
-    pub(super) fn snapshot_safe(&self, e: u32) -> bool {
-        self.children(e).into_iter().all(|c| self.node_within(c, Reach::Snapshot))
+    /// With calling, the functions and attribute sets StreamCalls has may be called and used (learn_stream_calls
+    /// first).
+    pub(super) fn snapshot_safe(&self, e: u32, calling: bool) -> bool {
+        self.children(e).into_iter().all(|c| self.node_within_calling(c, Reach::Snapshot, calling))
     }
 
     /// Whether a node of a template's body (and all under it) stays within reach.
     pub(super) fn node_within(&self, c: u32, reach: Reach) -> bool {
-        match self.doc.kind_of(c) {
-            NodeKind::Element => {}
-            NodeKind::Text => {
-                let text = self.doc.text_of(c);
-                return !text.contains(['{', '}']) || avt_within(text, reach);
-            }
+        self.node_within_calling(c, reach, false)
+    }
+
+    /// node_within, where at snapshot reach the functions and attribute sets StreamCalls has may be called and used
+    /// when calling says so.
+    fn node_within_calling(&self, c: u32, reach: Reach, calling: bool) -> bool {
+        let calling = calling && reach == Reach::Snapshot && self.stream_calls.is_some();
+        let at = match self.doc.kind_of(c) {
+            NodeKind::Element => c,
+            NodeKind::Text => self.doc.parent_of(c),
             _ => return true,
+        };
+        let calls = |call: &Ast| calling && self.called(call, at).is_some();
+        let avt = |text: &str| avt_parts(text, &mut |ast| within_calling(ast, reach, false, &calls));
+        if self.doc.kind_of(c) == NodeKind::Text {
+            let text = self.doc.text_of(c);
+            return !text.contains(['{', '}']) || avt(text);
         }
         let (uri, local) = self.name(c);
         let xslt = uri == XSLT_NAMESPACE;
@@ -320,16 +328,23 @@ impl Compiler {
             let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
             let value = self.doc.attribute_value(a);
             if a_local == "use-attribute-sets" {
-                return false;
+                // The sets' attributes are evaluated with this focus: with calling, sets that StreamCalls has.
+                let sets = (xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE);
+                if !(calling && sets && self.sets_stream(c, value, false)) {
+                    return false;
+                }
+                continue;
             }
             let fine = if xslt && a_uri.is_empty() {
                 match a_local {
-                    "select" | "test" | "group-by" | "group-adjacent" | "group-starting-with" | "group-ending-with" | "context-item" | "with-params" => expression_within(value, reach),
+                    "select" | "test" | "group-by" | "group-adjacent" | "group-starting-with" | "group-ending-with" | "context-item" | "with-params" => {
+                        parse_xpath(value).is_ok_and(|ast| within_calling(&ast, reach, false, &calls))
+                    }
                     // An attribute value template, or plain text that holds no braces.
-                    _ => avt_within(value, reach),
+                    _ => avt(value),
                 }
             } else if !xslt && a_uri != XSLT_NAMESPACE {
-                avt_within(value, reach)
+                avt(value)
             } else {
                 true
             };
@@ -337,7 +352,7 @@ impl Compiler {
                 return false;
             }
         }
-        self.children(c).into_iter().all(|child| self.node_within(child, reach))
+        self.children(c).into_iter().all(|child| self.node_within_calling(child, reach, calling))
     }
 
     /// The Shell the template e is, if it is one.

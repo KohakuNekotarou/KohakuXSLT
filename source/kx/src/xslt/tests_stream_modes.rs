@@ -201,3 +201,35 @@ fn other_contents_are_read_whole() {
         assert!(!both(&rules, content, DOC).1, "{content}");
     }
 }
+
+#[test]
+fn template_rules_may_call_functions_and_use_attribute_sets_that_stay_within_a_cut() {
+    let calls = "<xsl:function name='p:label' xmlns:p='urn:p'><xsl:param name='n'/><xsl:sequence select='concat($n/@id, \":\", string($n), \"/\", $n/../@n)'/></xsl:function>
+        <xsl:function name='p:depth' xmlns:p='urn:p'><xsl:param name='n'/><xsl:sequence select='if ($n/*) then 1 + max($n/* ! p:depth(.)) else 0'/></xsl:function>
+        <xsl:attribute-set name='p:ids' xmlns:p='urn:p'><xsl:attribute name='id' select='@id'/></xsl:attribute-set>
+        <xsl:attribute-set name='p:more' use-attribute-sets='p:ids' xmlns:p='urn:p'><xsl:attribute name='d' select='p:depth(.)'/></xsl:attribute-set>";
+    // A shell whose hole is wrapped, and rules that call and use them on each node's cut; a call outside the hole
+    // gives the rule the whole node.
+    let rules = format!(
+        "{calls}<xsl:template match='sec' xmlns:p='urn:p'><section d='{{p:depth(.)}}'><xsl:apply-templates/></section></xsl:template>
+        <xsl:template match='item' xmlns:p='urn:p'><i xsl:use-attribute-sets='p:more'><xsl:value-of select='p:label(.)'/></i></xsl:template>
+        <xsl:template match='other' xmlns:p='urn:p'><xsl:element name='o' use-attribute-sets='p:ids'/></xsl:template>"
+    );
+    let expected = "<section xmlns:p=\"urn:p\" d=\"2\"><i id=\"i1\" d=\"0\">i1:one/1</i><i id=\"i2\" d=\"1\">i2:two/1</i></section><o id=\"\"/><section xmlns:p=\"urn:p\" d=\"1\"><i id=\"i3\" d=\"0\">i3:/2</i></section>";
+    assert_eq!(both(&rules, AT, DOC), (expected.to_owned(), true));
+    for declarations in [
+        // A function that looks beside its argument, and one that calls it.
+        "<xsl:function name='p:f' xmlns:p='urn:p'><xsl:param name='n'/><xsl:sequence select='count($n/following-sibling::*)'/></xsl:function>
+            <xsl:template match='item' xmlns:p='urn:p'><xsl:value-of select='p:f(.)'/></xsl:template>",
+        "<xsl:function name='p:f' xmlns:p='urn:p'><xsl:param name='n'/><xsl:sequence select='count($n/following-sibling::*)'/></xsl:function>
+            <xsl:function name='p:g' xmlns:p='urn:p'><xsl:param name='n'/><xsl:sequence select='p:f($n)'/></xsl:function>
+            <xsl:template match='item' xmlns:p='urn:p'><xsl:value-of select='p:g(.)'/></xsl:template>",
+        // An attribute set that looks beside the node, and one asking for last().
+        "<xsl:attribute-set name='p:s' xmlns:p='urn:p'><xsl:attribute name='c' select='count(preceding-sibling::*)'/></xsl:attribute-set>
+            <xsl:template match='item' xmlns:p='urn:p'><i xsl:use-attribute-sets='p:s'/></xsl:template>",
+        "<xsl:attribute-set name='p:s' xmlns:p='urn:p'><xsl:attribute name='n' select='last()'/></xsl:attribute-set>
+            <xsl:template match='item' xmlns:p='urn:p'><i xsl:use-attribute-sets='p:s'/></xsl:template>",
+    ] {
+        assert!(!both(declarations, AT, DOC).1, "{declarations}");
+    }
+}

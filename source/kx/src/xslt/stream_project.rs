@@ -928,7 +928,7 @@ impl Compiler {
     }
 
     /// The function a call written at e is of, when StreamCalls has it as streaming.
-    fn called(&self, call: &Ast, e: u32) -> Option<&(String, String, usize, bool, bool)> {
+    pub(super) fn called(&self, call: &Ast, e: u32) -> Option<&(String, String, usize, bool, bool)> {
         let calls = self.stream_calls.as_ref()?;
         let uri = if call.name.braced {
             call.name.uri.clone()

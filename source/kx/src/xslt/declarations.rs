@@ -842,7 +842,13 @@ impl Compiler {
             }
             body = abstract_body(name);
         }
-        let snapshot_safe = self.snapshot_safe(e);
+        // Or so with the stylesheet functions and attribute sets that stay within a cut (StreamCalls, worked out the
+        // first time a template needs it; the functions and sets are all declared by now).
+        let mut snapshot_safe = self.snapshot_safe(e, false);
+        if !snapshot_safe && self.instance == 0 && (!self.function_decls.is_empty() || !self.set_decls.is_empty()) {
+            self.learn_stream_calls();
+            snapshot_safe = self.snapshot_safe(e, true);
+        }
         let shell = if snapshot_safe { self.shell(e) } else { None };
         Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell })
     }
