@@ -404,6 +404,34 @@ fn an_item_whose_content_looks_at_its_spine_alone_is_not_cut() {
 }
 
 #[test]
+fn any_node_whose_content_looks_at_its_spine_alone_is_taken_as_its_step_is_read() {
+    let doc = "<doc><?p one?><a n='1'>x<!--c1--><b>y</b> </a></doc>";
+    for (declarations, content, expected) in [
+        ("", "<xsl:for-each select='//node()'><xsl:value-of select='name()'/>;</xsl:for-each>", "doc;p;a;;;b;;;"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:for-each select='//node()'><xsl:value-of select='name()'/>;</xsl:for-each>", "doc;p;a;;;b;;"),
+        ("", "<xsl:for-each select='/doc/a/node()'><xsl:value-of select='position()'/></xsl:for-each>", "1234"),
+        ("", "<xsl:for-each select='/descendant::node()[count(ancestor::*) = 3]'><xsl:value-of select='name(..)'/></xsl:for-each>", "b"),
+        ("", "<r><xsl:for-each select='//node()[name() = \"b\"]'><found/></xsl:for-each></r>", "<r><found/></r>"),
+        ("", "<xsl:for-each select='.//node()[@n]'><xsl:copy><xsl:copy-of select='@*'/></xsl:copy></xsl:for-each>", "<a n=\"1\"/>"),
+    ] {
+        assert_eq!(read_with(declarations, content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for content in [
+        // Content that looks below an element, a position in the path, or grouping.
+        "<xsl:for-each select='//node()'><xsl:value-of select='string()'/></xsl:for-each>",
+        "<xsl:for-each select='//node()[2]'><xsl:value-of select='name()'/></xsl:for-each>",
+        "<xsl:for-each-group select='//node()' group-adjacent='name()'><xsl:value-of select='current-grouping-key()'/></xsl:for-each-group>",
+    ] {
+        assert_ne!(read_with("", content, doc).1, Read::Each, "{content}");
+    }
+    // After an xsl:break the rest is not read.
+    let broken = "<doc><a>x<!--c--><b/><oops></a></doc>";
+    let content = "<xsl:iterate select='//node()'><xsl:choose><xsl:when test='name() = \"b\"'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='name()'/>;</xsl:otherwise></xsl:choose></xsl:iterate>";
+    let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert_eq!((streamed.as_str(), eaches), ("doc;a;;;", 1));
+}
+
+#[test]
 fn a_predicate_giving_a_string_filters_by_whether_it_is_empty() {
     let doc = "<doc><x n='a'>1</x><x n=''> </x><x>3</x></doc>";
     for (content, expected) in [
@@ -437,8 +465,7 @@ fn text_nodes_comments_and_processing_instructions_are_taken_as_the_stream_is_re
         assert_eq!(read_with(declarations, content, doc), (expected.to_owned(), Read::Each), "{content}");
     }
     for content in [
-        // All nodes, a position in the path, or a look at the leaf's siblings or below its parent.
-        "<xsl:for-each select='//node()'><xsl:value-of select='name()'/></xsl:for-each>",
+        // A position in the path, or a look at the leaf's siblings or below its parent.
         "<xsl:for-each select='//text()[2]'><xsl:value-of select='.'/></xsl:for-each>",
         "<xsl:for-each select='//text()[following-sibling::*]'><xsl:value-of select='.'/></xsl:for-each>",
         "<xsl:for-each select='//text()'><xsl:value-of select='count(../node())'/></xsl:for-each>",
