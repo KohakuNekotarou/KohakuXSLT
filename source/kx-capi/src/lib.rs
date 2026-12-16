@@ -146,6 +146,28 @@ pub unsafe extern "C" fn kx_copy_xml(bytes: *const c_char, length: usize, base_u
     }
 }
 
+/// The path to write the secondary result at uri to, when the principal result goes to principal_path
+/// (kx::host::secondary_result_path), for the caller to give back; null with *error set when it is not to be
+/// written there.
+///
+/// # Safety
+/// principal_path and uri must be null or NUL-terminated; error must be null or point to a writable `char*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kx_secondary_path(principal_path: *const c_char, uri: *const c_char, error: *mut *mut c_char) -> *mut c_char {
+    let mut path = std::ptr::null_mut();
+    // SAFETY: passed on from the caller's contract.
+    unsafe {
+        reported(error, || {
+            let principal = text_arg(principal_path, "the principal result's path")?;
+            let uri = text_arg(uri, "the secondary result's URI")?;
+            let found = kx::host::secondary_result_path(std::path::Path::new(principal), uri)?;
+            path = give(&found.to_string_lossy());
+            Ok(())
+        });
+    }
+    path
+}
+
 /// For tests of the boundary: panics inside the library and returns -1, as every entry point does on a panic.
 #[unsafe(no_mangle)]
 pub extern "C" fn kx_selftest_panic() -> c_int {
@@ -153,4 +175,41 @@ pub extern "C" fn kx_selftest_panic() -> c_int {
         let empty: Vec<c_int> = Vec::new();
         empty[usize::from(empty.is_empty())]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{CStr, CString, c_char};
+
+    use super::{kx_free_string, kx_secondary_path};
+
+    /// kx_secondary_path's answer: Ok(path) or Err(error), the strings given back.
+    fn secondary(principal: Option<&str>, uri: Option<&str>) -> Result<String, String> {
+        let principal = principal.map(|p| CString::new(p).unwrap());
+        let uri = uri.map(|u| CString::new(u).unwrap());
+        let mut error: *mut c_char = std::ptr::null_mut();
+        // SAFETY: the strings are NUL-terminated or null, error points to a char*, and what comes back is given back.
+        unsafe {
+            let path = kx_secondary_path(principal.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()), uri.as_ref().map_or(std::ptr::null(), |u| u.as_ptr()), &raw mut error);
+            let take = |s: *mut c_char| (!s.is_null()).then(|| CStr::from_ptr(s).to_string_lossy().into_owned());
+            let (path_text, error_text) = (take(path), take(error));
+            kx_free_string(path);
+            kx_free_string(error);
+            match (path_text, error_text) {
+                (Some(path), None) => Ok(path),
+                (None, Some(error)) => Err(error),
+                other => panic!("a path and an error together, or neither: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_secondary_result_has_a_path_only_under_the_principal_results_folder() {
+        assert_eq!(secondary(Some("C:/w/out/main.xml"), Some("file:///C:/w/out/sub/b%20c.xml")), Ok(r"C:\w\out\sub\b c.xml".to_owned()));
+        let refused = secondary(Some("C:/w/out/main.xml"), Some("file:///C:/w/out/../a.xml")).unwrap_err();
+        assert!(refused.contains("is not written"), "{refused}");
+        assert!(secondary(Some("C:/w/out/main.xml"), Some("http://e.x/a.xml")).is_err());
+        assert!(secondary(None, Some("file:///C:/w/out/a.xml")).unwrap_err().contains("NULL"));
+        assert!(secondary(Some("C:/w/out/main.xml"), None).unwrap_err().contains("NULL"));
+    }
 }

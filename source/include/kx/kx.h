@@ -292,4 +292,18 @@ inline bool StylesheetVersion(const std::string& utf8Path, std::string& version,
 	return v.fText != nullptr;
 }
 
+// The path to write the secondary result whose URI is uri to, when the principal result goes to the file
+// principalUtf8Path, into path; false with error set for a URI not to be written there (out of the principal
+// result's folder, on another drive or machine, a device, a name with ':', not file:). Two URIs can name one file:
+// compare the paths without case before writing any.
+inline bool SecondaryPath(const std::string& principalUtf8Path, const std::string& uri, std::string& path, std::string& error)
+{
+	char* e = nullptr;
+	const detail::Returned p(kx_secondary_path(principalUtf8Path.c_str(), uri.c_str(), &e));
+	const detail::Returned failed(e);
+	path = p.Text();
+	error = failed.Text();
+	return p.fText != nullptr;
+}
+
 }	// namespace kx
