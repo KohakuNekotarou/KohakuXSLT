@@ -59,6 +59,9 @@ pub(super) fn passes_items(local: &str, i: usize) -> bool {
     }
 }
 
+/// Functions whose value is atomic (no node of what they are given is in it).
+const ATOMIC: &[&str] = &["data", "string", "name", "local-name", "namespace-uri", "node-name", "number", "string-length", "normalize-space", "boolean", "not", "count", "exists", "empty"];
+
 /// Functions whose zero-argument form gives only the context node's name.
 const NAMES: &[&str] = &["name", "local-name", "namespace-uri", "node-name"];
 
@@ -201,9 +204,15 @@ pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, 
             if i > 0 && i + 1 == steps.len() && step.kind == AstKind::FunctionCall && step.children.is_empty() && standard(step) && matches!(step.name.prefix.as_str(), "" | "fn") && NAMES.contains(&step.name.local.as_str()) {
                 return true;
             }
-            // Another primary: what follows starts from its value.
-            if !within_calling(step, reach, false, calls) {
+            // Another primary: what follows starts from its value. Its focus is an ancestor (or, on a spine, the
+            // node itself) after a step up: it may read only what a spine holds. A value that is not made of nodes is
+            // no longer one that went up.
+            let here = if went_up { Reach::Spine } else { reach };
+            if !within_calling(step, here, false, calls) {
                 return false;
+            }
+            if here == Reach::Spine && step.kind == AstKind::FunctionCall && standard(step) && matches!(step.name.prefix.as_str(), "" | "fn") && ATOMIC.contains(&step.name.local.as_str()) {
+                went_up = false;
             }
             at_context = false;
             continue;

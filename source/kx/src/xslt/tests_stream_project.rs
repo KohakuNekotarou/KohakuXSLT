@@ -338,6 +338,20 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
 }
 
 #[test]
+fn what_is_taken_from_an_ancestor_is_only_what_it_holds() {
+    for (content, expected, read) in [
+        ("<xsl:value-of select='insert-before(//item/b/ancestor::*/data(@*), 2, \"x\")' separator='|'/>", "1|x|1|i2", Read::Projected),
+        ("<xsl:value-of select='//b/ancestor::*/string(@*[1])' separator='|'/>", "1|1|i2", Read::Projected),
+        // The string of an ancestor is more than a projection or a cut holds of it.
+        ("<xsl:value-of select='exists(//b/ancestor::sec/string(.)[. = \"onetwo\"])'/>", "true", Read::Whole),
+        ("<xsl:value-of select='count(//b/ancestor::sec/(.)/string())'/>", "1", Read::Whole),
+        ("<xsl:for-each select='//b'><xsl:value-of select='exists(ancestor::sec/string(.)[. = \"onetwo\"])'/></xsl:for-each>", "true", Read::Whole),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), read), "{content}");
+    }
+}
+
+#[test]
 fn a_for_each_group_over_a_path_down_groups_the_items_as_they_are_read() {
     for (content, expected) in [
         (
