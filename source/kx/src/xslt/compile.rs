@@ -163,6 +163,8 @@ pub(super) struct Compiler {
     pub(super) set_decls: Vec<(usize, usize, u32)>,
     /// Each stylesheet function in scope (the winner of its name and arity): name, arity, module and element.
     pub(super) function_decls: Vec<(QNameValue, usize, usize, u32)>,
+    /// Each named template declared in this package: its index, module and element.
+    pub(super) template_decls: Vec<(usize, usize, u32)>,
     /// What streamed content may call and use (super::stream_project), worked out when first asked for.
     pub(super) stream_calls: Option<super::stream_project::StreamCalls>,
     /// The xsl:key declarations read: each one's name, composite, collation and pattern and key specifier.
@@ -369,6 +371,7 @@ impl Compiler {
             global_wins: Vec::new(),
             set_decls: Vec::new(),
             function_decls: Vec::new(),
+            template_decls: Vec::new(),
             stream_calls: None,
             statics: Vec::new(),
             static_values: HashMap::new(),
@@ -655,6 +658,7 @@ impl Compiler {
                         Some(name) => {
                             named.push((self.qname(d.element, name)?, index, d.precedence));
                             named_visibility.push((index, self.declared_visibility(d.element)?));
+                            self.template_decls.push((index, d.module, d.element));
                         }
                         None if self.attribute(d.element, "visibility").is_some() => {
                             return Err(static_error("XTSE0500", "an xsl:template without a name has no visibility"));

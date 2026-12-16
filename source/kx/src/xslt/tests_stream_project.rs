@@ -464,6 +464,35 @@ fn a_simple_map_going_up_reads_the_ancestors_as_their_spines_hold_them() {
 }
 
 #[test]
+fn a_named_template_that_looks_no_further_than_its_focus_may_be_called_at_a_streamed_item() {
+    let doc = "<doc><item n='1'><p>5</p></item><item n='2'><p>7</p><q/></item></doc>";
+    let templates = "<xsl:template name='show'><xsl:context-item use='absent'/><xsl:param name='price'/>[<xsl:value-of select='$price'/>]</xsl:template>\
+        <xsl:template name='here'><xsl:param name='k'/><xsl:value-of select='@n, p, $k, count(*), position()'/>;</xsl:template>\
+        <xsl:template name='down' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:param name='d' as='xs:integer'/><xsl:if test='$d gt 0'><xsl:value-of select='$d'/><xsl:call-template name='down'><xsl:with-param name='d' select='$d - 1'/></xsl:call-template></xsl:if></xsl:template>\
+        <xsl:template name='after'><xsl:value-of select='following-sibling::item/@n'/></xsl:template>\
+        <xsl:template name='tunneled'><xsl:param name='t' tunnel='yes'/><xsl:value-of select='@n'/></xsl:template>\
+        <xsl:template name='applying'><xsl:apply-templates select='p'/></xsl:template>";
+    let declarations = format!("<xsl:mode streamable='yes'/>{templates}");
+    for (content, expected) in [
+        ("<xsl:for-each select='//item' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:call-template name='show'><xsl:with-param name='price' select='xs:decimal(p)'/></xsl:call-template></xsl:for-each>", "[5][7]"),
+        ("<xsl:for-each select='doc/item'><xsl:call-template name='here'><xsl:with-param name='k'><xsl:value-of select='p + 1'/></xsl:with-param></xsl:call-template></xsl:for-each>", "1 5 6 1 1;2 7 8 2 2;"),
+        ("<xsl:for-each select='//item' xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:call-template name='down'><xsl:with-param name='d' select='xs:integer(@n)'/></xsl:call-template></xsl:for-each>", "121"),
+    ] {
+        assert_eq!(read_with(&declarations, content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    // A template that looks beside the item, takes a tunnel parameter or applies templates; or one called at the
+    // document node.
+    for content in [
+        "<xsl:for-each select='//item'><xsl:call-template name='after'/></xsl:for-each>",
+        "<xsl:for-each select='//item'><xsl:call-template name='tunneled'/></xsl:for-each>",
+        "<xsl:for-each select='//item'><xsl:call-template name='applying'/></xsl:for-each>",
+        "<xsl:call-template name='show'><xsl:with-param name='price' select='1'/></xsl:call-template>",
+    ] {
+        assert_eq!(read_with(&declarations, content, doc).1, Read::Whole, "{content}");
+    }
+}
+
+#[test]
 fn a_predicate_giving_a_string_filters_by_whether_it_is_empty() {
     let doc = "<doc><x n='a'>1</x><x n=''> </x><x>3</x></doc>";
     for (content, expected) in [

@@ -202,7 +202,9 @@ impl Compiler {
             }
             value.contains("last")
         });
-        if attributes || self.name(e) == (XSLT_NAMESPACE, "call-template") {
+        // A named template that streams (StreamCalls) asks for no last() of its own.
+        let calls = self.name(e) == (XSLT_NAMESPACE, "call-template") && !self.called_template(e).is_some_and(|t| t.0);
+        if attributes || calls {
             return true;
         }
         self.children(e).into_iter().any(|c| match self.doc.kind_of(c) {

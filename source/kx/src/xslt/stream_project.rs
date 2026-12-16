@@ -23,7 +23,7 @@
 //! The projection's size is that of the subtrees kept: the document's, when the paths select most of it.
 
 use super::XSLT_NAMESPACE;
-use super::compile::Compiler;
+use super::compile::{Compiler, same_name};
 use super::eval::{Ctx, Transformer};
 use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
@@ -180,6 +180,9 @@ impl Compiler {
         let xslt = uri == XSLT_NAMESPACE;
         if xslt && local == "apply-templates" {
             return if focus == Focus::Each { self.each_applies(c) } else { self.projected_applies(c, focus, found) };
+        }
+        if xslt && local == "call-template" {
+            return self.projected_call(c, focus, found);
         }
         // At a streamed item, an xsl:for-each or xsl:iterate over the item's ancestors (or itself): a cut keeps the ancestors' names,
         // namespaces and attributes, so content that looks no further than its node's spine gives the same.
@@ -1083,6 +1086,11 @@ fn leaf_path(text: &str, ast: &Ast) -> Option<Target> {
     fine.then(|| Target { text: text.to_owned(), local: None, leaf: Some((leaf, every)), spines: None })
 }
 
+/// Whether an attribute's value is a yes (a tunnel parameter's).
+fn yes(value: &str) -> bool {
+    matches!(value.trim(), "yes" | "true" | "1")
+}
+
 /// The path a ranged select counts the items of: Q of data(Q), else the expression itself.
 fn atomized_path(ast: &Ast) -> &Ast {
     match ast.kind {
@@ -1324,6 +1332,9 @@ impl Compiler {
             }
             NodeKind::Element => {
                 let xslt = self.name(x).0 == XSLT_NAMESPACE;
+                if xslt && self.name(x).1 == "call-template" && !self.called_template(x).is_some_and(|t| t.1) {
+                    return true;
+                }
                 let names = self.doc.names();
                 let first = self.doc.first_attribute_of(x);
                 let attributes = (first..first + self.doc.attribute_count_of(x)).any(|a| {
@@ -1346,7 +1357,8 @@ impl Compiler {
 }
 
 /// What streamed content may call and use beside the standard functions and its own instructions: the stylesheet
-/// functions and attribute sets whose declarations look no further than a cut from what they are given (each
+/// functions, named templates and attribute sets whose declarations look no further than a cut from what they are
+/// given or the focus they are called with (each
 /// declaration's content as projected_node takes it at an item, calling and using only these, and with no union,
 /// intersect, except or node comparison, which could meet the nodes of another tree; a set's, which is evaluated
 /// with the focus it is used at, with no last() either), and of these the ones without
@@ -1359,6 +1371,8 @@ pub(crate) struct StreamCalls {
     /// By attribute set (its place in Compiler::set_names): whether it streams and whether it is without an upward
     /// step.
     sets: Vec<(bool, bool)>,
+    /// By named template (its index): whether it streams and whether it is without an upward step.
+    templates: Vec<(usize, bool, bool)>,
 }
 
 impl Compiler {
@@ -1372,9 +1386,11 @@ impl Compiler {
         let back = (self.module, self.doc.clone(), self.module_name.clone(), self.base_uri.clone());
         let functions = self.function_decls.clone();
         let set_decls = self.set_decls.clone();
+        let template_decls = self.template_decls.clone();
         let mut calls = StreamCalls {
             functions: functions.iter().map(|(name, arity, _, _)| (name.uri.clone(), name.local.clone(), *arity, true, true)).collect(),
             sets: self.set_names.iter().map(|_| (true, true)).collect(),
+            templates: template_decls.iter().map(|&(index, _, _)| (index, true, true)).collect(),
         };
         for flat in [false, true] {
             loop {
@@ -1392,6 +1408,21 @@ impl Compiler {
                             calls.functions[i].3 = false;
                         }
                         calls.functions[i].4 = false;
+                        changed = true;
+                    }
+                }
+                for (i, &(_, module, e)) in template_decls.iter().enumerate() {
+                    let held = if flat { calls.templates[i].2 } else { calls.templates[i].1 };
+                    if !held {
+                        continue;
+                    }
+                    self.enter(module);
+                    let fine = if flat { !self.climbs_under(e) } else { self.template_streams(e) };
+                    if !fine {
+                        if !flat {
+                            calls.templates[i].1 = false;
+                        }
+                        calls.templates[i].2 = false;
                         changed = true;
                     }
                 }
@@ -1443,6 +1474,51 @@ impl Compiler {
                     self.projected_node(c, Focus::Item, &mut Vec::new(), None)
                 }
             })
+    }
+
+    /// Whether a named template's declaration e streams (StreamCalls): its parameters have no default and are not
+    /// tunnel parameters, and its content is as projected_node takes it at an item, with no comparison of nodes, no
+    /// xsl:apply-templates and no last() (the caller's).
+    fn template_streams(&self, e: u32) -> bool {
+        !self.compares_nodes_under(e)
+            && !self.applies_under(e)
+            && self.children(e).into_iter().all(|c| {
+                if self.doc.kind_of(c) == NodeKind::Element && self.name(c).0 == XSLT_NAMESPACE {
+                    match self.name(c).1 {
+                        "param" => return self.attribute(c, "select").is_none() && !self.attribute(c, "tunnel").is_some_and(yes) && self.children(c).into_iter().all(|x| self.blank(x)),
+                        "context-item" => return true,
+                        _ => {}
+                    }
+                }
+                self.projected_node(c, Focus::Item, &mut Vec::new(), None) && !self.may_ask_for_last(c)
+            })
+    }
+
+    /// The named template an xsl:call-template c calls, when StreamCalls has it: whether it streams and whether it is
+    /// without an upward step.
+    pub(super) fn called_template(&self, c: u32) -> Option<(bool, bool)> {
+        let calls = self.stream_calls.as_ref()?;
+        let name = self.qname(c, self.attribute(c, "name")?).ok()?;
+        let index = self.template_names.iter().find(|(n, _)| same_name(n, &name))?.1;
+        calls.templates.iter().find(|t| t.0 == index).map(|t| (t.1, t.2))
+    }
+
+    /// Whether an xsl:call-template c, at a streamed item (focus), gives the same on the projection: the template
+    /// streams (StreamCalls), and each parameter it passes is not a tunnel parameter and is as projected_node takes it.
+    fn projected_call(&self, c: u32, focus: Focus, found: &mut Vec<(u32, Target)>) -> bool {
+        if focus == Focus::Document || !self.called_template(c).is_some_and(|t| t.0) {
+            return false;
+        }
+        self.children(c).into_iter().all(|x| {
+            if self.doc.kind_of(x) != NodeKind::Element {
+                return self.blank(x);
+            }
+            if self.name(x) != (XSLT_NAMESPACE, "with-param") || self.attribute(x, "tunnel").is_some_and(yes) {
+                return false;
+            }
+            let select = self.attribute(x, "select");
+            select.is_none_or(|v| parse_xpath(v).is_ok_and(|ast| self.projected(&ast, focus, x, found))) && self.children(x).into_iter().all(|y| self.projected_node(y, focus, found, None))
+        })
     }
 
     /// The function a call written at e is of, when StreamCalls has it as streaming.
