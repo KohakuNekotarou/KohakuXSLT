@@ -1640,9 +1640,11 @@ impl Compiler {
             "copy-of" => {
                 let select = self.required_xpath(e, "select")?;
                 let (copy_namespaces, accumulators) = (self.yes_no(e, "copy-namespaces", true)?, self.yes_no(e, "copy-accumulators", false)?);
-                let children = copy_namespaces && !accumulators && self.copies_children(e);
+                let children = copy_namespaces && !accumulators && (self.copies_children(e) || self.flat_document(e));
                 Instr::CopyOf { select, copy_namespaces, accumulators, base: self.element_base_uri(e).into(), children }
             }
+            // A copy of the document node into an element's content is its children's copy (Compiler::flat_document).
+            "copy" | "document" if self.flat_document(e) => Instr::Block(self.body(e)?),
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;
                 let copy_namespaces = self.yes_no(e, "copy-namespaces", true)?;

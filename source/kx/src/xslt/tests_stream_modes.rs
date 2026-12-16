@@ -334,6 +334,45 @@ fn the_content_may_copy_the_children_as_they_are_read() {
 }
 
 #[test]
+fn a_copy_of_the_document_node_in_an_element_is_copied_as_it_is_read() {
+    let doc = "<!--c--><doc xmlns:p='urn:p' a='1'><sec n='1'><item p:x='y'>one<?pi data?></item></sec></doc>";
+    let copied = "<!--c--><doc xmlns:p=\"urn:p\" a=\"1\"><sec n=\"1\"><item p:x=\"y\">one<?pi data?></item></sec></doc>";
+    let in_out = |holder: &str, content: &str| {
+        let (start, end) = match holder {
+            "out" => ("<out>".to_owned(), "</out>".to_owned()),
+            other => (format!("<{other}>"), format!("</{}>", other.split(' ').next().unwrap_or(other))),
+        };
+        let (streamed, applies) = run("", &format!("{start}<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>{end}"), doc);
+        let (whole, none) = run("", &format!("{start}<xsl:source-document href='{D}'>{content}</xsl:source-document>{end}"), doc);
+        assert_eq!(none, 0);
+        assert_eq!(streamed, whole, "streamed and whole differ for {content}");
+        (streamed, applies == 1)
+    };
+    let before = CUTS.with(|n| n.get());
+    for content in [
+        "<head/><xsl:copy-of select='.'/><tail/>",
+        "<head/><xsl:copy><xsl:copy-of select='child::node()'/></xsl:copy><tail/>",
+        "<head/><xsl:document><xsl:copy-of select='node()'/></xsl:document><tail/>",
+    ] {
+        for holder in ["out", "xsl:element name='out'"] {
+            assert_eq!(in_out(holder, content), (format!("<out><head/>{copied}<tail/></out>"), true), "{holder} {content}");
+        }
+    }
+    assert_eq!(CUTS.with(|n| n.get()), before);
+    // Not where the document node could be kept as it is, nor where its copy could be given attributes or be validated.
+    assert!(!in_out("xsl:sequence", "<xsl:copy-of select='.'/>").1);
+    for content in [
+        "<xsl:copy-of select='.' copy-namespaces='no'/>",
+        "<xsl:copy><xsl:attribute name='a'/><xsl:copy-of select='node()'/></xsl:copy>",
+        "<xsl:copy validation='strip'><xsl:copy-of select='node()'/></xsl:copy>",
+        "<xsl:document validation='strip'><xsl:copy-of select='node()'/></xsl:document>",
+        "<w><xsl:copy><xsl:copy-of select='node()'/></xsl:copy></w>",
+    ] {
+        assert!(!in_out("out", content).1, "{content}");
+    }
+}
+
+#[test]
 fn template_rules_may_copy_the_children_as_they_are_read() {
     let doc = "<doc xmlns:p='urn:p'><sec n='1'>\n  <item p:x='y'>one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n='2'/></doc>";
     let before = CUTS.with(|n| n.get());

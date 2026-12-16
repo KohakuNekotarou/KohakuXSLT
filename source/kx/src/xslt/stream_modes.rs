@@ -29,7 +29,7 @@ use super::templates::Candidates;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{StreamCursor, StreamStep};
-use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
+use crate::tree::{Axis, Document, NodeKind, NodeRef, iterate_axis};
 use crate::xdm::item::{Item, Sequence, effective_boolean_value};
 use crate::xml::NamespaceDecl;
 use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
@@ -611,7 +611,7 @@ impl Compiler {
         let same = |a: &Applied, b: &Applied| a == b;
         self.shell_content(&content, true, &|s, c| {
             if s.name(c).1 == "copy-of" {
-                return s.copies_children(c).then_some(Applied::Copied);
+                return (s.copies_children(c) || s.flat_document(c)).then_some(Applied::Copied);
             }
             if s.name(c).1 != "apply-templates" || !s.document_params(c) {
                 return None;
@@ -631,9 +631,15 @@ impl Compiler {
     /// has no attribute but select, copy-namespaces="yes" and copy-accumulators="no" (compiled into Instr::CopyOf's
     /// children with those two checked there).
     pub(super) fn copies_children(&self, c: u32) -> bool {
+        let select = self.attribute(c, "select").map(|v| v.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>());
+        self.copies(c) && matches!(select.as_deref(), Some("node()" | "child::node()"))
+    }
+
+    /// Whether c (an xsl:copy-of) has no attribute but select, copy-namespaces="yes" and copy-accumulators="no".
+    fn copies(&self, c: u32) -> bool {
         let names = self.doc.names();
         let first = self.doc.first_attribute_of(c);
-        let others = (first..first + self.doc.attribute_count_of(c)).all(|a| {
+        (first..first + self.doc.attribute_count_of(c)).all(|a| {
             let name = self.doc.attribute_name(a);
             let value = self.doc.attribute_value(a).trim_matches(xmlchars::is_whitespace);
             match (names.uri(name.fp), names.local(name.fp)) {
@@ -642,9 +648,52 @@ impl Compiler {
                 ("", "copy-accumulators") => matches!(value, "no" | "false" | "0"),
                 (u, _) => !u.is_empty() && u != XSLT_NAMESPACE,
             }
-        });
-        let select = self.attribute(c, "select").map(|v| v.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>());
-        others && matches!(select.as_deref(), Some("node()" | "child::node()"))
+        })
+    }
+
+    /// Whether c, a child of an xsl:source-document whose parent is a literal result element or xsl:element, copies
+    /// the document node into that element's content, where a document node is replaced by its children (section
+    /// 5.7.1): so that c is no more than its children's copy. c is an xsl:copy-of select="." (with the attributes
+    /// copies_children allows), or an xsl:copy with no select or an xsl:document, with no attribute that validates or
+    /// adds attributes, around one xsl:copy-of that copies the children (so that nothing written there could be an
+    /// attribute of the document node, XTDE0420).
+    pub(super) fn flat_document(&self, c: u32) -> bool {
+        let sd = self.doc.parent_of(c);
+        if sd == Document::NONE || self.doc.kind_of(sd) != NodeKind::Element {
+            return false;
+        }
+        let holder = self.doc.parent_of(sd);
+        if holder == Document::NONE || self.name(sd) != (XSLT_NAMESPACE, "source-document") || self.doc.kind_of(holder) != NodeKind::Element {
+            return false;
+        }
+        let (uri, local) = self.name(holder);
+        if uri == XSLT_NAMESPACE && local != "element" {
+            return false;
+        }
+        let only = |allowed: &[&str]| {
+            let names = self.doc.names();
+            let first = self.doc.first_attribute_of(c);
+            (first..first + self.doc.attribute_count_of(c)).all(|a| {
+                let name = self.doc.attribute_name(a);
+                match names.uri(name.fp) {
+                    "" => allowed.contains(&names.local(name.fp)),
+                    u => u != XSLT_NAMESPACE,
+                }
+            })
+        };
+        let copied = || {
+            let content: Vec<u32> = self.children(c).into_iter().filter(|&x| !self.blank(x)).collect();
+            matches!(content[..], [x] if self.name(x) == (XSLT_NAMESPACE, "copy-of") && self.copies_children(x))
+        };
+        match self.name(c) {
+            (XSLT_NAMESPACE, "copy-of") => {
+                let select = self.attribute(c, "select").map(|v| v.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>());
+                matches!(select.as_deref(), Some("." | "self::node()")) && self.copies(c)
+            }
+            (XSLT_NAMESPACE, "copy") => only(&["copy-namespaces", "inherit-namespaces", "use-when"]) && copied(),
+            (XSLT_NAMESPACE, "document") => only(&["use-when"]) && copied(),
+            _ => false,
+        }
     }
 
     pub(super) fn blank(&self, c: u32) -> bool {
@@ -692,6 +741,7 @@ impl Compiler {
             return if attributes_within(&[]) { inner() } else { None };
         }
         match local {
+            "copy" | "document" if document && self.flat_document(c) => inner(),
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "apply-templates" | "for-each" | "iterate" | "for-each-group" | "fork" | "copy-of" => hole(self, c),
@@ -826,7 +876,7 @@ pub(super) fn applied_holes(body: &Body) -> Vec<&Instr> {
         match instruction {
             Instr::ApplyTemplates { .. } | Instr::CopyOf { children: true, .. } => holes.push(instruction),
             Instr::Copy { .. } => return Vec::new(),
-            Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::If { body, .. } => holes.extend(applied_holes(body)),
+            Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::If { body, .. } | Instr::Block(body) => holes.extend(applied_holes(body)),
             Instr::Choose { whens, otherwise } => {
                 for body in whens.iter().map(|(_, b)| b).chain(otherwise) {
                     holes.extend(applied_holes(body));
@@ -1191,7 +1241,7 @@ impl Transformer {
             let inner = match instruction {
                 Instr::ApplyTemplates { .. } | Instr::CopyOf { children: true, .. } => Some(instruction),
                 Instr::Copy { .. } => return Ok(None),
-                Instr::Element { body, .. } | Instr::ComputedElement { body, .. } => self.chosen_hole(body, ctx)?,
+                Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::Block(body) => self.chosen_hole(body, ctx)?,
                 Instr::If { test, body } => match effective_boolean_value(&self.eval(test, ctx)?)? {
                     true => self.chosen_hole(body, ctx)?,
                     false => None,
