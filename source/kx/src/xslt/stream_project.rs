@@ -28,7 +28,7 @@ use super::functions::Folded;
 use super::instructions::{Body, Expr, Instr};
 use super::out::Out;
 use super::overrides::is_original;
-use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, motionless_pattern, motionless_predicate, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
+use super::stream_modes::{NAMING, OUTSIDE, Reach, Split, avt_parts, literal_arguments, motionless_pattern, motionless_predicate, reads_current, reference_within, replay, standard, steps_within_calling, within, within_calling};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{Projector, StreamCursor, StreamStep};
@@ -238,11 +238,11 @@ fn document_within(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> b
         AstKind::Root
         | AstKind::ContextItem
         | AstKind::DynamicCall
-        | AstKind::Arguments
         | AstKind::InlineFunction
         | AstKind::NodeCompare => false,
         // union, intersect and except of what the operands select: the projection holds the nodes each selects, in
         // the document's order, so the result has the same nodes in the same order (the default arm).
+        AstKind::Arguments => literal_arguments(ast),
         AstKind::NamedFunctionRef => reference_within(ast, calls),
         AstKind::FunctionCall => {
             // A stylesheet function's body looks no further than a cut from what it is given: the projection holds

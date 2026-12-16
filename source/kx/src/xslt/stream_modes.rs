@@ -103,7 +103,8 @@ pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
 /// cut from what it is given: stream_project::StreamCalls) may be made on a cut, its arguments within reach.
 pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
     match ast.kind {
-        AstKind::Root | AstKind::DynamicCall | AstKind::Arguments => false,
+        AstKind::Root | AstKind::DynamicCall => false,
+        AstKind::Arguments => literal_arguments(ast),
         AstKind::NamedFunctionRef => reach == Reach::Snapshot && reference_within(ast, calls),
         AstKind::ContextItem => reach == Reach::Snapshot || bare_up,
         AstKind::FunctionCall => {
@@ -124,6 +125,14 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
         _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
     }
+}
+
+/// Whether a call's arguments (a Postfix's Arguments) are all literals, as a map's or an array's keys usually are:
+/// whatever the function item called is, it is given nothing of the document, and what it holds of it was made
+/// where its own expression was checked (an inline function's body, a reference, a map's or an array's members), or
+/// outside the content, where the document is not seen.
+pub(super) fn literal_arguments(ast: &Ast) -> bool {
+    ast.children.iter().all(|c| matches!(c.kind, AstKind::String | AstKind::Integer | AstKind::Decimal | AstKind::Double))
 }
 
 /// Whether an expression calls fn:current (or refers to it): in a predicate, the instruction's context item, not the

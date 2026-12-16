@@ -520,6 +520,29 @@ fn function_references_and_secondary_results_are_read_from_a_projection() {
 }
 
 #[test]
+fn maps_and_arrays_are_called_with_literal_keys_on_a_projection() {
+    let side = "<xsl:variable name='side' select='function($n) { if ($n instance of node()) then count($n/following-sibling::*) else $n * 2 }'/>";
+    for (content, expected) in [
+        ("<xsl:variable name='m' select='map{\"n\": count(//item), \"ids\": //item/@id/string()}'/><xsl:value-of select='$m(\"n\"), $m(\"ids\")'/>", "4 i1 i2 i3 i4"),
+        ("<xsl:for-each select='doc/sec'><xsl:variable name='m' select='map{\"n\": string(@n), \"c\": count(item)}'/><s n='{$m(\"n\")}' c='{$m(\"c\")}'/></xsl:for-each>", "<s n=\"1\" c=\"2\"/><s n=\"2\" c=\"1\"/>"),
+        ("<xsl:variable name='a' select='[//item/@id/string(), doc/sec/@n/string()]'/><xsl:value-of select='$a(2), count($a(1))'/>", "1 2 4"),
+        // A function from outside the content, given a literal: nothing of the document.
+        ("<xsl:value-of select='$side(1)'/>", "2"),
+    ] {
+        assert_eq!(both_with(side, content, DOC), (expected.to_owned(), true), "{content}");
+    }
+    // A call given what is read from the document, or with a key that is not a literal.
+    for content in [
+        "<xsl:value-of select='$side(doc/sec[1])'/>",
+        "<xsl:for-each select='doc/sec'><xsl:value-of select='$side(.)'/></xsl:for-each>",
+        "<xsl:variable name='m' select='map{\"1\": 1}'/><xsl:value-of select='$m(string(count(doc/sec)))'/>",
+        "<xsl:value-of select='doc/sec[1] => $side()'/>",
+    ] {
+        assert!(!both_with(side, content, DOC).1, "{content}");
+    }
+}
+
+#[test]
 fn predicates_on_attributes_look_at_the_attribute_and_current_is_the_instruction_s_item() {
     for (content, expected) in [
         ("<xsl:value-of select='//item/@id[. = (\"i2\", \"i4\")]'/>", "i2 i4"),
