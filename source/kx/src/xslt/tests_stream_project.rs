@@ -379,6 +379,22 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
 }
 
 #[test]
+fn the_outermost_or_innermost_of_a_path_is_taken_as_the_stream_is_read() {
+    let nested = "<doc><x n='1'><x n='2'><x n='3'/></x><y/><x n='4'/></x><z><x n='5'/></z><x n='6'><b/></x></doc>";
+    for (content, expected) in [
+        ("<xsl:for-each select='outermost(//x)'><xsl:value-of select='@n'/></xsl:for-each>", "156"),
+        ("<xsl:for-each select='fn:innermost(//x)' xmlns:fn='http://www.w3.org/2005/xpath-functions'><xsl:value-of select='@n'/></xsl:for-each>", "3456"),
+        ("<xsl:iterate select='outermost(//x)'><i p='{position()}'><xsl:value-of select='count(.//x)'/></i></xsl:iterate>", "<i p=\"1\">3</i><i p=\"2\">0</i><i p=\"3\">0</i>"),
+        // The parent, from the cut.
+        ("<xsl:for-each select='outermost(//x)'><xsl:value-of select='name(..)'/>;</xsl:for-each>", "doc;z;doc;"),
+    ] {
+        assert_eq!(read_with("", content, nested), (expected.to_owned(), Read::Each), "{content}");
+    }
+    // Other calls are not taken so.
+    assert_ne!(read_with("", "<xsl:for-each select='reverse(//x)'><xsl:value-of select='@n'/></xsl:for-each>", nested).1, Read::Each);
+}
+
+#[test]
 fn positions_among_a_parent_s_children_are_counted_as_the_stream_is_read() {
     let xs = "xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs'";
     for (content, expected) in [

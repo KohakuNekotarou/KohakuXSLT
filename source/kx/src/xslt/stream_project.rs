@@ -911,6 +911,17 @@ fn parent_ranged(ast: &Ast) -> Option<Ranged> {
     Some(Ranged { text, target: Some(target), first, last, per_parent: Some(steps.len() - start) })
 }
 
+/// The path of outermost(P) or innermost(P), P a folding_path: the elements P selects are cut as for P, and the
+/// call evaluated on each cut gives what it gives on the document, as a cut holds all under its element and no
+/// node one cut gives is an ancestor or a descendant of one another gives.
+fn outermost_path(ast: &Ast) -> Option<Target> {
+    let call = ast.kind == AstKind::FunctionCall && ast.children.len() == 1 && matches!(ast.name.prefix.as_str(), "" | "fn") && !ast.name.braced && matches!(ast.name.local.as_str(), "outermost" | "innermost");
+    if !call {
+        return None;
+    }
+    folding_path(&ast.children[0])
+}
+
 /// The path a ranged select counts the items of: Q of data(Q), else the expression itself.
 fn atomized_path(ast: &Ast) -> &Ast {
     match ast.kind {
@@ -1068,7 +1079,7 @@ impl Compiler {
         }
         let select = self.attribute(c, "select")?;
         let ast = parse_xpath(select).ok()?;
-        let (target, ranged) = match folding_path(&ast) {
+        let (target, ranged) = match folding_path(&ast).or_else(|| outermost_path(&ast)) {
             Some(t) => (t, None),
             None if !in_fork && !group => {
                 let mut r = ranged(select, &ast).or_else(|| parent_ranged(&ast))?;
