@@ -209,6 +209,29 @@ fn what_templates_are_applied_to_may_be_chosen_by_the_document_node_alone() {
 }
 
 #[test]
+fn the_content_may_pass_tunnel_parameters_that_hold_no_node_of_the_document() {
+    // xslt30-test si-apply-templates-005: they reach templates at every depth, through the built-in rules too.
+    let rules = "<xsl:mode name='t' streamable='yes'/>
+        <xsl:template match='sec' mode='t'><xsl:param name='a' tunnel='yes'/><xsl:param name='c' tunnel='yes'/>(<xsl:value-of select='@n, $a, $c'/><xsl:apply-templates mode='t'><xsl:with-param name='c' select='string(@n)' tunnel='yes'/></xsl:apply-templates>)</xsl:template>
+        <xsl:template match='item' mode='t'><xsl:param name='a' tunnel='yes'/><xsl:param name='b' tunnel='yes'/><xsl:param name='c' tunnel='yes'/>[<xsl:value-of select='@id, $a, $b, $c'/>]</xsl:template>";
+    for (content, expected) in [
+        ("<xsl:apply-templates mode='t'><xsl:with-param name='a' select='concat(\"x\", 1 + 1)' tunnel='yes'/><xsl:with-param name='b' tunnel='yes'><t n='1'/></xsl:with-param><xsl:with-param name='c' select='()' tunnel='yes'/></xsl:apply-templates>", "(1 x2[i1 x2  1][i2 x2  1])(2 x2[i3 x2  2])"),
+        ("<out><xsl:apply-templates select='doc/sec' mode='t'><xsl:with-param name='a' select='name()' tunnel='yes'/></xsl:apply-templates></out>", "<out>(1  [i1   1][i2   1])(2  [i3   2])</out>"),
+    ] {
+        assert_eq!(both(rules, content, DOC), (expected.to_owned(), true), "{content}");
+    }
+    for content in [
+        // The document node itself, a copy of what is below it, a parameter passed by name.
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='.' tunnel='yes'/></xsl:apply-templates>",
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='copy-of(doc/sec)' tunnel='yes'/></xsl:apply-templates>",
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='count(//item)' tunnel='yes'/></xsl:apply-templates>",
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='1'/></xsl:apply-templates>",
+    ] {
+        assert!(!both(rules, content, DOC).1, "{content}");
+    }
+}
+
+#[test]
 fn other_contents_are_read_whole() {
     for content in [
         // Looking below the document node beside the hole.

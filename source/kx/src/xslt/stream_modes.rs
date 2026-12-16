@@ -503,7 +503,7 @@ impl Compiler {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         let same = |a: &Applied, b: &Applied| a == b;
         self.shell_content(&content, true, &|s, c| {
-            if s.name(c).1 != "apply-templates" || s.children(c).into_iter().any(|x| !s.blank(x)) {
+            if s.name(c).1 != "apply-templates" || !s.document_tunnel(c) {
                 return None;
             }
             match s.attribute(c, "select").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
@@ -955,13 +955,28 @@ impl Transformer {
             ModeRef::Mode(m) => *m,
         };
         let before = ctx.state.set_hole(Some(hole));
+        let kept = ctx.state.set_hole_tunnel(None);
         let mut split = Split::new(&mut *out);
         let result = self.body(body, ctx, &mut split);
         ctx.state.restore_hole(before);
+        let passed = ctx.state.set_hole_tunnel(kept);
         result?;
         let Some(tail) = split.tail else {
             return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:apply-templates"));
         };
+        // The tunnel parameters the hole passed (Compiler::document_tunnel) reach the templates applied.
+        let tunnel = passed.map(|passed| std::mem::replace(&mut ctx.tunnel, passed));
+        let result = self.stream_applied(cursor, mode, applied, select, ctx, out, unreadable);
+        if let Some(tunnel) = tunnel {
+            ctx.tunnel = tunnel;
+        }
+        result?;
+        replay(tail, out)
+    }
+
+    /// Templates applied in mode to what applied names, as stream_document reaches its hole.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_applied(&self, cursor: &mut StreamCursor<'_>, mode: usize, applied: Applied, select: &Expr, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         match applied {
             Applied::Children => self.stream_children(cursor, mode, 0, ctx, out, unreadable)?,
             Applied::Itself => self.stream_node(cursor, mode, 1, ctx, out, unreadable)?,
@@ -974,7 +989,7 @@ impl Transformer {
                 result?;
             }
         }
-        replay(tail, out)
+        Ok(())
     }
 
     /// The xsl:apply-templates a document shell's body reaches when run with ctx's focus (hole_of): an xsl:choose or

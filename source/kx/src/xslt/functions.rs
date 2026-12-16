@@ -59,6 +59,8 @@ pub(crate) struct XsltState {
     /// (stream_project); folding: whether there are any.
     folds: Mutex<Vec<Folded>>,
     folding: std::sync::atomic::AtomicBool,
+    /// The tunnel parameters the hole's xsl:apply-templates passed when the content reached it (set_hole_tunnel).
+    hole_tunnel: Mutex<Option<Arc<super::eval::Params>>>,
 }
 
 /// A folded select's address (Transformer::selected) and its value, or the error evaluating it raised.
@@ -107,6 +109,7 @@ impl XsltState {
             hole: std::sync::atomic::AtomicUsize::new(0),
             folds: Mutex::default(),
             folding: std::sync::atomic::AtomicBool::new(false),
+            hole_tunnel: Mutex::default(),
         }
     }
 
@@ -136,6 +139,12 @@ impl XsltState {
     /// Puts back what set_hole returned.
     pub(crate) fn restore_hole(&self, before: usize) {
         self.hole.store(before, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Keeps the tunnel parameters the hole's xsl:apply-templates passed (None: none kept); the ones before are
+    /// returned.
+    pub(super) fn set_hole_tunnel(&self, tunnel: Option<Arc<super::eval::Params>>) -> Option<Arc<super::eval::Params>> {
+        std::mem::replace(&mut *lock(&self.hole_tunnel), tunnel)
     }
 
     /// Whether instruction is the one that says Out::hole.

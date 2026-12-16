@@ -853,6 +853,11 @@ impl Transformer {
                 Instr::ApplyTemplates { select, implicit, mode, params, sort } => {
                     if ctx.state.is_hole(instruction) {
                         // A streamed template rule's: its items are processed by the streaming that ran the rule.
+                        // The tunnel parameters it passes (a streamed xsl:source-document's may) are kept for it.
+                        if !params.is_empty() {
+                            let (_, tunnel) = self.passed(params, ctx)?;
+                            ctx.state.set_hole_tunnel(Some(tunnel));
+                        }
                         out.hole()?;
                         continue;
                     }
