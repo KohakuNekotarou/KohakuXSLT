@@ -412,9 +412,21 @@ pub(super) fn avt_parts(text: &str, check: &mut dyn FnMut(&Ast) -> bool) -> bool
 /// predicates) or of paths whose steps go down from the root or are attribute and self steps, with predicates that
 /// are boolean tests of attributes and names (no position).
 pub(crate) fn motionless_pattern(text: &str) -> bool {
-    let Ok(ast) = parse_xpath(text) else {
+    let Ok(mut ast) = parse_xpath(text) else {
         return false;
     };
+    // In a pattern, fn:current is the node matched, which a spine holds as it holds the context item of a top-level
+    // predicate (and as an ancestor a nested predicate's): read as ".", it is as far within reach.
+    fn current_as_context(ast: &mut Ast) {
+        if ast.kind == AstKind::FunctionCall && ast.children.is_empty() && standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "current" {
+            ast.kind = AstKind::ContextItem;
+            return;
+        }
+        for c in &mut ast.children {
+            current_as_context(c);
+        }
+    }
+    current_as_context(&mut ast);
     let alternatives: Vec<&Ast> = if ast.kind == AstKind::Union { ast.children.iter().map(|c| &**c).collect() } else { vec![&ast] };
     alternatives.iter().all(|a| motionless_alternative(a))
 }
@@ -453,8 +465,20 @@ fn attributes_selected(ast: &Ast) -> bool {
 }
 
 /// A predicate of a motionless pattern: a boolean, by its kind at the top, that looks at the node's attributes and
-/// name (and its ancestors').
+/// name (and its ancestors'); or nodes, of which only whether there are any is asked (a path whose last step is
+/// one, or such a path or step filtered), which may then be the node's ancestors.
 pub(super) fn motionless_predicate(ast: &Ast) -> bool {
+    fn nodes(ast: &Ast) -> bool {
+        match ast.kind {
+            AstKind::Step => true,
+            AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step),
+            AstKind::Postfix => ast.children.first().is_some_and(|c| nodes(c)) && ast.children[1..].iter().all(|p| p.kind == AstKind::Predicate),
+            _ => false,
+        }
+    }
+    if nodes(ast) && within(ast, Reach::Spine, true) {
+        return true;
+    }
     let boolean = match ast.kind {
         AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::And | AstKind::Or | AstKind::String => true,
         AstKind::InstanceOf => names_kind(ast),
@@ -528,10 +552,12 @@ impl Compiler {
         }
         let (uri, local) = self.name(c);
         let xslt = uri == XSLT_NAMESPACE;
-        if xslt && matches!(local, "call-template" | "number" | "evaluate" | "merge" | "apply-imports" | "next-match" | "fork") {
+        if xslt && matches!(local, "call-template" | "number" | "evaluate" | "merge" | "fork") {
             return false;
         }
-        if xslt && reach == Reach::Spine && matches!(local, "apply-templates" | "value-of" | "copy-of" | "for-each" | "for-each-group" | "iterate" | "copy" | "perform-sort" | "analyze-string" | "source-document") {
+        // xsl:next-match and xsl:apply-imports apply rules of the current rule's mode to the same node: on a cut, the
+        // cut (streamable_mode checks them all); at the spine, they look below the node.
+        if xslt && reach == Reach::Spine && matches!(local, "apply-imports" | "next-match" | "apply-templates" | "value-of" | "copy-of" | "for-each" | "for-each-group" | "iterate" | "copy" | "perform-sort" | "analyze-string" | "source-document") {
             // What these do with no select, or in a spine's place, looks below the node; the ones a shell has are
             // taken apart by shell_content.
             if self.attribute(c, "select").is_none() {

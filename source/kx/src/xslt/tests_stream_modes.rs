@@ -449,6 +449,25 @@ fn template_rules_may_call_functions_and_use_attribute_sets_that_stay_within_a_c
 }
 
 #[test]
+fn rules_may_hand_their_node_on_and_test_its_ancestors_in_their_patterns() {
+    let streams = |rules: &str| both(&format!("<xsl:mode on-no-match='shallow-copy'/>{rules}"), AT, DOC);
+    // xsl:next-match applies the mode's next rules to the same node; current() in a pattern is the node matched.
+    let next = "<xsl:template match='item' priority='2'><n><xsl:next-match/></n></xsl:template>
+        <xsl:template match='item[current()/../@n = \"2\"]' priority='1'><two><xsl:next-match/></two></xsl:template>";
+    assert_eq!(streams(next), ("<doc a=\"1\"><sec n=\"1\"><n><item id=\"i1\">one</item></n><n><item id=\"i2\"><b>two</b></item></n></sec><other/><sec n=\"2\"><n><two><item id=\"i3\"/></two></n></sec></doc>".to_owned(), true));
+    // A predicate of nodes asks whether there are any: of ancestors, the spine has them.
+    for (pattern, matched) in [("item[..[@n = current()/../@n]]", 3), ("b[ancestor::*[name() = name(current()/..)]]", 1), ("item[ancestor::doc[@a]]", 3), ("*[ancestor::*[2]]", 3)] {
+        let (out, streamed) = streams(&format!("<xsl:template match='{pattern}'><m/></xsl:template>"));
+        assert!(streamed, "{pattern}");
+        assert_eq!(out.matches("<m/>").count(), matched, "{pattern}: {out}");
+    }
+    // Not what is below the node or beside it.
+    for pattern in ["item[string(current()) = 'one']", "item[../other]", "sec[..[other]]", "item[current()/b]"] {
+        assert!(!streams(&format!("<xsl:template match=\"{pattern}\"><m/></xsl:template>")).1, "{pattern}");
+    }
+}
+
+#[test]
 fn rules_may_go_through_their_node_s_ancestors_and_attributes() {
     let streams = |rules: &str| both(rules, AT, DOC);
     // Each ancestor's name and attributes, and each attribute's value, are in a spine.
