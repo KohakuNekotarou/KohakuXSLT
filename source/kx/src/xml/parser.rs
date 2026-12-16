@@ -2245,6 +2245,13 @@ impl<'a> XmlPull<'a> {
         }
     }
 
+    /// A string of an event given back, done with: its room is used for a later event's characters.
+    pub fn recycle(&mut self, text: String) {
+        if let Sink::Queue(queue) = &mut self.parser.sink {
+            queue.recycle(text);
+        }
+    }
+
     /// The facts of the document's DTD: whole once the document type declaration has been read.
     pub fn dtd_info(&self) -> &DtdInfo {
         &self.parser.info

@@ -453,12 +453,12 @@ impl Matcher {
     /// deep for the bits kept).
     fn on_names(&self, cursor: &StreamCursor<'_>) -> Option<bool> {
         let steps = self.names.as_ref()?;
-        let open: Vec<&OwnedName> = cursor.open_names().collect();
-        if open.len() >= 127 {
+        let depth = cursor.depth();
+        if depth >= 127 {
             return None;
         }
         // Bit i of at: the steps so far reach the node at depth i (0: the document node; i: the ith open element).
-        let all: u128 = (1u128 << (open.len() + 1)) - 1;
+        let all: u128 = (1u128 << (depth + 1)) - 1;
         let mut at: u128 = 1;
         for (axis, name) in steps {
             if at == 0 {
@@ -467,8 +467,8 @@ impl Matcher {
             let low = at.trailing_zeros();
             at = match (axis, name) {
                 (Axis::DescendantOrSelf, _) => (!0u128 << low) & all,
-                (Axis::Child, Some(name)) => (at << 1) & passing(name, &open),
-                (Axis::Descendant, Some(name)) => (!0u128 << (low + 1)) & passing(name, &open),
+                (Axis::Child, Some(name)) => (at << 1) & passing(name, cursor.open_names()),
+                (Axis::Descendant, Some(name)) => (!0u128 << (low + 1)) & passing(name, cursor.open_names()),
                 _ => return None,
             };
         }
@@ -477,9 +477,9 @@ impl Matcher {
 }
 
 /// The bits of the open elements' depths (1 for the first) whose names pass.
-fn passing(name: &NameMatcher, open: &[&OwnedName]) -> u128 {
+fn passing<'n>(name: &NameMatcher, open: impl Iterator<Item = &'n OwnedName>) -> u128 {
     let mut bits = 0u128;
-    for (i, e) in open.iter().enumerate() {
+    for (i, e) in open.enumerate() {
         let passes = match name.mode {
             NameMode::Any => true,
             NameMode::Exact => *e.local == *name.local && *e.uri == *name.uri,

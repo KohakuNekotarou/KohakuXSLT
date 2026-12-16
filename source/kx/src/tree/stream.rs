@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use super::builder::{NameMemo, TreeBuilder};
+use super::builder::{Leftovers, NameMemo, TreeBuilder};
 use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document_number};
 use crate::core::error::XmlError;
 use crate::core::uri::resolve_reference;
@@ -90,7 +90,16 @@ pub struct StreamCursor<'a> {
     /// The starts of the spines made, one for each depth, the shallowest first: each copied for the next spine with
     /// the same ancestors, or made longer for a deeper one.
     prefixes: Vec<SpinePrefix>,
+    /// What the last cut's builder left for the next cut's (TreeBuilder::reuse), and how many serials it had.
+    cut_leftovers: Leftovers,
+    cut_serials: usize,
+    /// Lists of attributes of elements gone, emptied, for the next elements.
+    spare_attributes: Vec<Vec<(OwnedName, String, u8)>>,
 }
+
+/// The most serials a cut makes room for at its start, and the most spare lists of attributes kept.
+const ROOM_SERIALS: usize = 4096;
+const SPARE_LISTS: usize = 16;
 
 /// The start of a spine (StreamCursor::spine): a builder holding the document node and the ancestors of the spine's
 /// last node, and their serials. Copied for each spine of a node with the same ancestors instead of made again.
@@ -126,6 +135,9 @@ impl<'a> StreamCursor<'a> {
             names: Arc::new(NameTable::default()),
             memo: NameMemo::default(),
             prefixes: Vec::new(),
+            cut_leftovers: Leftovers::default(),
+            cut_serials: 0,
+            spare_attributes: Vec::new(),
         }
     }
 
@@ -206,8 +218,17 @@ impl<'a> StreamCursor<'a> {
 
     /// The next step, or None after the end of the document.
     pub fn next_step(&mut self) -> Result<Option<StreamStep>, XmlError> {
-        self.closed = None;
-        self.leaf = None;
+        if let Some(mut e) = self.closed.take() {
+            for (_, value, _) in e.attributes.drain(..) {
+                self.pull.recycle(value);
+            }
+            if self.spare_attributes.len() < SPARE_LISTS {
+                self.spare_attributes.push(e.attributes);
+            }
+        }
+        if let Some((Leaf::Text(text) | Leaf::Comment(text), _)) = self.leaf.take() {
+            self.pull.recycle(text);
+        }
         self.spine = None;
         let mut line = 0;
         let step = loop {
@@ -225,7 +246,8 @@ impl<'a> StreamCursor<'a> {
                 XmlEvent::ElementLine(l) => line = l,
                 XmlEvent::StartElement { name, declared_here } => {
                     let serial = self.serial();
-                    self.open.push(OpenElement { name, declared: declared_here, attributes: Vec::new(), line, entity_base: None, serial });
+                    let attributes = self.spare_attributes.pop().unwrap_or_default();
+                    self.open.push(OpenElement { name, declared: declared_here, attributes, line, entity_base: None, serial });
                     line = 0;
                 }
                 XmlEvent::EntityBase(uri) => self.open.last_mut().ok_or_else(|| unexpected("an entity base outside an element"))?.entity_base = Some(uri),
@@ -241,7 +263,10 @@ impl<'a> StreamCursor<'a> {
                     // A run of character data is one text node: read on to the next event that is no character data.
                     loop {
                         match self.pull.next_event()? {
-                            Some(XmlEvent::Characters(more) | XmlEvent::CharactersUnescaped(more)) => text.push_str(&more),
+                            Some(XmlEvent::Characters(more) | XmlEvent::CharactersUnescaped(more)) => {
+                                text.push_str(&more);
+                                self.pull.recycle(more);
+                            }
                             other => {
                                 self.ahead = other;
                                 break;
@@ -249,13 +274,14 @@ impl<'a> StreamCursor<'a> {
                         }
                     }
                     if text.is_empty() {
+                        self.pull.recycle(text);
                         continue;
                     }
                     let serial = self.serial();
                     self.leaf = Some((Leaf::Text(text), serial));
                     break StreamStep::Text;
                 }
-                XmlEvent::ElementContentWhitespace(_) => {}
+                XmlEvent::ElementContentWhitespace(text) => self.pull.recycle(text),
                 XmlEvent::Comment(text) => {
                     let serial = self.serial();
                     self.leaf = Some((Leaf::Comment(text), serial));
@@ -435,7 +461,8 @@ impl<'a> StreamCursor<'a> {
     fn cut_into(&mut self, snapshot: bool, mut also: Option<&mut TreeBuilder>) -> Result<(Cut, u32), XmlError> {
         let step = self.last.clone().ok_or_else(|| unexpected("a cut asked for before the first step"))?;
         let mut b = self.keeping_builder();
-        let mut serials = Vec::new();
+        b.reuse(std::mem::take(&mut self.cut_leftovers));
+        let mut serials = Vec::with_capacity(self.cut_serials);
         // The ancestors are the open elements but, after a start step, the last, which is the cut's own element;
         // after an end step, the element closed is.
         let ancestors = match step {
@@ -487,6 +514,8 @@ impl<'a> StreamCursor<'a> {
             StreamStep::EndDocument => {}
         }
         b.flush();
+        self.cut_leftovers = b.leftovers();
+        self.cut_serials = if serials.len() > ROOM_SERIALS { 0 } else { serials.len() };
         let doc = self.done(b);
         Ok((Cut { doc: Arc::new(doc), serials }, node))
     }

@@ -197,6 +197,35 @@ fn cuts_are_the_subtrees_of_the_whole_tree() {
 }
 
 #[test]
+fn cuts_one_after_another_of_other_shapes_are_whole() {
+    // Each cut starts from what the one before left (its buffers, room for its size), and the strings of the events
+    // read are used again: items of ever other sizes, attributes and texts must still come out whole.
+    let mut text = String::from("<r>");
+    for i in 0..40 {
+        let attributes: String = (0..i % 5).map(|a| format!(" a{a}=\"{}\"", "v".repeat(i * a))).collect();
+        let children: String = (0..(i * 7) % 4).map(|c| format!("<c n=\"{c}\">{}</c>t{c}", "x".repeat(i + c))).collect();
+        text.push_str(&format!("<item{attributes}>{}{children}</item>\n", "y".repeat(40 - i)));
+    }
+    text.push_str("</r>");
+    let options = ParseOptions::default();
+    let tree = parse_document(text.as_bytes(), &options).expect("parses");
+    for snapshot in [false, true] {
+        let mut cursor = StreamCursor::new(XmlPull::from_str(&text, &options));
+        let mut cuts = 0;
+        while let Some(step) = cursor.next_step().unwrap() {
+            if step != StreamStep::StartElement || cursor.local_name() != Some("item") {
+                continue;
+            }
+            let serial = cursor.current_serial().unwrap();
+            let (cut, at) = cursor.cut(snapshot).unwrap();
+            assert_eq!(dump(&NodeRef::node(&cut.doc, at)), dump(&NodeRef::node(&tree, serial as u32)), "{snapshot} {serial}");
+            cuts += 1;
+        }
+        assert_eq!(cuts, 40);
+    }
+}
+
+#[test]
 fn a_parentless_copy_keeps_the_base_uri_its_parent_gave() {
     let options = options();
     let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));

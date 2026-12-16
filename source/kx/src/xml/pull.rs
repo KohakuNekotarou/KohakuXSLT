@@ -73,11 +73,35 @@ const NAMES_KEPT: usize = 32;
 pub(crate) struct EventQueue {
     pub(crate) events: VecDeque<XmlEvent>,
     names: Vec<OwnedName>,
+    /// Strings of events given back (recycle), emptied, for the next events' characters.
+    spare: Vec<String>,
 }
+
+/// The most strings an EventQueue keeps for reuse, and the largest it keeps.
+const SPARE_STRINGS: usize = 16;
+const SPARE_BYTES: usize = 1 << 16;
 
 impl EventQueue {
     fn push_back(&mut self, event: XmlEvent) {
         self.events.push_back(event);
+    }
+
+    pub(crate) fn recycle(&mut self, mut text: String) {
+        if self.spare.len() < SPARE_STRINGS && text.capacity() <= SPARE_BYTES && text.capacity() > 0 {
+            text.clear();
+            self.spare.push(text);
+        }
+    }
+
+    /// text as a string of an event, in a spare string's room when there is one.
+    fn text(&mut self, text: &str) -> String {
+        match self.spare.pop() {
+            Some(mut s) => {
+                s.push_str(text);
+                s
+            }
+            None => text.to_owned(),
+        }
     }
 
     fn name(&mut self, name: Name<'_>) -> OwnedName {
@@ -93,9 +117,10 @@ impl EventQueue {
     }
 }
 
-/// The Receiver of a queue of events: each call becomes an event at its end, its names made by `$name`.
+/// The Receiver of a queue of events: each call becomes an event at its end, its names made by `$name` and its
+/// attribute values and characters by `$text`.
 macro_rules! queue_receiver {
-    ($queue:ty, $name:expr) => {
+    ($queue:ty, $name:expr, $text:expr) => {
         impl Receiver for $queue {
             fn start_document(&mut self, base_uri: &str) {
                 self.push_back(XmlEvent::StartDocument { base_uri: base_uri.to_owned() });
@@ -115,7 +140,8 @@ macro_rules! queue_receiver {
             }
             fn attribute(&mut self, name: Name<'_>, value: &str, flags: u8) {
                 let name = $name(self, name);
-                self.push_back(XmlEvent::Attribute { name, value: value.to_owned(), flags });
+                let value = $text(self, value);
+                self.push_back(XmlEvent::Attribute { name, value, flags });
             }
             fn end_start_tag(&mut self) {
                 self.push_back(XmlEvent::EndStartTag);
@@ -124,13 +150,16 @@ macro_rules! queue_receiver {
                 self.push_back(XmlEvent::EndElement);
             }
             fn characters(&mut self, text: &str) {
-                self.push_back(XmlEvent::Characters(text.to_owned()));
+                let text = $text(self, text);
+                self.push_back(XmlEvent::Characters(text));
             }
             fn element_content_whitespace(&mut self, text: &str) {
-                self.push_back(XmlEvent::ElementContentWhitespace(text.to_owned()));
+                let text = $text(self, text);
+                self.push_back(XmlEvent::ElementContentWhitespace(text));
             }
             fn characters_unescaped(&mut self, text: &str) {
-                self.push_back(XmlEvent::CharactersUnescaped(text.to_owned()));
+                let text = $text(self, text);
+                self.push_back(XmlEvent::CharactersUnescaped(text));
             }
             fn comment(&mut self, text: &str) {
                 self.push_back(XmlEvent::Comment(text.to_owned()));
@@ -145,8 +174,13 @@ macro_rules! queue_receiver {
     };
 }
 
-queue_receiver!(EventQueue, EventQueue::name);
-queue_receiver!(VecDeque<XmlEvent>, fresh_name);
+queue_receiver!(EventQueue, EventQueue::name, EventQueue::text);
+queue_receiver!(VecDeque<XmlEvent>, fresh_name, fresh_text);
+
+/// Characters owned anew, for a plain queue.
+fn fresh_text(_: &mut VecDeque<XmlEvent>, text: &str) -> String {
+    text.to_owned()
+}
 
 /// A name owned anew, for a plain queue.
 fn fresh_name(_: &mut VecDeque<XmlEvent>, name: Name<'_>) -> OwnedName {

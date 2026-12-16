@@ -24,6 +24,23 @@ pub(crate) struct NameMemo {
 /// The most names a NameMemo holds.
 const MEMO_ENTRIES: usize = 32;
 
+/// What a builder leaves for the next of a run of like trees (tree::stream's cuts): its work buffers, emptied, and
+/// how far its document's parts grew, which the next document's start out holding room for.
+#[derive(Default)]
+pub(crate) struct Leftovers {
+    open: Vec<Open>,
+    pending_text: String,
+    held_space: String,
+    nodes: usize,
+    attributes: usize,
+    text: usize,
+}
+
+/// The largest sizes Leftovers passes on as room to make (larger trees are not taken for the next one's shape), and
+/// the largest work buffer kept.
+const ROOM_NODES: usize = 4096;
+const ROOM_BYTES: usize = 1 << 16;
+
 pub struct TreeBuilder {
     doc: Document,
     /// Names looked up before, when the builder was given them (with_names_memo).
@@ -62,6 +79,38 @@ impl TreeBuilder {
         let mut b = Self::with_names(names);
         b.memo = Some(memo);
         b
+    }
+
+    /// The builder, not yet given any event, takes over what another one left: its buffers, and room in the document
+    /// for as much as that one's held.
+    pub(crate) fn reuse(&mut self, left: Leftovers) {
+        let Leftovers { open, pending_text, held_space, nodes, attributes, text } = left;
+        (self.open, self.pending_text, self.held_space) = (open, pending_text, held_space);
+        self.doc.nodes.reserve_exact(nodes);
+        self.doc.attributes.reserve_exact(attributes);
+        self.doc.text.reserve_exact(text);
+    }
+
+    /// What the builder leaves for the next of a run of like trees (TreeBuilder::reuse); its own buffers are left
+    /// empty, so that only flushed text is in the document.
+    pub(crate) fn leftovers(&mut self) -> Leftovers {
+        let mut open = std::mem::take(&mut self.open);
+        open.clear();
+        let kept = |s: &mut String| {
+            let mut s = std::mem::take(s);
+            s.clear();
+            if s.capacity() > ROOM_BYTES { String::new() } else { s }
+        };
+        let (pending_text, held_space) = (kept(&mut self.pending_text), kept(&mut self.held_space));
+        let room = |n: usize, most: usize| if n > most { 0 } else { n };
+        Leftovers {
+            open,
+            pending_text,
+            held_space,
+            nodes: room(self.doc.nodes.len(), ROOM_NODES),
+            attributes: room(self.doc.attributes.len(), ROOM_NODES),
+            text: room(self.doc.text.len(), ROOM_BYTES),
+        }
     }
 
     /// The URI the document was retrieved from (its document-uri property); none unless set.
@@ -210,7 +259,8 @@ impl TreeBuilder {
         if self.pending_text.is_empty() {
             return;
         }
-        let text = std::mem::take(&mut self.pending_text);
+        // Taken out while it is stored, and put back empty unless large: its room is kept for the next text.
+        let mut text = std::mem::take(&mut self.pending_text);
         let index = self.add_node(NodeKind::Text, NodeName::default(), &text);
         if !self.pending_marks.is_empty() {
             let node = &self.doc.nodes[index as usize];
@@ -219,6 +269,10 @@ impl TreeBuilder {
                 self.doc.unescaped.extend(self.pending_marks.iter().map(|&(a, b)| (start + a, start + b)));
             }
             self.pending_marks.clear();
+        }
+        if text.capacity() <= ROOM_BYTES {
+            text.clear();
+            self.pending_text = text;
         }
     }
 
