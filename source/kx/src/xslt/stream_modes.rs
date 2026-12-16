@@ -599,9 +599,9 @@ impl Compiler {
     }
 
     /// What the content of e (an xsl:source-document) applies templates to, if it is a shell run on the document
-    /// node: wrappers (literal result elements, xsl:element) around one xsl:apply-templates with no parameters and
-    /// no sort, to the document node's children, the document node itself (select=".") or the elements a
-    /// child_path selects, and all else decided by the document node alone. The xsl:apply-templates may be inside
+    /// node: wrappers (literal result elements, xsl:element) around one xsl:apply-templates with no sort, to the
+    /// document node's children (no select, or node()), the document node itself (".", "/" or self::node()) or the
+    /// elements a child_path selects, and all else decided by the document node alone. The xsl:apply-templates may be inside
     /// an xsl:choose or xsl:if whose tests the document node alone decides (chosen_shell), one in each branch that
     /// has one, all applying to the same.
     pub(super) fn document_shell(&self, e: u32) -> Option<Applied> {
@@ -611,10 +611,13 @@ impl Compiler {
             if s.name(c).1 != "apply-templates" || !s.document_params(c) {
                 return None;
             }
-            match s.attribute(c, "select").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
-                None => Some(Applied::Children),
-                Some(".") => Some(Applied::Itself),
-                Some(v) => child_path(&*parse_xpath(v).ok()?).map(Applied::Path),
+            let Some(select) = s.attribute(c, "select") else {
+                return Some(Applied::Children);
+            };
+            match select.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>().as_str() {
+                "node()" | "child::node()" => Some(Applied::Children),
+                "." | "/" | "self::node()" => Some(Applied::Itself),
+                _ => child_path(&*parse_xpath(select).ok()?).map(Applied::Path),
             }
         }, Some(&same))
     }

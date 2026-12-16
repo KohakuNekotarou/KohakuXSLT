@@ -62,6 +62,11 @@ fn shells_wrap_the_children_as_they_are_read() {
     let root = format!("{rules}<xsl:template match='/'><out><xsl:apply-templates/><end/></out></xsl:template>");
     assert_eq!(both(&root, "<xsl:apply-templates select='.'/>", DOC), (format!("<out>{expected}<end/></out>"), true));
     assert_eq!(both(rules, "<xsl:apply-templates select='.'/>", DOC), (expected.to_owned(), true));
+    // The same written otherwise.
+    for apply in ["<xsl:apply-templates select='node()'/>", "<xsl:apply-templates select=' child::node( ) '/>", "<xsl:apply-templates select='/'/>", "<xsl:apply-templates select='self::node()'/>"] {
+        assert_eq!(both(rules, apply, DOC), (expected.to_owned(), true), "{apply}");
+    }
+    assert_eq!(both(&root, "<xsl:apply-templates select='/'/>", DOC), (format!("<out>{expected}<end/></out>"), true));
 }
 
 #[test]
