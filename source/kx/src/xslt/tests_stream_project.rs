@@ -352,6 +352,30 @@ fn what_is_taken_from_an_ancestor_is_only_what_it_holds() {
 }
 
 #[test]
+fn streamed_and_whole_agree_on_paths_that_go_up_and_down() {
+    // Every streamed shape must give what the whole document gives, whether it streams or not (read_with asserts
+    // it): paths up from what is selected, then down, to attributes or into functions, used in several ways.
+    let doc = "<doc a='1' t='top'>lead<sec n='1'>s1<item id='i1'>one</item><item id='i2'><b k='x'>two</b>tail</item></sec><other o='o'>oo</other><sec n='2'><item id='i3'/><note><item id='i4'>four<b k='y'>bb</b></item></note></sec>end</doc>";
+    let ups = ["", "/..", "/ancestor::*", "/ancestor::sec", "/ancestor-or-self::*", "/../..", "/ancestor::*[@n]", "/ancestor::*[1]"];
+    let tails = ["", "/@*", "/data(@*)", "/string()", "/string(.)", "/name()", "/(.)", "/node()", "/text()", "/(.)/string()", "/(@*, .)", "/self::sec/string()"];
+    let uses = ["{X}", "count({X})", "exists(({X})[. = 's1onetwotail'])", "count({X}[. = 's1onetwotail'])", "string-join(({X}) ! string(), ',')", "head({X}) ! name()"];
+    for up in ups {
+        for tail in tails {
+            for using in uses {
+                let at_doc = using.replace("{X}", &format!("//b{up}{tail}"));
+                let at_item = using.replace("{X}", &format!("b{up}{tail}"));
+                for content in [
+                    format!("<xsl:value-of select=\"{at_doc}\" separator='|'/>"),
+                    format!("<xsl:for-each select='//item'><v><xsl:value-of select=\"{at_item}\" separator='|'/></v></xsl:for-each>"),
+                ] {
+                    read_with("", &content, doc);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_for_each_group_over_a_path_down_groups_the_items_as_they_are_read() {
     for (content, expected) in [
         (
