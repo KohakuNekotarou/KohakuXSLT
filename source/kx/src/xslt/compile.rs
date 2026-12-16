@@ -1794,7 +1794,7 @@ impl Compiler {
         if groupings > 1 || (groupings == 1 && sequences > 0) {
             return Err(content());
         }
-        Ok(Instr::Block(self.body(e)?))
+        Ok(Instr::Fork(self.body(e)?))
     }
 
     /// A literal result element (section 11.1): its name, the namespace nodes it copies (those in scope but the

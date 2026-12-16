@@ -876,6 +876,9 @@ impl Transformer {
                 }
                 Instr::Evaluate(evaluate) => self.evaluate_instruction(evaluate, ctx, out)?,
                 Instr::Block(body) => self.body(body, ctx, out)?,
+                // A streamed xsl:source-document's: its branches are run as the stream is read.
+                Instr::Fork(..) if ctx.state.is_hole(instruction) => out.hole()?,
+                Instr::Fork(body) => self.body(body, ctx, out)?,
                 Instr::Element { name, namespaces, attributes, sets, inherit, body } => {
                     out.start_element(name, namespaces)?;
                     if !inherit {
@@ -1074,6 +1077,7 @@ impl Transformer {
             | Instr::CallTemplate { .. }
             | Instr::Evaluate(_)
             | Instr::Block(_)
+            | Instr::Fork(_)
             | Instr::Element { .. } => self.body(std::slice::from_ref(instruction), ctx, out)?,
         }
         Ok(())

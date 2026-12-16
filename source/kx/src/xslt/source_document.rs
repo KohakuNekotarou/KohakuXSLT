@@ -18,7 +18,7 @@ use super::eval::{Ctx, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
 use super::stream_modes::{Applied, hole_of, hole_where};
-use super::stream_project::{Fold, Projection, StreamEach};
+use super::stream_project::{BranchPlan, Fold, FoldSite, Projection, StreamEach, StreamFork};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
@@ -40,6 +40,8 @@ thread_local! {
     pub(super) static EACHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has read as a stream, folding the content's aggregates (stream_project).
     pub(super) static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many documents this thread has read as a stream, the branches of an xsl:fork run (stream_project).
+    pub(super) static FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has read as a stream into a projection (stream_project).
     pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -83,6 +85,8 @@ pub(crate) struct SourceDocumentC {
     each: Option<StreamEach>,
     /// Some when the document may be read as a stream, the content's aggregates folded as it is read.
     fold: Option<Fold>,
+    /// Some when the document may be read as a stream, the branches of an xsl:fork run as it is read.
+    fork: Option<StreamFork>,
     /// Some when the document may be read as a stream into a projection the content is evaluated on.
     projection: Option<Projection>,
 }
@@ -102,9 +106,25 @@ impl Compiler {
             self.learn_stream_calls();
         }
         let sites = if candidate { self.fold_sites(e) } else { None };
+        // Or the content is a shell around an xsl:fork whose branches are run as the stream is read, its folded
+        // branches as Fold's sites are.
+        let mut plans = if candidate && sites.is_none() { self.fork_plan(e) } else { None };
+        let fork_sites: Vec<FoldSite> = match &mut plans {
+            Some(plans) => plans
+                .iter_mut()
+                .filter_map(|p| match std::mem::replace(p, BranchPlan::Spine) {
+                    BranchPlan::Fold(site) => Some(site),
+                    other => {
+                        *p = other;
+                        None
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let watched = self.folds.len();
-        if let Some(sites) = &sites {
-            self.folds.extend(sites.iter().map(|site| (site.at(), 0)));
+        for site in sites.iter().flatten().chain(&fork_sites) {
+            self.folds.push((site.at(), 0));
         }
         let body = self.body(e);
         let sites = sites.filter(|_| body.is_ok());
@@ -112,14 +132,22 @@ impl Compiler {
             Some(sites) => self.fold(sites),
             None => None,
         };
+        // A folded branch is evaluated once the stream has ended, wherever it stands among the branches.
+        let folded = !fork_sites.is_empty();
+        let fork_fold = if !folded || body.is_err() { None } else { self.fold(fork_sites) };
+        let plans = plans.filter(|_| !folded || fork_fold.is_some());
         self.folds.truncate(watched);
         let body = body?;
         let burst = if candidate { self.burst(e, &body)? } else { None };
         let stream_apply = if candidate && burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
         let each = if candidate && burst.is_none() && stream_apply.is_none() && hole_where(&body, true, is_for_each).is_some() { self.stream_each(e) } else { None };
         let fold = fold.filter(|_| burst.is_none() && stream_apply.is_none() && each.is_none());
-        let projection = if candidate && burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() { self.projection(e)? } else { None };
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, each, fold, projection })))
+        let fork = match plans {
+            Some(plans) if burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() && hole_where(&body, true, is_fork).is_some() => self.stream_fork(plans, fork_fold),
+            _ => None,
+        };
+        let projection = if candidate && burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() && fork.is_none() { self.projection(e)? } else { None };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, each, fold, fork, projection })))
     }
 
     /// The Burst e's content is, if it is one.
@@ -183,6 +211,10 @@ impl Compiler {
             _ => false,
         })
     }
+}
+
+fn is_fork(instruction: &Instr) -> bool {
+    matches!(instruction, Instr::Fork(_))
 }
 
 fn is_for_each(instruction: &Instr) -> bool {
@@ -268,6 +300,23 @@ impl Transformer {
                 #[cfg(test)]
                 EACHES.with(|n| n.set(n.get() + 1));
                 s.stream_each(cursor, &sd.body, hole, each, ctx, out, unreadable)
+            });
+        }
+        if let Some(fork) = &sd.fork
+            && self.fork_streams(fork)
+            && fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+            && let Some(hole) = hole_where(&sd.body, true, is_fork)
+        {
+            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
+                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+                    Some(StreamStep::StartDocument) => {}
+                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+                }
+                #[cfg(test)]
+                FORKS.with(|n| n.set(n.get() + 1));
+                s.stream_fork(cursor, &sd.body, hole, fork, ctx, out, unreadable)
             });
         }
         if let Some(fold) = &sd.fold

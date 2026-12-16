@@ -310,6 +310,9 @@ pub(crate) enum Instr {
     /// A sequence constructor evaluated where it stands: an xsl:sequence's content (section 11.6), or the xsl:fallback
     /// children of an instruction this processor does not have (sections 3.10, 24.2.3).
     Block(Body),
+    /// xsl:fork (section 16.1): its branches evaluated in turn; Fork and not Block so that a streamed
+    /// xsl:source-document can find it (stream_project::StreamFork).
+    Fork(Body),
     /// An extension instruction this processor does not have, without xsl:fallback (its name): XTDE1450 when evaluated.
     Unavailable(String),
     /// A dynamic error when evaluated (an element of backwards compatible behavior, XTDE0160).

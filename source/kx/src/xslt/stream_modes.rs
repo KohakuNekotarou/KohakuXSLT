@@ -413,7 +413,7 @@ impl Compiler {
         match local {
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
-            "apply-templates" | "for-each" | "iterate" | "for-each-group" => hole(self, c),
+            "apply-templates" | "for-each" | "iterate" | "for-each-group" | "fork" => hole(self, c),
             _ => None,
         }
     }
@@ -509,14 +509,23 @@ pub(super) enum Event {
 }
 
 pub(super) struct Split<'o> {
-    out: &'o mut dyn Out,
+    /// None for one that holds back all it is given (Split::held).
+    out: Option<&'o mut dyn Out>,
+    /// Whether the output marks results (Out::keeps_marks), for one with no out.
+    marks: bool,
     /// Some once the hole has been reached.
     tail: Option<Vec<Event>>,
 }
 
 impl<'o> Split<'o> {
     pub(super) fn new(out: &'o mut dyn Out) -> Self {
-        Split { out, tail: None }
+        Split { out: Some(out), marks: false, tail: None }
+    }
+
+    /// One that holds back all it is given (an xsl:fork branch's result, written once the branches before it have
+    /// been), for an output that marks results or not.
+    pub(super) fn held(marks: bool) -> Split<'static> {
+        Split { out: None, marks, tail: Some(Vec::new()) }
     }
 
     /// What was held back after the hole, if it was reached.
@@ -525,12 +534,13 @@ impl<'o> Split<'o> {
     }
 
     fn hold(&mut self, event: Event, write: impl FnOnce(&mut dyn Out) -> R) -> R {
-        match &mut self.tail {
-            Some(tail) => {
+        match (&mut self.tail, &mut self.out) {
+            (Some(tail), _) => {
                 tail.push(event);
                 Ok(())
             }
-            None => write(self.out),
+            (None, Some(out)) => write(&mut **out),
+            (None, None) => Ok(()),
         }
     }
 }
@@ -572,7 +582,7 @@ impl Out for Split<'_> {
         self.hold(Event::Unescaped(text.to_owned()), |o| o.text_unescaped(text))
     }
     fn keeps_marks(&self) -> bool {
-        self.out.keeps_marks()
+        self.out.as_ref().map_or(self.marks, |o| o.keeps_marks())
     }
     fn comment(&mut self, text: &str) -> R {
         self.hold(Event::Comment(text.to_owned()), |o| o.comment(text))
@@ -584,9 +594,10 @@ impl Out for Split<'_> {
         self.hold(Event::Namespace(prefix.to_owned(), uri.to_owned()), |o| o.namespace(prefix, uri))
     }
     fn no_inherit(&mut self) {
-        match &mut self.tail {
-            Some(tail) => tail.push(Event::NoInherit),
-            None => self.out.no_inherit(),
+        match (&mut self.tail, &mut self.out) {
+            (Some(tail), _) => tail.push(Event::NoInherit),
+            (None, Some(out)) => out.no_inherit(),
+            (None, None) => {}
         }
     }
     fn item(&mut self, item: &Item) -> R {
@@ -596,9 +607,10 @@ impl Out for Split<'_> {
         self.hold(Event::Copy(node.clone(), copy_namespaces), |o| o.copy(node, copy_namespaces))
     }
     fn copy_bases(&mut self, of: &dyn Fn() -> Option<String>, instruction: &str) {
-        match &mut self.tail {
-            Some(tail) => tail.push(Event::Bases(of(), instruction.to_owned())),
-            None => self.out.copy_bases(of, instruction),
+        match (&mut self.tail, &mut self.out) {
+            (Some(tail), _) => tail.push(Event::Bases(of(), instruction.to_owned())),
+            (None, Some(out)) => out.copy_bases(of, instruction),
+            (None, None) => {}
         }
     }
     fn hole(&mut self) -> R {
@@ -667,7 +679,7 @@ impl Transformer {
                 let saved = (ctx.mode, ctx.rule);
                 (ctx.mode, ctx.rule) = (mode, Some((mode, place)));
                 let before = ctx.state.set_hole(Some(hole));
-                let mut split = Split { out: &mut *out, tail: None };
+                let mut split = Split::new(&mut *out);
                 let result = self.invoke(template, &[], tunnel.clone(), ctx, &mut split);
                 ctx.state.restore_hole(before);
                 (ctx.mode, ctx.rule) = saved;
@@ -714,7 +726,7 @@ impl Transformer {
         let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
         let before = ctx.state.set_hole(Some(hole));
-        let mut split = Split { out: &mut *out, tail: None };
+        let mut split = Split::new(&mut *out);
         let result = self.body(body, ctx, &mut split);
         ctx.state.restore_hole(before);
         result?;

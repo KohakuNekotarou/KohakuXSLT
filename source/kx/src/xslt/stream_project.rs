@@ -78,7 +78,7 @@ const PLAIN: &[&str] = &[
 ];
 
 /// A projection path, as text to compile, and the local name its last step selects, when its test names one.
-struct Target {
+pub(super) struct Target {
     text: String,
     local: Option<String>,
 }
@@ -402,6 +402,23 @@ impl FoldSite {
     }
 }
 
+impl Fold {
+    /// Each call's value before any item is folded.
+    fn start(&self) -> Vec<Folding> {
+        self.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new() }).collect()
+    }
+
+    /// Whether an element whose start the context item's spine ends with is one a call's path selects in.
+    fn matches(&self, s: &Transformer, ctx: &mut Ctx<'_>) -> Result<bool, XPathError> {
+        for call in &self.calls {
+            if !s.eval(&call.matcher, ctx)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 const FN: &str = "Q{http://www.w3.org/2005/xpath-functions}";
 
 impl Compiler {
@@ -569,7 +586,7 @@ impl Transformer {
     /// with its select's address, and a document node with nothing in it.
     pub(super) fn fold_stream(&self, cursor: &mut StreamCursor<'_>, fold: &Fold, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(Arc<Document>, Vec<Folded>), XPathError> {
         let empty = Projector::new(cursor);
-        let mut folding: Vec<Folding> = fold.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new() }).collect();
+        let mut folding = fold.start();
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             ctx.dc.tick()?;
             if step != StreamStep::StartElement {
@@ -582,29 +599,35 @@ impl Transformer {
             }
             let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
-            let mut matched = false;
-            for call in &fold.calls {
-                if !self.eval(&call.matcher, ctx)?.is_empty() {
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
+            if !fold.matches(self, ctx)? {
                 continue;
             }
             let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
             let window = ctx.dc.filtered(cut.doc);
-            for (call, f) in fold.calls.iter().zip(folding.iter_mut()) {
-                if f.failed.is_none()
-                    && let Err(e) = self.fold_cut(call, f, &window, ctx)
-                {
-                    if e.from_global {
-                        return Err(e);
-                    }
-                    f.failed = Some(e);
+            self.fold_window(fold, &mut folding, &window, ctx)?;
+        }
+        let values = self.fold_values(fold, folding, ctx)?;
+        Ok((Arc::new(empty.finish()), values))
+    }
+
+    /// Folds into folding the items fold's calls' paths select in window (a cut); an error a call raises is kept, to
+    /// be raised where its instruction is evaluated.
+    fn fold_window(&self, fold: &Fold, folding: &mut [Folding], window: &Arc<Document>, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
+        for (call, f) in fold.calls.iter().zip(folding.iter_mut()) {
+            if f.failed.is_none()
+                && let Err(e) = self.fold_cut(call, f, window, ctx)
+            {
+                if e.from_global {
+                    return Err(e);
                 }
+                f.failed = Some(e);
             }
         }
+        Ok(())
+    }
+
+    /// The values of fold's calls once the stream has ended, each with its select's address.
+    fn fold_values(&self, fold: &Fold, folding: Vec<Folding>, ctx: &mut Ctx<'_>) -> Result<Vec<Folded>, XPathError> {
         let mut values = Vec::new();
         for (call, f) in fold.calls.iter().zip(folding) {
             if let Some(e) = f.failed {
@@ -634,7 +657,7 @@ impl Transformer {
             };
             values.push((call.select, Ok(value)));
         }
-        Ok((Arc::new(empty.finish()), values))
+        Ok(values)
     }
 
     /// Folds into f the items call's path selects in window (a cut).
@@ -684,7 +707,7 @@ impl Compiler {
     /// The StreamEach e's content (an xsl:source-document's) is, if it is one.
     pub(super) fn stream_each(&mut self, e: u32) -> Option<StreamEach> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
-        let (at, target) = self.shell_content(&content, true, &|s, c| s.each_hole(c).map(|t| (c, t)))?;
+        let (at, target) = self.shell_content(&content, true, &|s, c| s.each_hole(c, false).map(|t| (c, t)))?;
         let matcher = self.xpath(at, &target.text).ok()?;
         Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at) })
     }
@@ -696,7 +719,10 @@ impl Compiler {
     /// motionless pattern (decided on a cut as on the document); its group-adjacent key stays within the item; a group
     /// holds items of several cuts, so nothing in its content goes up from a node (each cut has its own copies of
     /// the ancestors).
-    fn each_hole(&self, c: u32) -> Option<Target> {
+    ///
+    /// In an xsl:fork (in_fork), an xsl:for-each-group may also group by a key that stays within the item, and sort
+    /// its groups: its population is then held, an item's cut each, and grouped once the stream has ended.
+    fn each_hole(&self, c: u32, in_fork: bool) -> Option<Target> {
         let (iterate, group) = match self.name(c) {
             (XSLT_NAMESPACE, "for-each") => (false, false),
             (XSLT_NAMESPACE, "iterate") => (true, false),
@@ -704,7 +730,8 @@ impl Compiler {
             _ => return None,
         };
         if group {
-            let fine = match (self.attribute(c, "group-adjacent"), self.attribute(c, "group-starting-with"), self.attribute(c, "group-ending-with")) {
+            let by = self.attribute(c, "group-by").filter(|_| in_fork);
+            let fine = match (self.attribute(c, "group-adjacent").or(by), self.attribute(c, "group-starting-with"), self.attribute(c, "group-ending-with")) {
                 (Some(key), None, None) => parse_xpath(key).is_ok_and(|ast| within(&ast, Reach::Snapshot, false)),
                 (None, Some(pattern), None) | (None, None, Some(pattern)) => motionless_pattern(pattern),
                 _ => false,
@@ -727,7 +754,7 @@ impl Compiler {
         let target = folding_path(&*parse_xpath(self.attribute(c, "select")?).ok()?)?;
         let mut found = Vec::new();
         for child in self.children(c) {
-            if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "sort") {
+            if self.doc.kind_of(child) == NodeKind::Element && self.name(child) == (XSLT_NAMESPACE, "sort") && !(group && in_fork) {
                 return None;
             }
             if iterate && self.doc.kind_of(child) == NodeKind::Element {
@@ -1079,6 +1106,351 @@ impl Transformer {
                 if !work(self, item, position, ctx)? {
                     return Ok(());
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+// --- Fork (an xsl:fork's branches run on one reading of the stream) ---
+
+/// A branch of the xsl:fork a StreamFork's content is a shell around, as found before the content is compiled: run
+/// as the stream is read (an xsl:for-each, xsl:iterate or xsl:for-each-group each_hole takes, written at, its select
+/// that path), its value folded (an xsl:sequence whose select is a FoldSite), or decided by the document node alone.
+pub(super) enum BranchPlan {
+    Run { at: u32, target: Target },
+    Fold(FoldSite),
+    Spine,
+}
+
+/// Content that is a shell around one xsl:fork whose branches are each an xsl:for-each-group, an xsl:sequence holding
+/// one xsl:for-each, xsl:iterate or xsl:for-each-group, as a StreamEach's hole may be (each_hole, in an xsl:fork), an
+/// xsl:sequence whose select is a folded call (FoldSite), or one decided by the document node alone; one at least is
+/// run. The stream is read once; each element a run branch's matcher or a folded call's matcher selects is cut from
+/// it with all under it and its ancestors, and every run branch's select evaluated on the cut (as StreamEach's), its
+/// items given to it in document order, and every folded call's path likewise (as Fold's). A for-each-group that
+/// groups by key or sorts has its population held: every element cut is kept in one projection too (as a
+/// Projection's are), and its select evaluated on that once the stream has ended.
+///
+/// The branches' results are written in their order: the first branch's as it is made when it is run, the others'
+/// held until the branches before them are done (section 16.1: the result is as if the branches were evaluated in
+/// turn). The branches not run are evaluated once the stream has ended, the folded ones given their values.
+pub(crate) struct StreamFork {
+    /// Whether each branch, in its order, is run as the stream is read.
+    runs: Vec<bool>,
+    /// The run branches' matchers, in their order.
+    matchers: Vec<Expr>,
+    locals: Option<Vec<String>>,
+    fold: Option<Fold>,
+    /// Whether a run branch's content applies templates (Focus::Each).
+    applies: bool,
+}
+
+impl Compiler {
+    /// The branches of the xsl:fork e's content (an xsl:source-document's) is a shell around, if StreamFork may run it.
+    pub(super) fn fork_plan(&self, e: u32) -> Option<Vec<BranchPlan>> {
+        let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
+        self.shell_content(&content, true, &|s, c| s.fork_branches(c))
+    }
+
+    fn fork_branches(&self, c: u32) -> Option<Vec<BranchPlan>> {
+        if self.name(c) != (XSLT_NAMESPACE, "fork") {
+            return None;
+        }
+        let mut plans = Vec::new();
+        for x in self.children(c) {
+            if self.blank(x) {
+                continue;
+            }
+            if self.doc.kind_of(x) != NodeKind::Element {
+                return None;
+            }
+            match self.name(x) {
+                (XSLT_NAMESPACE, "fallback") => {}
+                (XSLT_NAMESPACE, "for-each-group") => plans.push(BranchPlan::Run { at: x, target: self.each_hole(x, true)? }),
+                (XSLT_NAMESPACE, "sequence") => {
+                    let inner: Vec<u32> = self.children(x).into_iter().filter(|&y| !self.blank(y) && !(self.doc.kind_of(y) == NodeKind::Element && self.name(y) == (XSLT_NAMESPACE, "fallback"))).collect();
+                    let held = match inner[..] {
+                        [one] if self.attribute(x, "select").is_none() && self.doc.kind_of(one) == NodeKind::Element && matches!(self.name(one), (XSLT_NAMESPACE, "for-each" | "iterate" | "for-each-group")) => Some(one),
+                        _ => None,
+                    };
+                    if let Some(one) = held {
+                        plans.push(BranchPlan::Run { at: one, target: self.each_hole(one, true)? });
+                    } else if let Some(site) = self.fold_site(x) {
+                        plans.push(BranchPlan::Fold(site));
+                    } else if self.node_within(x, Reach::Spine) {
+                        plans.push(BranchPlan::Spine);
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        plans.iter().any(|p| matches!(p, BranchPlan::Run { .. })).then_some(plans)
+    }
+
+    /// The StreamFork of a fork_plan, once the content is compiled (fold, the Fold of its folded branches, if it has
+    /// any).
+    pub(super) fn stream_fork(&mut self, plans: Vec<BranchPlan>, fold: Option<Fold>) -> Option<StreamFork> {
+        let mut runs = Vec::new();
+        let mut matchers = Vec::new();
+        let mut locals = Some(Vec::new());
+        let mut applies = false;
+        let add = |locals: &mut Option<Vec<String>>, local: Option<&String>| match (locals.as_mut(), local) {
+            (Some(list), Some(l)) if !list.contains(l) => list.push(l.clone()),
+            (_, Some(_)) => {}
+            (_, None) => *locals = None,
+        };
+        for plan in plans {
+            match plan {
+                BranchPlan::Run { at, target } => {
+                    runs.push(true);
+                    matchers.push(self.xpath(at, &target.text).ok()?);
+                    add(&mut locals, target.local.as_ref());
+                    applies |= self.applies_under(at);
+                }
+                BranchPlan::Fold(_) | BranchPlan::Spine => runs.push(false),
+            }
+        }
+        if let Some(fold) = &fold {
+            match (&fold.locals, &mut locals) {
+                (Some(more), Some(_)) => more.iter().for_each(|l| add(&mut locals, Some(l))),
+                _ => locals = None,
+            }
+        }
+        Some(StreamFork { runs, matchers, locals, fold, applies })
+    }
+}
+
+/// A run branch as the stream is read.
+enum Running<'b> {
+    /// An xsl:for-each's or xsl:iterate's content, run on each item; done once an xsl:break has been evaluated.
+    Each { select: &'b Expr, content: &'b Body, iterate: Option<&'b super::iterate::IterateC>, position: usize, done: bool },
+    /// An xsl:for-each-group whose groups are made as the items come.
+    Group { g: &'b super::group::ForEachGroup, gs: super::group::GroupStream, position: usize },
+    /// An xsl:for-each-group whose population is held until the stream has ended: its select is evaluated then, on
+    /// the projection of the elements cut (StreamCursor::cut_kept).
+    Held { g: &'b super::group::ForEachGroup },
+}
+
+impl Running<'_> {
+    fn select(&self) -> &Expr {
+        match self {
+            Running::Each { select, .. } => select,
+            Running::Group { g, .. } | Running::Held { g, .. } => &g.select,
+        }
+    }
+
+    fn done(&self) -> bool {
+        matches!(self, Running::Each { done: true, .. })
+    }
+}
+
+/// The instruction a run branch runs: the xsl:for-each-group it is, or the one instruction of its xsl:sequence's content.
+fn run_hole(branch: &Instr) -> Option<&Instr> {
+    let is = |i: &Instr| matches!(i, Instr::ForEach { .. } | Instr::Iterate(..) | Instr::ForEachGroup(..));
+    match branch {
+        Instr::ForEachGroup(..) => Some(branch),
+        Instr::Block(body) => match body.iter().filter(|i| !matches!(i, Instr::At(..))).collect::<Vec<_>>()[..] {
+            [one] if is(one) => Some(one),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl Transformer {
+    /// Whether a StreamFork may be run as the document is read (as each_streams).
+    pub(super) fn fork_streams(&self, fork: &StreamFork) -> bool {
+        !fork.applies || (0..self.stylesheet.modes.len()).all(|m| self.streamable_mode(m))
+    }
+
+    /// A StreamFork's content (body, a shell around hole, an xsl:fork) run as the stream the cursor reads is read
+    /// (its document's start the last step).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stream_fork(&self, cursor: &mut StreamCursor<'_>, body: &Body, hole: &Instr, fork: &StreamFork, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
+        let Instr::Fork(branches) = hole else {
+            return Err(XPathError::new("XPST0003", "the hole of a streamed xsl:source-document is not xsl:fork"));
+        };
+        let branches: Vec<&Instr> = branches.iter().filter(|i| !matches!(i, Instr::At(..))).collect();
+        if branches.len() != fork.runs.len() {
+            return Err(XPathError::new("FOER0000", "a streamed xsl:fork has other branches than were found"));
+        }
+        let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document.clone())), 1, 1);
+        let mut split = Split::new(&mut *out);
+        let before = ctx.state.set_hole(Some(hole));
+        let result = self.body(body, ctx, &mut split);
+        ctx.state.restore_hole(before);
+        result?;
+        let Some(tail) = split.into_tail() else {
+            return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:fork"));
+        };
+        // The run branches, each with its place among the branches.
+        let mut running: Vec<(usize, Running<'_>)> = Vec::new();
+        for (k, branch) in branches.iter().enumerate() {
+            if !fork.runs[k] {
+                continue;
+            }
+            let run = match run_hole(branch) {
+                Some(Instr::ForEach { select, body, .. }) => Running::Each { select, content: body, iterate: None, position: 0, done: false },
+                Some(Instr::Iterate(it)) => {
+                    // The parameters' default values, at the document node (where the xsl:iterate is).
+                    for p in &it.params {
+                        let v = self.value(&p.value, ctx, "XTTE0600")?;
+                        ctx.frame[p.slot] = v;
+                    }
+                    Running::Each { select: &it.select, content: &it.body, iterate: Some(&**it), position: 0, done: false }
+                }
+                Some(Instr::ForEachGroup(g)) if g.needs_population() => Running::Held { g },
+                Some(Instr::ForEachGroup(g)) => Running::Group { g, gs: self.group_stream(g, ctx)?, position: 0 },
+                _ => return Err(XPathError::new("FOER0000", "a streamed xsl:fork branch is not the instruction that was found")),
+            };
+            running.push((k, run));
+        }
+        // The first branch's result is written as it is made when it is run; the others' are held.
+        let direct = fork.runs.first() == Some(&true);
+        let marks = out.keeps_marks();
+        let mut held: Vec<Split<'static>> = branches.iter().map(|_| Split::held(marks)).collect();
+        let mut folding = fork.fold.as_ref().map(|f| f.start());
+        // Every element cut is kept in one projection too when a branch's population is held.
+        let mut projector = running.iter().any(|(_, r)| matches!(r, Running::Held { .. })).then(|| Projector::new(cursor));
+        let breaking = std::mem::replace(&mut ctx.breaking, false);
+        let read = self.fork_read(cursor, fork, &mut running, &mut folding, &mut projector, direct, out, &mut held, ctx, unreadable);
+        ctx.breaking = breaking;
+        read?;
+        let projection = projector.map(|p| ctx.dc.filtered(Arc::new(p.finish())));
+        for (k, run) in &mut running {
+            let o: &mut dyn Out = if direct && *k == 0 { &mut *out } else { &mut held[*k] };
+            match run {
+                Running::Each { iterate: Some(it), done: false, .. } => {
+                    if let Some(ending) = &it.on_completion {
+                        (ctx.item, ctx.position, ctx.size) = (None, 0, 0);
+                        self.ending(ending, ctx, o)?;
+                    }
+                }
+                Running::Each { .. } => {}
+                Running::Group { g, gs, .. } => self.group_end(g, gs, ctx, o)?,
+                Running::Held { g } => {
+                    let Some(projection) = &projection else {
+                        return Err(XPathError::new("FOER0000", "a streamed xsl:fork held a population without a projection"));
+                    };
+                    // The elements its select's steps select are kept, each with all under it and its ancestors,
+                    // as a Projection's are: the select gives on it the items it gives on the document.
+                    (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(projection))), 1, 1);
+                    let population = self.eval(&g.select, ctx)?;
+                    (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document.clone())), 1, 1);
+                    self.for_each_held_group(g, population, ctx, o)?;
+                }
+            }
+        }
+        let values = match (&fork.fold, folding) {
+            (Some(fold), Some(folding)) => self.fold_values(fold, folding, ctx)?,
+            _ => Vec::new(),
+        };
+        let before = ctx.state.set_folds(values);
+        let mut rest = Ok(());
+        for (k, branch) in branches.iter().enumerate() {
+            if fork.runs[k] {
+                continue;
+            }
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document.clone())), 1, 1);
+            rest = self.body(std::slice::from_ref(*branch), ctx, &mut held[k]);
+            if rest.is_err() {
+                break;
+            }
+        }
+        ctx.state.set_folds(before);
+        rest?;
+        for (k, h) in held.into_iter().enumerate() {
+            if direct && k == 0 {
+                continue;
+            }
+            replay(h.into_tail().unwrap_or_default(), out)?;
+        }
+        replay(tail, out)
+    }
+
+    /// The stream read to its end, each run branch given the items its select gives, as StreamEach's are, and the
+    /// folded calls their items.
+    #[allow(clippy::too_many_arguments)]
+    fn fork_read(&self, cursor: &mut StreamCursor<'_>, fork: &StreamFork, running: &mut [(usize, Running<'_>)], folding: &mut Option<Vec<Folding>>, projector: &mut Option<Projector>, direct: bool, out: &mut dyn Out, held: &mut [Split<'static>], ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
+        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            ctx.dc.tick()?;
+            if step == StreamStep::EndElement
+                && let Some(p) = projector.as_mut()
+            {
+                p.ended(cursor);
+            }
+            if step != StreamStep::StartElement {
+                continue;
+            }
+            if let Some(locals) = &fork.locals
+                && !cursor.local_name().is_some_and(|l| locals.iter().any(|x| x == l))
+            {
+                continue;
+            }
+            if folding.is_none() && running.iter().all(|(_, r)| r.done()) {
+                // Every branch has broken off: the rest of the document is read, unprocessed (an error if not
+                // well-formed, as read whole).
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            let mut matched = false;
+            for ((_, run), matcher) in running.iter().zip(&fork.matchers) {
+                if !run.done() && !self.eval(matcher, ctx)?.is_empty() {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched
+                && let (Some(fold), Some(_)) = (&fork.fold, &folding)
+            {
+                matched = fold.matches(self, ctx)?;
+            }
+            if !matched {
+                continue;
+            }
+            let (cut, _) = match projector.as_mut() {
+                Some(p) => cursor.cut_kept(p),
+                None => cursor.cut(true),
+            }
+            .map_err(|e| unreadable(e.describe()))?;
+            let window = ctx.dc.filtered(cut.doc);
+            for (k, run) in running.iter_mut() {
+                if run.done() || matches!(run, Running::Held { .. }) {
+                    continue;
+                }
+                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
+                let items = self.eval(run.select(), ctx)?;
+                let o: &mut dyn Out = if direct && *k == 0 { &mut *out } else { &mut held[*k] };
+                for item in items {
+                    match run {
+                        Running::Each { content, position, done, .. } => {
+                            *position += 1;
+                            // last() is not asked for; the size is not known until the end.
+                            (ctx.item, ctx.position, ctx.size) = (Some(item), *position, 0);
+                            ctx.dc.tick()?;
+                            ctx.breaking = false;
+                            self.body(content, ctx, o)?;
+                            if ctx.breaking {
+                                ctx.breaking = false;
+                                *done = true;
+                                break;
+                            }
+                        }
+                        Running::Group { g, gs, position } => {
+                            *position += 1;
+                            self.group_item(g, gs, item, *position, ctx, o)?;
+                        }
+                        Running::Held { .. } => {}
+                    }
+                }
+            }
+            if let (Some(fold), Some(folding)) = (&fork.fold, folding.as_mut()) {
+                self.fold_window(fold, folding, &window, ctx)?;
             }
         }
         Ok(())

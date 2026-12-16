@@ -342,6 +342,22 @@ impl<'a> StreamCursor<'a> {
     /// for the document node). At an end step, what was under the element has been read already: the cut holds the
     /// element and its attributes alone.
     pub fn cut(&mut self, snapshot: bool) -> Result<(Cut, u32), XmlError> {
+        self.cut_into(snapshot, None)
+    }
+
+    /// As cut(true) at an element's start, the element also kept in projector, as Projector::keep keeps it: its
+    /// subtree is read once, into both.
+    pub fn cut_kept(&mut self, projector: &mut Projector) -> Result<(Cut, u32), XmlError> {
+        if self.last != Some(StreamStep::StartElement) {
+            return Err(unexpected("an element kept that has not just started"));
+        }
+        projector.open_ancestors(self);
+        let cut = self.cut_into(true, Some(&mut projector.b))?;
+        projector.b.end_element();
+        Ok(cut)
+    }
+
+    fn cut_into(&mut self, snapshot: bool, mut also: Option<&mut TreeBuilder>) -> Result<(Cut, u32), XmlError> {
         let step = self.last.clone().ok_or_else(|| unexpected("a cut asked for before the first step"))?;
         let mut b = self.builder();
         let mut serials = Vec::new();
@@ -382,11 +398,14 @@ impl<'a> StreamCursor<'a> {
                 start(&mut b, &e, &declared);
                 serials.push(e.serial);
                 if step == StreamStep::StartElement {
-                    self.read_subtree(&mut b, &mut serials)?;
+                    if let Some(also) = also.as_deref_mut() {
+                        start(also, &e, &e.declared);
+                    }
+                    self.read_subtree(&mut b, also, &mut serials)?;
                 }
                 b.end_element();
             }
-            StreamStep::StartDocument => self.read_subtree(&mut b, &mut serials)?,
+            StreamStep::StartDocument => self.read_subtree(&mut b, None, &mut serials)?,
             StreamStep::EndDocument => {}
         }
         b.flush();
@@ -395,9 +414,9 @@ impl<'a> StreamCursor<'a> {
         Ok((Cut { doc: Arc::new(doc), serials }, node))
     }
 
-    /// Reads the steps under the current node (an element just started, or the document) into b, to the node's end;
-    /// the cursor is left at that end.
-    fn read_subtree(&mut self, b: &mut TreeBuilder, serials: &mut Vec<u64>) -> Result<(), XmlError> {
+    /// Reads the steps under the current node (an element just started, or the document) into b (and also, if
+    /// given), to the node's end; the cursor is left at that end.
+    fn read_subtree(&mut self, b: &mut TreeBuilder, mut also: Option<&mut TreeBuilder>, serials: &mut Vec<u64>) -> Result<(), XmlError> {
         let mut inner = 0usize;
         loop {
             let step = self.next_step()?.ok_or_else(|| unexpected("the stream ended inside a node being cut"))?;
@@ -405,17 +424,26 @@ impl<'a> StreamCursor<'a> {
                 StreamStep::StartElement => {
                     let e = self.open.last().cloned().ok_or_else(|| unexpected("no element open"))?;
                     start(b, &e, &e.declared);
+                    if let Some(also) = also.as_deref_mut() {
+                        start(also, &e, &e.declared);
+                    }
                     serials.push(e.serial);
                     inner += 1;
                 }
                 StreamStep::EndElement if inner > 0 => {
                     b.end_element();
+                    if let Some(also) = also.as_deref_mut() {
+                        also.end_element();
+                    }
                     inner -= 1;
                 }
                 StreamStep::EndElement | StreamStep::EndDocument => return Ok(()),
                 StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction => {
                     if let Some((leaf, serial)) = &self.leaf {
                         add_leaf(b, leaf);
+                        if let Some(also) = also.as_deref_mut() {
+                            add_leaf(also, leaf);
+                        }
                         serials.push(*serial);
                     }
                 }
@@ -447,17 +475,22 @@ impl Projector {
         if cursor.last != Some(StreamStep::StartElement) {
             return Err(unexpected("an element kept that has not just started"));
         }
-        let own = cursor.open.len() - 1;
+        self.open_ancestors(cursor);
+        let e = cursor.open[cursor.open.len() - 1].clone();
+        start(&mut self.b, &e, &e.declared);
+        let mut serials = Vec::new();
+        cursor.read_subtree(&mut self.b, None, &mut serials)?;
+        self.b.end_element();
+        Ok(())
+    }
+
+    /// The ancestors of the element the cursor's last step started that are not yet in the tree started in it.
+    fn open_ancestors(&mut self, cursor: &StreamCursor<'_>) {
+        let own = cursor.open.len().saturating_sub(1);
         for e in &cursor.open[self.opened.min(own)..own] {
             start(&mut self.b, e, &e.declared);
         }
         self.opened = self.opened.max(own);
-        let e = cursor.open[own].clone();
-        start(&mut self.b, &e, &e.declared);
-        let mut serials = Vec::new();
-        cursor.read_subtree(&mut self.b, &mut serials)?;
-        self.b.end_element();
-        Ok(())
     }
 
     /// The cursor's last step ended an element: in the tree, it is ended too.

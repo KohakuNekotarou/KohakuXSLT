@@ -115,6 +115,13 @@ pub(crate) struct ForEachGroup {
     body: Body,
 }
 
+impl ForEachGroup {
+    /// Whether its population is grouped only once it is whole: it groups by key or sorts its groups.
+    pub(super) fn needs_population(&self) -> bool {
+        matches!(self.grouping, Grouping::By(_)) || !self.sort.is_empty()
+    }
+}
+
 /// Where a merge source's input sequences come from (section 15.3).
 enum Anchors {
     /// Neither for-each-item nor for-each-source: one, select in the focus of xsl:merge.
@@ -396,11 +403,17 @@ impl Transformer {
     /// or as the xsl:sort elements order them (section 14.3), the body evaluated for each with its initial item as the
     /// context item, its place in that order as the position, and the number of groups as the size.
     pub(super) fn for_each_group(&self, g: &ForEachGroup, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let population = self.eval(&g.select, ctx)?;
+        self.for_each_held_group(g, population, ctx, out)
+    }
+
+    /// An xsl:for-each-group whose population was held as a stream was read (stream_project::StreamFork): grouped and
+    /// processed as for_each_group does, once the stream has ended.
+    pub(super) fn for_each_held_group(&self, g: &ForEachGroup, population: Sequence, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let collation = match g.grouping {
             Grouping::By(_) | Grouping::Adjacent(_) => self.named_collation(&g.collation, &g.base_uri, &g.default_collation, "XTDE1110", ctx)?,
             Grouping::StartingWith(_) | Grouping::EndingWith(_) => Collation::codepoint(),
         };
-        let population = self.eval(&g.select, ctx)?;
         let groups = match &g.grouping {
             Grouping::By(by) => self.groups_by(&population, by, g.composite, &collation, ctx)?,
             Grouping::Adjacent(adjacent) => self.groups_adjacent(&population, adjacent, g.composite, &collation, ctx)?,

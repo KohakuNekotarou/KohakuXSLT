@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::source_document::{EACHES, FOLDS, PROJECTIONS};
+use super::source_document::{EACHES, FOLDS, FORKS, PROJECTIONS};
 use super::test_helpers::{XSL, run_xsl_dc};
 use crate::xml::{EntityResolver, Fetched};
 
@@ -32,19 +32,20 @@ enum Read {
     Projected,
     Folded,
     Each,
+    Fork,
 }
 
 /// The initial template's output (body in it, the stylesheet's other children declarations) with doc served at D,
 /// and how many documents were read into a projection and folded.
 fn run(declarations: &str, body: &str, doc: &str) -> (String, usize, usize, usize) {
     let xsl = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:p='urn:p' exclude-result-prefixes='p'>{declarations}<xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>");
-    let before = (PROJECTIONS.with(|n| n.get()), FOLDS.with(|n| n.get()), EACHES.with(|n| n.get()));
+    let before = (PROJECTIONS.with(|n| n.get()), FOLDS.with(|n| n.get()), EACHES.with(|n| n.get()) + 100 * FORKS.with(|n| n.get()));
     let out = run_xsl_dc(&xsl, None, |dc| {
         let mut resources = crate::xpath::resources::Resources::none();
         resources.resolver = Some(Arc::new(Served(HashMap::from([(D.to_owned(), doc.to_owned())]))));
         dc.resources = Arc::new(resources);
     });
-    (out, PROJECTIONS.with(|n| n.get()) - before.0, FOLDS.with(|n| n.get()) - before.1, EACHES.with(|n| n.get()) - before.2)
+    (out, PROJECTIONS.with(|n| n.get()) - before.0, FOLDS.with(|n| n.get()) - before.1, EACHES.with(|n| n.get()) + 100 * FORKS.with(|n| n.get()) - before.2)
 }
 
 /// content inside xsl:source-document href=D, streamed and not: the output, which must be the same both ways, and
@@ -59,6 +60,7 @@ fn read_with(declarations: &str, content: &str, doc: &str) -> (String, Read) {
         (1, 0, 0) => Read::Projected,
         (0, 1, 0) => Read::Folded,
         (0, 0, 1) => Read::Each,
+        (0, 0, 100) => Read::Fork,
         other => panic!("{other:?} for {content}"),
     };
     (streamed, read)
@@ -373,6 +375,30 @@ fn groups_within_a_streamed_group_and_forks_of_aggregates_are_streamed() {
     assert_eq!(read_with("", fork, DOC), ("4 2".to_owned(), Read::Folded));
     let projected = "<out><xsl:fork><xsl:sequence><a><xsl:value-of select='//item/@id'/></a></xsl:sequence><xsl:sequence select='count(doc/sec)'/></xsl:fork></out>";
     assert_eq!(read_with("", projected, DOC), ("<out><a>i1 i2 i3 i4</a>2</out>".to_owned(), Read::Projected));
+}
+
+#[test]
+fn forks_whose_branches_group_iterate_or_fold_are_run_on_one_reading() {
+    for (content, expected, read) in [
+        // One grouping by key: its population held, an item's cut each, and grouped at the end.
+        ("<xsl:fork><xsl:for-each-group select='//item' group-by='exists(node())'><xsl:sort select='current-grouping-key()'/><g k='{current-grouping-key()}'><xsl:value-of select='current-group()/@id'/></g></xsl:for-each-group></xsl:fork>", "<g k=\"false\">i3</g><g k=\"true\">i1 i2 i4</g>", Read::Fork),
+        // Branches written in their order, the first as it is made; a folded one and one of the spine alone.
+        ("<out><xsl:fork><xsl:sequence><xsl:for-each-group select='//item' group-adjacent='exists(b)'>[<xsl:value-of select='current-group()/@id'/>]</xsl:for-each-group></xsl:sequence><xsl:sequence select='count(//item)'/><xsl:sequence><xsl:for-each select='doc/sec'><s n='{@n}' c='{count(.//item)}'/></xsl:for-each></xsl:sequence><xsl:sequence select='\"end\"'/></xsl:fork></out>", "<out>[i1][i2][i3 i4]4<s n=\"1\" c=\"2\"/><s n=\"2\" c=\"2\"/>end</out>", Read::Fork),
+        // A group-by branch after a for-each: held, as every branch but the first.
+        ("<xsl:fork><xsl:sequence><xsl:for-each select='//sec'><xsl:value-of select='@n'/></xsl:for-each></xsl:sequence><xsl:sequence><xsl:for-each-group select='//item' group-by='string-length(@id)'><xsl:sort select='count(current-group())' order='descending'/>(<xsl:value-of select='current-grouping-key(), count(current-group())'/>)</xsl:for-each-group></xsl:sequence></xsl:fork>", "12(2 4)", Read::Fork),
+        // An iterate that breaks off while another branch goes on; its on-completion is not run.
+        ("<xsl:fork xmlns:xs='http://www.w3.org/2001/XMLSchema'><xsl:sequence><xsl:iterate select='//item'><xsl:param name='n' select='0' as='xs:integer'/><xsl:on-completion>done</xsl:on-completion><xsl:choose><xsl:when test='$n = 2'><xsl:break select='\"stop\"'/></xsl:when><xsl:otherwise><xsl:value-of select='@id'/><xsl:next-iteration><xsl:with-param name='n' select='$n + 1'/></xsl:next-iteration></xsl:otherwise></xsl:choose></xsl:iterate></xsl:sequence><xsl:sequence><xsl:iterate select='//sec'><xsl:on-completion>done</xsl:on-completion><xsl:value-of select='@n'/></xsl:iterate></xsl:sequence><xsl:sequence select='count(//note)'/></xsl:fork>", "i1i2stop12done1", Read::Fork),
+        // Groups that hold items whose nodes nest: the cuts are the outer sec's.
+        ("<xsl:fork><xsl:for-each-group select='//sec | //sec//item' group-by='name()'><xsl:value-of select='current-grouping-key(), count(current-group())'/>;</xsl:for-each-group></xsl:fork>", "sec 2;item 4;", Read::Whole),
+        ("<xsl:fork><xsl:sequence><xsl:for-each select='//sec'><xsl:value-of select='@n'/></xsl:for-each></xsl:sequence><xsl:sequence><xsl:for-each select='//item'><xsl:value-of select='@id'/></xsl:for-each></xsl:sequence></xsl:fork>", "12i1i2i3i4", Read::Fork),
+        // A group whose content goes up from its items: read whole.
+        ("<xsl:fork><xsl:for-each-group select='//item' group-by='@id'><xsl:value-of select='../@n'/></xsl:for-each-group></xsl:fork>", "112", Read::Whole),
+        // A branch the stream cannot give: read whole.
+        ("<xsl:fork><xsl:sequence select='//item[last()]/@id'/><xsl:for-each-group select='//item' group-by='1'>x</xsl:for-each-group></xsl:fork>", "XTSE0010", Read::Whole),
+        ("<xsl:fork><xsl:sequence><xsl:for-each select='//item'><xsl:value-of select='@id'/></xsl:for-each></xsl:sequence><xsl:sequence select='string-join(//sec/@n, \"-\")'/></xsl:fork>", "i1i2i3i41-2", Read::Projected),
+    ] {
+        assert_eq!(read_with("", content, DOC), (expected.to_owned(), read), "{content}");
+    }
 }
 
 #[test]
