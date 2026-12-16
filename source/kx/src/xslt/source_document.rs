@@ -44,6 +44,8 @@ thread_local! {
     pub(super) static FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many documents this thread has read as a stream into a projection (stream_project).
     pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes this thread has cut from a stream for templates applied in a streamable mode (stream_modes).
+    pub(super) static CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The shape of xsl:source-document streamable="yes" read as a stream: its content is one xsl:for-each, at

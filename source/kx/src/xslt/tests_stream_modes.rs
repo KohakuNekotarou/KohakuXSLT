@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::source_document::STREAM_APPLIES;
+use super::source_document::{CUTS, STREAM_APPLIES};
 use super::test_helpers::{XSL, run_xsl_dc};
 use crate::xml::{EntityResolver, Fetched};
 
@@ -292,6 +292,19 @@ fn the_content_may_pass_parameters_by_name_to_what_it_applies_to() {
     let passing = format!("{rules}<xsl:template match='doc' mode='t'><xsl:param name='a'/><xsl:apply-templates mode='t'><xsl:with-param name='a' select='concat($a, @a)'/></xsl:apply-templates></xsl:template>");
     let content = "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>";
     assert_eq!(both(&passing, content, DOC), ("(1 x1[i1 - -][i2 - -]){x1}(2 x1[i3 - -])".to_owned(), true));
+}
+
+#[test]
+fn the_built_in_deep_copy_rule_copies_as_the_document_is_read() {
+    let doc = "<doc xmlns:p='urn:p' a='1'><!--c--><sec n='1'>\n  <item id='i1' p:x='y'>one<?pi data?></item>\n  <item id='i2'><b>two</b> <q:c xmlns:q='urn:q'/></item></sec><other/><sec n='2'><item id='i3'/></sec></doc>";
+    let rules = "<xsl:mode on-no-match='deep-copy'/><xsl:template match='doc'><top>[<xsl:apply-templates/>]</top></xsl:template>";
+    let before = CUTS.with(|n| n.get());
+    let expected = "<top>[<!--c--><sec xmlns:p=\"urn:p\" n=\"1\">\n  <item id=\"i1\" p:x=\"y\">one<?pi data?></item>\n  <item id=\"i2\"><b>two</b> <q:c xmlns:q=\"urn:q\"/></item></sec><other xmlns:p=\"urn:p\"/><sec xmlns:p=\"urn:p\" n=\"2\"><item id=\"i3\"/></sec>]</top>";
+    assert_eq!(both(rules, AT, doc), (expected.to_owned(), true));
+    // Stripped whitespace is not copied; nothing was cut from the stream.
+    let stripped = format!("<xsl:strip-space elements='*'/>{rules}");
+    assert_eq!(both(&stripped, AT, doc), (expected.replace("\n  ", "").replace("</b> <", "</b><"), true));
+    assert_eq!(CUTS.with(|n| n.get()), before);
 }
 
 #[test]

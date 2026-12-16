@@ -1066,6 +1066,7 @@ impl Transformer {
                         s.apply_attributes(&spine, mode, &tunnel, ctx, out)?;
                         s.stream_children(cursor, mode, 0, ctx, out, unreadable)
                     }),
+                    OnNoMatch::DeepCopy if !document => self.stream_copy(cursor, &spine, ctx, out, unreadable),
                     OnNoMatch::DeepCopy | OnNoMatch::Fail => {
                         (ctx.mode, ctx.rule) = (ctx_mode, ctx_rule);
                         return self.stream_cut(cursor, mode, position, ctx, out, unreadable);
@@ -1214,9 +1215,64 @@ impl Transformer {
         Ok(n)
     }
 
+    /// The built-in deep-copy rule on the element whose start the cursor's last step read (spine), written as the
+    /// stream is read rather than from a cut: each element started, with its in-scope namespaces and attributes, as
+    /// its start tag is read, each leaf copied as it comes and each element ended at its end tag. Whitespace stripping
+    /// drops text as it would from a cut. The cursor is left at the element's end.
+    fn stream_copy(&self, cursor: &mut StreamCursor<'_>, spine: &NodeRef, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let base = self.stylesheet.base_uri.as_str();
+        let start = |node: &NodeRef, out: &mut dyn Out| -> Result<(), XPathError> {
+            super::eval::start_copy(node, true, base, out)?;
+            for attribute in attributes(node) {
+                if let Item::Node(a) = attribute {
+                    out.copy(&a, true)?;
+                }
+            }
+            Ok(())
+        };
+        start(spine, out)?;
+        let mut depth = 1usize;
+        loop {
+            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+                return Err(unreadable("the document ends inside an element".to_owned()));
+            };
+            ctx.dc.tick()?;
+            match step {
+                StreamStep::EndElement => {
+                    out.end_element()?;
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                StreamStep::EndDocument => return Err(unreadable("the document ends inside an element".to_owned())),
+                StreamStep::StartDocument => return Err(unreadable("a document starts inside a document".to_owned())),
+                StreamStep::StartElement => {
+                    let element = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+                    let result = start(&element, out);
+                    cursor.recycle(element);
+                    result?;
+                    depth += 1;
+                }
+                StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction => {
+                    let leaf = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+                    if step == StreamStep::Text && cursor.leaf_text().is_some_and(|t| t.chars().all(xmlchars::is_whitespace)) {
+                        let count = leaf.doc.node_count();
+                        if ctx.dc.filtered(leaf.doc.clone()).node_count() < count {
+                            continue;
+                        }
+                    }
+                    out.copy(&leaf, true)?;
+                }
+            }
+        }
+    }
+
     /// The current node (of a start step) cut from the stream with its ancestors and all under it, and templates
     /// applied to it in mode. Whitespace stripping removes text under the node alone: the node keeps its place.
     fn stream_cut(&self, cursor: &mut StreamCursor<'_>, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        #[cfg(test)]
+        super::source_document::CUTS.with(|n| n.set(n.get() + 1));
         let (cut, at) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
         let doc = ctx.dc.filtered(cut.doc);
         let (tunnel, passing) = (ctx.tunnel.clone(), ctx.passing.clone());

@@ -638,19 +638,7 @@ impl Transformer {
         };
         match node.kind() {
             NodeKind::Element => {
-                let name = OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() };
-                let namespaces: Vec<crate::xml::NamespaceDecl> = if copy_namespaces {
-                    let names = node.doc.names();
-                    crate::tree::in_scope_bindings(&node.doc, node.index)
-                        .iter()
-                        .map(|b| crate::xml::NamespaceDecl { prefix: names.prefix(b.prefix).to_owned(), uri: names.uri_text(b.uri).to_owned() })
-                        .filter(|d| d.prefix != "xml")
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                say_copy_bases(node, base, out);
-                out.start_element(&name, &namespaces)?;
+                start_copy(node, copy_namespaces, base, out)?;
                 content(self, ctx, out)?;
                 out.end_element()
             }
@@ -1091,6 +1079,23 @@ impl Transformer {
         }
         Ok(())
     }
+}
+
+/// The start of a copy of the element node (copy_item): its name and, with copy_namespaces, its in-scope namespaces.
+pub(super) fn start_copy(node: &NodeRef, copy_namespaces: bool, base: &str, out: &mut dyn Out) -> Result<(), XPathError> {
+    let name = OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() };
+    let namespaces: Vec<crate::xml::NamespaceDecl> = if copy_namespaces {
+        let names = node.doc.names();
+        crate::tree::in_scope_bindings(&node.doc, node.index)
+            .iter()
+            .map(|b| crate::xml::NamespaceDecl { prefix: names.prefix(b.prefix).to_owned(), uri: names.uri_text(b.uri).to_owned() })
+            .filter(|d| d.prefix != "xml")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    say_copy_bases(node, base, out);
+    out.start_element(&name, &namespaces)
 }
 
 /// Tells out the base URIs of the copy of node it is given next (Out::copy_bases): for a node that has one of its
