@@ -444,9 +444,12 @@ impl Compiler {
             }
             let fine = if xslt && a_uri.is_empty() {
                 match a_local {
-                    "select" | "test" | "group-by" | "group-adjacent" | "group-starting-with" | "group-ending-with" | "context-item" | "with-params" => {
+                    "select" | "group-by" | "group-adjacent" | "group-starting-with" | "group-ending-with" | "context-item" | "with-params" => {
                         parse_xpath(value).is_ok_and(|ast| within_calling(&ast, reach, false, &calls))
                     }
+                    // Taken by its effective boolean value: a node it gives (the item itself, an ancestor) is there or
+                    // not, and nothing in it is read.
+                    "test" => parse_xpath(value).is_ok_and(|ast| within_calling(&ast, reach, true, &calls)),
                     // An attribute value template, or plain text that holds no braces.
                     _ => avt(value),
                 }
@@ -561,7 +564,7 @@ impl Compiler {
             let tests_within = (first..first + self.doc.attribute_count_of(branch)).all(|a| {
                 let name = self.doc.attribute_name(a);
                 match (names.uri(name.fp), names.local(name.fp)) {
-                    ("", "test") => parse_xpath(self.doc.attribute_value(a)).is_ok_and(|ast| within(&ast, Reach::Spine, false)),
+                    ("", "test") => parse_xpath(self.doc.attribute_value(a)).is_ok_and(|ast| within(&ast, Reach::Spine, true)),
                     (u, _) => u == XSLT_NAMESPACE,
                 }
             });

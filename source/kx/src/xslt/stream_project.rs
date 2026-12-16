@@ -225,7 +225,10 @@ impl Compiler {
                     "group-by" | "group-adjacent" if group => parse_xpath(value).is_ok_and(|ast| (focus != Focus::Document || !reads_current(&ast)) && self.projected(&ast, Focus::Item, c, found)),
                     "group-starting-with" | "group-ending-with" if group => motionless_pattern(value),
                     "key" if local == "map-entry" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
-                    "select" | "test" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
+                    "select" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
+                    // Taken by its effective boolean value: an item or ancestor it gives is there or not.
+                    "test" if focus != Focus::Document => parse_xpath(value).is_ok_and(|ast| within_calling(&ast, Reach::Snapshot, true, &|call| self.called(call, c).is_some())),
+                    "test" => parse_xpath(value).is_ok_and(|ast| self.projected(&ast, focus, c, found)),
                     _ => avt_parts(value, &mut |ast| self.projected(ast, focus, c, found)),
                 }
             } else if !xslt && a_uri != XSLT_NAMESPACE {

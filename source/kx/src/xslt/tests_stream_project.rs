@@ -426,9 +426,24 @@ fn any_node_whose_content_looks_at_its_spine_alone_is_taken_as_its_step_is_read(
     }
     // After an xsl:break the rest is not read.
     let broken = "<doc><a>x<!--c--><b/><oops></a></doc>";
-    let content = "<xsl:iterate select='//node()'><xsl:choose><xsl:when test='name() = \"b\"'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='name()'/>;</xsl:otherwise></xsl:choose></xsl:iterate>";
+    let content = "<xsl:iterate select='//node()'><xsl:choose><xsl:when test='self::b'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='name()'/>;</xsl:otherwise></xsl:choose></xsl:iterate>";
     let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
     assert_eq!((streamed.as_str(), eaches), ("doc;a;;;", 1));
+}
+
+#[test]
+fn a_test_takes_a_node_it_gives_by_whether_it_is_there() {
+    let doc = "<doc><?p one?><a n='1'>x<!--c1--><b>y</b> </a></doc>";
+    for content in [
+        ("<xsl:for-each select='//node()'><xsl:if test='self::comment()'>c</xsl:if></xsl:for-each>", "c"),
+        ("<xsl:for-each select='//node()'><xsl:if test='parent::a'><xsl:value-of select='name()'/>;</xsl:if></xsl:for-each>", ";;b;;"),
+        ("<xsl:for-each select='//node()'><xsl:choose><xsl:when test='ancestor::*[@n]'>i</xsl:when><xsl:when test='.'>o</xsl:when></xsl:choose></xsl:for-each>", "oooiiiii"),
+    ] {
+        assert_eq!(read_with("", content.0, doc), (content.1.to_owned(), Read::Each), "{}", content.0);
+    }
+    // A test that looks below the node reads it.
+    let content = "<xsl:for-each select='//node()'><xsl:if test='*'>e</xsl:if></xsl:for-each>";
+    assert_eq!(read_with("", content, doc), ("ee".to_owned(), Read::Whole));
 }
 
 #[test]
