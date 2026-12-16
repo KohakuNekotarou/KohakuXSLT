@@ -427,6 +427,15 @@ impl DynamicContext {
     /// Puts in effect the filter known by the number id - the same filter each time the number is given - and gives
     /// back the one that was in effect, with its number. What each filter made is kept for it: a document is the
     /// same nodes each time under one number, and other nodes under another.
+    /// doc as the document filter in effect makes it (XSLT strips whitespace), for a document read without
+    /// DynamicContext::document (a part of a streamed one): doc itself when there is none.
+    pub fn filtered(&self, doc: Arc<Document>) -> Arc<Document> {
+        match &self.document_filter {
+            Some(filter) => filter(doc),
+            None => doc,
+        }
+    }
+
     pub fn swap_document_filter(&mut self, id: usize, filter: Option<DocumentFilter>) -> (usize, Option<DocumentFilter>) {
         (std::mem::replace(&mut self.document_filter_id, id), std::mem::replace(&mut self.document_filter, filter))
     }

@@ -486,7 +486,7 @@ impl Transformer {
     /// content, when the instruction gives none).
     fn content(&self, content: &Content, ctx: &mut Ctx<'_>) -> Result<String, XPathError> {
         if let (true, Some(select)) = (content.first, &content.select) {
-            let value = self.eval(select, ctx)?;
+            let value = self.selected(select, ctx)?;
             return Self::first_string(&value);
         }
         let separator = match &content.separator {
@@ -746,9 +746,17 @@ impl Transformer {
 
     /// The strings xsl:value-of joins (section 11.4.2): select's atomized value; or the sequence constructor's
     /// result, its adjacent text nodes merged and zero-length ones removed, each item atomized.
+    /// select's value: the one a streamed xsl:source-document folded for it (stream_project), else its own.
+    fn selected(&self, select: &Expr, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+        match ctx.state.folded(select) {
+            Some(value) => value,
+            None => self.eval(select, ctx),
+        }
+    }
+
     fn value_of_strings(&self, select: &Option<Expr>, body: &Body, ctx: &mut Ctx<'_>) -> Result<Vec<String>, XPathError> {
         if let Some(select) = select {
-            let value = self.eval(select, ctx)?;
+            let value = self.selected(select, ctx)?;
             return Self::simple_strings(&value);
         }
         // The items are gone when their strings are taken (which the caller counts): counted apart.
@@ -782,7 +790,7 @@ impl Transformer {
                     out.text(&text)?;
                 }
                 Instr::Sequence(e) => {
-                    for item in self.eval(e, ctx)? {
+                    for item in self.selected(e, ctx)? {
                         out.item(&item)?;
                     }
                 }
@@ -813,6 +821,11 @@ impl Transformer {
                     }
                 }
                 Instr::ForEach { select, sort, body } => {
+                    if ctx.state.is_hole(instruction) {
+                        // A streamed xsl:source-document's: its items are processed as the stream is read.
+                        out.hole()?;
+                        continue;
+                    }
                     let mut items = self.eval(select, ctx)?;
                     if !sort.is_empty() {
                         items = self.sort_items(items, sort, ctx)?;
@@ -838,6 +851,11 @@ impl Transformer {
                     ctx.frame[*slot] = v;
                 }
                 Instr::ApplyTemplates { select, implicit, mode, params, sort } => {
+                    if ctx.state.is_hole(instruction) {
+                        // A streamed template rule's: its items are processed by the streaming that ran the rule.
+                        out.hole()?;
+                        continue;
+                    }
                     if *implicit && !matches!(ctx.item, Some(Item::Node(_))) {
                         return Err(XPathError::new("XTTE0510", "xsl:apply-templates without select needs a node as the context item"));
                     }
@@ -858,6 +876,9 @@ impl Transformer {
                 }
                 Instr::Evaluate(evaluate) => self.evaluate_instruction(evaluate, ctx, out)?,
                 Instr::Block(body) => self.body(body, ctx, out)?,
+                // A streamed xsl:source-document's: its branches are run as the stream is read.
+                Instr::Fork(..) if ctx.state.is_hole(instruction) => out.hole()?,
+                Instr::Fork(body) => self.body(body, ctx, out)?,
                 Instr::Element { name, namespaces, attributes, sets, inherit, body } => {
                     out.start_element(name, namespaces)?;
                     if !inherit {
@@ -996,10 +1017,13 @@ impl Transformer {
                 }
                 out.namespace(&prefix, &uri)?;
             }
+            Instr::ForEachGroup(..) if ctx.state.is_hole(instruction) => out.hole()?,
             Instr::ForEachGroup(g) => self.for_each_group(g, ctx, out)?,
             Instr::Merge(m) => self.merge(m, ctx, out)?,
             Instr::Number(n) => self.number(n, ctx, out)?,
             Instr::AnalyzeString(a) => self.analyze_string(a, ctx, out)?,
+            // A streamed xsl:source-document's: its items are processed as the stream is read.
+            Instr::Iterate(..) if ctx.state.is_hole(instruction) => out.hole()?,
             Instr::Iterate(it) => self.iterate(it, ctx, out)?,
             Instr::NextIteration(params) => self.next_iteration(params, ctx)?,
             Instr::Break(ending) => {
@@ -1053,6 +1077,7 @@ impl Transformer {
             | Instr::CallTemplate { .. }
             | Instr::Evaluate(_)
             | Instr::Block(_)
+            | Instr::Fork(_)
             | Instr::Element { .. } => self.body(std::slice::from_ref(instruction), ctx, out)?,
         }
         Ok(())

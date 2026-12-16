@@ -53,7 +53,16 @@ pub(crate) struct XsltState {
     results: Mutex<HashMap<(usize, Vec<String>), Sequence>>,
     outputs: Mutex<Outputs>,
     accumulators: Mutex<AccumulatorState>,
+    /// The xsl:apply-templates (its address) that says Out::hole when evaluated; 0: none (stream_modes).
+    hole: std::sync::atomic::AtomicUsize,
+    /// The values a streamed xsl:source-document folded, by the address of the select they stand for
+    /// (stream_project); folding: whether there are any.
+    folds: Mutex<Vec<Folded>>,
+    folding: std::sync::atomic::AtomicBool,
 }
+
+/// A folded select's address (Transformer::selected) and its value, or the error evaluating it raised.
+pub(crate) type Folded = (usize, Result<Sequence, XPathError>);
 
 /// The final result trees xsl:result-document made.
 #[derive(Default)]
@@ -65,7 +74,7 @@ struct Outputs {
 }
 
 /// A node's identity (expr_path::node_key).
-pub(crate) type NodeKey = (u64, u32, i32);
+pub(crate) type NodeKey = (u64, u64, i64);
 
 /// The key indexes made, by key and the root of the tree (None: being made).
 type KeyIndexes = HashMap<(usize, NodeKey), Option<Arc<KeyIndex>>>;
@@ -95,7 +104,43 @@ impl XsltState {
             results: Mutex::default(),
             outputs: Mutex::default(),
             accumulators: Mutex::default(),
+            hole: std::sync::atomic::AtomicUsize::new(0),
+            folds: Mutex::default(),
+            folding: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes folds the values (or the errors their evaluation raised) that stand for their selects
+    /// (Transformer::selected); the ones before are returned.
+    pub(crate) fn set_folds(&self, folds: Vec<Folded>) -> Vec<Folded> {
+        let mut held = self.folds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.folding.store(!folds.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        std::mem::replace(&mut *held, folds)
+    }
+
+    /// The value folded for select, if one stands for it.
+    pub(crate) fn folded(&self, select: &super::instructions::Expr) -> Option<Result<Sequence, XPathError>> {
+        if !self.folding.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let address = std::sync::Arc::as_ptr(&select.xpath) as usize;
+        let held = self.folds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.iter().find(|(a, _)| *a == address).map(|(_, v)| v.clone())
+    }
+
+    /// Makes instruction the one that says Out::hole (None: no instruction); the one before is returned.
+    pub(crate) fn set_hole(&self, instruction: Option<&super::instructions::Instr>) -> usize {
+        self.hole.swap(instruction.map_or(0, |i| std::ptr::from_ref(i) as usize), std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Puts back what set_hole returned.
+    pub(crate) fn restore_hole(&self, before: usize) {
+        self.hole.store(before, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether instruction is the one that says Out::hole.
+    pub(crate) fn is_hole(&self, instruction: &super::instructions::Instr) -> bool {
+        self.hole.load(std::sync::atomic::Ordering::Relaxed) == std::ptr::from_ref(instruction) as usize
     }
 
     /// The trees accumulators apply to, the copies, the tables of values (super::accumulators).

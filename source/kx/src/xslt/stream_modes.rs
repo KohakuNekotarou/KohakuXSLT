@@ -1,0 +1,966 @@
+//! Template rules applied to a document read as a stream (XSLT 3.0 section 6.7.4, streamable modes): what
+//! xsl:source-document streamable="yes" is read this way for (source_document::StreamApply), and the driver.
+//!
+//! The nodes of the document are processed in document order as the stream is read, each by the rule apply_one would
+//! choose for it. Which rule matches a node is known from its spine (the node, its attributes, its ancestors and
+//! theirs) when every pattern of the stylesheet is motionless (motionless_pattern). Then, for an element or the
+//! document node:
+//! - a rule whose template is a shell (Shell: wrappers such as xsl:copy around one xsl:apply-templates to the node's
+//!   children in the same mode, with nothing else that looks below the node) is run on the spine with that
+//!   xsl:apply-templates left out (the hole, XsltState::hole), what it writes after the hole held back (Split); the
+//!   children are then processed in turn as the stream is read, and what was held back written;
+//! - the built-in rules that only apply templates to the children (text-only-copy, shallow-skip, shallow-copy) do
+//!   the same;
+//! - any other rule gets the node with all it holds: the subtree is cut from the stream with its ancestors
+//!   (StreamCursor::cut with snapshot) and the rule run on that small tree, which gives the same result when the
+//!   template only looks at the node, what is under it, and its ancestors' names and attributes (snapshot_safe).
+//!
+//! A text node, comment or processing instruction is given with its spine, which holds all it has. Position is counted among the children as
+//! xsl:apply-templates would; the size is not known while the stream is read, so nothing may ask for last().
+
+use std::sync::Arc;
+
+use super::XSLT_NAMESPACE;
+use super::compile::Compiler;
+use super::eval::{Ctx, Params, Transformer};
+use super::instructions::{Body, Expr, Instr, ModeRef, OnNoMatch, OutName};
+use super::out::Out;
+use super::templates::Candidates;
+use crate::core::error::XPathError;
+use crate::core::xmlchars;
+use crate::tree::stream::{StreamCursor, StreamStep};
+use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
+use crate::xdm::item::{Item, Sequence};
+use crate::xml::NamespaceDecl;
+use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
+use crate::xpath::parser::parse_xpath;
+
+type R = Result<(), XPathError>;
+
+/// A template whose body only wraps the processing of the node's children: its xsl:apply-templates, inside
+/// literal result elements, xsl:copy and xsl:element, selects the children (with attributes: the attributes,
+/// then the children), and all else it holds is decided by the node's spine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shell {
+    pub attributes: bool,
+}
+
+/// Functions that give nothing but what their node arguments' names, kinds and existence decide: a path ending in
+/// an upward step may be their argument.
+pub(super) const NAMING: &[&str] = &["name", "local-name", "namespace-uri", "node-name", "exists", "empty", "count", "boolean", "not"];
+
+/// Whether a standard function's value is made of the items its argument i gives, unchanged (some of them, in
+/// some order): when that value is only named or tested, so may the argument's items be.
+pub(super) fn passes_items(local: &str, i: usize) -> bool {
+    match local {
+        "head" | "tail" | "reverse" | "unordered" | "one-or-more" | "zero-or-one" | "exactly-one" | "remove" | "subsequence" | "outermost" | "innermost" => i == 0,
+        "insert-before" => i == 0 || i == 2,
+        _ => false,
+    }
+}
+
+/// Functions whose value is atomic (no node of what they are given is in it).
+const ATOMIC: &[&str] = &["data", "string", "name", "local-name", "namespace-uri", "node-name", "number", "string-length", "normalize-space", "boolean", "not", "count", "exists", "empty"];
+
+/// Functions whose zero-argument form gives only the context node's name.
+const NAMES: &[&str] = &["name", "local-name", "namespace-uri", "node-name"];
+
+/// Functions that look outside a node's subtree and ancestors, or tell trees apart.
+pub(super) const OUTSIDE: &[&str] = &[
+    "last",
+    "root",
+    "path",
+    "id",
+    "idref",
+    "element-with-id",
+    "key",
+    "accumulator-before",
+    "accumulator-after",
+    "function-lookup",
+    "generate-id",
+    "document-uri",
+    "base-uri",
+    "unparsed-entity-uri",
+    "unparsed-entity-public-id",
+    "transform",
+    "load-xquery-module",
+];
+
+/// Functions whose zero-argument form reads the context item's value.
+const VALUE_OF_CONTEXT: &[&str] = &["string", "data", "number", "normalize-space", "string-length"];
+
+/// Functions a pattern's predicate may be at its top: they give a boolean.
+const BOOLEAN: &[&str] = &["not", "exists", "empty", "boolean", "starts-with", "ends-with", "contains", "matches", "lang", "true", "false"];
+
+/// How far an expression may look from the context item.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// The node, all under it, its ancestors' names and attributes (a snapshot).
+    Snapshot,
+    /// The node's name, kind and attributes, its ancestors' (a spine): nothing under it.
+    Spine,
+}
+
+/// Whether a function call is one this module knows the reach of: one in the standard namespaces, by name.
+pub(super) fn standard(ast: &Ast) -> bool {
+    !ast.name.braced && matches!(ast.name.prefix.as_str(), "" | "fn" | "xs" | "math" | "map" | "array")
+}
+
+/// Whether ast looks no further than reach from the context item. bare_up: a path ending in an upward step may be
+/// its whole value (it is the argument of a NAMING function, or what a simple map's next operand only names).
+pub(super) fn within(ast: &Ast, reach: Reach, bare_up: bool) -> bool {
+    within_calling(ast, reach, bare_up, &|_| false)
+}
+
+/// within, where a call of a stylesheet function for which calls says yes (one whose body looks no further than a
+/// cut from what it is given: stream_project::StreamCalls) may be made on a cut, its arguments within reach.
+pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    match ast.kind {
+        AstKind::Root | AstKind::DynamicCall => false,
+        AstKind::Arguments => literal_arguments(ast),
+        AstKind::NamedFunctionRef => reach == Reach::Snapshot && reference_within(ast, calls),
+        AstKind::ContextItem => reach == Reach::Snapshot || bare_up,
+        AstKind::FunctionCall => {
+            if !standard(ast) {
+                return reach == Reach::Snapshot && calls(ast) && ast.children.iter().all(|c| within_calling(c, reach, false, calls));
+            }
+            let local = ast.name.local.as_str();
+            let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
+            if fn_namespace && OUTSIDE.contains(&local) {
+                return false;
+            }
+            if fn_namespace && reach == Reach::Spine && (matches!(local, "current" | "has-children" | "position") || (ast.children.is_empty() && VALUE_OF_CONTEXT.contains(&local))) {
+                return false;
+            }
+            let naming = fn_namespace && NAMING.contains(&local);
+            ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, naming || (bare_up && fn_namespace && passes_items(local, i)), calls))
+        }
+        AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),
+        // What the expression gives is what a branch or an operand gives; of the condition, only whether it is empty
+        // (an upward path gives nodes) is asked.
+        AstKind::If => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, i == 0 || bare_up, calls)),
+        AstKind::Sequence | AstKind::Union | AstKind::IntersectExcept => ast.children.iter().all(|c| within_calling(c, reach, bare_up, calls)),
+        // An operand whose items the next one only names may end in an upward step.
+        AstKind::SimpleMap => ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, named_next(ast, i, bare_up), calls)),
+        _ => ast.children.iter().all(|c| within_calling(c, reach, false, calls)),
+    }
+}
+
+/// Whether the items operand i of a simple map gives are only named: the next operand is a call of a NAMES function
+/// with no argument (or, for the last, the map's own value may end in an upward step).
+pub(super) fn named_next(map: &Ast, i: usize, bare_up: bool) -> bool {
+    match map.children.get(i + 1) {
+        Some(next) => next.kind == AstKind::FunctionCall && next.children.is_empty() && standard(next) && matches!(next.name.prefix.as_str(), "" | "fn") && NAMES.contains(&next.name.local.as_str()),
+        None => bare_up,
+    }
+}
+
+/// Whether a call's arguments (a Postfix's Arguments) are all literals, as a map's or an array's keys usually are:
+/// whatever the function item called is, it is given nothing of the document, and what it holds of it was made
+/// where its own expression was checked (an inline function's body, a reference, a map's or an array's members), or
+/// outside the content, where the document is not seen.
+pub(super) fn literal_arguments(ast: &Ast) -> bool {
+    ast.children.iter().all(|c| matches!(c.kind, AstKind::String | AstKind::Integer | AstKind::Decimal | AstKind::Double))
+}
+
+/// Whether an expression calls fn:current (or refers to it): in a predicate, the instruction's context item, not the
+/// item filtered.
+pub(super) fn reads_current(ast: &Ast) -> bool {
+    (matches!(ast.kind, AstKind::FunctionCall | AstKind::NamedFunctionRef) && standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "current") || ast.children.iter().any(|c| reads_current(c))
+}
+
+/// Whether a named function reference, called on what it is given, looks no further than that: a standard function
+/// of one argument or more that does not read the focus it is made with (lang) or look outside (OUTSIDE), or a
+/// stylesheet function calls says yes to.
+pub(super) fn reference_within(ast: &Ast, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    if !standard(ast) {
+        return calls(ast);
+    }
+    let local = ast.name.local.as_str();
+    let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
+    ast.text.parse::<usize>().is_ok_and(|arity| arity > 0) && !(fn_namespace && (OUTSIDE.contains(&local) || local == "lang"))
+}
+
+/// A path's steps: from the context item they stay inside reach; an upward step is followed by attribute steps
+/// alone (or ends a path that bare_up allows); no step goes sideways.
+fn path_within(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    let steps: Vec<&Ast> = if ast.kind == AstKind::Step { vec![ast] } else { ast.children.iter().map(|c| &**c).collect() };
+    steps_within_calling(&steps, reach, bare_up, calls)
+}
+
+/// path_within for the steps of a path (or the steps after some of them), from the context item, with calls as
+/// within_calling has them.
+pub(super) fn steps_within_calling(steps: &[&Ast], reach: Reach, bare_up: bool, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    // At the context item or its ancestors: a step down from there looks below the node (a spine has nothing there).
+    let mut at_context = true;
+    let mut went_up = false;
+    for (i, step) in steps.iter().enumerate() {
+        if step.kind != AstKind::Step {
+            if i == 0 && step.kind == AstKind::ContextItem {
+                continue;
+            }
+            // A last step that names the node it is on (an ancestor, or on a spine the node itself) reads only what
+            // its spine holds.
+            if i > 0 && i + 1 == steps.len() && step.kind == AstKind::FunctionCall && step.children.is_empty() && standard(step) && matches!(step.name.prefix.as_str(), "" | "fn") && NAMES.contains(&step.name.local.as_str()) {
+                return true;
+            }
+            // Another primary: what follows starts from its value. Its focus is an ancestor (or, on a spine, the
+            // node itself) after a step up: it may read only what a spine holds. A value that is not made of nodes is
+            // no longer one that went up.
+            let here = if went_up { Reach::Spine } else { reach };
+            if !within_calling(step, here, false, calls) {
+                return false;
+            }
+            if here == Reach::Spine && step.kind == AstKind::FunctionCall && standard(step) && matches!(step.name.prefix.as_str(), "" | "fn") && ATOMIC.contains(&step.name.local.as_str()) {
+                went_up = false;
+            }
+            at_context = false;
+            continue;
+        }
+        if step.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::SchemaElement | NodeTestKind::SchemaAttribute)) {
+            return false;
+        }
+        match step.axis {
+            Axis::Child | Axis::Descendant | Axis::DescendantOrSelf => {
+                if went_up || (reach == Reach::Spine && at_context) {
+                    return false;
+                }
+                at_context = false;
+                if !step.children.iter().all(|p| predicate_within(p, reach, calls)) {
+                    return false;
+                }
+            }
+            Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf => {
+                went_up = true;
+                // An ancestor holds its attributes alone.
+                if !step.children.iter().all(|p| predicate_within(p, Reach::Spine, calls)) {
+                    return false;
+                }
+            }
+            Axis::Attribute | Axis::Namespace => {
+                // The attribute (or namespace node) a predicate filters is all there, with its element's names and
+                // attributes and its ancestors', as on a snapshot; current() is still the node the path is from.
+                let after = if went_up || at_context { Reach::Spine } else { reach };
+                if !step.children.iter().all(|p| within_calling(p, Reach::Snapshot, false, calls) && (after == Reach::Snapshot || !reads_current(p))) {
+                    return false;
+                }
+                at_context = false;
+                went_up = false;
+            }
+            Axis::SelfAxis => {
+                let after = if went_up || at_context { Reach::Spine } else { reach };
+                if !step.children.iter().all(|p| within_calling(p, after, false, calls)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // A path whose value is an ancestor (or, on a spine, the node itself): what it is used for may be all it holds.
+    bare_up || !(went_up || (reach == Reach::Spine && at_context))
+}
+
+/// Whether an attribute value template's expressions (the parts in braces) are within reach; one that cannot be
+/// taken apart is not.
+pub(super) fn avt_within(text: &str, reach: Reach) -> bool {
+    avt_parts(text, &mut |ast| within(ast, reach, false))
+}
+
+/// Whether check holds for each expression of an attribute value template (the parts in braces); one that cannot
+/// be taken apart fails.
+pub(super) fn avt_parts(text: &str, check: &mut dyn FnMut(&Ast) -> bool) -> bool {
+    let mut rest = text;
+    loop {
+        let Some(open) = rest.find(['{', '}']) else {
+            return true;
+        };
+        let brace = rest.as_bytes()[open];
+        if rest[open + 1..].starts_with(brace as char) {
+            rest = &rest[open + 2..];
+            continue;
+        }
+        if brace == b'}' {
+            return false;
+        }
+        // The expression runs to the first closing brace outside a string literal.
+        let body = &rest[open + 1..];
+        let mut quote = None;
+        let mut end = None;
+        for (i, c) in body.char_indices() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '}') => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return false;
+        };
+        match parse_xpath(&body[..end]) {
+            Ok(ast) if check(&ast) => {}
+            _ => return false,
+        }
+        rest = &body[end + 1..];
+    }
+}
+
+/// Whether a pattern (its text) is decided by what a streamed node's spine holds: alternatives of "." or of paths
+/// whose steps go down from the root or are attribute and self steps, with predicates that are boolean tests of
+/// attributes and names (no position).
+pub(crate) fn motionless_pattern(text: &str) -> bool {
+    let Ok(ast) = parse_xpath(text) else {
+        return false;
+    };
+    let alternatives: Vec<&Ast> = if ast.kind == AstKind::Union { ast.children.iter().map(|c| &**c).collect() } else { vec![&ast] };
+    alternatives.iter().all(|a| motionless_alternative(a))
+}
+
+fn motionless_alternative(ast: &Ast) -> bool {
+    let steps: Vec<&Ast> = match ast.kind {
+        // "." matches every item, whatever it holds.
+        AstKind::Root | AstKind::ContextItem => return true,
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return false,
+    };
+    steps.iter().enumerate().all(|(i, s)| {
+        if s.kind == AstKind::Root {
+            return i == 0;
+        }
+        s.kind == AstKind::Step
+            && matches!(s.axis, Axis::Child | Axis::Descendant | Axis::DescendantOrSelf | Axis::Attribute | Axis::SelfAxis)
+            && s.test.as_ref().is_some_and(|t| !matches!(t.kind, NodeTestKind::SchemaElement | NodeTestKind::SchemaAttribute))
+            && s.children.iter().all(|p| p.children.first().is_some_and(|e| motionless_predicate(e)))
+    })
+}
+
+/// Whether a step's predicate stays within reach. One that gives nodes alone (a step, or a path of steps) is only
+/// asked whether it gives any, so it may end in an upward step.
+fn predicate_within(p: &Ast, reach: Reach, calls: &dyn Fn(&Ast) -> bool) -> bool {
+    match &p.children[..] {
+        [e] if p.kind == AstKind::Predicate && (e.kind == AstKind::Step || (e.kind == AstKind::Path && e.children.iter().all(|s| s.kind == AstKind::Step))) => within_calling(e, reach, true, calls),
+        _ => within_calling(p, reach, false, calls),
+    }
+}
+
+/// Whether an expression gives attributes alone: a path or step whose last step is on the attribute axis.
+fn attributes_selected(ast: &Ast) -> bool {
+    match ast.kind {
+        AstKind::Step => ast.axis == Axis::Attribute,
+        AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step && s.axis == Axis::Attribute),
+        _ => false,
+    }
+}
+
+/// A predicate of a motionless pattern: a boolean, by its kind at the top, that looks at the node's attributes and
+/// name (and its ancestors').
+pub(super) fn motionless_predicate(ast: &Ast) -> bool {
+    let boolean = match ast.kind {
+        AstKind::GeneralCompare | AstKind::ValueCompare | AstKind::And | AstKind::Or | AstKind::String => true,
+        AstKind::FunctionCall => standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && BOOLEAN.contains(&ast.name.local.as_str()),
+        AstKind::Step => ast.axis == Axis::Attribute,
+        AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step && s.axis == Axis::Attribute),
+        _ => false,
+    };
+    boolean && within(ast, Reach::Spine, false)
+}
+
+impl Compiler {
+    /// Whether the template e (an xsl:template) gives the same result with a snapshot of a node as its context item
+    /// as with the node: nothing in it looks beside the node, above it but at names and attributes, or at what
+    /// tells trees apart; nothing it calls is out of sight (named templates, stylesheet functions, attribute sets).
+    /// With calling, the functions and attribute sets StreamCalls has may be called and used (learn_stream_calls
+    /// first).
+    pub(super) fn snapshot_safe(&self, e: u32, calling: bool) -> bool {
+        self.children(e).into_iter().all(|c| self.node_within_calling(c, Reach::Snapshot, calling))
+    }
+
+    /// Whether a node of a template's body (and all under it) stays within reach.
+    pub(super) fn node_within(&self, c: u32, reach: Reach) -> bool {
+        self.node_within_calling(c, reach, false)
+    }
+
+    /// node_within, where at snapshot reach the functions and attribute sets StreamCalls has may be called and used
+    /// when calling says so.
+    fn node_within_calling(&self, c: u32, reach: Reach, calling: bool) -> bool {
+        let calling = calling && reach == Reach::Snapshot && self.stream_calls.is_some();
+        let at = match self.doc.kind_of(c) {
+            NodeKind::Element => c,
+            NodeKind::Text => self.doc.parent_of(c),
+            _ => return true,
+        };
+        let calls = |call: &Ast| calling && self.called(call, at).is_some();
+        let avt = |text: &str| avt_parts(text, &mut |ast| within_calling(ast, reach, false, &calls));
+        if self.doc.kind_of(c) == NodeKind::Text {
+            let text = self.doc.text_of(c);
+            return !text.contains(['{', '}']) || avt(text);
+        }
+        let (uri, local) = self.name(c);
+        let xslt = uri == XSLT_NAMESPACE;
+        if xslt && matches!(local, "call-template" | "number" | "evaluate" | "merge" | "apply-imports" | "next-match" | "fork") {
+            return false;
+        }
+        if xslt && reach == Reach::Spine && matches!(local, "apply-templates" | "value-of" | "copy-of" | "for-each" | "for-each-group" | "iterate" | "copy" | "perform-sort" | "analyze-string" | "source-document") {
+            // What these do with no select, or in a spine's place, looks below the node; the ones a shell has are
+            // taken apart by shell_content.
+            if self.attribute(c, "select").is_none() {
+                return false;
+            }
+        }
+        if xslt && local == "for-each"
+            && let Some(select) = self.attribute(c, "select")
+        {
+            // Its content's focus is each item selected: ancestors it climbs to are seen as a spine has them, and
+            // attributes whole.
+            let Ok(ast) = parse_xpath(select) else { return false };
+            let inner = if within_calling(&ast, reach, false, &calls) {
+                reach
+            } else if within_calling(&ast, reach, true, &calls) {
+                Reach::Spine
+            } else {
+                return false;
+            };
+            let inner = if inner == Reach::Spine && attributes_selected(&ast) { Reach::Snapshot } else { inner };
+            return self.children(c).into_iter().all(|child| self.node_within_calling(child, inner, calling && inner == reach));
+        }
+        let names = self.doc.names();
+        let first = self.doc.first_attribute_of(c);
+        for a in first..first + self.doc.attribute_count_of(c) {
+            let name = self.doc.attribute_name(a);
+            let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
+            let value = self.doc.attribute_value(a);
+            if a_local == "use-attribute-sets" {
+                // The sets' attributes are evaluated with this focus: with calling, sets that StreamCalls has.
+                let sets = (xslt && a_uri.is_empty()) || (!xslt && a_uri == XSLT_NAMESPACE);
+                if !(calling && sets && self.sets_stream(c, value, false)) {
+                    return false;
+                }
+                continue;
+            }
+            let fine = if xslt && a_uri.is_empty() {
+                match a_local {
+                    "select" | "test" | "group-by" | "group-adjacent" | "group-starting-with" | "group-ending-with" | "context-item" | "with-params" => {
+                        parse_xpath(value).is_ok_and(|ast| within_calling(&ast, reach, false, &calls))
+                    }
+                    // An attribute value template, or plain text that holds no braces.
+                    _ => avt(value),
+                }
+            } else if !xslt && a_uri != XSLT_NAMESPACE {
+                avt(value)
+            } else {
+                true
+            };
+            if !fine {
+                return false;
+            }
+        }
+        self.children(c).into_iter().all(|child| self.node_within_calling(child, reach, calling))
+    }
+
+    /// The Shell the template e is, if it is one.
+    pub(super) fn shell(&self, e: u32) -> Option<Shell> {
+        let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
+        if content.iter().any(|&c| self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "param")) {
+            return None;
+        }
+        self.shell_content(&content, false, &|s, c| s.template_hole(c))
+    }
+
+    /// What the content of e (an xsl:source-document) applies templates to, if it is a shell run on the document
+    /// node: wrappers (literal result elements, xsl:element) around one xsl:apply-templates with no parameters and
+    /// no sort, to the document node's children, the document node itself (select=".") or the elements a
+    /// child_path selects, and all else decided by the document node alone.
+    pub(super) fn document_shell(&self, e: u32) -> Option<Applied> {
+        let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
+        self.shell_content(&content, true, &|s, c| {
+            if s.name(c).1 != "apply-templates" || s.children(c).into_iter().any(|x| !s.blank(x)) {
+                return None;
+            }
+            match s.attribute(c, "select").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
+                None => Some(Applied::Children),
+                Some(".") => Some(Applied::Itself),
+                Some(v) => child_path(&*parse_xpath(v).ok()?).map(Applied::Path),
+            }
+        })
+    }
+
+    pub(super) fn blank(&self, c: u32) -> bool {
+        match self.doc.kind_of(c) {
+            NodeKind::Text => self.doc.text_of(c).chars().all(xmlchars::is_whitespace),
+            NodeKind::Element => false,
+            _ => true,
+        }
+    }
+
+    /// Content of which one node holds the hole and the rest is decided by the spine. hole: what an
+    /// xsl:apply-templates in the hole's place gives, if it may be one. With document, the shell is run on a
+    /// document node: xsl:copy is no wrapper (hole_of).
+    pub(super) fn shell_content<T>(&self, content: &[u32], document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
+        let mut found = None;
+        for &c in content {
+            if self.node_within(c, Reach::Spine) {
+                continue;
+            }
+            if found.is_some() || self.doc.kind_of(c) != NodeKind::Element {
+                return None;
+            }
+            found = Some(self.shell_node(c, document, hole)?);
+        }
+        found
+    }
+
+    fn shell_node<T>(&self, c: u32, document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
+        let (uri, local) = self.name(c);
+        let inner = || {
+            let content: Vec<u32> = self.children(c).into_iter().filter(|&x| !self.blank(x)).collect();
+            self.shell_content(&content, document, hole)
+        };
+        let attributes_within = |skip: &[&str]| {
+            let names = self.doc.names();
+            let first = self.doc.first_attribute_of(c);
+            (first..first + self.doc.attribute_count_of(c)).all(|a| {
+                let name = self.doc.attribute_name(a);
+                let (a_uri, a_local) = (names.uri(name.fp), names.local(name.fp));
+                a_local != "use-attribute-sets" && (a_uri == XSLT_NAMESPACE || skip.contains(&a_local) || avt_within(self.doc.attribute_value(a), Reach::Spine))
+            })
+        };
+        if uri != XSLT_NAMESPACE {
+            return if attributes_within(&[]) { inner() } else { None };
+        }
+        match local {
+            "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
+            "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
+            "apply-templates" | "for-each" | "iterate" | "for-each-group" | "fork" => hole(self, c),
+            _ => None,
+        }
+    }
+
+    /// A template shell's hole: an xsl:apply-templates with no parameters and no sort, to the children, or to the
+    /// attributes and the children.
+    fn template_hole(&self, c: u32) -> Option<Shell> {
+        if self.name(c).1 != "apply-templates" || self.children(c).into_iter().any(|x| !self.blank(x)) {
+            return None;
+        }
+        let attributes = match self.attribute(c, "select").map(|s| s.chars().filter(|c| !xmlchars::is_whitespace(*c)).collect::<String>()) {
+            None => false,
+            Some(s) => match s.as_str() {
+                "node()" | "child::node()" => false,
+                "@*|node()" | "node()|@*" | "@*|child::node()" | "attribute::*|child::node()" | "attribute::*|node()" => true,
+                _ => return None,
+            },
+        };
+        Some(Shell { attributes })
+    }
+}
+
+/// What a streamed xsl:source-document applies templates to (Compiler::document_shell).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// The document node's children.
+    Children,
+    /// The document node.
+    Itself,
+    /// The elements a child_path of this many steps selects.
+    Path(usize),
+}
+
+/// How many steps ast has if it is a path of child steps from the document node: an optional root ("/") or context
+/// item ("."), then one or more steps on the child axis with an element name test (a name or a wildcard) and no
+/// predicate. All it selects are elements at that depth, in document order, none inside another.
+fn child_path(ast: &Ast) -> Option<usize> {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return None,
+    };
+    let steps = match steps.split_first() {
+        Some((first, rest)) if matches!(first.kind, AstKind::Root | AstKind::ContextItem) => rest,
+        _ => &steps[..],
+    };
+    let named = |s: &&Ast| s.kind == AstKind::Step && s.children.is_empty() && s.axis == Axis::Child && s.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard));
+    (!steps.is_empty() && steps.iter().all(named)).then_some(steps.len())
+}
+
+/// The xsl:apply-templates a shell's body holds: inside its literal result elements, xsl:copy and xsl:element.
+/// With document, the shell is run on a document node, which xsl:copy copies into a tree of its own (the hole
+/// would be in that tree): none then.
+pub(super) fn hole_of(body: &Body, document: bool) -> Option<&Instr> {
+    hole_where(body, document, |i| matches!(i, Instr::ApplyTemplates { .. }))
+}
+
+/// As hole_of, for the instruction that is says is the hole (an xsl:apply-templates, or an xsl:for-each).
+pub(super) fn hole_where(body: &Body, document: bool, is: fn(&Instr) -> bool) -> Option<&Instr> {
+    let mut found = None;
+    for instruction in body {
+        let inner = match instruction {
+            _ if is(instruction) => Some(instruction),
+            Instr::Copy { .. } if document => return None,
+            Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::Copy { body, .. } => hole_where(body, document, is),
+            _ => None,
+        };
+        if let Some(i) = inner {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// What a shell writes, as Out takes it: until the hole, written on; after it, held back (the events after the
+/// children's output).
+pub(super) enum Event {
+    Start(OutName, Vec<NamespaceDecl>),
+    Attribute(OutName, String),
+    End,
+    Text(String),
+    Unescaped(String),
+    Comment(String),
+    Pi(String, String),
+    Namespace(String, String),
+    NoInherit,
+    Item(Item),
+    Copy(NodeRef, bool),
+    Bases(Option<String>, String),
+}
+
+pub(super) struct Split<'o> {
+    /// None for one that holds back all it is given (Split::held).
+    out: Option<&'o mut dyn Out>,
+    /// Whether the output marks results (Out::keeps_marks), for one with no out.
+    marks: bool,
+    /// Some once the hole has been reached.
+    tail: Option<Vec<Event>>,
+}
+
+impl<'o> Split<'o> {
+    pub(super) fn new(out: &'o mut dyn Out) -> Self {
+        Split { out: Some(out), marks: false, tail: None }
+    }
+
+    /// One that holds back all it is given (an xsl:fork branch's result, written once the branches before it have
+    /// been), for an output that marks results or not.
+    pub(super) fn held(marks: bool) -> Split<'static> {
+        Split { out: None, marks, tail: Some(Vec::new()) }
+    }
+
+    /// What was held back after the hole, if it was reached.
+    pub(super) fn into_tail(self) -> Option<Vec<Event>> {
+        self.tail
+    }
+
+    fn hold(&mut self, event: Event, write: impl FnOnce(&mut dyn Out) -> R) -> R {
+        match (&mut self.tail, &mut self.out) {
+            (Some(tail), _) => {
+                tail.push(event);
+                Ok(())
+            }
+            (None, Some(out)) => write(&mut **out),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+pub(super) fn replay(events: Vec<Event>, out: &mut dyn Out) -> R {
+    for event in events {
+        match event {
+            Event::Start(name, namespaces) => out.start_element(&name, &namespaces)?,
+            Event::Attribute(name, value) => out.attribute(&name, &value)?,
+            Event::End => out.end_element()?,
+            Event::Text(t) => out.text(&t)?,
+            Event::Unescaped(t) => out.text_unescaped(&t)?,
+            Event::Comment(t) => out.comment(&t)?,
+            Event::Pi(target, data) => out.processing_instruction(&target, &data)?,
+            Event::Namespace(prefix, uri) => out.namespace(&prefix, &uri)?,
+            Event::NoInherit => out.no_inherit(),
+            Event::Item(item) => out.item(&item)?,
+            Event::Copy(node, namespaces) => out.copy(&node, namespaces)?,
+            Event::Bases(base, instruction) => out.copy_bases(&|| base.clone(), &instruction),
+        }
+    }
+    Ok(())
+}
+
+impl Out for Split<'_> {
+    fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
+        self.hold(Event::Start(name.clone(), namespaces.to_vec()), |o| o.start_element(name, namespaces))
+    }
+    fn attribute(&mut self, name: &OutName, value: &str) -> R {
+        self.hold(Event::Attribute(name.clone(), value.to_owned()), |o| o.attribute(name, value))
+    }
+    fn end_element(&mut self) -> R {
+        self.hold(Event::End, |o| o.end_element())
+    }
+    fn text(&mut self, text: &str) -> R {
+        self.hold(Event::Text(text.to_owned()), |o| o.text(text))
+    }
+    fn text_unescaped(&mut self, text: &str) -> R {
+        self.hold(Event::Unescaped(text.to_owned()), |o| o.text_unescaped(text))
+    }
+    fn keeps_marks(&self) -> bool {
+        self.out.as_ref().map_or(self.marks, |o| o.keeps_marks())
+    }
+    fn comment(&mut self, text: &str) -> R {
+        self.hold(Event::Comment(text.to_owned()), |o| o.comment(text))
+    }
+    fn processing_instruction(&mut self, target: &str, data: &str) -> R {
+        self.hold(Event::Pi(target.to_owned(), data.to_owned()), |o| o.processing_instruction(target, data))
+    }
+    fn namespace(&mut self, prefix: &str, uri: &str) -> R {
+        self.hold(Event::Namespace(prefix.to_owned(), uri.to_owned()), |o| o.namespace(prefix, uri))
+    }
+    fn no_inherit(&mut self) {
+        match (&mut self.tail, &mut self.out) {
+            (Some(tail), _) => tail.push(Event::NoInherit),
+            (None, Some(out)) => out.no_inherit(),
+            (None, None) => {}
+        }
+    }
+    fn item(&mut self, item: &Item) -> R {
+        self.hold(Event::Item(item.clone()), |o| o.item(item))
+    }
+    fn copy(&mut self, node: &NodeRef, copy_namespaces: bool) -> R {
+        self.hold(Event::Copy(node.clone(), copy_namespaces), |o| o.copy(node, copy_namespaces))
+    }
+    fn copy_bases(&mut self, of: &dyn Fn() -> Option<String>, instruction: &str) {
+        match (&mut self.tail, &mut self.out) {
+            (Some(tail), _) => tail.push(Event::Bases(of(), instruction.to_owned())),
+            (None, Some(out)) => out.copy_bases(of, instruction),
+            (None, None) => {}
+        }
+    }
+    fn hole(&mut self) -> R {
+        if self.tail.is_some() {
+            return Err(XPathError::new("XPST0003", "a streamed template rule reached its xsl:apply-templates twice"));
+        }
+        self.tail = Some(Vec::new());
+        Ok(())
+    }
+}
+
+/// The attributes of node, as xsl:apply-templates select="@*" gives them.
+fn attributes(node: &NodeRef) -> Sequence {
+    iterate_axis(node, Axis::Attribute).map(Item::Node).collect()
+}
+
+/// The element whose start the cursor's last step read passed over: the cursor is left at its end.
+fn pass_over(cursor: &mut StreamCursor<'_>, unreadable: Unreadable<'_>) -> R {
+    let depth = cursor.depth();
+    loop {
+        match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            None => return Err(unreadable("the document ends inside an element".to_owned())),
+            Some(StreamStep::EndElement) if cursor.depth() < depth => return Ok(()),
+            Some(_) => {}
+        }
+    }
+}
+
+/// The stream read on, as StreamCursor reports what it cannot read.
+type Unreadable<'a> = &'a dyn Fn(String) -> XPathError;
+
+impl Transformer {
+    /// Whether templates applied in mode can be applied as the stream is read: every pattern of the stylesheet is
+    /// motionless and every template rule's template snapshot_safe (a rule applied to a cut, in this mode or
+    /// another, sees the cut alone), and the mode neither checks for rules that clash nor validates.
+    pub(super) fn streamable_mode(&self, mode: usize) -> bool {
+        let s = &self.stylesheet;
+        let m = &s.modes[mode];
+        !m.typed && !m.fail_on_multiple && !m.warn_on_multiple && !m.warn_on_no_match && s.rules.iter().all(|r| r.motionless && s.templates[r.template].snapshot_safe)
+    }
+
+    /// Templates applied in mode to the node the cursor's last step started (the document node or an element),
+    /// at position among its siblings, as the stream is read; the cursor is left at its end.
+    pub(super) fn stream_node(&self, cursor: &mut StreamCursor<'_>, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        let item = Item::Node(spine.clone());
+        (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), position, 0);
+        let s = &self.stylesheet;
+        let mut chosen = None;
+        for (place, &r) in s.modes[mode].rules.iter().enumerate() {
+            if self.rule_matches(&s.rules[r], &item, ctx)? {
+                chosen = Some((place, r));
+                break;
+            }
+        }
+        let tunnel = ctx.tunnel.clone();
+        match chosen {
+            Some((place, r)) => {
+                let template = &s.templates[s.rules[r].template];
+                let document = spine.kind() == NodeKind::Document;
+                let hole = template.shell.filter(|_| template.as_type.is_none()).and_then(|shell| hole_of(&template.body, document).map(|h| (shell, h)));
+                let fits = hole.filter(|(_, h)| matches!(h, Instr::ApplyTemplates { mode: m, params, sort, .. } if params.is_empty() && sort.is_empty() && match m { ModeRef::Current => true, ModeRef::Mode(m) => *m == mode }));
+                let Some((shell, hole)) = fits else {
+                    return self.stream_cut(cursor, mode, position, ctx, out, unreadable);
+                };
+                let saved = (ctx.mode, ctx.rule);
+                (ctx.mode, ctx.rule) = (mode, Some((mode, place)));
+                let before = ctx.state.set_hole(Some(hole));
+                let mut split = Split::new(&mut *out);
+                let result = self.invoke(template, &[], tunnel.clone(), ctx, &mut split);
+                ctx.state.restore_hole(before);
+                (ctx.mode, ctx.rule) = saved;
+                result?;
+                let Some(tail) = split.tail else {
+                    // Shell and hole_of make sure the body reaches its xsl:apply-templates and writes to this Out.
+                    return Err(XPathError::new("FOER0000", "a streamed template rule did not reach its xsl:apply-templates"));
+                };
+                let offset = if shell.attributes { self.apply_attributes(&spine, mode, &tunnel, ctx, out)? } else { 0 };
+                self.stream_children(cursor, mode, offset, ctx, out, unreadable)?;
+                replay(tail, out)
+            }
+            None => {
+                let document = spine.kind() == NodeKind::Document;
+                let (ctx_mode, ctx_rule) = (ctx.mode, ctx.rule);
+                (ctx.mode, ctx.rule) = (mode, None);
+                let result = match s.modes[mode].on_no_match {
+                    OnNoMatch::TextOnlyCopy => self.stream_children(cursor, mode, 0, ctx, out, unreadable),
+                    // The built-in rules apply templates to the attributes and to the children apart: positions
+                    // start again.
+                    OnNoMatch::ShallowSkip => self.apply_attributes(&spine, mode, &tunnel, ctx, out).and_then(|_| self.stream_children(cursor, mode, 0, ctx, out, unreadable)),
+                    OnNoMatch::DeepSkip if document => self.stream_children(cursor, mode, 0, ctx, out, unreadable),
+                    OnNoMatch::DeepSkip => cursor.cut(true).map(|_| ()).map_err(|e| unreadable(e.describe())),
+                    OnNoMatch::ShallowCopy => self.copy_item(&item, true, &self.stylesheet.base_uri, ctx, out, |s, ctx, out| {
+                        s.apply_attributes(&spine, mode, &tunnel, ctx, out)?;
+                        s.stream_children(cursor, mode, 0, ctx, out, unreadable)
+                    }),
+                    OnNoMatch::DeepCopy | OnNoMatch::Fail => {
+                        (ctx.mode, ctx.rule) = (ctx_mode, ctx_rule);
+                        return self.stream_cut(cursor, mode, position, ctx, out, unreadable);
+                    }
+                };
+                (ctx.mode, ctx.rule) = (ctx_mode, ctx_rule);
+                result
+            }
+        }
+    }
+
+    /// A streamed xsl:source-document's content (body, a document shell around hole) run as the stream is read,
+    /// the cursor at the document's start: what the body writes before the hole written, templates applied in mode
+    /// to what applied names, then what it writes after.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stream_document(&self, cursor: &mut StreamCursor<'_>, body: &Body, hole: &Instr, applied: Applied, select: &Expr, mode: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
+        let before = ctx.state.set_hole(Some(hole));
+        let mut split = Split::new(&mut *out);
+        let result = self.body(body, ctx, &mut split);
+        ctx.state.restore_hole(before);
+        result?;
+        let Some(tail) = split.tail else {
+            return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:apply-templates"));
+        };
+        match applied {
+            Applied::Children => self.stream_children(cursor, mode, 0, ctx, out, unreadable)?,
+            Applied::Itself => self.stream_node(cursor, mode, 1, ctx, out, unreadable)?,
+            Applied::Path(depth) => {
+                ctx.dc.enter_call()?;
+                let saved = (ctx.item.take(), ctx.position, ctx.size);
+                let result = self.stream_selected(cursor, mode, depth, select, ctx, out, unreadable);
+                (ctx.item, ctx.position, ctx.size) = saved;
+                ctx.dc.leave_call();
+                result?;
+            }
+        }
+        replay(tail, out)
+    }
+
+    /// Templates applied in mode to the elements select (a child_path of depth steps) selects, each as its start is
+    /// read: the path run on its spine selects it or not. Those it does not select are passed over unread.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_selected(&self, cursor: &mut StreamCursor<'_>, mode: usize, depth: usize, select: &Expr, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let mut position = 0;
+        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            ctx.dc.tick()?;
+            if step != StreamStep::StartElement || cursor.depth() != depth {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&spine.doc))), 1, 1);
+            if self.eval(select, ctx)?.is_empty() {
+                pass_over(cursor, unreadable)?;
+                continue;
+            }
+            position += 1;
+            self.stream_node(cursor, mode, position, ctx, out, unreadable)?;
+        }
+        Ok(())
+    }
+
+    /// Templates applied to node's attributes, as the built-in rules and a shell selecting "@*|node()" do; how many
+    /// there were (the children's positions come after).
+    fn apply_attributes(&self, node: &NodeRef, mode: usize, tunnel: &Arc<Params>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<usize, XPathError> {
+        let items = attributes(node);
+        let n = items.len();
+        if n > 0 {
+            ctx.dc.enter_call()?;
+            let result = self.apply(items, mode, &[], tunnel, ctx, out);
+            ctx.dc.leave_call();
+            result?;
+        }
+        Ok(n)
+    }
+
+    /// The current node (of a start step) cut from the stream with its ancestors and all under it, and templates
+    /// applied to it in mode. Whitespace stripping removes text under the node alone: the node keeps its place.
+    fn stream_cut(&self, cursor: &mut StreamCursor<'_>, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let (cut, at) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
+        let doc = ctx.dc.filtered(cut.doc);
+        let tunnel = ctx.tunnel.clone();
+        (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::node(&doc, at))), position, 0);
+        self.apply_one(mode, Candidates::From(0), &[], &tunnel, ctx, out)
+    }
+
+    /// Templates applied in mode to the children of the node whose start the cursor's last step read, each as its
+    /// step is read, their positions after offset; the cursor is left at the node's end.
+    pub(super) fn stream_children(&self, cursor: &mut StreamCursor<'_>, mode: usize, offset: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        ctx.dc.enter_call()?;
+        let saved = (ctx.item.take(), ctx.position, ctx.size);
+        let result = self.streaming_children(cursor, mode, offset, ctx, out, unreadable);
+        (ctx.item, ctx.position, ctx.size) = saved;
+        ctx.dc.leave_call();
+        result
+    }
+
+    fn streaming_children(&self, cursor: &mut StreamCursor<'_>, mode: usize, offset: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        let mut position = offset;
+        loop {
+            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+                return Err(unreadable("the document ends inside an element".to_owned()));
+            };
+            ctx.dc.tick()?;
+            match step {
+                StreamStep::EndElement | StreamStep::EndDocument => return Ok(()),
+                StreamStep::StartDocument => return Err(unreadable("a document starts inside a document".to_owned())),
+                StreamStep::StartElement => {
+                    position += 1;
+                    self.stream_node(cursor, mode, position, ctx, out, unreadable)?;
+                }
+                StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction => {
+                    // The leaf's spine is its snapshot: its ancestors with their attributes, and the leaf.
+                    let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+                    let node = if step == StreamStep::Text && cursor.leaf_text().is_some_and(|t| t.chars().all(xmlchars::is_whitespace)) {
+                        let count = spine.doc.node_count();
+                        let doc = ctx.dc.filtered(spine.doc.clone());
+                        if doc.node_count() < count {
+                            // A text node stripping removes is no child: it takes no position.
+                            continue;
+                        }
+                        NodeRef::node(&doc, spine.index)
+                    } else {
+                        spine
+                    };
+                    position += 1;
+                    let tunnel = ctx.tunnel.clone();
+                    (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(node)), position, 0);
+                    self.apply_one(mode, Candidates::From(0), &[], &tunnel, ctx, out)?;
+                }
+            }
+        }
+    }
+}

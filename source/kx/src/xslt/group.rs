@@ -104,7 +104,7 @@ pub(crate) enum Grouping {
 
 /// An xsl:for-each-group instruction (section 14.1).
 pub(crate) struct ForEachGroup {
-    select: Expr,
+    pub(super) select: Expr,
     grouping: Grouping,
     composite: bool,
     collation: Option<Avt>,
@@ -115,8 +115,15 @@ pub(crate) struct ForEachGroup {
     body: Body,
 }
 
+impl ForEachGroup {
+    /// Whether its population is grouped only once it is whole: it groups by key or sorts its groups.
+    pub(super) fn needs_population(&self) -> bool {
+        matches!(self.grouping, Grouping::By(_)) || !self.sort.is_empty()
+    }
+}
+
 /// Where a merge source's input sequences come from (section 15.3).
-enum Anchors {
+pub(super) enum Anchors {
     /// Neither for-each-item nor for-each-source: one, select in the focus of xsl:merge.
     None,
     /// for-each-item: one for each anchor item.
@@ -128,24 +135,31 @@ enum Anchors {
 /// An xsl:merge-source (section 15.3).
 pub(crate) struct MergeSource {
     /// The package it is in, by its number: for-each-source reads as that package strips whitespace.
-    instance: usize,
+    pub(super) instance: usize,
     name: Option<String>,
-    anchors: Anchors,
-    select: Expr,
-    sort_before_merge: bool,
-    keys: Vec<SortKey>,
-    base_uri: String,
+    pub(super) anchors: Anchors,
+    /// With streamable="yes", the select as the argument of fn:snapshot (section 15.4).
+    pub(super) select: Expr,
+    pub(super) sort_before_merge: bool,
+    pub(super) keys: Vec<SortKey>,
+    pub(super) base_uri: String,
     /// for-each-source: the accumulators use-accumulators makes applicable to the documents, and streamable.
-    accumulators: super::accumulators::Applicable,
-    streamable: bool,
+    pub(super) accumulators: super::accumulators::Applicable,
+    pub(super) streamable: bool,
+    /// Some when each document may be read as a stream (stream_merge): the select as written, a plain path down
+    /// from the document node.
+    pub(super) path: Option<Expr>,
+    /// Whether the path's steps are all child steps: then no element it selects is inside another, and each cut is
+    /// already the snapshot of the element it is cut for (the path is evaluated on it, not the select).
+    pub(super) shallow: bool,
 }
 
 /// An xsl:merge instruction (section 15.2).
 pub(crate) struct Merge {
-    sources: Vec<MergeSource>,
+    pub(super) sources: Vec<MergeSource>,
     /// The sources' names, in order (current-merge-group looks them up).
-    names: Arc<Vec<Option<String>>>,
-    action: Body,
+    pub(super) names: Arc<Vec<Option<String>>>,
+    pub(super) action: Body,
 }
 
 /// Content xsl:merge or xsl:merge-source does not take (XTSE0010).
@@ -221,6 +235,13 @@ impl Compiler {
                 return Err(static_error("XTSE3190", format!("two xsl:merge-source elements of an xsl:merge are named {n}")));
             }
         }
+        // A source read as a stream gives its items as it is read, so the number of groups is not known until the
+        // end: an action that may ask for last() reads them whole.
+        if self.may_ask_for_last(action) {
+            for s in &mut sources {
+                s.path = None;
+            }
+        }
         let action = self.body(action)?;
         Ok(Instr::Merge(Box::new(Merge { sources, names: Arc::new(names), action })))
     }
@@ -245,8 +266,8 @@ impl Compiler {
             return Err(static_error("XTSE3195", "xsl:merge-source has for-each-item with for-each-source, use-accumulators or streamable, or use-accumulators without for-each-source"));
         }
         let accumulators = self.applicable(s)?;
-        // streamable="yes" is taken and the input read whole (the processor does not stream), with the accumulators a
-        // streamed one has (Transformer::read_source).
+        // streamable="yes": the select's items are snapshots (section 15.4), whether the input is read as a stream
+        // (stream_merge) or whole, with the accumulators a streamed one has (Transformer::read_source).
         let streamable = self.yes_no(s, "streamable", false)?;
         let sort_before_merge = self.yes_no(s, "sort-before-merge", false)?;
         let anchors = match (self.optional_xpath(s, "for-each-item")?, self.optional_xpath(s, "for-each-source")?) {
@@ -254,7 +275,27 @@ impl Compiler {
             (None, Some(uris)) => Anchors::Sources(uris),
             (None, None) => Anchors::None,
         };
-        let select = self.required_xpath(s, "select")?;
+        let mut select = self.required_xpath(s, "select")?;
+        let mut path = None;
+        let mut shallow = false;
+        if streamable {
+            let text = self.attribute(s, "select").unwrap_or_default().to_owned();
+            let none = matches!(&accumulators, super::accumulators::Applicable::Only(list) if list.is_empty());
+            let ast = crate::xpath::parser::parse_xpath(&text).ok().filter(|a| super::source_document::downward_path(a));
+            if let Some(ast) = ast
+                && matches!(anchors, Anchors::Sources(_))
+                && self.instance == 0
+                && none
+                && !sort_before_merge
+            {
+                shallow = match ast.kind {
+                    crate::xpath::ast::AstKind::Path => ast.children.iter().all(|c| c.kind == crate::xpath::ast::AstKind::Root || c.axis == crate::tree::axis::Axis::Child),
+                    _ => ast.axis == crate::tree::axis::Axis::Child,
+                };
+                path = Some(select);
+            }
+            select = self.xpath(s, &format!("Q{{http://www.w3.org/2005/xpath-functions}}snapshot(({text}))"))?;
+        }
         const CONTENT: &str = "xsl:merge-source holds xsl:merge-key elements, one at least";
         let mut key_elements = Vec::new();
         for child in self.children(s) {
@@ -269,7 +310,7 @@ impl Compiler {
             return Err(wrong_content(CONTENT));
         }
         let keys = self.key_specification(&key_elements, "XTSE3200")?;
-        Ok(MergeSource { instance: self.instance, name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable })
+        Ok(MergeSource { instance: self.instance, name, anchors, select, sort_before_merge, keys, base_uri: self.element_base_uri(s), accumulators, streamable, path, shallow })
     }
 }
 
@@ -282,6 +323,17 @@ const BUCKET_BYTES: u64 = 410;
 
 /// What an item appended to a group takes, roughly: the item, and the room its list grows by ahead of it.
 const MEMBER_BYTES: u64 = ITEM_BYTES + ITEM_BYTES / 2;
+
+/// A streamed xsl:for-each-group's state between items (Transformer::group_stream): the group being made, the key
+/// of the item before (group-adjacent), whether that item matched (group-ending-with), and how many groups have
+/// been processed.
+pub(crate) struct GroupStream {
+    collation: Arc<Collation>,
+    current: Option<Group>,
+    previous: Option<Vec<Atomic>>,
+    after_match: bool,
+    groups: usize,
+}
 
 /// A group being made: its items, its grouping key (the initial item's), and the position in the population of the
 /// item appended last (an item joins a group once).
@@ -299,7 +351,7 @@ struct Entry {
 }
 
 /// The order of two items' merge key values: the components major to minor.
-fn compare_keys(a: &SortValues, b: &SortValues, orders: &[KeyOrder], implicit_timezone: i16) -> Result<Ordering, XPathError> {
+pub(super) fn compare_keys(a: &SortValues, b: &SortValues, orders: &[KeyOrder], implicit_timezone: i16) -> Result<Ordering, XPathError> {
     for (k, order) in orders.iter().enumerate() {
         match compare_values(&a[k], &b[k], order, implicit_timezone).map_err(incomparable)? {
             Ordering::Equal => {}
@@ -310,7 +362,7 @@ fn compare_keys(a: &SortValues, b: &SortValues, orders: &[KeyOrder], implicit_ti
 }
 
 /// Merge keys that do not compare (XTTE2230).
-fn incomparable(e: XPathError) -> XPathError {
+pub(super) fn incomparable(e: XPathError) -> XPathError {
     if e.code == "XTDE1030" { XPathError::new("XTTE2230", format!("merge key values cannot be compared: {}", e.message)) } else { e }
 }
 
@@ -385,11 +437,17 @@ impl Transformer {
     /// or as the xsl:sort elements order them (section 14.3), the body evaluated for each with its initial item as the
     /// context item, its place in that order as the position, and the number of groups as the size.
     pub(super) fn for_each_group(&self, g: &ForEachGroup, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let population = self.eval(&g.select, ctx)?;
+        self.for_each_held_group(g, population, ctx, out)
+    }
+
+    /// An xsl:for-each-group whose population was held as a stream was read (stream_project::StreamFork): grouped and
+    /// processed as for_each_group does, once the stream has ended.
+    pub(super) fn for_each_held_group(&self, g: &ForEachGroup, population: Sequence, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let collation = match g.grouping {
             Grouping::By(_) | Grouping::Adjacent(_) => self.named_collation(&g.collation, &g.base_uri, &g.default_collation, "XTDE1110", ctx)?,
             Grouping::StartingWith(_) | Grouping::EndingWith(_) => Collation::codepoint(),
         };
-        let population = self.eval(&g.select, ctx)?;
         let groups = match &g.grouping {
             Grouping::By(by) => self.groups_by(&population, by, g.composite, &collation, ctx)?,
             Grouping::Adjacent(adjacent) => self.groups_adjacent(&population, adjacent, g.composite, &collation, ctx)?,
@@ -410,6 +468,90 @@ impl Transformer {
                 break;
             }
         }
+        (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+        result
+    }
+
+    /// The start of an xsl:for-each-group whose population comes an item at a time, as a stream is read
+    /// (stream_project::StreamEach): group-adjacent, group-starting-with or group-ending-with, with no xsl:sort. The
+    /// items are given to group_item in population order, then group_end is called.
+    pub(super) fn group_stream(&self, g: &ForEachGroup, ctx: &mut Ctx<'_>) -> Result<GroupStream, XPathError> {
+        if matches!(g.grouping, Grouping::By(_)) || !g.sort.is_empty() {
+            return Err(XPathError::new("XPST0003", "a streamed xsl:for-each-group neither groups by key nor sorts"));
+        }
+        let collation = match g.grouping {
+            Grouping::Adjacent(_) => self.named_collation(&g.collation, &g.base_uri, &g.default_collation, "XTDE1110", ctx)?,
+            _ => Collation::codepoint(),
+        };
+        Ok(GroupStream { collation, current: None, previous: None, after_match: false, groups: 0 })
+    }
+
+    /// The next item of a streamed xsl:for-each-group's population, at position (its place in the population; the
+    /// population's size is not known): its grouping key or its match found as for_each_group finds them, the group
+    /// before it processed when it starts a new one - as for_each_group processes it, the size not known either (the
+    /// body does not ask for last()). A group is processed once the item after it, or the end, is read.
+    pub(super) fn group_item(&self, g: &ForEachGroup, gs: &mut GroupStream, item: Item, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
+        (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), position, 0);
+        let decided = ctx.dc.tick().and_then(|()| self.starts_group(g, gs, &item, ctx));
+        (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+        let (new, key) = decided?;
+        match gs.current.as_mut() {
+            Some(group) if !new => {
+                ctx.dc.charge(MEMBER_BYTES)?;
+                group.items.push(item);
+            }
+            _ => {
+                ctx.dc.charge(GROUP_BYTES + key.as_deref().map_or(0, key_bytes))?;
+                let done = gs.current.replace(Group { items: vec![item], key, last: position });
+                if let Some(done) = done {
+                    self.stream_group(g, gs, done, ctx, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of a streamed xsl:for-each-group's population: the last group processed.
+    pub(super) fn group_end(&self, g: &ForEachGroup, gs: &mut GroupStream, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        match gs.current.take() {
+            Some(done) => self.stream_group(g, gs, done, ctx, out),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the context item starts a new group of a streamed population, and its grouping key (group-adjacent).
+    fn starts_group(&self, g: &ForEachGroup, gs: &mut GroupStream, item: &Item, ctx: &mut Ctx<'_>) -> Result<(bool, Option<Vec<Atomic>>), XPathError> {
+        match &g.grouping {
+            Grouping::Adjacent(adjacent) => {
+                let key = self.grouping_keys(adjacent, ctx)?;
+                if !g.composite && key.len() != 1 {
+                    return Err(XPathError::new("XTTE1100", format!("the group-adjacent key of an item is a sequence of {} items", key.len())));
+                }
+                let tz = ctx.dc.implicit_timezone;
+                let new = !gs.previous.as_deref().is_some_and(|p| same_key(p, &key, tz, &gs.collation));
+                gs.previous = Some(key.clone());
+                Ok((new, Some(key)))
+            }
+            Grouping::StartingWith(patterns) => Ok((self.patterns_match(patterns, item, ctx)?, None)),
+            Grouping::EndingWith(patterns) => {
+                let new = gs.after_match;
+                gs.after_match = self.patterns_match(patterns, item, ctx)?;
+                Ok((new, None))
+            }
+            Grouping::By(_) => Err(XPathError::new("XPST0003", "a streamed xsl:for-each-group groups by key")),
+        }
+    }
+
+    /// A group of a streamed population processed: the body evaluated with its initial item as the context item and
+    /// its number as the position, as for_each_group evaluates it.
+    fn stream_group(&self, g: &ForEachGroup, gs: &mut GroupStream, group: Group, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        gs.groups += 1;
+        let frame = Arc::new(GroupFrame { items: group.items, key: group.key.map(|k| k.into_iter().map(Item::Atomic).collect()) });
+        let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
+        (ctx.item, ctx.position, ctx.size) = (frame.items.first().cloned(), gs.groups, 0);
+        let d = Dynamic { group: Some(frame), ..ctx.state.dynamic() };
+        let result = ctx.dc.tick().and_then(|()| self.with_dynamic(d, ctx, |s, ctx| s.body(&g.body, ctx, out)));
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
         result
     }
@@ -536,7 +678,7 @@ impl Transformer {
     }
 
     /// The input sequences of a merge source (section 15.3).
-    fn merge_inputs(&self, source: &MergeSource, ctx: &mut Ctx<'_>) -> Result<Vec<Sequence>, XPathError> {
+    pub(super) fn merge_inputs(&self, source: &MergeSource, ctx: &mut Ctx<'_>) -> Result<Vec<Sequence>, XPathError> {
         let anchors = match &source.anchors {
             Anchors::None => return Ok(vec![self.eval(&source.select, ctx)?]),
             Anchors::Items(items) => self.eval(items, ctx)?,
@@ -575,7 +717,6 @@ impl Transformer {
     }
 
     fn merge_in(&self, m: &Merge, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
-        let tz = ctx.dc.implicit_timezone;
         let mut orders = Vec::with_capacity(m.sources.len());
         let mut attributes = Vec::with_capacity(m.sources.len());
         for source in &m.sources {
@@ -589,19 +730,42 @@ impl Transformer {
         if attributes.iter().any(|a| *a != attributes[0]) {
             return Err(XPathError::new("XTDE2210", "corresponding xsl:merge-key elements of the merge sources have different lang, order, collation, case-order or data-type"));
         }
+        let mut whole = Vec::new();
+        if m.sources.iter().any(|s| s.path.is_some()) {
+            let fed = self.merge_feeds(m, ctx)?;
+            if fed.iter().any(|f| matches!(f, super::stream_merge::Fed::Stream { .. })) {
+                return self.merge_streamed(m, &orders, fed, ctx, out);
+            }
+            for f in fed {
+                if let super::stream_merge::Fed::Whole { source, items } = f {
+                    whole.push((source, items));
+                }
+            }
+        } else {
+            for (k, source) in m.sources.iter().enumerate() {
+                for input in self.merge_inputs(source, ctx)? {
+                    whole.push((k, input));
+                }
+            }
+        }
+        self.merge_whole(m, orders, whole, ctx, out)
+    }
+
+    /// xsl:merge of input sequences read whole, each with its merge source.
+    fn merge_whole(&self, m: &Merge, orders: Vec<Vec<KeyOrder>>, whole: Vec<(usize, Sequence)>, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let tz = ctx.dc.implicit_timezone;
         let mut entries: Vec<Entry> = Vec::new();
         let mut values: Vec<SortValues> = Vec::new();
         let mut inputs = Vec::new();
-        for (k, source) in m.sources.iter().enumerate() {
-            for input in self.merge_inputs(source, ctx)? {
-                let start = entries.len();
-                for item in input {
-                    let v = self.with_focus(item.clone(), ctx, |s, ctx| s.sort_values(&source.keys, &orders[k], ctx))?;
-                    entries.push(Entry { source: k, item, key: v.iter().flatten().cloned().map(Item::Atomic).collect() });
-                    values.push(v);
-                }
-                inputs.push((start..entries.len(), source.sort_before_merge));
+        for (k, input) in whole {
+            let source = &m.sources[k];
+            let start = entries.len();
+            for item in input {
+                let v = self.with_focus(item.clone(), ctx, |s, ctx| s.sort_values(&source.keys, &orders[k], ctx))?;
+                entries.push(Entry { source: k, item, key: v.iter().flatten().cloned().map(Item::Atomic).collect() });
+                values.push(v);
             }
+            inputs.push((start..entries.len(), source.sort_before_merge));
         }
         let orders = orders.into_iter().next().unwrap_or_default();
         for k in 0..orders.len() {

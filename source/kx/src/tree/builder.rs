@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::document::{AttributeEntry, Document, NamespaceBinding, NodeKind, NodeName, PrefixCode, TreeNode};
+use super::document::{AttributeEntry, Document, NameTable, NamespaceBinding, NodeKind, NodeName, PrefixCode, TreeNode};
 use crate::core::error::XmlError;
 use crate::xml::{DtdInfo, Name, NamespaceDecl, ParseOptions, Receiver, UnparsedEntity, parse_xml_bytes};
 
@@ -34,6 +34,14 @@ impl Default for TreeBuilder {
 }
 
 impl TreeBuilder {
+    /// A builder whose document starts with names, a table other documents may share: a name in it is not entered
+    /// again, and the table is copied only when a new one comes.
+    pub(crate) fn with_names(names: Arc<NameTable>) -> Self {
+        let mut b = Self::default();
+        b.doc.names = names;
+        b
+    }
+
     /// The URI the document was retrieved from (its document-uri property); none unless set.
     pub fn set_document_uri(&mut self, uri: &str) {
         self.doc.document_uri = uri.to_owned();
@@ -58,6 +66,16 @@ impl TreeBuilder {
             return Err(XmlError::new("XML-LIMIT", "a document's text is limited to 4 GB", self.doc.base_uri.clone(), 1, 1));
         }
         Ok(Arc::new(self.doc))
+    }
+
+    /// The pending text made a node now (as the next markup would).
+    pub(crate) fn flush(&mut self) {
+        self.flush_text();
+    }
+
+    /// The document built so far, as it is (no limit checked): for a tree of part of a stream (tree::stream).
+    pub(crate) fn into_document(self) -> Document {
+        self.doc
     }
 
     /// The bytes the document holds so far (Document::bytes), with the characters that are not in a node yet.
@@ -122,7 +140,7 @@ impl TreeBuilder {
     /// A namespace node without a parent element (section 11.7): the document holds its binding and no tree node.
     /// The prefix's code.
     pub(crate) fn parentless_namespace(&mut self, prefix: &str, uri: &str) -> PrefixCode {
-        let binding = NamespaceBinding { prefix: self.doc.names.allocate_prefix(prefix), uri: self.doc.names.allocate_uri(uri) };
+        let binding = NamespaceBinding { prefix: self.doc.prefix_code(prefix), uri: self.doc.uri_code(uri) };
         self.doc.namespaces.push(binding);
         binding.prefix
     }
@@ -166,7 +184,7 @@ impl TreeBuilder {
     }
 
     fn intern(&mut self, name: Name<'_>) -> NodeName {
-        NodeName { fp: self.doc.names.allocate(name.uri, name.local), prefix: self.doc.names.allocate_prefix(name.prefix) }
+        NodeName { fp: self.doc.name_code(name.uri, name.local), prefix: self.doc.prefix_code(name.prefix) }
     }
 }
 
@@ -196,7 +214,7 @@ impl Receiver for TreeBuilder {
         }
         let first_namespace = self.doc.namespaces.len() as u32;
         for d in declared_here {
-            let binding = NamespaceBinding { prefix: self.doc.names.allocate_prefix(&d.prefix), uri: self.doc.names.allocate_uri(&d.uri) };
+            let binding = NamespaceBinding { prefix: self.doc.prefix_code(&d.prefix), uri: self.doc.uri_code(&d.uri) };
             self.doc.namespaces.push(binding);
         }
         let node = &mut self.doc.nodes[index as usize];
@@ -264,7 +282,7 @@ impl Receiver for TreeBuilder {
 
     fn processing_instruction(&mut self, target: &str, data: &str) {
         self.flush_text();
-        let name = NodeName { fp: self.doc.names.allocate("", target), prefix: 0 };
+        let name = NodeName { fp: self.doc.name_code("", target), prefix: 0 };
         self.add_node(NodeKind::ProcessingInstruction, name, data);
     }
 

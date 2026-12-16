@@ -118,16 +118,22 @@ fn outermost(nodes: Sequence) -> Sequence {
 
 /// fn:generate-id (section 14.5.4): "d" and the document's number (never given to another document), "n" and the
 /// node's index in it, then "a" and the attribute's index for an attribute, "s" and the prefix's code for a namespace
-/// node - letters and digits, a letter first; "" for no node.
+/// node - letters and digits, a letter first; "" for no node. A node of a copy of part of a stream is named by the
+/// stream's number, its serial, its attribute's place on the element and its prefix in hex.
 fn generate_id_value(node: Option<&NodeRef>) -> Sequence {
     let Some(n) = node else {
         return string_of("", Type::String);
     };
-    let mut id = format!("d{}n{}", n.doc.document_number(), n.index);
+    let serial = n.doc.stream_serial(n.index);
+    let mut id = format!("d{}n{}", n.doc.order_number(), serial.unwrap_or(u64::from(n.index)));
     if n.is_attribute() {
-        id.push_str(&format!("a{}", n.slot));
+        let slot = if serial.is_some() { n.slot as u32 - n.doc.first_attribute_of(n.index) } else { n.slot as u32 };
+        id.push_str(&format!("a{slot}"));
     } else if n.is_namespace() {
-        id.push_str(&format!("s{}", n.namespace_prefix()));
+        match serial {
+            Some(_) => id.push_str(&format!("s{}", n.local_name().bytes().map(|b| format!("{b:02x}")).collect::<String>())),
+            None => id.push_str(&format!("s{}", n.namespace_prefix())),
+        }
     }
     string_of(id, Type::String)
 }

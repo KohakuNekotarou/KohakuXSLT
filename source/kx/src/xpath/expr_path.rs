@@ -469,9 +469,27 @@ impl SetOp {
     }
 }
 
-/// A node's identity, to look it up in a set.
-pub(crate) fn node_key(node: &NodeRef) -> (u64, u32, i32) {
-    (node.doc.document_number(), node.index, node.slot)
+/// A node's identity, to look it up in a set: its document's number, its index and its slot - for a node of a copy of
+/// part of a streamed document, the stream's number, its serial number in the stream and, for an attribute, its place
+/// among its element's attributes, for a namespace node its prefix's place among its element's in-scope prefixes in
+/// order (both the same in every copy that holds the element).
+pub(crate) fn node_key(node: &NodeRef) -> (u64, u64, i64) {
+    let doc = &node.doc;
+    let Some(serial) = doc.stream_serial(node.index) else {
+        return (doc.document_number(), u64::from(node.index), i64::from(node.slot));
+    };
+    let slot = if node.slot >= 0 {
+        i64::from(node.slot as u32 - doc.first_attribute_of(node.index))
+    } else if node.slot <= -2 {
+        let names = doc.names();
+        let mine = names.prefix((-2 - node.slot) as crate::tree::PrefixCode);
+        let mut prefixes: Vec<&str> = crate::tree::in_scope_bindings(doc, node.index).iter().map(|b| names.prefix(b.prefix)).collect();
+        prefixes.sort_unstable();
+        -2 - prefixes.iter().position(|p| *p == mine).unwrap_or(0) as i64
+    } else {
+        -1
+    };
+    (doc.order_number(), serial, slot)
 }
 
 /// operands[0] ops[0] operands[1] ops[1] ..., grouped from the left.
@@ -486,7 +504,7 @@ impl Expr for IntersectExcept {
         let mut current = into_document_order(nodes_only(self.operands[0].evaluate(dc, focus)?, first.name())?);
         for (operand, op) in self.operands[1..].iter().zip(&self.ops) {
             let right = nodes_only(operand.evaluate(dc, focus)?, op.name())?;
-            let keys: HashSet<(u64, u32, i32)> = right
+            let keys: HashSet<(u64, u64, i64)> = right
                 .iter()
                 .filter_map(|item| match item {
                     Item::Node(n) => Some(node_key(n)),

@@ -1,0 +1,550 @@
+//! Reading a document as a stream (XSLT 3.0 section 18): the document's tree nodes one at a time, from a pull parser
+//! (xml::XmlPull), with only the open part of the document kept: the elements whose start has been read and whose end
+//! has not, with their attributes and namespaces.
+//!
+//! - A step is the start or the end of the document or of an element, or a whole text node, comment or processing
+//!   instruction. Adjacent character data is one text node (as in the tree); white space in element content that
+//!   the tree has no node for makes no step.
+//! - Every tree node of the stream gets a serial number in document order (the document node's is 0).
+//! - The spine (StreamCursor::spine) is a small Document that holds the current node and its ancestors, with their
+//!   attributes and namespaces, and no other node: what a motionless expression may look at. Its nodes carry the
+//!   stream's number and their serials (document::StreamIdentity), so two spines made at different times hold the
+//!   same node where the serials agree: in identity, document order and generate-id.
+//! - A cut (StreamCursor::cut) reads the rest of the current node's subtree and makes it a tree of its own: what
+//!   fn:copy-of makes of a streamed node, or with its ancestors, what fn:snapshot makes. The cut's nodes are new
+//!   nodes; Cut::serials says which streamed node each is a copy of (for accumulator values, section 18.2.10).
+//!
+//! Nothing here recurses with the document's depth.
+
+use std::sync::Arc;
+
+use super::builder::TreeBuilder;
+use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document_number};
+use crate::core::error::XmlError;
+use crate::core::uri::resolve_reference;
+use crate::xml::{DtdInfo, NamespaceDecl, OwnedName, Receiver, XML_NAMESPACE, XmlEvent, XmlPull};
+
+/// One step of a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamStep {
+    StartDocument,
+    /// The element's start tag has been read whole: its attributes and namespaces are known.
+    StartElement,
+    EndElement,
+    Text,
+    Comment,
+    ProcessingInstruction,
+    EndDocument,
+}
+
+/// An element whose start has been read and whose end has not.
+#[derive(Clone, Debug)]
+struct OpenElement {
+    name: OwnedName,
+    declared: Vec<NamespaceDecl>,
+    attributes: Vec<(OwnedName, String, u8)>,
+    /// The line of its start tag (0: not asked for).
+    line: u32,
+    /// The URI of the external entity its start tag is in, when that is not its parent's.
+    entity_base: Option<String>,
+    serial: u64,
+}
+
+/// A text node, comment or processing instruction: the current node of the step that read it.
+#[derive(Clone, Debug)]
+enum Leaf {
+    Text(String),
+    Comment(String),
+    ProcessingInstruction { target: String, data: String, entity_base: Option<String> },
+}
+
+/// A tree made of part of a stream: the tree, and for each of its tree nodes, the serial of the streamed node it is a
+/// copy of.
+#[derive(Debug)]
+pub struct Cut {
+    pub doc: Arc<Document>,
+    pub serials: Vec<u64>,
+}
+
+/// A document read as a stream of steps.
+pub struct StreamCursor<'a> {
+    pull: XmlPull<'a>,
+    /// The stream's number: from the same count as documents' numbers, so it orders the stream among documents.
+    stream: u64,
+    base_uri: String,
+    /// An event read ahead (after a run of character data or a processing instruction).
+    ahead: Option<XmlEvent>,
+    open: Vec<OpenElement>,
+    /// The element whose end was the last step: still the current node until the next step.
+    closed: Option<OpenElement>,
+    leaf: Option<(Leaf, u64)>,
+    last: Option<StreamStep>,
+    next_serial: u64,
+    /// The spine of the current node, made on first use since the last step.
+    spine: Option<NodeRef>,
+    /// The names the trees made from the stream so far hold: each new tree starts from them, so a name is entered
+    /// once and not once a tree. Dropped when it grows past NAMES_KEPT.
+    names: Arc<NameTable>,
+}
+
+/// The most bytes of names a cursor keeps for its next trees (NameTable::bytes): a stream with ever new names
+/// keeps no more than this.
+const NAMES_KEPT: u64 = 32 * 1024;
+
+fn unexpected(what: &str) -> XmlError {
+    XmlError::new("KXNI0001", format!("a stream's events came in an unexpected order: {what}"), "", 0, 0)
+}
+
+impl<'a> StreamCursor<'a> {
+    pub fn new(pull: XmlPull<'a>) -> Self {
+        Self {
+            pull,
+            stream: new_document_number(),
+            base_uri: String::new(),
+            ahead: None,
+            open: Vec::new(),
+            closed: None,
+            leaf: None,
+            last: None,
+            next_serial: 0,
+            spine: None,
+            names: Arc::new(NameTable::default()),
+        }
+    }
+
+    /// A builder for a tree of part of the stream, its names the ones kept.
+    fn builder(&self) -> TreeBuilder {
+        TreeBuilder::with_names(self.names.clone())
+    }
+
+    /// The names of a tree just made kept for the next ones, while they are few enough.
+    fn keep_names(&mut self, doc: &Document) {
+        self.names = if doc.names.bytes() <= NAMES_KEPT { doc.names.clone() } else { Arc::new(NameTable::default()) };
+    }
+
+    /// The stream's number: the order number (Document::order_number) of every spine made from it.
+    pub fn stream_number(&self) -> u64 {
+        self.stream
+    }
+
+    /// What the document type declaration said (once the document element's start has been read).
+    pub fn dtd_info(&self) -> &DtdInfo {
+        self.pull.dtd_info()
+    }
+
+    /// The last step read, if any.
+    pub fn last_step(&self) -> Option<&StreamStep> {
+        self.last.as_ref()
+    }
+
+    /// The local name of the innermost open element, if any.
+    pub fn local_name(&self) -> Option<&str> {
+        self.open.last().map(|e| e.name.local.as_str())
+    }
+
+    /// How many elements are open (the document element's start read and its end not: 1).
+    pub fn depth(&self) -> usize {
+        self.open.len()
+    }
+
+    /// The characters held for the current text node, comment or processing instruction.
+    pub fn leaf_text(&self) -> Option<&str> {
+        self.leaf.as_ref().map(|(l, _)| match l {
+            Leaf::Text(t) | Leaf::Comment(t) => t.as_str(),
+            Leaf::ProcessingInstruction { data, .. } => data.as_str(),
+        })
+    }
+
+    fn event(&mut self) -> Result<Option<XmlEvent>, XmlError> {
+        match self.ahead.take() {
+            Some(e) => Ok(Some(e)),
+            None => self.pull.next_event(),
+        }
+    }
+
+    fn serial(&mut self) -> u64 {
+        let s = self.next_serial;
+        self.next_serial += 1;
+        s
+    }
+
+    /// The next step, or None after the end of the document.
+    pub fn next_step(&mut self) -> Result<Option<StreamStep>, XmlError> {
+        self.closed = None;
+        self.leaf = None;
+        self.spine = None;
+        let mut line = 0;
+        let step = loop {
+            let Some(event) = self.event()? else {
+                self.last = None;
+                return Ok(None);
+            };
+            match event {
+                XmlEvent::StartDocument { base_uri } => {
+                    self.base_uri = base_uri;
+                    self.serial();
+                    break StreamStep::StartDocument;
+                }
+                XmlEvent::EndDocument => break StreamStep::EndDocument,
+                XmlEvent::ElementLine(l) => line = l,
+                XmlEvent::StartElement { name, declared_here } => {
+                    let serial = self.serial();
+                    self.open.push(OpenElement { name, declared: declared_here, attributes: Vec::new(), line, entity_base: None, serial });
+                    line = 0;
+                }
+                XmlEvent::EntityBase(uri) => self.open.last_mut().ok_or_else(|| unexpected("an entity base outside an element"))?.entity_base = Some(uri),
+                XmlEvent::Attribute { name, value, flags } => {
+                    self.open.last_mut().ok_or_else(|| unexpected("an attribute outside an element"))?.attributes.push((name, value, flags));
+                }
+                XmlEvent::EndStartTag => break StreamStep::StartElement,
+                XmlEvent::EndElement => {
+                    self.closed = Some(self.open.pop().ok_or_else(|| unexpected("an end tag with no element open"))?);
+                    break StreamStep::EndElement;
+                }
+                XmlEvent::Characters(mut text) | XmlEvent::CharactersUnescaped(mut text) => {
+                    // A run of character data is one text node: read on to the next event that is no character data.
+                    loop {
+                        match self.pull.next_event()? {
+                            Some(XmlEvent::Characters(more) | XmlEvent::CharactersUnescaped(more)) => text.push_str(&more),
+                            other => {
+                                self.ahead = other;
+                                break;
+                            }
+                        }
+                    }
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let serial = self.serial();
+                    self.leaf = Some((Leaf::Text(text), serial));
+                    break StreamStep::Text;
+                }
+                XmlEvent::ElementContentWhitespace(_) => {}
+                XmlEvent::Comment(text) => {
+                    let serial = self.serial();
+                    self.leaf = Some((Leaf::Comment(text), serial));
+                    break StreamStep::Comment;
+                }
+                XmlEvent::ProcessingInstruction { target, data } => {
+                    let entity_base = match self.pull.next_event()? {
+                        Some(XmlEvent::InstructionEntityBase(uri)) => Some(uri),
+                        other => {
+                            self.ahead = other;
+                            None
+                        }
+                    };
+                    let serial = self.serial();
+                    self.leaf = Some((Leaf::ProcessingInstruction { target, data, entity_base }, serial));
+                    break StreamStep::ProcessingInstruction;
+                }
+                XmlEvent::InstructionEntityBase(_) => return Err(unexpected("an entity base with no processing instruction")),
+            }
+        };
+        self.last = Some(step.clone());
+        Ok(Some(step))
+    }
+
+    /// The serial of the current node: the element of a start or end step, the leaf of a leaf step, the document node
+    /// of a document step.
+    pub fn current_serial(&self) -> Option<u64> {
+        match self.last.as_ref()? {
+            StreamStep::StartDocument | StreamStep::EndDocument => Some(0),
+            StreamStep::StartElement => self.open.last().map(|e| e.serial),
+            StreamStep::EndElement => self.closed.as_ref().map(|e| e.serial),
+            _ => self.leaf.as_ref().map(|(_, s)| *s),
+        }
+    }
+
+    /// Whether node is a node of this stream that a spine made now would hold: the current node, an ancestor of it
+    /// or an attribute or namespace node of one of these. A streamed node that is not is one the stream has gone
+    /// past: using it is an error of the processor's (the streamability analysis should have refused it).
+    pub fn holds(&self, node: &NodeRef) -> bool {
+        if node.doc.order_number() != self.stream {
+            return false;
+        }
+        let Some(serial) = node.doc.stream_serial(node.index) else {
+            return false;
+        };
+        serial == 0
+            || self.open.iter().any(|e| e.serial == serial)
+            || self.closed.as_ref().is_some_and(|e| e.serial == serial)
+            || self.leaf.as_ref().is_some_and(|(_, s)| *s == serial)
+    }
+
+    /// node when this stream holds it now (StreamCursor::holds); otherwise the error that says the stream has gone
+    /// past it (KXNI0001: never a wrong answer instead).
+    pub fn check(&self, node: &NodeRef) -> Result<(), XmlError> {
+        if self.holds(node) {
+            Ok(())
+        } else {
+            Err(XmlError::new("KXNI0001", "a streamed node was used after the stream had gone past it", self.base_uri.clone(), 0, 0))
+        }
+    }
+
+    /// The open elements to put in a spine or a snapshot: the open ones and, after an end step, the one closed.
+    fn spine_elements(&self) -> impl Iterator<Item = &OpenElement> {
+        self.open.iter().chain(self.closed.as_ref())
+    }
+
+    /// The current node in a spine: a Document that holds it, its ancestors and their attributes and namespaces. Made
+    /// once a step.
+    pub fn spine(&mut self) -> Result<NodeRef, XmlError> {
+        if let Some(n) = &self.spine {
+            return Ok(n.clone());
+        }
+        if self.last.is_none() {
+            return Err(unexpected("a spine asked for before the first step"));
+        }
+        let mut b = self.builder();
+        let mut serials = vec![0];
+        b.start_document(&self.base_uri);
+        for e in self.spine_elements() {
+            start(&mut b, e, &e.declared);
+            serials.push(e.serial);
+        }
+        if let Some((leaf, serial)) = &self.leaf {
+            add_leaf(&mut b, leaf);
+            serials.push(*serial);
+        }
+        b.flush();
+        let mut doc = b.into_document();
+        self.keep_names(&doc);
+        let last = (doc.nodes.len() - 1) as u32;
+        doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials }));
+        let node = NodeRef::node(&Arc::new(doc), last);
+        self.spine = Some(node.clone());
+        Ok(node)
+    }
+
+    /// The base URI the current element's parent gives (or the current leaf's): the document's, then each open
+    /// element's external entity and xml:base in turn.
+    fn base_of_parent(&self, include_last: bool) -> String {
+        let mut base = self.base_uri.clone();
+        let elements: Vec<&OpenElement> = self.spine_elements().collect();
+        let n = if include_last { elements.len() } else { elements.len().saturating_sub(1) };
+        for e in &elements[..n] {
+            if let Some(uri) = &e.entity_base {
+                base.clone_from(uri);
+            }
+            if let Some((_, value, _)) = e.attributes.iter().find(|(a, _, _)| a.uri == XML_NAMESPACE && a.local == "base") {
+                base = resolve_reference(value, &base).unwrap_or(base);
+            }
+        }
+        base
+    }
+
+    /// The current node and what is under it as a tree of its own, read to the node's end: after a start step, the
+    /// stream is left at the element's end step (or the document's), which has still to be taken as a step's effect
+    /// by the caller: the cursor's last step is that end. With snapshot, the node's ancestors come too, each
+    /// with its attributes and namespaces and no other child (fn:snapshot, section 18.4); without, the node has no
+    /// parent and its in-scope namespaces are declared on it (fn:copy-of, section 18.3). The node is the cut's
+    /// tree node 0 without snapshot; with it, it is the last ancestor's child; the index is returned with the cut (0
+    /// for the document node). At an end step, what was under the element has been read already: the cut holds the
+    /// element and its attributes alone.
+    pub fn cut(&mut self, snapshot: bool) -> Result<(Cut, u32), XmlError> {
+        self.cut_into(snapshot, None)
+    }
+
+    /// As cut(true) at an element's start, the element also kept in projector, as Projector::keep keeps it: its
+    /// subtree is read once, into both.
+    pub fn cut_kept(&mut self, projector: &mut Projector) -> Result<(Cut, u32), XmlError> {
+        if self.last != Some(StreamStep::StartElement) {
+            return Err(unexpected("an element kept that has not just started"));
+        }
+        projector.open_ancestors(self);
+        let cut = self.cut_into(true, Some(&mut projector.b))?;
+        projector.b.end_element();
+        Ok(cut)
+    }
+
+    fn cut_into(&mut self, snapshot: bool, mut also: Option<&mut TreeBuilder>) -> Result<(Cut, u32), XmlError> {
+        let step = self.last.clone().ok_or_else(|| unexpected("a cut asked for before the first step"))?;
+        let mut b = self.builder();
+        let mut serials = Vec::new();
+        // The ancestors are the open elements but, after a start step, the last, which is the cut's own element;
+        // after an end step, the element closed is.
+        let ancestors = match step {
+            StreamStep::StartElement => self.open.len().saturating_sub(1),
+            _ => self.open.len(),
+        };
+        let whole_document = matches!(step, StreamStep::StartDocument | StreamStep::EndDocument);
+        if whole_document || snapshot {
+            b.start_document(&self.base_uri);
+            serials.push(0);
+        } else {
+            b.set_base_uri(&self.base_of_parent(self.leaf.is_some()));
+        }
+        let element_step = matches!(step, StreamStep::StartElement | StreamStep::EndElement);
+        if snapshot && !whole_document {
+            for e in self.open[..ancestors].iter().chain(if element_step { None } else { self.closed.as_ref() }) {
+                start(&mut b, e, &e.declared);
+                serials.push(e.serial);
+            }
+        }
+        let node = if whole_document { 0 } else { serials.len() as u32 };
+        match step {
+            StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction => {
+                if let Some((leaf, serial)) = &self.leaf {
+                    add_leaf(&mut b, leaf);
+                    serials.push(*serial);
+                }
+            }
+            StreamStep::StartElement | StreamStep::EndElement => {
+                let own = if step == StreamStep::StartElement { self.open.last() } else { self.closed.as_ref() };
+                let Some(e) = own.cloned() else {
+                    return Err(unexpected("no element to cut"));
+                };
+                let declared = if snapshot { e.declared.clone() } else { in_scope(&self.open[..ancestors], &e) };
+                start(&mut b, &e, &declared);
+                serials.push(e.serial);
+                if step == StreamStep::StartElement {
+                    if let Some(also) = also.as_deref_mut() {
+                        start(also, &e, &e.declared);
+                    }
+                    self.read_subtree(&mut b, also, &mut serials)?;
+                }
+                b.end_element();
+            }
+            StreamStep::StartDocument => self.read_subtree(&mut b, None, &mut serials)?,
+            StreamStep::EndDocument => {}
+        }
+        b.flush();
+        let doc = b.into_document();
+        self.keep_names(&doc);
+        Ok((Cut { doc: Arc::new(doc), serials }, node))
+    }
+
+    /// Reads the steps under the current node (an element just started, or the document) into b (and also, if
+    /// given), to the node's end; the cursor is left at that end.
+    fn read_subtree(&mut self, b: &mut TreeBuilder, mut also: Option<&mut TreeBuilder>, serials: &mut Vec<u64>) -> Result<(), XmlError> {
+        let mut inner = 0usize;
+        loop {
+            let step = self.next_step()?.ok_or_else(|| unexpected("the stream ended inside a node being cut"))?;
+            match step {
+                StreamStep::StartElement => {
+                    let e = self.open.last().cloned().ok_or_else(|| unexpected("no element open"))?;
+                    start(b, &e, &e.declared);
+                    if let Some(also) = also.as_deref_mut() {
+                        start(also, &e, &e.declared);
+                    }
+                    serials.push(e.serial);
+                    inner += 1;
+                }
+                StreamStep::EndElement if inner > 0 => {
+                    b.end_element();
+                    if let Some(also) = also.as_deref_mut() {
+                        also.end_element();
+                    }
+                    inner -= 1;
+                }
+                StreamStep::EndElement | StreamStep::EndDocument => return Ok(()),
+                StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction => {
+                    if let Some((leaf, serial)) = &self.leaf {
+                        add_leaf(b, leaf);
+                        if let Some(also) = also.as_deref_mut() {
+                            add_leaf(also, leaf);
+                        }
+                        serials.push(*serial);
+                    }
+                }
+                StreamStep::StartDocument => return Err(unexpected("a document inside a document")),
+            }
+        }
+    }
+}
+
+/// A projection of a stream: a tree of the elements kept (Projector::keep), each with all under it, and their
+/// ancestors with their attributes and namespaces and no other child; nothing else of the stream.
+pub struct Projector {
+    b: TreeBuilder,
+    /// How many of the open elements (outermost first) have been started in the tree.
+    opened: usize,
+}
+
+impl Projector {
+    /// A projection of the stream the cursor reads, its document's start the cursor's last step.
+    pub fn new(cursor: &StreamCursor<'_>) -> Self {
+        let mut b = cursor.builder();
+        b.start_document(&cursor.base_uri);
+        Projector { b, opened: 0 }
+    }
+
+    /// The element the cursor's last step started kept, with all under it, and its ancestors not yet in the tree:
+    /// the cursor is left at the element's end.
+    pub fn keep(&mut self, cursor: &mut StreamCursor<'_>) -> Result<(), XmlError> {
+        if cursor.last != Some(StreamStep::StartElement) {
+            return Err(unexpected("an element kept that has not just started"));
+        }
+        self.open_ancestors(cursor);
+        let e = cursor.open[cursor.open.len() - 1].clone();
+        start(&mut self.b, &e, &e.declared);
+        let mut serials = Vec::new();
+        cursor.read_subtree(&mut self.b, None, &mut serials)?;
+        self.b.end_element();
+        Ok(())
+    }
+
+    /// The ancestors of the element the cursor's last step started that are not yet in the tree started in it.
+    fn open_ancestors(&mut self, cursor: &StreamCursor<'_>) {
+        let own = cursor.open.len().saturating_sub(1);
+        for e in &cursor.open[self.opened.min(own)..own] {
+            start(&mut self.b, e, &e.declared);
+        }
+        self.opened = self.opened.max(own);
+    }
+
+    /// The cursor's last step ended an element: in the tree, it is ended too.
+    pub fn ended(&mut self, cursor: &StreamCursor<'_>) {
+        if cursor.open.len() < self.opened {
+            self.b.end_element();
+            self.opened -= 1;
+        }
+    }
+
+    /// The tree, once the document's end has been read.
+    pub fn finish(mut self) -> Document {
+        self.b.flush();
+        self.b.into_document()
+    }
+}
+
+/// The namespace declarations that put on e make its in-scope namespaces the ones it has in the stream: the
+/// ancestors' bindings, innermost first, then e's own (an undeclared default leaves none).
+fn in_scope(ancestors: &[OpenElement], e: &OpenElement) -> Vec<NamespaceDecl> {
+    let mut out: Vec<NamespaceDecl> = Vec::new();
+    for a in ancestors.iter().chain(std::iter::once(e)) {
+        for d in &a.declared {
+            out.retain(|o| o.prefix != d.prefix);
+            out.push(d.clone());
+        }
+    }
+    out.retain(|d| !d.uri.is_empty());
+    out
+}
+
+fn start(b: &mut TreeBuilder, e: &OpenElement, declared: &[NamespaceDecl]) {
+    if e.line != 0 {
+        b.element_line(e.line);
+    }
+    b.start_element(e.name.as_name(), declared);
+    if let Some(uri) = &e.entity_base {
+        b.entity_base(uri);
+    }
+    for (name, value, flags) in &e.attributes {
+        b.attribute(name.as_name(), value, *flags);
+    }
+    b.end_start_tag();
+}
+
+fn add_leaf(b: &mut TreeBuilder, leaf: &Leaf) {
+    match leaf {
+        Leaf::Text(t) => b.characters(t),
+        Leaf::Comment(t) => b.comment(t),
+        Leaf::ProcessingInstruction { target, data, entity_base } => {
+            b.processing_instruction(target, data);
+            if let Some(uri) = entity_base {
+                b.instruction_entity_base(uri);
+            }
+        }
+    }
+}

@@ -33,6 +33,9 @@ mod patterns;
 mod record;
 mod result_document;
 mod source_document;
+mod stream_merge;
+mod stream_modes;
+mod stream_project;
 mod sort;
 mod static_eval;
 mod strip;
@@ -43,6 +46,8 @@ mod try_catch;
 mod test_helpers;
 #[cfg(test)]
 mod tests_accumulators;
+#[cfg(test)]
+mod tests_stream_accumulators;
 #[cfg(test)]
 mod tests_character_maps;
 #[cfg(test)]
@@ -93,6 +98,14 @@ mod tests_regex_iterate;
 mod tests_result_document;
 #[cfg(test)]
 mod tests_source_document;
+#[cfg(test)]
+mod tests_burst;
+#[cfg(test)]
+mod tests_stream_merge;
+#[cfg(test)]
+mod tests_stream_modes;
+#[cfg(test)]
+mod tests_stream_project;
 #[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]

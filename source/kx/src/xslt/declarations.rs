@@ -534,6 +534,7 @@ impl Compiler {
         // parameter that is not static.
         let mut global_facts: Vec<(Option<Visibility>, bool)> = Vec::new();
         let mut function_visibility: Vec<Option<Visibility>> = Vec::new();
+        let mut function_places: Vec<(usize, u32)> = Vec::new();
         for d in decls {
             self.enter(d.module);
             let child = d.element;
@@ -558,6 +559,7 @@ impl Compiler {
                     let (name, types, result) = self.function_signature(child)?;
                     function_visibility.push(self.declared_visibility(child)?);
                     functions.push((name, d.precedence, types, result));
+                    function_places.push((d.module, child));
                 }
                 _ => {}
             }
@@ -581,6 +583,8 @@ impl Compiler {
         for (_, index) in super::compile::winners(&keyed, "XTSE0770", "two functions have the name and arity")? {
             let (name, _, types, result) = functions[index].clone();
             let place = self.bases.functions + index;
+            let (module, element) = function_places[index];
+            self.function_decls.push((name.clone(), types.len(), module, element));
             let signature = Some(Arc::new((types.clone(), result.clone())));
             self.components.push(Component { signature, ..Component::new(Kind::Function, name.clone(), types.len(), place, function_visibility[index]) });
             if self.instance != 0 {
@@ -766,6 +770,7 @@ impl Compiler {
             self.behave_1_0(e, &mut sc);
             let vars = self.global_variables(&mut sc);
             let alternatives = compile_pattern(&text, &sc, &vars)?;
+            let motionless = super::stream_modes::motionless_pattern(&text);
             let modes = self.template_modes(e)?;
             match self.override_modes.clone() {
                 Some(of_used) => self.check_override_modes(&modes, &of_used)?,
@@ -788,11 +793,11 @@ impl Compiler {
                 Some(p) => {
                     let priority = priority(&p)?;
                     let patterns = alternatives.into_iter().map(|(p, _)| p).collect();
-                    self.rules.push((Rule { patterns, priority, template: index, precedence: self.precedence, low: self.level_low }, modes));
+                    self.rules.push((Rule { patterns, priority, template: index, precedence: self.precedence, low: self.level_low, motionless }, modes));
                 }
                 None => {
                     for (pattern, priority) in alternatives {
-                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index, precedence: self.precedence, low: self.level_low }, modes.clone()));
+                        self.rules.push((Rule { patterns: vec![pattern], priority, template: index, precedence: self.precedence, low: self.level_low, motionless }, modes.clone()));
                     }
                 }
             }
@@ -837,7 +842,15 @@ impl Compiler {
             }
             body = abstract_body(name);
         }
-        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size })
+        // Or so with the stylesheet functions and attribute sets that stay within a cut (StreamCalls, worked out the
+        // first time a template needs it; the functions and sets are all declared by now).
+        let mut snapshot_safe = self.snapshot_safe(e, false);
+        if !snapshot_safe && self.instance == 0 && (!self.function_decls.is_empty() || !self.set_decls.is_empty()) {
+            self.learn_stream_calls();
+            snapshot_safe = self.snapshot_safe(e, true);
+        }
+        let shell = if snapshot_safe { self.shell(e) } else { None };
+        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell })
     }
 
     /// xsl:context-item (section 10.1.4): use (required, optional, absent; a template rule's only required, XTSE0020)

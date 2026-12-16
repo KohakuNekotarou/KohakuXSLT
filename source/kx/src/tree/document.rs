@@ -106,6 +106,21 @@ impl NameTable {
         fp
     }
 
+    /// The code of a namespace URI the table has seen.
+    pub fn find_uri(&self, uri: &str) -> Option<UriCode> {
+        self.uri_codes.get(uri).copied()
+    }
+
+    /// The code of a prefix the table has seen.
+    pub fn find_prefix(&self, prefix: &str) -> Option<PrefixCode> {
+        self.prefix_codes.get(prefix).copied()
+    }
+
+    /// The bytes the table's entries take, roughly.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// The fingerprint of a name the table has seen.
     pub fn find(&self, uri: &str, local: &str) -> Option<Fingerprint> {
         let uri = *self.uri_codes.get(uri)?;
@@ -173,13 +188,30 @@ pub(crate) struct AttributeEntry {
 
 static NEXT_DOCUMENT_NUMBER: AtomicU64 = AtomicU64::new(1);
 
+/// A number no document or stream has had: documents and streams are ordered by these numbers.
+pub(crate) fn new_document_number() -> u64 {
+    NEXT_DOCUMENT_NUMBER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What makes a document a copy of part of a streamed document (tree::stream): the stream's number, and for each of
+/// its tree nodes the node's serial number in the stream (the document node's is 0). Two such copies of the same
+/// stream hold the same node where the serials are the same: the same node in identity (is, =), in document order
+/// and in generate-id.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamIdentity {
+    pub stream: u64,
+    pub serials: Vec<u64>,
+}
+
 #[derive(Debug)]
 pub struct Document {
     pub(crate) number: u64,
     pub(crate) base_uri: String,
     /// The absolute URI it was retrieved from (fn:doc, a document the host prepared); "" when absent.
     pub(crate) document_uri: String,
-    pub(crate) names: NameTable,
+    /// The table of its names; documents made from one stream share one, which may hold names none of their nodes
+    /// has (a fingerprint means the same name in each).
+    pub(crate) names: Arc<NameTable>,
     pub(crate) nodes: Vec<TreeNode>,
     pub(crate) attributes: Vec<AttributeEntry>,
     pub(crate) namespaces: Vec<NamespaceBinding>,
@@ -199,6 +231,14 @@ pub struct Document {
     /// The unparsed entities its document type declaration declared (the unparsed-entities property), the first of
     /// each name; None for a document without one. A copy of the document node shares them.
     pub(crate) unparsed_entities: Option<Arc<Vec<UnparsedEntity>>>,
+    /// For a copy of the open part of a streamed document (tree::stream): its nodes' identities in the stream.
+    pub(crate) streamed: Option<Box<StreamIdentity>>,
+}
+
+/// The table with only the names every table has, shared until a document enters one of its own.
+fn empty_names() -> Arc<NameTable> {
+    static EMPTY: OnceLock<Arc<NameTable>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(NameTable::default())).clone()
 }
 
 impl Document {
@@ -206,10 +246,10 @@ impl Document {
 
     pub(crate) fn new() -> Self {
         Self {
-            number: NEXT_DOCUMENT_NUMBER.fetch_add(1, Ordering::Relaxed),
+            number: new_document_number(),
             base_uri: String::new(),
             document_uri: String::new(),
-            names: NameTable::default(),
+            names: empty_names(),
             nodes: Vec::new(),
             attributes: Vec::new(),
             namespaces: Vec::new(),
@@ -219,6 +259,7 @@ impl Document {
             entity_bases: Vec::new(),
             lines: Vec::new(),
             unparsed_entities: None,
+            streamed: None,
         }
     }
 
@@ -334,6 +375,30 @@ impl Document {
         self.ids.get_or_init(|| IdIndex::build(self))
     }
 
+    /// The fingerprint of (uri, local), entered in the table if it is new (the table is copied first when shared).
+    pub(crate) fn name_code(&mut self, uri: &str, local: &str) -> Fingerprint {
+        match self.names.find(uri, local) {
+            Some(fp) => fp,
+            None => Arc::make_mut(&mut self.names).allocate(uri, local),
+        }
+    }
+
+    /// The code of prefix, entered in the table if it is new.
+    pub(crate) fn prefix_code(&mut self, prefix: &str) -> PrefixCode {
+        match self.names.find_prefix(prefix) {
+            Some(code) => code,
+            None => Arc::make_mut(&mut self.names).allocate_prefix(prefix),
+        }
+    }
+
+    /// The code of a namespace URI, entered in the table if it is new.
+    pub(crate) fn uri_code(&mut self, uri: &str) -> UriCode {
+        match self.names.find_uri(uri) {
+            Some(code) => code,
+            None => Arc::make_mut(&mut self.names).allocate_uri(uri),
+        }
+    }
+
     pub fn names(&self) -> &NameTable {
         &self.names
     }
@@ -343,6 +408,16 @@ impl Document {
     }
     pub fn document_number(&self) -> u64 {
         self.number
+    }
+    /// The number that orders the document among others and names it in generate-id: its own, or for a copy of
+    /// part of a streamed document, the stream's.
+    pub fn order_number(&self) -> u64 {
+        self.streamed.as_ref().map_or(self.number, |s| s.stream)
+    }
+    /// The serial number in its stream of tree node i of a copy of part of a streamed document; None for a document
+    /// that is no such copy.
+    pub fn stream_serial(&self, i: u32) -> Option<u64> {
+        self.streamed.as_ref().and_then(|s| s.serials.get(i as usize).copied())
     }
     pub fn base_uri(&self) -> &str {
         &self.base_uri
@@ -459,11 +534,32 @@ pub struct NodeRef {
 
 impl PartialEq for NodeRef {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.doc, &other.doc) && self.index == other.index && self.slot == other.slot
+        if Arc::ptr_eq(&self.doc, &other.doc) {
+            return self.index == other.index && self.slot == other.slot;
+        }
+        match (stream_key(self), stream_key(other)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
-impl Eq for NodeRef {}
+/// A node of a copy of part of a streamed document, as the same in every such copy, ordered as document order
+/// orders it: the stream, the tree node's serial, then the tree node itself (0), its namespace nodes (1, by prefix
+/// text: prefix codes differ between copies) and its attributes (2, by their place on the element).
+type StreamKey = (u64, u64, u8, u32, String);
+
+fn stream_key(n: &NodeRef) -> Option<StreamKey> {
+    let s = n.doc.streamed.as_ref()?;
+    let serial = *s.serials.get(n.index as usize)?;
+    Some(if n.slot == -1 {
+        (s.stream, serial, 0, 0, String::new())
+    } else if n.slot <= -2 {
+        (s.stream, serial, 1, 0, n.doc.names.prefix((-2 - n.slot) as PrefixCode).to_owned())
+    } else {
+        (s.stream, serial, 2, n.slot as u32 - n.doc.first_attribute_of(n.index), String::new())
+    })
+}
 
 impl NodeRef {
     pub fn node(doc: &Arc<Document>, index: u32) -> Self {
@@ -607,8 +703,11 @@ fn namespace_uri_in_scope(doc: &Document, element: u32, prefix: PrefixCode) -> &
 /// Document order: Less when a comes first, Equal when they are the same node. Nodes of different documents order
 /// by the documents' numbers.
 pub fn compare_order(a: &NodeRef, b: &NodeRef) -> std::cmp::Ordering {
+    if let (Some(x), Some(y)) = (stream_key(a), stream_key(b)) {
+        return x.cmp(&y);
+    }
     if !Arc::ptr_eq(&a.doc, &b.doc) {
-        return a.doc.number.cmp(&b.doc.number);
+        return a.doc.order_number().cmp(&b.doc.order_number());
     }
     if a.index != b.index {
         return a.index.cmp(&b.index);

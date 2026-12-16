@@ -17,6 +17,7 @@ use super::out::SequenceOut;
 use super::patterns::Pattern;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
+use crate::tree::stream::{Cut, StreamStep};
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xpath::DynamicContext;
@@ -190,6 +191,22 @@ pub(crate) struct AccumulatorState {
     copies: HashMap<u64, Copied>,
     /// By accumulator and document number.
     tables: HashMap<(usize, u64), Arc<Mutex<Table>>>,
+    /// By accumulator and stream number: the values on a document being read as a stream (tree::stream).
+    streams: HashMap<(usize, u64), StreamValues>,
+}
+
+/// One accumulator's values on a stream, as far as it has been read (section 18.2.4's traversal, one event at a time
+/// as the stream's steps come): the pre-descent value of each node started and not ended, by its serial number,
+/// innermost last; the accumulator variable; and the values of the node whose end event was the last.
+// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Default)]
+struct StreamValues {
+    open: Vec<(u64, Arc<Value>)>,
+    current: Option<Arc<Value>>,
+    ended: Option<(u64, Arc<Value>, Arc<Value>)>,
+    /// The error of the initial value: the error of every value of the stream (section 18.2.5).
+    failed: Option<XPathError>,
 }
 
 /// The nodes of a copy: runs (first in the copy, first in source, how many), each the same nodes in both.
@@ -221,11 +238,14 @@ struct Table {
     busy: bool,
     /// The error of the initial value: the error of every value of the tree (section 18.2.5).
     failed: Option<XPathError>,
+    /// A copy of part of a streamed document (Transformer::stream_cut_accumulators): its values are the ones the
+    /// stream gave, and a value not given is not computed.
+    frozen: bool,
 }
 
 impl Table {
     fn new(nodes: usize) -> Self {
-        Self { before: vec![NONE; nodes], after: vec![NONE; nodes], values: Vec::new(), current: NONE, next: 0, open: Vec::new(), busy: false, failed: None }
+        Self { before: vec![NONE; nodes], after: vec![NONE; nodes], values: Vec::new(), current: NONE, next: 0, open: Vec::new(), busy: false, failed: None, frozen: false }
     }
 
     /// The next event of the traversal of doc's trees (section 18.2.4): (node, whether it is the end event). A node's
@@ -360,7 +380,7 @@ pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Seque
             index = s + (index - c);
             doc = copied.source.clone();
         }
-        let applicable = known.applicable.get(&doc.document_number()).is_none_or(|ap| ap.includes(a));
+        let applicable = known.applicable.get(&doc.order_number()).is_none_or(|ap| ap.includes(a));
         (doc, index, applicable)
     };
     if !applicable {
@@ -376,8 +396,11 @@ type Changes = (Option<Arc<Value>>, Option<Value>);
 
 impl Transformer {
     /// Accumulator a's value before (or after) node index of doc: the traversal of its table advanced to it first.
-    fn accumulator_value(&self, a: usize, doc: &Arc<Document>, index: u32, after: bool, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
+    pub(super) fn accumulator_value(&self, a: usize, doc: &Arc<Document>, index: u32, after: bool, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
         let acc = &self.stylesheet.accumulators[a];
+        if let Some(serial) = doc.stream_serial(index) {
+            return streamed_value(&ctx.state, a, acc, doc.order_number(), serial, after);
+        }
         let table = ctx.state.accumulators().tables.entry((a, doc.document_number())).or_insert_with(|| Arc::new(Mutex::new(Table::new(doc.node_count())))).clone();
         loop {
             ctx.dc.tick()?;
@@ -389,6 +412,9 @@ impl Transformer {
                 let v = if after { t.after[index as usize] } else { t.before[index as usize] };
                 if v != NONE {
                     return (*t.values[v as usize]).clone();
+                }
+                if t.frozen {
+                    return Err(not_known(acc, after));
                 }
                 if t.busy {
                     return Err(XPathError::new("XTDE3400", format!("the value of accumulator {} is needed in the course of computing it", acc.name.local)));
@@ -490,5 +516,187 @@ impl Transformer {
             Err(e) if e.code.starts_with("KXLM") => Err(e),
             value => Ok(value),
         }
+    }
+}
+
+/// The error for a value a stream has not given (yet, or any more): the value after a node whose end has not been
+/// read, or the values of a node the stream has gone past.
+fn not_known(acc: &Accumulator, after: bool) -> XPathError {
+    let which = if after { "after" } else { "before" };
+    XPathError::new("KXNI0001", format!("the value of accumulator {} {which} this node is not known where the stream is", acc.name.local))
+}
+
+/// Accumulator a's value before (or after) the node of the stream with that serial number: known for a node started
+/// and not ended (before only) and for the node whose end was read last.
+fn streamed_value(state: &XsltState, a: usize, acc: &Accumulator, stream: u64, serial: u64, after: bool) -> Result<Sequence, XPathError> {
+    let known = state.accumulators();
+    let Some(v) = known.streams.get(&(a, stream)) else {
+        return Err(not_known(acc, after));
+    };
+    if let Some(e) = &v.failed {
+        return Err(e.clone());
+    }
+    let value = match &v.ended {
+        Some((s, before, end)) if *s == serial => Some(if after { end } else { before }),
+        _ if after => None,
+        _ => v.open.iter().rev().find(|(s, _)| *s == serial).map(|(_, before)| before),
+    };
+    match value {
+        Some(value) => (**value).clone(),
+        None => Err(not_known(acc, after)),
+    }
+}
+
+/// Notes that the accumulators applicable to the document read as stream number stream are those of these indexes
+/// (streamable ones: section 18.2.2).
+// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn stream_applicable(state: &XsltState, stream: u64, applicable: &[usize]) {
+    state.accumulators().applicable.insert(stream, Applicable::Only(applicable.to_vec()));
+}
+
+/// Forgets a stream's values, when it has been read.
+// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn end_stream(state: &XsltState, stream: u64) {
+    let mut known = state.accumulators();
+    known.streams.retain(|(_, s), _| *s != stream);
+    known.applicable.remove(&stream);
+}
+
+// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
+#[cfg_attr(not(test), allow(dead_code))]
+impl Transformer {
+    /// Advances the accumulators of these indexes on stream number stream by the step just read (section 18.2.4): a
+    /// start event for a node started, an end event for an element or the document ended, both for a text, comment or
+    /// processing instruction. node is the step's node in a copy of the open part of the stream (StreamCursor::spine),
+    /// serial its serial number; it is the focus of the patterns and rules.
+    pub(super) fn stream_accumulators(&self, ctx: &mut Ctx<'_>, stream: u64, step: &StreamStep, serial: u64, node: &NodeRef, applicable: &[usize]) -> Result<(), XPathError> {
+        let events: &[bool] = match step {
+            StreamStep::StartDocument | StreamStep::StartElement => &[false],
+            StreamStep::EndElement | StreamStep::EndDocument => &[true],
+            StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction => &[false, true],
+        };
+        for &a in applicable {
+            for &end in events {
+                self.stream_event(a, stream, serial, &node.doc, node.index, end, ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One event of the traversal of stream number stream for accumulator a, at node index of doc (serial: its number
+    /// in the stream): the value after it (for a start event the node's pre-descent value, for an end event its
+    /// post-descent value); None when the stream's initial value was an error.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_event(&self, a: usize, stream: u64, serial: u64, doc: &Arc<Document>, index: u32, end: bool, ctx: &mut Ctx<'_>) -> Result<Option<Arc<Value>>, XPathError> {
+        ctx.dc.tick()?;
+        let acc = &self.stylesheet.accumulators[a];
+        let old = {
+            let mut known = ctx.state.accumulators();
+            let v = known.streams.entry((a, stream)).or_default();
+            if v.failed.is_some() {
+                return Ok(None);
+            }
+            v.current.clone()
+        };
+        let (initial, new) = self.accumulator_event(acc, doc, index, end, old, ctx)?;
+        let mut known = ctx.state.accumulators();
+        let v = known.streams.entry((a, stream)).or_default();
+        if let Some(initial) = initial {
+            if let Err(e) = &*initial {
+                v.failed = Some(e.clone());
+                return Ok(None);
+            }
+            v.current = Some(initial);
+        }
+        if let Some(new) = new {
+            v.current = Some(Arc::new(new));
+        }
+        let Some(current) = v.current.clone() else {
+            return Ok(None);
+        };
+        if end {
+            // The node's own entry; a leaf's start pushed one just before.
+            let before = match v.open.last() {
+                Some((s, _)) if *s == serial => v.open.pop().map(|(_, b)| b),
+                _ => None,
+            };
+            v.ended = Some((serial, before.unwrap_or_else(|| current.clone()), current.clone()));
+        } else {
+            // The stream has gone past the node ended last.
+            v.ended = None;
+            v.open.push((serial, current.clone()));
+        }
+        Ok(Some(current))
+    }
+
+    /// Gives the nodes of a cut of stream number stream (StreamCursor::cut, at its node at) the values of the nodes they
+    /// are copies of (section 18.2.10), for the accumulators of these indexes, which become the ones applicable to it.
+    /// The cut read the node's descendants from the stream: their events, and the end event of the node, are applied
+    /// to the stream here, with the cut's nodes as the focus. The node's start event was applied with the step that
+    /// started it; for a node whose end was read already (a leaf, or a cut made at an end) everything was. The
+    /// ancestors a snapshot holds have their pre-descent values only.
+    pub(super) fn stream_cut_accumulators(&self, ctx: &mut Ctx<'_>, stream: u64, step: &StreamStep, cut: &Cut, at: u32, applicable: &[usize]) -> Result<(), XPathError> {
+        let doc = &cut.doc;
+        let count = doc.node_count() as u32;
+        let depth = doc.depth_of(at);
+        let below = (at + 1..count).find(|&i| doc.depth_of(i) <= depth).unwrap_or(count);
+        let read_here = matches!(step, StreamStep::StartElement | StreamStep::StartDocument);
+        ctx.state.accumulators().applicable.insert(doc.document_number(), Applicable::Only(applicable.to_vec()));
+        for &a in applicable {
+            let mut table = Table::new(doc.node_count());
+            table.frozen = true;
+            let put = |t: &mut Table, i: u32, end: bool, value: Option<Arc<Value>>| {
+                if let Some(value) = value {
+                    t.values.push(value);
+                    let v = (t.values.len() - 1) as u32;
+                    if end { t.after[i as usize] = v } else { t.before[i as usize] = v }
+                }
+            };
+            // The values the stream has for the ancestors and the node.
+            {
+                let known = ctx.state.accumulators();
+                if let Some(v) = known.streams.get(&(a, stream)) {
+                    table.failed = v.failed.clone();
+                    for i in (0..at).chain([at]) {
+                        let serial = cut.serials[i as usize];
+                        match &v.ended {
+                            Some((s, before, after)) if *s == serial && !read_here => {
+                                put(&mut table, i, false, Some(before.clone()));
+                                put(&mut table, i, true, Some(after.clone()));
+                            }
+                            _ => put(&mut table, i, false, v.open.iter().rev().find(|(s, _)| *s == serial).map(|(_, b)| b.clone())),
+                        }
+                    }
+                }
+            }
+            if read_here {
+                let mut open: Vec<u32> = Vec::new();
+                for i in at + 1..below {
+                    while let Some(&top) = open.last()
+                        && doc.depth_of(top) >= doc.depth_of(i)
+                    {
+                        open.pop();
+                        let value = self.stream_event(a, stream, cut.serials[top as usize], doc, top, true, ctx)?;
+                        put(&mut table, top, true, value);
+                    }
+                    let value = self.stream_event(a, stream, cut.serials[i as usize], doc, i, false, ctx)?;
+                    put(&mut table, i, false, value);
+                    if doc.kind_of(i) == NodeKind::Element {
+                        open.push(i);
+                    } else {
+                        let value = self.stream_event(a, stream, cut.serials[i as usize], doc, i, true, ctx)?;
+                        put(&mut table, i, true, value);
+                    }
+                }
+                for top in open.into_iter().rev().chain([at]) {
+                    let value = self.stream_event(a, stream, cut.serials[top as usize], doc, top, true, ctx)?;
+                    put(&mut table, top, true, value);
+                }
+            }
+            ctx.state.accumulators().tables.insert((a, doc.document_number()), Arc::new(Mutex::new(table)));
+        }
+        Ok(())
     }
 }
