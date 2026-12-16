@@ -83,7 +83,7 @@ impl Work<'_> {
             dynamic_evaluation: request.dynamic_evaluation,
             allow_transform: request.allow_transform,
             limits: request.limits.clone(),
-            allow_unstreamable: false,
+            allow_unstreamable: request.allow_unstreamable,
         };
         let compiled = compile_within(&module, &compile_options, Some(self.dc))?;
         let mut transformer = Transformer::new(compiled);

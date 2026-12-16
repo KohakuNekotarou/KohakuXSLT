@@ -57,6 +57,7 @@ pub struct KxTransformRequest {
     forbid_evaluate: c_int,
     forbid_transform: c_int,
     base_output_uri: *const c_char,
+    allow_unstreamable: c_int,
 }
 
 /// kx_xpath_request.
@@ -221,6 +222,7 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
     request.base_output_uri = unsafe { optional(r.base_output_uri, "the base output URI") }?.unwrap_or_default().to_owned();
     request.dynamic_evaluation = r.forbid_evaluate == 0;
     request.allow_transform = r.forbid_transform == 0;
+    request.allow_unstreamable = r.allow_unstreamable != 0;
     request.host = host();
     request.collations = collations();
     request.implicit_timezone = kx_win::local_timezone_minutes();

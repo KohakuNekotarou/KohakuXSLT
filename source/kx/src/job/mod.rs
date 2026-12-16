@@ -65,6 +65,9 @@ pub struct TransformRequest {
     /// Whether xsl:evaluate and fn:transform are there.
     pub dynamic_evaluation: bool,
     pub allow_transform: bool,
+    /// Whether a construct declared streamable that the rules of XSLT 3.0 chapter 19 do not find streamable is run
+    /// by reading its document whole, rather than refused with XTSE3430 (CompileOptions::allow_unstreamable).
+    pub allow_unstreamable: bool,
     /// The limits of the whole of it: reading, compiling, running and serializing.
     pub limits: Limits,
     pub host: Host,
@@ -86,6 +89,7 @@ impl TransformRequest {
             base_output_uri: String::new(),
             dynamic_evaluation: true,
             allow_transform: true,
+            allow_unstreamable: false,
             limits: Limits::default(),
             host: Host::default(),
             collations: Arc::default(),

@@ -69,6 +69,9 @@ typedef struct kx_transform_request {
     int forbid_evaluate;            /* not 0: xsl:evaluate is not there */
     int forbid_transform;           /* not 0: fn:transform is not there */
     const char* base_output_uri;    /* the principal result's URI, which xsl:result-document resolves against */
+    int allow_unstreamable;         /* not 0: a mode, function, accumulator, xsl:source-document and the like
+                                       declared streamable that is not (XSLT 3.0 chapter 19) runs with its
+                                       document read whole; 0: it is refused (XTSE3430) */
 } kx_transform_request;
 
 typedef struct kx_xpath_request {
