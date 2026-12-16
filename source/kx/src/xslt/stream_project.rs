@@ -1689,10 +1689,27 @@ impl Compiler {
     }
 }
 
-/// Whether a sequence type, as written, is of atomic items: an xs: type name with an occurrence indicator perhaps.
+/// Whether a sequence type, as written, is of items holding no node: an xs: type name, or a map whose keys and
+/// values are of such types, or an array whose members are, with an occurrence indicator perhaps.
 fn atomic_type(text: &str) -> bool {
     let t = text.trim_matches(xmlchars::is_whitespace);
     let t = t.strip_suffix(['?', '*', '+']).unwrap_or(t).trim_end_matches(xmlchars::is_whitespace);
+    if let Some(inner) = t.strip_prefix("map(").and_then(|r| r.strip_suffix(')')) {
+        // The comma between the key type and the value type: the first outside parentheses.
+        let mut depth = 0usize;
+        let comma = inner.char_indices().find(|&(_, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            ch == ',' && depth == 0
+        });
+        return comma.is_some_and(|(i, _)| atomic_type(&inner[..i]) && atomic_type(&inner[i + 1..]));
+    }
+    if let Some(inner) = t.strip_prefix("array(").and_then(|r| r.strip_suffix(')')) {
+        return atomic_type(inner);
+    }
     t.strip_prefix("xs:").is_some_and(|n| ATOMIC.contains(&n))
 }
 

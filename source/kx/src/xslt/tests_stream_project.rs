@@ -339,6 +339,8 @@ fn an_iterate_may_carry_copies_from_one_item_to_the_next() {
         ("<xsl:iterate select='doc/sec/item'><xsl:param name='prev' select='()' as='element(item)?'/><xsl:on-completion><y><xsl:value-of select='$prev/@id'/></y></xsl:on-completion><x><xsl:value-of select='$prev/@id, exists($prev/..)'/></x><xsl:next-iteration><xsl:with-param name='prev' select='copy-of(.)'/></xsl:next-iteration></xsl:iterate>", "<x>false</x><x>i1 false</x><x>i2 false</x><y>i3</y>"),
         // Through a local variable, and from one parameter to another.
         ("<xsl:iterate select='//item'><xsl:param name='a' select='()'/><xsl:param name='b' as='element()*'/><xsl:variable name='this' select='copy-of()'/><xsl:value-of select='$a/@id, \"/\", $b/@id'/>;<xsl:next-iteration><xsl:with-param name='a' select='$this'/><xsl:with-param name='b' select='if ($a) then $a else ()'/></xsl:next-iteration></xsl:iterate>", "/;i1 /;i2 / i1;i3 / i2;"),
+        // A map of atomic values.
+        ("<xsl:iterate select='//item' xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:map='http://www.w3.org/2005/xpath-functions/map'><xsl:param name='m' as='map(xs:string, array(xs:integer))' select='map{}'/><xsl:on-completion><xsl:value-of select='for $k in sort(map:keys($m)) return ($k, map:get($m, $k))'/></xsl:on-completion><xsl:next-iteration><xsl:with-param name='m' select='map:put($m, string(@id), [string-length(.)])'/></xsl:next-iteration></xsl:iterate>", "i1 3 i2 3 i3 0 i4 4"),
         // Filtered, and gathered.
         ("<xsl:iterate select='//item'><xsl:param name='kept' select='()'/><xsl:on-completion><xsl:value-of select='$kept/@id'/></xsl:on-completion><xsl:next-iteration><xsl:with-param name='kept' select='($kept, copy-of(.)[string(.)])'/></xsl:next-iteration></xsl:iterate>", "i1 i2 i4"),
     ] {
@@ -347,6 +349,7 @@ fn an_iterate_may_carry_copies_from_one_item_to_the_next() {
     // The item itself, through a variable or a parameter's content; a variable not in scope where it is passed.
     for content in [
         "<xsl:iterate select='//item'><xsl:param name='p' select='()'/><xsl:value-of select='$p/@id'/><xsl:next-iteration><xsl:with-param name='p' select='($p, .)'/></xsl:next-iteration></xsl:iterate>",
+        "<xsl:iterate select='//item'><xsl:param name='m' as='map(*)' select='map{}'/><xsl:value-of select='exists($m?x/..)'/><xsl:next-iteration><xsl:with-param name='m' select='map{\"x\": .}'/></xsl:next-iteration></xsl:iterate>",
         "<xsl:iterate select='//item'><xsl:param name='p' select='()'/><xsl:variable name='this' select='.'/><xsl:value-of select='$p/@id'/><xsl:next-iteration><xsl:with-param name='p' select='$this'/></xsl:next-iteration></xsl:iterate>",
         "<xsl:iterate select='//item'><xsl:param name='p' select='()'/><xsl:value-of select='$p/@id'/><xsl:next-iteration><xsl:with-param name='p' as='element()'><xsl:sequence select='.'/></xsl:with-param></xsl:next-iteration></xsl:iterate>",
         "<xsl:variable name='this' select='doc/sec[1]/item[1]'/><xsl:iterate select='//item'><xsl:param name='p' select='()'/><xsl:if test='true()'><xsl:variable name='this' select='copy-of()'/><xsl:value-of select='$this/@id'/></xsl:if><xsl:value-of select='exists($p/..)'/><xsl:next-iteration><xsl:with-param name='p' select='$this'/></xsl:next-iteration></xsl:iterate>",
