@@ -178,6 +178,37 @@ fn the_content_may_apply_templates_to_a_path_of_children() {
 }
 
 #[test]
+fn what_templates_are_applied_to_may_be_chosen_by_the_document_node_alone() {
+    let rules = format!("{ITEMS}<xsl:template match='item' mode='m'><xsl:value-of select='@id'/></xsl:template>");
+    let items = "<i p=\"1\" sec=\"1\">one</i><i p=\"2\" sec=\"1\">two</i><i p=\"3\" sec=\"2\"/>";
+    for (content, expected) in [
+        // xslt30-test si-choose-001 to 005.
+        ("<out><xsl:choose><xsl:when test='current-date() lt current-date()'><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item'/></xsl:otherwise></xsl:choose></out>".to_owned(), format!("<out>{items}</out>")),
+        ("<xsl:choose><xsl:when test='1 = 1'><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item'/></xsl:otherwise></xsl:choose>".to_owned(), "i1i2i3".to_owned()),
+        ("<in/><xsl:if test='true()'><b><xsl:apply-templates select='doc/sec/item' mode='m'/></b></xsl:if><in/>".to_owned(), "<in/><b>i1i2i3</b><in/>".to_owned()),
+        // A branch decided by the document node alone, or none taken.
+        ("<xsl:choose><xsl:when test='1 = 2'><none/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:otherwise></xsl:choose>".to_owned(), "i1i2i3".to_owned()),
+        ("<xsl:choose><xsl:when test='1 = 1'><xsl:value-of select='name()'/>none</xsl:when><xsl:otherwise><xsl:apply-templates/></xsl:otherwise></xsl:choose>".to_owned(), "none".to_owned()),
+        ("<xsl:if test='false()'><xsl:apply-templates/></xsl:if><end/>".to_owned(), "<end/>".to_owned()),
+        // The test may look at the document node.
+        ("<xsl:choose><xsl:when test='not(name())'><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:when><xsl:otherwise>no</xsl:otherwise></xsl:choose>".to_owned(), "i1i2i3".to_owned()),
+    ] {
+        assert_eq!(both(&rules, &content, DOC), (expected, true), "{content}");
+    }
+    for content in [
+        // The branches apply templates to different nodes, or a test looks below the document node.
+        "<xsl:choose><xsl:when test='1 = 1'><xsl:apply-templates/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item'/></xsl:otherwise></xsl:choose>",
+        "<xsl:if test='doc/@a = 1'><xsl:apply-templates/></xsl:if>",
+        "<xsl:choose><xsl:when test='exists(doc)'><xsl:apply-templates/></xsl:when></xsl:choose>",
+        // Two holes in a branch, or one beside the xsl:choose.
+        "<xsl:if test='true()'><xsl:apply-templates/><xsl:apply-templates/></xsl:if>",
+        "<xsl:if test='true()'><xsl:apply-templates/></xsl:if><xsl:apply-templates/>",
+    ] {
+        assert!(!both(&rules, content, DOC).1, "{content}");
+    }
+}
+
+#[test]
 fn other_contents_are_read_whole() {
     for content in [
         // Looking below the document node beside the hole.

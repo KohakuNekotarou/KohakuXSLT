@@ -17,7 +17,7 @@ use super::compile::Compiler;
 use super::eval::{Ctx, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
-use super::stream_modes::{Applied, hole_of, hole_where};
+use super::stream_modes::{Applied, applied_holes, hole_where};
 use super::stream_project::{BranchPlan, Fold, FoldSite, Projection, StreamEach, StreamFork};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
@@ -265,15 +265,18 @@ impl Transformer {
             && fragment.is_none()
             && !ctx.dc.resources.documents.contains_key(&absolute)
             && ctx.dc.resources.resolver.is_some()
-            && let Some(hole @ Instr::ApplyTemplates { mode, params, sort, select, .. }) = hole_of(&sd.body, true)
-            && params.is_empty()
-            && sort.is_empty()
         {
-            let mode = match mode {
-                super::instructions::ModeRef::Current => ctx.mode,
-                super::instructions::ModeRef::Mode(m) => *m,
+            // Every xsl:apply-templates the content may reach, whichever branch of an xsl:choose is taken, must apply
+            // a streamable mode before the document is read.
+            let holes = applied_holes(&sd.body);
+            let streams = |hole: &&Instr| match hole {
+                Instr::ApplyTemplates { mode, params, sort, .. } if params.is_empty() && sort.is_empty() => self.streamable_mode(match mode {
+                    super::instructions::ModeRef::Current => ctx.mode,
+                    super::instructions::ModeRef::Mode(m) => *m,
+                }),
+                _ => false,
             };
-            if self.streamable_mode(mode) {
+            if !holes.is_empty() && holes.iter().all(streams) {
                 return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
                     match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
                         Some(StreamStep::StartDocument) => {}
@@ -281,7 +284,7 @@ impl Transformer {
                     }
                     #[cfg(test)]
                     STREAM_APPLIES.with(|n| n.set(n.get() + 1));
-                    s.stream_document(cursor, &sd.body, hole, apply.applied, select, mode, ctx, out, unreadable)
+                    s.stream_document(cursor, &sd.body, apply.applied, ctx, out, unreadable)
                 });
             }
         }

@@ -1013,7 +1013,7 @@ impl Compiler {
     /// The StreamEach e's content (an xsl:source-document's) is, if it is one.
     pub(super) fn stream_each(&mut self, e: u32) -> Option<StreamEach> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
-        let (at, (target, ranged)) = self.shell_content(&content, true, &|s, c| s.each_hole_ranged(c, false).map(|t| (c, t)))?;
+        let (at, (target, ranged)) = self.shell_content(&content, true, &|s, c| s.each_hole_ranged(c, false).map(|t| (c, t)), None)?;
         let matcher = self.matcher(at, &target.text)?;
         let (range, per_parent) = match ranged {
             Some(r) => (Some((self.xpath(at, &r.text).ok()?, r.first, r.last)), r.per_parent),
@@ -1513,7 +1513,7 @@ impl Compiler {
     /// The branches of the xsl:fork e's content (an xsl:source-document's) is a shell around, if StreamFork may run it.
     pub(super) fn fork_plan(&self, e: u32) -> Option<Vec<BranchPlan>> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
-        self.shell_content(&content, true, &|s, c| s.fork_branches(c))
+        self.shell_content(&content, true, &|s, c| s.fork_branches(c), None)
     }
 
     fn fork_branches(&self, c: u32) -> Option<Vec<BranchPlan>> {

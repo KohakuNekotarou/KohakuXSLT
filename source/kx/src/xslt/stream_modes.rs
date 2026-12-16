@@ -30,7 +30,7 @@ use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::stream::{StreamCursor, StreamStep};
 use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
-use crate::xdm::item::{Item, Sequence};
+use crate::xdm::item::{Item, Sequence, effective_boolean_value};
 use crate::xml::NamespaceDecl;
 use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
 use crate::xpath::parser::parse_xpath;
@@ -468,15 +468,18 @@ impl Compiler {
         if content.iter().any(|&c| self.doc.kind_of(c) == NodeKind::Element && self.name(c) == (XSLT_NAMESPACE, "param")) {
             return None;
         }
-        self.shell_content(&content, false, &|s, c| s.template_hole(c))
+        self.shell_content(&content, false, &|s, c| s.template_hole(c), None)
     }
 
     /// What the content of e (an xsl:source-document) applies templates to, if it is a shell run on the document
     /// node: wrappers (literal result elements, xsl:element) around one xsl:apply-templates with no parameters and
     /// no sort, to the document node's children, the document node itself (select=".") or the elements a
-    /// child_path selects, and all else decided by the document node alone.
+    /// child_path selects, and all else decided by the document node alone. The xsl:apply-templates may be inside
+    /// an xsl:choose or xsl:if whose tests the document node alone decides (chosen_shell), one in each branch that
+    /// has one, all applying to the same.
     pub(super) fn document_shell(&self, e: u32) -> Option<Applied> {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
+        let same = |a: &Applied, b: &Applied| a == b;
         self.shell_content(&content, true, &|s, c| {
             if s.name(c).1 != "apply-templates" || s.children(c).into_iter().any(|x| !s.blank(x)) {
                 return None;
@@ -486,7 +489,7 @@ impl Compiler {
                 Some(".") => Some(Applied::Itself),
                 Some(v) => child_path(&*parse_xpath(v).ok()?).map(Applied::Path),
             }
-        })
+        }, Some(&same))
     }
 
     pub(super) fn blank(&self, c: u32) -> bool {
@@ -499,8 +502,9 @@ impl Compiler {
 
     /// Content of which one node holds the hole and the rest is decided by the spine. hole: what an
     /// xsl:apply-templates in the hole's place gives, if it may be one. With document, the shell is run on a
-    /// document node: xsl:copy is no wrapper (hole_of).
-    pub(super) fn shell_content<T>(&self, content: &[u32], document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
+    /// document node: xsl:copy is no wrapper (hole_of). With same, the hole may be inside an xsl:choose or xsl:if
+    /// (chosen_shell), same telling whether two branches' holes give the same.
+    pub(super) fn shell_content<T>(&self, content: &[u32], document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>, same: Option<Same<'_, T>>) -> Option<T> {
         let mut found = None;
         for &c in content {
             if self.node_within(c, Reach::Spine) {
@@ -509,16 +513,16 @@ impl Compiler {
             if found.is_some() || self.doc.kind_of(c) != NodeKind::Element {
                 return None;
             }
-            found = Some(self.shell_node(c, document, hole)?);
+            found = Some(self.shell_node(c, document, hole, same)?);
         }
         found
     }
 
-    fn shell_node<T>(&self, c: u32, document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>) -> Option<T> {
+    fn shell_node<T>(&self, c: u32, document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>, same: Option<Same<'_, T>>) -> Option<T> {
         let (uri, local) = self.name(c);
         let inner = || {
             let content: Vec<u32> = self.children(c).into_iter().filter(|&x| !self.blank(x)).collect();
-            self.shell_content(&content, document, hole)
+            self.shell_content(&content, document, hole, same)
         };
         let attributes_within = |skip: &[&str]| {
             let names = self.doc.names();
@@ -536,8 +540,46 @@ impl Compiler {
             "copy" if !document && self.attribute(c, "select").is_none() && attributes_within(&["copy-namespaces", "inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "element" if attributes_within(&["inherit-namespaces", "validation", "type", "use-when"]) => inner(),
             "apply-templates" | "for-each" | "iterate" | "for-each-group" | "fork" => hole(self, c),
+            "choose" | "if" => self.chosen_shell(c, document, hole, same?),
             _ => None,
         }
+    }
+
+    /// An xsl:choose or xsl:if c in a shell whose tests look no further than the spine (on a document node, the
+    /// document node alone), so that which branch is run is known before the document is read (chosen_hole): each
+    /// branch is decided by the spine or is a shell around a hole, and the holes give the same.
+    fn chosen_shell<T>(&self, c: u32, document: bool, hole: &dyn Fn(&Self, u32) -> Option<T>, same: Same<'_, T>) -> Option<T> {
+        let branches: Vec<u32> = if self.name(c).1 == "if" { vec![c] } else { self.children(c).into_iter().filter(|&x| !self.blank(x)).collect() };
+        let mut found: Option<T> = None;
+        for branch in branches {
+            let (uri, local) = self.name(branch);
+            if uri != XSLT_NAMESPACE || self.doc.kind_of(branch) != NodeKind::Element || !matches!(local, "if" | "when" | "otherwise") {
+                return None;
+            }
+            let names = self.doc.names();
+            let first = self.doc.first_attribute_of(branch);
+            let tests_within = (first..first + self.doc.attribute_count_of(branch)).all(|a| {
+                let name = self.doc.attribute_name(a);
+                match (names.uri(name.fp), names.local(name.fp)) {
+                    ("", "test") => parse_xpath(self.doc.attribute_value(a)).is_ok_and(|ast| within(&ast, Reach::Spine, false)),
+                    (u, _) => u == XSLT_NAMESPACE,
+                }
+            });
+            if !tests_within {
+                return None;
+            }
+            let content: Vec<u32> = self.children(branch).into_iter().filter(|&x| !self.blank(x)).collect();
+            if content.iter().all(|&x| self.node_within(x, Reach::Spine)) {
+                continue;
+            }
+            let given = self.shell_content(&content, document, hole, Some(same))?;
+            match &found {
+                Some(f) if !same(f, &given) => return None,
+                Some(_) => {}
+                None => found = Some(given),
+            }
+        }
+        found
     }
 
     /// A template shell's hole: an xsl:apply-templates with no parameters and no sort, to the children, or to the
@@ -557,6 +599,9 @@ impl Compiler {
         Some(Shell { attributes })
     }
 }
+
+/// Whether two branches' holes give the same (Compiler::chosen_shell).
+pub(super) type Same<'s, T> = &'s dyn Fn(&T, &T) -> bool;
 
 /// What a streamed xsl:source-document applies templates to (Compiler::document_shell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -611,6 +656,26 @@ pub(super) fn hole_where(body: &Body, document: bool, is: fn(&Instr) -> bool) ->
         }
     }
     found
+}
+
+/// Every xsl:apply-templates a document shell's body may reach (as hole_of), in each branch of an xsl:choose or
+/// xsl:if (Compiler::chosen_shell): all must be streamable before the document is read.
+pub(super) fn applied_holes(body: &Body) -> Vec<&Instr> {
+    let mut holes = Vec::new();
+    for instruction in body {
+        match instruction {
+            Instr::ApplyTemplates { .. } => holes.push(instruction),
+            Instr::Copy { .. } => return Vec::new(),
+            Instr::Element { body, .. } | Instr::ComputedElement { body, .. } | Instr::If { body, .. } => holes.extend(applied_holes(body)),
+            Instr::Choose { whens, otherwise } => {
+                for body in whens.iter().map(|(_, b)| b).chain(otherwise) {
+                    holes.extend(applied_holes(body));
+                }
+            }
+            _ => {}
+        }
+    }
+    holes
 }
 
 /// What a shell writes, as Out takes it: until the hole, written on; after it, held back (the events after the
@@ -855,9 +920,18 @@ impl Transformer {
     /// the cursor at the document's start: what the body writes before the hole written, templates applied in mode
     /// to what applied names, then what it writes after.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stream_document(&self, cursor: &mut StreamCursor<'_>, body: &Body, hole: &Instr, applied: Applied, select: &Expr, mode: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+    pub(super) fn stream_document(&self, cursor: &mut StreamCursor<'_>, body: &Body, applied: Applied, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let document = cursor.spine().map_err(|e| unreadable(e.describe()))?;
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(document)), 1, 1);
+        let Some(hole @ Instr::ApplyTemplates { mode, select, .. }) = self.chosen_hole(body, ctx)? else {
+            // The branches chosen hold no xsl:apply-templates: the content is decided by the document node alone, and
+            // the rest of the document is not read (chapter 2, streamed validation).
+            return self.body(body, ctx, out);
+        };
+        let mode = match mode {
+            ModeRef::Current => ctx.mode,
+            ModeRef::Mode(m) => *m,
+        };
         let before = ctx.state.set_hole(Some(hole));
         let mut split = Split::new(&mut *out);
         let result = self.body(body, ctx, &mut split);
@@ -879,6 +953,45 @@ impl Transformer {
             }
         }
         replay(tail, out)
+    }
+
+    /// The xsl:apply-templates a document shell's body reaches when run with ctx's focus (hole_of): an xsl:choose or
+    /// xsl:if (Compiler::chosen_shell) is decided as it will be when the body is run, its tests looking at the
+    /// document node alone.
+    fn chosen_hole<'b>(&self, body: &'b Body, ctx: &mut Ctx<'_>) -> Result<Option<&'b Instr>, XPathError> {
+        let mut found = None;
+        for instruction in body {
+            let inner = match instruction {
+                Instr::ApplyTemplates { .. } => Some(instruction),
+                Instr::Copy { .. } => return Ok(None),
+                Instr::Element { body, .. } | Instr::ComputedElement { body, .. } => self.chosen_hole(body, ctx)?,
+                Instr::If { test, body } => match effective_boolean_value(&self.eval(test, ctx)?)? {
+                    true => self.chosen_hole(body, ctx)?,
+                    false => None,
+                },
+                Instr::Choose { whens, otherwise } => {
+                    let mut chosen = otherwise.as_ref();
+                    for (test, body) in whens {
+                        if effective_boolean_value(&self.eval(test, ctx)?)? {
+                            chosen = Some(body);
+                            break;
+                        }
+                    }
+                    match chosen {
+                        Some(body) => self.chosen_hole(body, ctx)?,
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(i) = inner {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(i);
+            }
+        }
+        Ok(found)
     }
 
     /// Templates applied in mode to the elements select (a child_path of depth steps) selects, each as its start is
