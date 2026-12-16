@@ -522,7 +522,7 @@ impl Compiler {
         let avt = |text: &str| avt_parts(text, &mut |ast| within_calling(ast, reach, false, &calls));
         if self.doc.kind_of(c) == NodeKind::Text {
             let text = self.doc.text_of(c);
-            return !text.contains(['{', '}']) || avt(text);
+            return !text.contains(['{', '}']) || !self.expands_text(at) || avt(text);
         }
         let (uri, local) = self.name(c);
         let xslt = uri == XSLT_NAMESPACE;
@@ -608,7 +608,7 @@ impl Compiler {
         let content: Vec<u32> = self.children(e).into_iter().filter(|&c| !self.blank(c)).collect();
         let same = |a: &Applied, b: &Applied| a == b;
         self.shell_content(&content, true, &|s, c| {
-            if s.name(c).1 != "apply-templates" || !s.document_tunnel(c) {
+            if s.name(c).1 != "apply-templates" || !s.document_params(c) {
                 return None;
             }
             match s.attribute(c, "select").map(|v| v.trim_matches(xmlchars::is_whitespace)) {
@@ -1024,19 +1024,32 @@ impl Transformer {
                 };
                 let saved = (ctx.mode, ctx.rule);
                 (ctx.mode, ctx.rule) = (mode, Some((mode, place)));
-                let before = ctx.state.set_hole(Some(hole));
-                let mut split = Split::new(&mut *out);
-                let result = self.invoke(template, &[], tunnel.clone(), ctx, &mut split);
-                ctx.state.restore_hole(before);
-                (ctx.mode, ctx.rule) = saved;
-                result?;
-                let Some(tail) = split.tail else {
-                    // Shell and hole_of make sure the body reaches its xsl:apply-templates and writes to this Out.
-                    return Err(XPathError::new("FOER0000", "a streamed template rule did not reach its xsl:apply-templates"));
+                // The rule is given the parameters passed to the node; its hole passes none to the children.
+                let passing = std::mem::take(&mut ctx.passing);
+                let result = 'rule: {
+                    let before = ctx.state.set_hole(Some(hole));
+                    let mut split = Split::new(&mut *out);
+                    let result = self.invoke(template, &passing, tunnel.clone(), ctx, &mut split);
+                    ctx.state.restore_hole(before);
+                    (ctx.mode, ctx.rule) = saved;
+                    if let Err(e) = result {
+                        break 'rule Err(e);
+                    }
+                    let Some(tail) = split.tail else {
+                        // Shell and hole_of make sure the body reaches its xsl:apply-templates and writes to this Out.
+                        break 'rule Err(XPathError::new("FOER0000", "a streamed template rule did not reach its xsl:apply-templates"));
+                    };
+                    let offset = match shell.attributes {
+                        true => match self.apply_attributes(&spine, mode, &tunnel, ctx, out) {
+                            Ok(n) => n,
+                            Err(e) => break 'rule Err(e),
+                        },
+                        false => 0,
+                    };
+                    self.stream_children(cursor, mode, offset, ctx, out, unreadable).and_then(|()| replay(tail, out))
                 };
-                let offset = if shell.attributes { self.apply_attributes(&spine, mode, &tunnel, ctx, out)? } else { 0 };
-                self.stream_children(cursor, mode, offset, ctx, out, unreadable)?;
-                replay(tail, out)
+                ctx.passing = passing;
+                result
             }
             None => {
                 let document = spine.kind() == NodeKind::Document;
@@ -1081,21 +1094,23 @@ impl Transformer {
             ModeRef::Mode(m) => *m,
         };
         let before = ctx.state.set_hole(Some(hole));
-        let kept = ctx.state.set_hole_tunnel(None);
+        let kept = ctx.state.set_hole_params(None);
         let mut split = Split::new(&mut *out);
         let result = self.body(body, ctx, &mut split);
         ctx.state.restore_hole(before);
-        let passed = ctx.state.set_hole_tunnel(kept);
+        let passed = ctx.state.set_hole_params(kept);
         result?;
         let Some(tail) = split.tail else {
             return Err(XPathError::new("FOER0000", "a streamed xsl:source-document did not reach its xsl:apply-templates"));
         };
-        // The tunnel parameters the hole passed (Compiler::document_tunnel) reach the templates applied.
-        let tunnel = passed.map(|passed| std::mem::replace(&mut ctx.tunnel, passed));
+        // The parameters the hole passed (Compiler::document_params) reach the templates applied: the tunnel ones
+        // all of them, the others those applied to what the hole applies to (and, through the built-in rules, to
+        // their children).
+        let (normal, tunnel) = passed.unwrap_or_else(|| (Arc::default(), ctx.tunnel.clone()));
+        let tunnel = std::mem::replace(&mut ctx.tunnel, tunnel);
+        let passing = std::mem::replace(&mut ctx.passing, normal);
         let result = self.stream_applied(cursor, mode, applied, select, ctx, out, unreadable);
-        if let Some(tunnel) = tunnel {
-            ctx.tunnel = tunnel;
-        }
+        (ctx.tunnel, ctx.passing) = (tunnel, passing);
         result?;
         replay(tail, out)
     }
@@ -1191,7 +1206,8 @@ impl Transformer {
         let n = items.len();
         if n > 0 {
             ctx.dc.enter_call()?;
-            let result = self.apply(items, mode, &[], tunnel, ctx, out);
+            let passing = ctx.passing.clone();
+            let result = self.apply(items, mode, &passing, tunnel, ctx, out);
             ctx.dc.leave_call();
             result?;
         }
@@ -1203,9 +1219,9 @@ impl Transformer {
     fn stream_cut(&self, cursor: &mut StreamCursor<'_>, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let (cut, at) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
         let doc = ctx.dc.filtered(cut.doc);
-        let tunnel = ctx.tunnel.clone();
+        let (tunnel, passing) = (ctx.tunnel.clone(), ctx.passing.clone());
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::node(&doc, at))), position, 0);
-        self.apply_one(mode, Candidates::From(0), &[], &tunnel, ctx, out)
+        self.apply_one(mode, Candidates::From(0), &passing, &tunnel, ctx, out)
     }
 
     /// Templates applied in mode to the children of the node whose start the cursor's last step read, each as its
@@ -1250,9 +1266,9 @@ impl Transformer {
                         spine
                     };
                     position += 1;
-                    let tunnel = ctx.tunnel.clone();
+                    let (tunnel, passing) = (ctx.tunnel.clone(), ctx.passing.clone());
                     (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(node)), position, 0);
-                    self.apply_one(mode, Candidates::From(0), &[], &tunnel, ctx, out)?;
+                    self.apply_one(mode, Candidates::From(0), &passing, &tunnel, ctx, out)?;
                 }
             }
         }

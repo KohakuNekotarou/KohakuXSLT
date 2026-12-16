@@ -272,7 +272,7 @@ impl Transformer {
             // a streamable mode before the document is read.
             let holes = applied_holes(&sd.body);
             let streams = |hole: &&Instr| match hole {
-                Instr::ApplyTemplates { mode, params, sort, .. } if params.iter().all(|p| p.tunnel) && sort.is_empty() => self.streamable_mode(match mode {
+                Instr::ApplyTemplates { mode, sort, .. } if sort.is_empty() => self.streamable_mode(match mode {
                     super::instructions::ModeRef::Current => ctx.mode,
                     super::instructions::ModeRef::Mode(m) => *m,
                 }),

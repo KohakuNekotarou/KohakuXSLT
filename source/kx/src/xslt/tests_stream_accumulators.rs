@@ -35,7 +35,7 @@ fn with_ctx<T>(work: impl FnOnce(&Transformer, &mut Ctx<'_>, [usize; 2]) -> T) -
     dc.extension = Some(state.clone());
     let index = |n: &str| t.stylesheet.accumulators.iter().position(|a| a.name.local == n).expect("declared");
     let both = [index("c"), index("e")];
-    let mut ctx = Ctx { dc: &mut dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: t.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state, breaking: false };
+    let mut ctx = Ctx { dc: &mut dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: t.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), passing: Arc::new(Vec::new()), state, breaking: false };
     work(&t, &mut ctx, both)
 }
 

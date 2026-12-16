@@ -182,7 +182,7 @@ impl Compiler {
             NodeKind::Text => {
                 let text = self.doc.text_of(c);
                 let parent = self.doc.parent_of(c);
-                return !text.contains(['{', '}']) || avt_parts(text, &mut |ast| self.projected(ast, focus, parent, found));
+                return !text.contains(['{', '}']) || !self.expands_text(parent) || avt_parts(text, &mut |ast| self.projected(ast, focus, parent, found));
             }
             _ => return true,
         }
@@ -1588,16 +1588,16 @@ impl Compiler {
     }
 
     /// Whether what is under an xsl:apply-templates c that a streamed xsl:source-document's shell holds is only
-    /// tunnel xsl:with-param whose values hold no node of the streamed document (grounded_value) and look no further
-    /// than the document node. The tunnel parameters reach every template the streamed mode applies; a parameter
-    /// passed by name would reach only the first ones, so none is taken.
-    pub(super) fn document_tunnel(&self, c: u32) -> bool {
+    /// xsl:with-param whose values hold no node of the streamed document (grounded_value) and look no further than
+    /// the document node. The tunnel parameters reach every template the streamed mode applies; one passed by name
+    /// reaches the templates applied to what c applies to, and through the built-in rules to their children
+    /// (Ctx::passing).
+    pub(super) fn document_params(&self, c: u32) -> bool {
         self.children(c).into_iter().all(|x| {
             if self.doc.kind_of(x) != NodeKind::Element {
                 return self.blank(x);
             }
             self.name(x) == (XSLT_NAMESPACE, "with-param")
-                && self.attribute(x, "tunnel").is_some_and(|t| matches!(t.trim_matches(xmlchars::is_whitespace), "yes" | "true" | "1"))
                 && self.grounded_param(x)
                 && self.node_within(x, Reach::Spine)
         })
@@ -1614,7 +1614,7 @@ impl Compiler {
         self.children(c).into_iter().any(|x| match self.doc.kind_of(x) {
             NodeKind::Text => {
                 let text = self.doc.text_of(x);
-                text.contains(['{', '}']) && !avt_parts(text, &mut |ast| !self.climbs(ast, c))
+                text.contains(['{', '}']) && self.expands_text(c) && !avt_parts(text, &mut |ast| !self.climbs(ast, c))
             }
             NodeKind::Element => {
                 let xslt = self.name(x).0 == XSLT_NAMESPACE;
@@ -1965,7 +1965,7 @@ impl Compiler {
         self.children(e).into_iter().any(|x| match self.doc.kind_of(x) {
             NodeKind::Text => {
                 let text = self.doc.text_of(x);
-                text.contains(['{', '}']) && !avt_parts(text, &mut |ast| !compares(ast))
+                text.contains(['{', '}']) && self.expands_text(e) && !avt_parts(text, &mut |ast| !compares(ast))
             }
             NodeKind::Element => {
                 let xslt = self.name(x).0 == XSLT_NAMESPACE;

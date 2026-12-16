@@ -386,7 +386,7 @@ pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Seque
     if !applicable {
         return Err(XPathError::new("XTDE3362", format!("accumulator {local} is not applicable to the tree of the context node")));
     }
-    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
+    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), passing: Arc::new(Vec::new()), state: state.clone(), breaking: false };
     transformer.accumulator_value(a, &doc, index, after, &mut ctx)
 }
 

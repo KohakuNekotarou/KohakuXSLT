@@ -263,14 +263,35 @@ fn the_content_may_pass_tunnel_parameters_that_hold_no_node_of_the_document() {
         assert_eq!(both(rules, content, DOC), (expected.to_owned(), true), "{content}");
     }
     for content in [
-        // The document node itself, a copy of what is below it, a parameter passed by name.
+        // The document node itself, a copy of what is below it.
         "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='.' tunnel='yes'/></xsl:apply-templates>",
         "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='copy-of(doc/sec)' tunnel='yes'/></xsl:apply-templates>",
         "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='count(//item)' tunnel='yes'/></xsl:apply-templates>",
-        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='1'/></xsl:apply-templates>",
     ] {
         assert!(!both(rules, content, DOC).1, "{content}");
     }
+}
+
+#[test]
+fn the_content_may_pass_parameters_by_name_to_what_it_applies_to() {
+    // xslt30-test streamable-063: they reach the templates applied to what the content applies to, through the
+    // built-in rules too, and no further.
+    let rules = "<xsl:mode name='t' streamable='yes'/>
+        <xsl:template match='sec' mode='t'><xsl:param name='a' select='\"-\"'/>(<xsl:value-of select='@n, $a'/><xsl:apply-templates mode='t'/>)</xsl:template>
+        <xsl:template match='item' mode='t'><xsl:param name='a' select='\"-\"'/><xsl:param name='b' select='\"-\"' tunnel='yes'/>[<xsl:value-of select='@id, $a, $b'/>]</xsl:template>
+        <xsl:template match='other' mode='t'><xsl:param name='a' select='\"-\"'/>{<xsl:value-of select='$a'/>}</xsl:template>";
+    let by = "(1 x[i1 - -][i2 - -]){x}(2 x[i3 - -])";
+    for (content, expected) in [
+        ("<xsl:apply-templates mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>", by.to_owned()),
+        ("<xsl:apply-templates select='.' mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>", by.to_owned()),
+        ("<out><xsl:apply-templates select='doc/sec' mode='t'><xsl:with-param name='a' select='name()'/><xsl:with-param name='b' select='1' tunnel='yes'/></xsl:apply-templates></out>", "<out>(1 [i1 - 1][i2 - 1])(2 [i3 - 1])</out>".to_owned()),
+    ] {
+        assert_eq!(both(rules, content, DOC), (expected, true), "{content}");
+    }
+    // A rule whose own xsl:apply-templates passes one is given its node whole.
+    let passing = format!("{rules}<xsl:template match='doc' mode='t'><xsl:param name='a'/><xsl:apply-templates mode='t'><xsl:with-param name='a' select='concat($a, @a)'/></xsl:apply-templates></xsl:template>");
+    let content = "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>";
+    assert_eq!(both(&passing, content, DOC), ("(1 x1[i1 - -][i2 - -]){x1}(2 x1[i3 - -])".to_owned(), true));
 }
 
 #[test]
@@ -285,9 +306,8 @@ fn other_contents_are_read_whole() {
         "<xsl:apply-templates select='doc/sec/@n'/>",
         "<xsl:apply-templates select='doc/sec/text()'/>",
         "<xsl:apply-templates select='doc/..'/>",
-        // Two holes, parameters, a sort, xsl:copy of the document node.
+        // Two holes, a sort, xsl:copy of the document node.
         "<xsl:apply-templates/><xsl:apply-templates/>",
-        "<xsl:apply-templates select='doc/sec'><xsl:with-param name='p' select='1'/></xsl:apply-templates>",
         "<xsl:apply-templates select='doc/sec'><xsl:sort select='@n' order='descending'/></xsl:apply-templates>",
         "<xsl:copy><xsl:apply-templates/></xsl:copy>",
         // A hole whose output is weighed.
