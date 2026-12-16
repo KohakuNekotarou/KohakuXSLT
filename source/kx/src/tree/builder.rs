@@ -152,10 +152,20 @@ impl TreeBuilder {
     /// A copy of the builder as it is, its document a document of its own, with memo (whose codes must hold in its
     /// names, as with_names_memo says).
     pub(crate) fn fork(&self, memo: Option<NameMemo>) -> Self {
+        self.fork_with_room(memo, 0, 0, 0)
+    }
+
+    /// TreeBuilder::fork, its document with room for as many more nodes, attributes and bytes of text
+    /// (Document::copy_with_room).
+    pub(crate) fn fork_with_room(&self, memo: Option<NameMemo>, nodes: usize, attributes: usize, text: usize) -> Self {
         Self {
-            doc: self.doc.copy(),
+            doc: self.doc.copy_with_room(nodes, attributes, text),
             memo,
-            open: self.open.clone(),
+            open: {
+                let mut open = Vec::with_capacity(self.open.len() + nodes);
+                open.extend_from_slice(&self.open);
+                open
+            },
             pending_text: self.pending_text.clone(),
             pending_marks: self.pending_marks.clone(),
             held_space: self.held_space.clone(),

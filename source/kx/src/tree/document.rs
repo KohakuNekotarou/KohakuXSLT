@@ -244,17 +244,25 @@ fn empty_names() -> Arc<NameTable> {
 impl Document {
     pub const NONE: u32 = u32::MAX;
 
-    /// A copy of the document as it is: a document of its own (a new number; its IDs found afresh).
-    pub(crate) fn copy(&self) -> Document {
+    /// A copy of the document as it is: a document of its own (a new number; its IDs found afresh), with room made
+    /// for as many more nodes, attributes and bytes of text.
+    pub(crate) fn copy_with_room(&self, nodes: usize, attributes: usize, text: usize) -> Document {
+        fn with_room<T: Clone>(v: &[T], more: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(v.len() + more);
+            out.extend_from_slice(v);
+            out
+        }
+        let mut text_copy = String::with_capacity(self.text.len() + text);
+        text_copy.push_str(&self.text);
         Document {
             number: new_document_number(),
             base_uri: self.base_uri.clone(),
             document_uri: self.document_uri.clone(),
             names: self.names.clone(),
-            nodes: self.nodes.clone(),
-            attributes: self.attributes.clone(),
+            nodes: with_room(&self.nodes, nodes),
+            attributes: with_room(&self.attributes, attributes),
             namespaces: self.namespaces.clone(),
-            text: self.text.clone(),
+            text: text_copy,
             unescaped: self.unescaped.clone(),
             ids: OnceLock::new(),
             entity_bases: self.entity_bases.clone(),

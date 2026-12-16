@@ -396,13 +396,38 @@ impl<'a> StreamCursor<'a> {
             held += 1;
         }
         self.prefixes.truncate(held);
+        // A copy of a start has room for what the spine adds to it: the elements past the start's (with the spine's
+        // last element), their attributes, and the characters of these and of a leaf.
+        let room = |c: &Self, from: usize| {
+            let (mut nodes, mut attributes, mut text) = (1usize, 0usize, 0usize);
+            for e in c.spine_elements().skip(from) {
+                nodes += 1;
+                attributes += e.attributes.len();
+                text += e.attributes.iter().map(|(_, v, _)| v.len()).sum::<usize>();
+            }
+            if let Some((Leaf::Text(t) | Leaf::Comment(t), _)) = &c.leaf {
+                text += t.len();
+            }
+            (nodes, attributes, text)
+        };
+        let with_room = |serials: &[u64], more: usize| {
+            let mut out = Vec::with_capacity(serials.len() + more);
+            out.extend_from_slice(serials);
+            out
+        };
         if let Some(p) = self.prefixes.last()
             && p.depth == ancestors
         {
-            return (p.builder.fork(Some(std::mem::take(&mut self.memo))), p.serials.clone());
+            let (nodes, attributes, text) = room(self, p.depth);
+            let b = p.builder.fork_with_room(Some(std::mem::take(&mut self.memo)), nodes, attributes, text);
+            return (b, with_room(&p.serials, nodes));
         }
         let (mut b, mut serials, from) = match self.prefixes.last() {
-            Some(p) => (p.builder.fork(Some(std::mem::take(&mut self.memo))), p.serials.clone(), p.depth),
+            Some(p) => {
+                let (nodes, attributes, text) = room(self, p.depth);
+                let b = p.builder.fork_with_room(Some(std::mem::take(&mut self.memo)), nodes, attributes, text);
+                (b, with_room(&p.serials, nodes), p.depth)
+            }
             None => {
                 let mut b = self.keeping_builder();
                 b.start_document(&self.base_uri);
