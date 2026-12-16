@@ -105,7 +105,8 @@ int kx_job_succeeded(const kx_job* job);
 
 /* The error as a line for a person: "<file>:<line>: <code>: <message>" for one with a place in a stylesheet,
  * "<file>:<line>:<column>: <message>" for a document that is not well-formed, else "<code>: <message>" or what
- * went wrong with a file. "" for a job that succeeded. */
+ * went wrong with a file. An error in an XPath expression ends with " (<line>:<column> in the expression)": the
+ * place in the expression's text, not a line of the file. "" for a job that succeeded. */
 const char* kx_job_error(const kx_job* job);
 
 /* The error's name: "XTSE0010", "FOAR0001", "XML-WF" ...; of this library's own, "KXLM0001" to "KXLM0007" for a
