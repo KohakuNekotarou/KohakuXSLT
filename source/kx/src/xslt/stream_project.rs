@@ -1325,12 +1325,9 @@ impl Transformer {
         let broke = ctx.breaking;
         ctx.breaking = breaking;
         result?;
-        if broke {
-            // The rest of the document is read, unprocessed: it is an error if not well-formed, as read whole.
-            while cursor.next_step().map_err(|e| unreadable(e.describe()))?.is_some() {
-                ctx.dc.tick()?;
-            }
-        } else if let Some(ending) = iterate.and_then(|it| it.on_completion.as_ref()) {
+        // After an xsl:break the rest of the document is not read: chapter 2 (streamed validation) lets a streamed
+        // transformation stop once it has what it needs, a well-formedness error in the part not read going unreported.
+        if !broke && let Some(ending) = iterate.and_then(|it| it.on_completion.as_ref()) {
             (ctx.item, ctx.position, ctx.size) = (None, 0, 0);
             self.ending(ending, ctx, out)?;
         }
@@ -1338,20 +1335,16 @@ impl Transformer {
     }
 
     /// The items a StreamEach's select gives, each given to work with its position as its element is read, until the
-    /// stream ends or work says to stop (an xsl:break).
+    /// stream ends, the range's last item is given or work says to stop (an xsl:break). The rest of the document is
+    /// then not read (chapter 2, streamed validation).
     fn streamed_items(&self, cursor: &mut StreamCursor<'_>, select: &Expr, each: &StreamEach, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError, work: &mut ItemWork<'_>) -> Result<(), XPathError> {
         let mut position = 0;
         let (select, first, last) = match &each.range {
             Some((path, first, last)) => (path, *first, *last),
             None => (select, 1, None),
         };
-        // Past the range, the rest of the document is read, unprocessed (an error if not well-formed, as read whole).
-        let mut done = false;
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-            if step != StreamStep::StartElement || done {
-                if done {
-                    ctx.dc.tick()?;
-                }
+            if step != StreamStep::StartElement {
                 continue;
             }
             if let Some(locals) = &each.locals
@@ -1370,16 +1363,8 @@ impl Transformer {
                 if position < first {
                     continue;
                 }
-                if last.is_some_and(|l| position > l) {
-                    done = true;
-                    break;
-                }
-                if !work(self, item, position - first + 1, ctx)? {
+                if last.is_some_and(|l| position > l) || !work(self, item, position - first + 1, ctx)? || last == Some(position) {
                     return Ok(());
-                }
-                if last == Some(position) {
-                    done = true;
-                    break;
                 }
             }
         }

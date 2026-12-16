@@ -293,11 +293,19 @@ fn an_iterate_over_a_path_down_runs_on_each_item_as_it_is_read() {
     ] {
         assert_eq!(read_with("", content, DOC).1, read, "{content}");
     }
-    // A malformed document after an xsl:break is an error, as read whole.
+    // After an xsl:break the rest is not read: a malformed part past it goes unreported (chapter 2, streamed
+    // validation). Read whole, the document is an error.
     let broken = "<doc><item id='a'/><item id='b'/><oops></doc>";
     let content = "<xsl:iterate select='doc/item'><xsl:value-of select='@id'/><xsl:break/></xsl:iterate>";
     let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    let (whole, _, _, _) = run("", &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), broken);
     assert_eq!(eaches, 1);
+    assert_eq!(streamed, "a");
+    assert!(whole.contains("FODC0002"), "{whole}");
+    // A malformed part before the xsl:break is still an error.
+    let early = "<doc><item id='a'><oops></item><item id='b'/></doc>";
+    let content = "<xsl:iterate select='doc/item'><xsl:value-of select='@id'/><xsl:if test='@id = \"b\"'><xsl:break/></xsl:if></xsl:iterate>";
+    let (streamed, _, _, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), early);
     assert!(streamed.contains("FODC0002"), "{streamed}");
 }
 
@@ -329,12 +337,18 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
     ] {
         assert_ne!(read_with("", content, DOC).1, Read::Each, "{content}");
     }
-    // A malformed document after the range is an error, as read whole.
+    // Past the range the rest is not read: a malformed part there goes unreported (chapter 2, streamed validation).
     let broken = "<doc><item id='a'/><item id='b'/><oops></doc>";
     let content = "<xsl:for-each select='head(doc/item)'><xsl:value-of select='@id'/></xsl:for-each>";
     let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    let (whole, _, _, _) = run("", &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), broken);
     assert_eq!(eaches, 1);
-    assert!(streamed.contains("FODC0002"), "{streamed}");
+    assert_eq!(streamed, "a");
+    assert!(whole.contains("FODC0002"), "{whole}");
+    // An xsl:iterate's xsl:on-completion still runs when the range ends before the document does.
+    let content = "<xsl:iterate select='(doc/item)[position() le 1]'><xsl:on-completion select='\"done\"'/><xsl:value-of select='@id'/></xsl:iterate>";
+    let (streamed, _, _, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert_eq!(streamed, "adone");
 }
 
 #[test]
