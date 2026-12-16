@@ -98,6 +98,8 @@ fn values_over_paths_down_are_read_from_a_projection() {
         ("<xsl:value-of select='doc/sec/item/b/text()'/>", "two"),
         ("<xsl:value-of select='doc/sec/item/../@n'/>", "1 2"),
         ("<xsl:value-of select='(doc/sec/item)[3]/@id'/>", "i3"),
+        // fn:trace gives its items unchanged (xslt30-test sf-trace-030, 031).
+        ("<xsl:value-of select='string-join(trace(doc/sec/item/ancestor::*, \"t\") ! name(), \",\")'/>", "doc,sec,sec"),
         ("<out n='{count(doc/sec)}'>{doc/other/name()}</out>", "<out n=\"2\">{doc/other/name()}</out>"),
     ] {
         assert_eq!(both(content), (expected.to_owned(), true), "{content}");

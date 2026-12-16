@@ -53,7 +53,7 @@ pub(super) const NAMING: &[&str] = &["name", "local-name", "namespace-uri", "nod
 /// some order): when that value is only named or tested, so may the argument's items be.
 pub(super) fn passes_items(local: &str, i: usize) -> bool {
     match local {
-        "head" | "tail" | "reverse" | "unordered" | "one-or-more" | "zero-or-one" | "exactly-one" | "remove" | "subsequence" | "outermost" | "innermost" => i == 0,
+        "head" | "tail" | "reverse" | "unordered" | "one-or-more" | "zero-or-one" | "exactly-one" | "remove" | "subsequence" | "outermost" | "innermost" | "trace" => i == 0,
         "insert-before" => i == 0 || i == 2,
         _ => false,
     }
