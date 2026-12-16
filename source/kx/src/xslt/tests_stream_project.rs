@@ -291,6 +291,43 @@ fn aggregates_over_leaves_are_folded_at_each_leaf() {
 }
 
 #[test]
+fn aggregates_over_unions_of_nodes_are_folded_at_each_node() {
+    let doc = "<doc>\n <a>7<b>y</b><!--c--></a>7\n <c> </c><?p x?>\n</doc>";
+    for (declarations, content, expected) in [
+        // xslt30-test sf-count-010, sf-boolean-010 and the like: a crawling union.
+        ("", "<xsl:value-of select='count(.//* | .//text())'/>", "10"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:value-of select='count(//node())'/>", "9"),
+        ("", "<xsl:value-of select='count(//b | //c)'/>", "2"),
+        ("", "<xsl:value-of select='boolean(//* | //comment())'/>", "true"),
+        ("", "<xsl:value-of select='not(//b | //text())'/>", "false"),
+        ("", "<xsl:value-of select='empty(//comment() | //processing-instruction())'/>", "false"),
+        ("", "<xsl:value-of select='exists(//x | //y)'/>", "false"),
+        // xslt30-test sx-instance-of-001 and 010.
+        ("", "<xsl:value-of select='(.//node()) instance of element()*'/>", "false"),
+        ("", "<xsl:value-of select='(//* | //comment()) instance of node()+'/>", "true"),
+        ("", "<xsl:value-of select='(//b | //c) instance of element()+'/>", "true"),
+        ("", "<xsl:value-of select='//text() instance of text()?'/>", "false"),
+        ("", "<xsl:value-of select='//b instance of element(b)'/>", "true"),
+    ] {
+        assert_eq!(read_with(declarations, content, doc), (expected.to_owned(), Read::Folded), "{content}");
+    }
+    // exists() stops at the first node: a malformed part past it goes unreported.
+    let broken = "<doc><a>x</a><oops></doc>";
+    let (streamed, _, folds, _) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'><xsl:value-of select='exists(//x | //text())'/></xsl:source-document>"), broken);
+    assert_eq!((streamed.as_str(), folds), ("true", 1));
+    // A predicate in the union, atomic values, or a union beside a fold of another kind.
+    for content in [
+        "<xsl:value-of select='count(//*[b] | //text())'/>",
+        "<xsl:value-of select='boolean(//a/string())'/>",
+        "<xsl:value-of select='count(//b | //text())'/><xsl:value-of select='count(//text())'/>",
+    ] {
+        let (out, read) = read_with("", content, doc);
+        assert_ne!(read, Read::Folded, "{content}");
+        assert!(!out.is_empty(), "{content}");
+    }
+}
+
+#[test]
 fn the_first_leaf_of_a_kind_is_kept_in_the_projection() {
     let doc = "<?p0 z?><!--c0-->\n<doc>\n <a>7<b>y</b><!--c--></a>8\n <c> </c><?p x?>\n</doc>";
     for (declarations, content, expected) in [

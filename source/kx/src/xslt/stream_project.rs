@@ -623,6 +623,17 @@ enum FoldKind {
     Max,
     Exists,
     Empty,
+    /// P instance of T: whether every item is a T, and there are as many as the occurrence lets.
+    Instance(Occurs),
+}
+
+/// An occurrence indicator: none, ?, * or +.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Occurs {
+    One,
+    Optional,
+    Any,
+    More,
 }
 
 /// An xsl:value-of or xsl:sequence (at) whose select is F(P), F a FoldKind and P a path folding_path accepts: the
@@ -632,6 +643,8 @@ pub(super) struct FoldSite {
     kind: FoldKind,
     path: String,
     target: Target,
+    /// For Instance: the item type T, asked of each item ". instance of T".
+    test: Option<String>,
 }
 
 /// Content whose only looks at the document are folded calls (FoldSite): the stream is read once, each element a
@@ -730,6 +743,8 @@ struct FoldCall {
     step: Option<Expr>,
     count: Option<Expr>,
     average: Option<Expr>,
+    /// For Instance: ". instance of T", with an item as the context item.
+    test: Option<Expr>,
 }
 
 impl FoldSite {
@@ -741,14 +756,14 @@ impl FoldSite {
 impl Fold {
     /// Each call's value before any item is folded.
     fn start(&self) -> Vec<Folding> {
-        self.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new() }).collect()
+        self.calls.iter().map(|_| Folding { failed: None, n: 0, value: Vec::new(), count: Vec::new(), mismatch: false }).collect()
     }
 
     /// Whether every call's value is known whatever the rest of the stream holds: an Exists or Empty that has found an
     /// item, or a call that has failed. The rest of the document then need not be read (chapter 2, streamed
     /// validation), as exists() and empty() may stop at their first item (XPath 3.1 section 2.3.4).
     fn settled(&self, folding: &[Folding]) -> bool {
-        self.calls.iter().zip(folding).all(|(call, f)| f.failed.is_some() || (matches!(call.kind, FoldKind::Exists | FoldKind::Empty) && f.n > 0))
+        self.calls.iter().zip(folding).all(|(call, f)| f.failed.is_some() || (matches!(call.kind, FoldKind::Exists | FoldKind::Empty) && f.n > 0) || (matches!(call.kind, FoldKind::Instance(_)) && f.mismatch))
     }
 
     /// Whether the element whose start the cursor has just read is one a call's path selects in.
@@ -790,9 +805,16 @@ impl Compiler {
         }
         let select = self.attribute(c, "select")?;
         let ast = parse_xpath(select).ok()?;
+        if let Some((path, test, occurs)) = instance_parts(select, &ast) {
+            let ast = parse_xpath(&path).ok()?;
+            let target = folding_path(&ast).or_else(|| leaf_path(&path, &ast)).or_else(|| nodes_path(&path, &ast))?;
+            return Some(FoldSite { at: c, kind: FoldKind::Instance(occurs), path, target, test: Some(test) });
+        }
         if ast.kind != AstKind::FunctionCall || ast.children.len() != 1 || !standard(&ast) || !matches!(ast.name.prefix.as_str(), "" | "fn") || ast.name.braced {
             return None;
         }
+        // boolean() and not() of nodes ask whether there are any.
+        let nodes = selects_nodes(&ast.children[0]);
         let kind = match ast.name.local.as_str() {
             "count" => FoldKind::Count,
             "sum" => FoldKind::Sum,
@@ -801,14 +823,16 @@ impl Compiler {
             "max" => FoldKind::Max,
             "exists" => FoldKind::Exists,
             "empty" => FoldKind::Empty,
+            "boolean" if nodes => FoldKind::Exists,
+            "not" if nodes => FoldKind::Empty,
             _ => return None,
         };
         // P's own text: what is inside the call's parentheses.
         let (open, close) = (select.find('(')?, select.rfind(')')?);
         let path = select.get(open + 1..close)?.to_owned();
         let ast = parse_xpath(&path).ok()?;
-        let target = folding_path(&ast).or_else(|| leaf_path(&path, &ast))?;
-        Some(FoldSite { at: c, kind, path, target })
+        let target = folding_path(&ast).or_else(|| leaf_path(&path, &ast)).or_else(|| nodes_path(&path, &ast))?;
+        Some(FoldSite { at: c, kind, path, target, test: None })
     }
 
     /// The Fold of sites, once the content is compiled (each site's select compiled where Compiler::folds holds its
@@ -845,7 +869,11 @@ impl Compiler {
             } else {
                 (None, None)
             };
-            calls.push(FoldCall { select, kind: site.kind, matcher, path, step, count, average });
+            let test = match &site.test {
+                Some(t) => Some(self.xpath(site.at, &format!(". instance of {t}")).ok()?),
+                None => None,
+            };
+            calls.push(FoldCall { select, kind: site.kind, matcher, path, step, count, average, test });
         }
         Some(Fold { calls, locals: locals.filter(|_| leaf.is_none()), leaf })
     }
@@ -931,6 +959,8 @@ struct Folding {
     n: usize,
     value: Sequence,
     count: Sequence,
+    /// Instance: an item that is not a T has been met.
+    mismatch: bool,
 }
 
 impl Transformer {
@@ -972,7 +1002,7 @@ impl Transformer {
             }
             let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
             let window = ctx.dc.filtered(cut.doc);
-            self.fold_window(fold, &mut folding, &window, ctx)?;
+            self.fold_window(fold, &mut folding, &window, None, ctx)?;
             if fold.settled(&folding) {
                 break;
             }
@@ -991,7 +1021,9 @@ impl Transformer {
                 return Ok(());
             };
             ctx.dc.tick()?;
-            if step != *leaf {
+            // StartElement: every node (nodes_path), an element as its start is read.
+            let nodes = *leaf == StreamStep::StartElement;
+            if !(step == *leaf || (nodes && matches!(step, StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction))) {
                 continue;
             }
             let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
@@ -1006,7 +1038,8 @@ impl Transformer {
             } else {
                 spine.doc.clone()
             };
-            self.fold_window(fold, folding, &window, ctx)?;
+            let newest = nodes.then_some(spine.index);
+            self.fold_window(fold, folding, &window, newest, ctx)?;
             ctx.item = None;
             drop(window);
             cursor.recycle(spine);
@@ -1018,10 +1051,10 @@ impl Transformer {
 
     /// Folds into folding the items fold's calls' paths select in window (a cut); an error a call raises is kept, to
     /// be raised where its instruction is evaluated.
-    fn fold_window(&self, fold: &Fold, folding: &mut [Folding], window: &Arc<Document>, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
+    fn fold_window(&self, fold: &Fold, folding: &mut [Folding], window: &Arc<Document>, newest: Option<u32>, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
         for (call, f) in fold.calls.iter().zip(folding.iter_mut()) {
             if f.failed.is_none()
-                && let Err(e) = self.fold_cut(call, f, window, ctx)
+                && let Err(e) = self.fold_cut(call, f, window, newest, ctx)
             {
                 if e.from_global {
                     return Err(e);
@@ -1044,6 +1077,15 @@ impl Transformer {
                 FoldKind::Count => vec![Item::Atomic(Atomic::integer(Integer::from(f.n as i64)))],
                 FoldKind::Exists => vec![Item::Atomic(Atomic::boolean(f.n > 0))],
                 FoldKind::Empty => vec![Item::Atomic(Atomic::boolean(f.n == 0))],
+                FoldKind::Instance(occurs) => {
+                    let many = match occurs {
+                        Occurs::One => f.n == 1,
+                        Occurs::Optional => f.n <= 1,
+                        Occurs::Any => true,
+                        Occurs::More => f.n >= 1,
+                    };
+                    vec![Item::Atomic(Atomic::boolean(many && !f.mismatch))]
+                }
                 FoldKind::Sum if f.value.is_empty() => vec![Item::Atomic(Atomic::integer(Integer::from(0)))],
                 FoldKind::Avg if !f.value.is_empty() => {
                     let Some(average) = &call.average else {
@@ -1067,14 +1109,30 @@ impl Transformer {
     }
 
     /// Folds into f the items call's path selects in window (a cut).
-    fn fold_cut(&self, call: &FoldCall, f: &mut Folding, window: &Arc<Document>, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
+    fn fold_cut(&self, call: &FoldCall, f: &mut Folding, window: &Arc<Document>, newest: Option<u32>, ctx: &mut Ctx<'_>) -> Result<(), XPathError> {
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(window))), 1, 1);
-        let items = self.eval(&call.path, ctx)?;
+        let mut items = self.eval(&call.path, ctx)?;
+        // On a node's spine, the path's items are its ancestors too: only the node is new.
+        if let Some(newest) = newest {
+            items.retain(|i| matches!(i, Item::Node(n) if n.index == newest));
+        }
         if items.is_empty() {
             return Ok(());
         }
         match call.kind {
             FoldKind::Count => f.n += items.len(),
+            FoldKind::Instance(_) => {
+                f.n += items.len();
+                if let Some(test) = &call.test {
+                    for item in items {
+                        if f.mismatch {
+                            break;
+                        }
+                        (ctx.item, ctx.position, ctx.size) = (Some(item), 1, 1);
+                        f.mismatch = !crate::xdm::item::effective_boolean_value(&self.eval(test, ctx)?)?;
+                    }
+                }
+            }
             FoldKind::Exists | FoldKind::Empty => f.n += 1,
             FoldKind::Sum | FoldKind::Avg | FoldKind::Min | FoldKind::Max => {
                 if let Some(count) = &call.count {
@@ -1273,6 +1331,74 @@ fn leaf_path(text: &str, ast: &Ast) -> Option<Target> {
     let fine = last.kind == AstKind::Step && last.children.iter().all(|p| p.children.first().is_some_and(|e| filter_predicate(e)));
     let every = last.children.is_empty() && last.test.as_ref().is_some_and(|t| t.pi_target.is_empty());
     fine.then(|| Target { text: text.to_owned(), local: None, leaf: Some((leaf, every)), spines: None })
+}
+
+/// A path to fold over every node a step of the stream reads (an element at its start, a text node, comment or
+/// processing instruction): a union of paths each going down from the document node to one kind of node with no
+/// predicate (.//*, .//text(), //node(), descendant::comment()), or one such path that leaf_path does not take.
+/// Each node's spine is asked whether the path selects it.
+fn nodes_path(text: &str, ast: &Ast) -> Option<Target> {
+    fn operands<'a>(ast: &'a Ast, out: &mut Vec<&'a Ast>) {
+        match ast.kind {
+            AstKind::Union => ast.children.iter().for_each(|c| operands(c, out)),
+            AstKind::Sequence if ast.children.len() == 1 => operands(&ast.children[0], out),
+            _ => out.push(ast),
+        }
+    }
+    let crawls = |op: &Ast| {
+        let steps: Vec<&Ast> = match op.kind {
+            AstKind::Step => vec![op],
+            AstKind::Path => op.children.iter().map(|c| &**c).collect(),
+            _ => return false,
+        };
+        let steps = match steps.split_first() {
+            Some((first, rest)) if matches!(first.kind, AstKind::Root | AstKind::ContextItem) => rest,
+            _ => &steps[..],
+        };
+        let last = match steps {
+            [all, last] if all.kind == AstKind::Step && all.axis == Axis::DescendantOrSelf && all.children.is_empty() && all.test.as_ref().is_some_and(|t| t.kind == NodeTestKind::AnyKind) && last.axis == Axis::Child => last,
+            [last] if last.axis == Axis::Descendant => last,
+            _ => return false,
+        };
+        last.kind == AstKind::Step && last.children.is_empty() && last.test.as_ref().is_some_and(|t| matches!(t.kind, NodeTestKind::Name | NodeTestKind::Wildcard | NodeTestKind::AnyKind | NodeTestKind::Text | NodeTestKind::Comment | NodeTestKind::Pi))
+    };
+    let mut all = Vec::new();
+    operands(ast, &mut all);
+    all.iter().all(|op| crawls(op)).then(|| Target { text: text.to_owned(), local: None, leaf: Some((StreamStep::StartElement, false)), spines: None })
+}
+
+/// Whether ast gives nodes alone: a step, a path ending in a step, or a union.
+fn selects_nodes(ast: &Ast) -> bool {
+    match ast.kind {
+        AstKind::Step | AstKind::Union => true,
+        AstKind::Path => ast.children.last().is_some_and(|s| s.kind == AstKind::Step),
+        AstKind::Sequence if ast.children.len() == 1 => selects_nodes(&ast.children[0]),
+        _ => false,
+    }
+}
+
+/// A select P instance of T (ast its tree): P's text, T's item type's text and its occurrence.
+fn instance_parts(select: &str, ast: &Ast) -> Option<(String, String, Occurs)> {
+    if ast.kind != AstKind::InstanceOf || ast.children.len() != 1 {
+        return None;
+    }
+    let at = select.rfind("instance")?;
+    let rest = select[at + "instance".len()..].trim_start_matches(xmlchars::is_whitespace);
+    let ty = rest.strip_prefix("of")?.trim_matches(xmlchars::is_whitespace);
+    let (item, occurs) = match ty.as_bytes().last()? {
+        b'?' => (&ty[..ty.len() - 1], Occurs::Optional),
+        b'*' => (&ty[..ty.len() - 1], Occurs::Any),
+        b'+' => (&ty[..ty.len() - 1], Occurs::More),
+        _ => (ty, Occurs::One),
+    };
+    let item = item.trim_matches(xmlchars::is_whitespace);
+    // The item type and the operand must each read alone as they did in the whole select.
+    if item.is_empty() || item.contains("instance") || parse_xpath(&format!(". instance of {item}")).is_err() {
+        return None;
+    }
+    let path = select[..at].to_owned();
+    parse_xpath(&path).ok()?;
+    Some((path, item.to_owned(), occurs))
 }
 
 /// Whether an attribute's value is a yes (a tunnel parameter's).
@@ -2753,7 +2879,7 @@ impl Transformer {
                 }
             }
             if let (Some(fold), Some(folding)) = (&fork.fold, folding.as_mut()) {
-                self.fold_window(fold, folding, &window, ctx)?;
+                self.fold_window(fold, folding, &window, None, ctx)?;
             }
         }
         Ok(())
