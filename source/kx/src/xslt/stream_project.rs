@@ -840,12 +840,22 @@ pub(crate) struct StreamEach {
 
 /// A select that takes a range of the items of a path folding_path accepts, by positions written as integers:
 /// head(P), subsequence(P, s) or subsequence(P, s, n), and (P)[N] or (P)[position() op N] or (P)[position() = a to b].
-/// The items are counted across the cuts (P's items in document order are the cuts' in turn), so the range is
-/// taken as the stream is read; P's own text is kept to compile in the select's place.
+/// P may also be data(Q), Q such a path: data() atomizes item by item, so its items are Q's cuts' in turn too. The
+/// items are counted across the cuts (P's items in document order are the cuts' in turn), so the range is taken as
+/// the stream is read; P's own text is kept to compile in the select's place, and the target is the path's (Q's).
 struct Ranged {
     text: String,
+    target: Option<Target>,
     first: usize,
     last: Option<usize>,
+}
+
+/// The path a ranged select counts the items of: Q of data(Q), else the expression itself.
+fn atomized_path(ast: &Ast) -> &Ast {
+    match ast.kind {
+        AstKind::FunctionCall if standard(ast) && matches!(ast.name.prefix.as_str(), "" | "fn") && ast.name.local == "data" && ast.children.len() == 1 => &ast.children[0],
+        _ => ast,
+    }
 }
 
 /// The Ranged select is, if it is one (text is its source, ast its tree).
@@ -892,9 +902,18 @@ fn ranged(text: &str, ast: &Ast) -> Option<Ranged> {
     }
     let before = text.get(offset(text, path)?..end)?.trim_end();
     let inner = before.strip_suffix(closing)?.trim_end();
-    // The text kept must be the path itself (no comment or other text between it and what closes it).
+    // The text kept must be the path itself (no comment or other text between it and what closes it), with data()
+    // around it where the select has it.
+    let path: &Ast = path;
+    let core = atomized_path(path);
+    let atomized = !std::ptr::eq(core, path);
     let same = |a: &Ast| folding_path(a).map(|t| (t.text, t.local));
-    (same(path).is_some() && parse_xpath(inner).ok().as_deref().and_then(same) == same(path)).then(|| Ranged { text: inner.to_owned(), first, last })
+    let parsed = parse_xpath(inner).ok()?;
+    let parsed_core = atomized_path(&parsed);
+    if atomized == std::ptr::eq(parsed_core, &*parsed) || same(core).is_none() || same(parsed_core) != same(core) {
+        return None;
+    }
+    Some(Ranged { text: inner.to_owned(), target: folding_path(core), first, last })
 }
 
 /// The byte offset in text of ast's first token (its line and column, counting code points from 1).
@@ -1009,8 +1028,8 @@ impl Compiler {
         let (target, ranged) = match folding_path(&ast) {
             Some(t) => (t, None),
             None if !in_fork && !group => {
-                let r = ranged(select, &ast)?;
-                (folding_path(&*parse_xpath(&r.text).ok()?)?, Some(r))
+                let mut r = ranged(select, &ast)?;
+                (r.target.take()?, Some(r))
             }
             None => return None,
         };

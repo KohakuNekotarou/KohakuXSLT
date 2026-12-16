@@ -347,6 +347,10 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
         ("<xsl:for-each select='subsequence(doc/sec/item, 9)'><x/></xsl:for-each><end/>".to_owned(), "<end/>"),
         (format!("<xsl:iterate select='subsequence(//item, 2)' {xs}><xsl:param name='n' as='xs:integer' select='0'/><xsl:on-completion><total n='{{$n}}'/></xsl:on-completion><xsl:value-of select='@id'/><xsl:next-iteration><xsl:with-param name='n' select='$n + 1'/></xsl:next-iteration></xsl:iterate>"), "i2i3i4<total n=\"3\"/>"),
         ("<xsl:iterate select='(//item)[position() le 2]'><xsl:on-completion select='\"done\"'/><xsl:value-of select='@id'/></xsl:iterate>".to_owned(), "i1i2done"),
+        // Atomized items of a path (xslt30-test si-iterate-004).
+        ("<xsl:iterate select='subsequence(data(//item/@id), 2, 2)'><i p='{position()}'><xsl:value-of select='.'/></i></xsl:iterate>".to_owned(), "<i p=\"1\">i2</i><i p=\"2\">i3</i>"),
+        ("<xsl:for-each select='head(fn:data(doc/sec/item/@id))' xmlns:fn='http://www.w3.org/2005/xpath-functions'><xsl:value-of select='. || \"!\"'/></xsl:for-each>".to_owned(), "i1!"),
+        ("<xsl:for-each select='(data(//item))[position() ge 3]'><xsl:value-of select='string-length(.)'/></xsl:for-each>".to_owned(), "04"),
     ] {
         assert_eq!(read_with("", &content, DOC), (expected.to_owned(), Read::Each), "{content}");
     }
