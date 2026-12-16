@@ -203,6 +203,9 @@ fn merge_errors() {
     assert_eq!(run("<xsl:merge><xsl:merge-action/></xsl:merge>", None), "XTSE0010");
     assert_eq!(merge("<xsl:merge-source select='1'/>", ""), "XTSE0010");
     assert_eq!(merge(&format!("<xsl:merge-source for-each-item='1' for-each-source=\"'a.xml'\" select='.'>{KEY}</xsl:merge-source>"), ""), "XTSE3195");
+    // streamable="yes" beside for-each-item is the same error; streamable="no" is allowed (merge-073, si-merge-004ns).
+    assert_eq!(merge(&format!("<xsl:merge-source for-each-item='1' streamable='yes' select='.'>{KEY}</xsl:merge-source>"), ""), "XTSE3195");
+    assert_eq!(merge(&format!("<xsl:merge-source for-each-item='3, 4' streamable='no' select='.'>{KEY}</xsl:merge-source>"), "<xsl:value-of select='current-merge-key()'/>"), "34");
     assert_eq!(merge(&format!("<xsl:merge-source name='a b' select='1'>{KEY}</xsl:merge-source>"), ""), "XTSE0020");
     // for-each-source gives strings (XPTY0004 for integers).
     assert_eq!(merge(&format!("<xsl:merge-source for-each-source='1 to 2' select='.'>{KEY}</xsl:merge-source>"), ""), "XPTY0004");

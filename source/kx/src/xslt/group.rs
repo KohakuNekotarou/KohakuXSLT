@@ -247,8 +247,9 @@ impl Compiler {
     }
 
     /// An xsl:merge-source (section 15.3): name an NCName (XTSE0020); for-each-item without for-each-source,
-    /// use-accumulators and streamable, use-accumulators only with for-each-source (XTSE3195); select; its content
-    /// xsl:merge-key elements, one at least (XTSE0010).
+    /// use-accumulators and streamable="yes", use-accumulators only with for-each-source (XTSE3195); select; its
+    /// content xsl:merge-key elements, one at least (XTSE0010). streamable="no" beside for-each-item says what
+    /// for-each-item means anyway, and the W3C tests merge-073, merge-081, merge-082 and si-merge-004ns use it.
     fn merge_source(&mut self, s: u32) -> Result<MergeSource, XPathError> {
         let name = match self.owned(s, "name") {
             Some(n) => {
@@ -261,14 +262,14 @@ impl Compiler {
             None => None,
         };
         let has = |a: &str| self.attribute(s, a).is_some();
-        let (item, source, accumulators, streamable) = (has("for-each-item"), has("for-each-source"), has("use-accumulators"), has("streamable"));
-        if (item && (source || accumulators || streamable)) || (accumulators && !source) {
-            return Err(static_error("XTSE3195", "xsl:merge-source has for-each-item with for-each-source, use-accumulators or streamable, or use-accumulators without for-each-source"));
-        }
-        let accumulators = self.applicable(s)?;
         // streamable="yes": the select's items are snapshots (section 15.4), whether the input is read as a stream
         // (stream_merge) or whole, with the accumulators a streamed one has (Transformer::read_source).
         let streamable = self.yes_no(s, "streamable", false)?;
+        let (item, source, accumulators) = (has("for-each-item"), has("for-each-source"), has("use-accumulators"));
+        if (item && (source || accumulators || streamable)) || (accumulators && !source) {
+            return Err(static_error("XTSE3195", "xsl:merge-source has for-each-item with for-each-source, use-accumulators or streamable=\"yes\", or use-accumulators without for-each-source"));
+        }
+        let accumulators = self.applicable(s)?;
         let sort_before_merge = self.yes_no(s, "sort-before-merge", false)?;
         let anchors = match (self.optional_xpath(s, "for-each-item")?, self.optional_xpath(s, "for-each-source")?) {
             (Some(items), _) => Anchors::Items(items),
