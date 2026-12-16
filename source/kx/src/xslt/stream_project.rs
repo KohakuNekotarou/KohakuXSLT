@@ -94,6 +94,9 @@ const PLAIN: &[&str] = &[
 pub(super) struct Target {
     text: String,
     local: Option<String>,
+    /// For a StreamEach whose items are leaves (leaf_path): the step that reads one, and whether every such leaf is
+    /// selected (the select need not be evaluated); text is then the select itself.
+    leaf: Option<(StreamStep, bool)>,
 }
 
 /// Where an expression's focus is: the document node, or an item of a sequence (for-each, a predicate, "!"); Each:
@@ -129,7 +132,7 @@ impl Compiler {
         let mut paths = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let mut locals = Some(Vec::new());
-        for (at, Target { text, local }) in found {
+        for (at, Target { text, local, .. }) in found {
             match (&mut locals, local) {
                 (Some(list), Some(l)) if !list.contains(&l) => list.push(l),
                 (_, Some(_)) => {}
@@ -411,7 +414,7 @@ fn covered_path(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -> bool
         text.push_str(&test);
     }
     let local = steps[last].test.as_ref().map(|t| t.name.local.clone()).filter(|l| !l.is_empty() && l != "*");
-    paths.push(Target { text, local });
+    paths.push(Target { text, local, leaf: None });
     true
 }
 
@@ -715,7 +718,7 @@ fn folding_path(ast: &Ast) -> Option<Target> {
         text.push_str(&step.test.as_ref().map(|t| t.to_string()).unwrap_or_default());
     }
     let local = steps[last].test.as_ref().map(|t| t.name.local.clone()).filter(|l| !l.is_empty() && l != "*");
-    Some(Target { text, local })
+    Some(Target { text, local, leaf: None })
 }
 
 /// A predicate that filters by a boolean, by its kind at the top (never a number, which would be a position), and
@@ -888,6 +891,8 @@ pub(crate) struct StreamEach {
     range: Option<(Expr, usize, Option<usize>)>,
     /// The depth of the elements selected when the positions are counted per parent.
     per_parent: Option<usize>,
+    /// When the items are leaves (leaf_path): the step that reads one, and whether every such leaf is selected.
+    leaf: Option<(StreamStep, bool)>,
 }
 
 /// A select that takes a range of the items of a path folding_path accepts, by positions written as integers:
@@ -970,6 +975,36 @@ fn outermost_path(ast: &Ast) -> Option<Target> {
         return None;
     }
     folding_path(&ast.children[0])
+}
+
+/// The target of a select whose items are leaves, each known whole once its step is read: a text node, comment or
+/// processing instruction anywhere under the document node (//text(), .//comment(), /descendant::processing-instruction(n)),
+/// with predicates that filter by what the leaf and its ancestors hold. Evaluated on the leaf's spine (its ancestors
+/// with their attributes, and the leaf), the select gives the leaf or nothing.
+fn leaf_path(text: &str, ast: &Ast) -> Option<Target> {
+    let steps: Vec<&Ast> = match ast.kind {
+        AstKind::Step => vec![ast],
+        AstKind::Path => ast.children.iter().map(|c| &**c).collect(),
+        _ => return None,
+    };
+    let steps = match steps.split_first() {
+        Some((first, rest)) if matches!(first.kind, AstKind::Root | AstKind::ContextItem) => rest,
+        _ => &steps[..],
+    };
+    let last = match steps {
+        [all, last] if all.kind == AstKind::Step && all.axis == Axis::DescendantOrSelf && all.children.is_empty() && all.test.as_ref().is_some_and(|t| t.kind == NodeTestKind::AnyKind) && last.axis == Axis::Child => last,
+        [last] if last.axis == Axis::Descendant => last,
+        _ => return None,
+    };
+    let leaf = match last.test.as_ref()?.kind {
+        NodeTestKind::Text => StreamStep::Text,
+        NodeTestKind::Comment => StreamStep::Comment,
+        NodeTestKind::Pi => StreamStep::ProcessingInstruction,
+        _ => return None,
+    };
+    let fine = last.kind == AstKind::Step && last.children.iter().all(|p| p.children.first().is_some_and(|e| filter_predicate(e)));
+    let every = last.children.is_empty() && last.test.as_ref().is_some_and(|t| t.pi_target.is_empty());
+    fine.then(|| Target { text: text.to_owned(), local: None, leaf: Some((leaf, every)) })
 }
 
 /// The path a ranged select counts the items of: Q of data(Q), else the expression itself.
@@ -1080,7 +1115,7 @@ impl Compiler {
             Some(r) => (Some((self.xpath(at, &r.text).ok()?, r.first, r.last)), r.per_parent),
             None => (None, None),
         };
-        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range, per_parent })
+        Some(StreamEach { matcher, locals: target.local.map(|l| vec![l]), applies: self.applies_under(at), range, per_parent, leaf: target.leaf })
     }
 
     /// The path an xsl:for-each, xsl:iterate or xsl:for-each-group c streams, if it may be the hole. An
@@ -1094,7 +1129,7 @@ impl Compiler {
     /// In an xsl:fork (in_fork), an xsl:for-each-group may also group by a key that stays within the item, and sort
     /// its groups: its population is then held, an item's cut each, and grouped once the stream has ended.
     fn each_hole(&self, c: u32, in_fork: bool) -> Option<Target> {
-        self.each_hole_ranged(c, in_fork).filter(|(_, r)| r.is_none()).map(|(t, _)| t)
+        self.each_hole_ranged(c, in_fork).filter(|(t, r)| r.is_none() && t.leaf.is_none()).map(|(t, _)| t)
     }
 
     /// Compiler::each_hole, and outside an xsl:fork, for an xsl:for-each or xsl:iterate, a select that is Ranged.
@@ -1129,7 +1164,7 @@ impl Compiler {
         }
         let select = self.attribute(c, "select")?;
         let ast = parse_xpath(select).ok()?;
-        let (target, ranged) = match folding_path(&ast).or_else(|| outermost_path(&ast)) {
+        let (target, ranged) = match folding_path(&ast).or_else(|| outermost_path(&ast)).or_else(|| leaf_path(select, &ast).filter(|_| !in_fork)) {
             Some(t) => (t, None),
             None if !in_fork && !group => {
                 let mut r = ranged(select, &ast).or_else(|| parent_ranged(&ast))?;
@@ -1481,6 +1516,9 @@ impl Transformer {
         // how many items have been given.
         let mut started: Vec<u64> = Vec::new();
         let (mut parent, mut among, mut given) = (u64::MAX, 0, 0);
+        if let Some((leaf, every)) = &each.leaf {
+            return self.streamed_leaves(cursor, (!*every).then_some(select), leaf, ctx, unreadable, work);
+        }
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             if step != StreamStep::StartElement {
                 continue;
@@ -1533,6 +1571,58 @@ impl Transformer {
             }
         }
         Ok(())
+    }
+}
+
+impl Transformer {
+    /// The items of a StreamEach whose items are leaves (leaf_path), each given to work with its position as its step
+    /// is read: the select (None when it selects every such leaf) evaluated on the leaf's spine gives the leaf or
+    /// nothing. A text node that whitespace stripping removes is not there.
+    fn streamed_leaves(&self, cursor: &mut StreamCursor<'_>, select: Option<&Expr>, leaf: &StreamStep, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError, work: &mut ItemWork<'_>) -> Result<(), XPathError> {
+        let mut position = 0;
+        loop {
+            // The last leaf's spine is let go before the step, so that the cursor can reuse it.
+            ctx.item = None;
+            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+                return Ok(());
+            };
+            if step != *leaf {
+                continue;
+            }
+            let spine = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            let node = if step == StreamStep::Text && cursor.leaf_text().is_some_and(|t| t.chars().all(xmlchars::is_whitespace)) {
+                let count = spine.doc.node_count();
+                let doc = ctx.dc.filtered(spine.doc.clone());
+                if doc.node_count() < count {
+                    continue;
+                }
+                NodeRef::node(&doc, spine.index)
+            } else {
+                spine
+            };
+            let items = match select {
+                None => vec![Item::Node(node)],
+                Some(select) => {
+                    (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&node.doc))), 1, 1);
+                    self.eval(select, ctx)?.into_iter().collect()
+                }
+            };
+            let held = match &items[..] {
+                [Item::Node(n)] => Some(n.clone()),
+                _ => None,
+            };
+            for item in items {
+                position += 1;
+                if !work(self, item, position, ctx)? {
+                    return Ok(());
+                }
+            }
+            // Done with the leaf: its spine goes back to the cursor for the next one's buffers.
+            ctx.item = None;
+            if let Some(n) = held {
+                cursor.recycle(n);
+            }
+        }
     }
 }
 

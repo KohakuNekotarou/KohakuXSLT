@@ -379,6 +379,43 @@ fn a_range_of_a_path_s_items_is_taken_as_the_stream_is_read() {
 }
 
 #[test]
+fn text_nodes_comments_and_processing_instructions_are_taken_as_the_stream_is_read() {
+    let doc = "<doc><?p one?><a n='1'>x<!--c1--><b>y</b> </a><!--c2--><a>z</a><?q two?></doc>";
+    for (declarations, content, expected) in [
+        ("", "<xsl:for-each select='//text()'>[<xsl:value-of select='., name(..)'/>]</xsl:for-each>", "[x a][y b][  a][z a]"),
+        ("<xsl:strip-space elements='*'/>", "<xsl:for-each select='//text()'>[<xsl:value-of select='., name(..)'/>]</xsl:for-each>", "[x a][y b][z a]"),
+        ("", "<xsl:for-each select='.//comment()'><xsl:value-of select='.'/>;</xsl:for-each>", "c1;c2;"),
+        ("", "<xsl:iterate select='/descendant::processing-instruction(p)'><xsl:value-of select='name(), .'/></xsl:iterate>", "p one"),
+        ("", "<xsl:for-each select='//processing-instruction()'><xsl:value-of select='name()'/></xsl:for-each>", "pq"),
+        // Predicates on the leaf and its ancestors; position() counts the items selected.
+        ("", "<xsl:for-each select='//text()[normalize-space() != \"\"][ancestor::a/@n]'><xsl:value-of select='position(), .'/>;</xsl:for-each>", "1 x;2 y;"),
+        ("", "<out><xsl:for-each select='//text()[. = \"y\"]'><e><xsl:copy-of select='.'/></e></xsl:for-each></out>", "<out><e>y</e></out>"),
+        // An xsl:break stops the reading.
+        ("", "<xsl:iterate select='//text()'><xsl:choose><xsl:when test='. = \"y\"'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='.'/></xsl:otherwise></xsl:choose></xsl:iterate>", "x"),
+    ] {
+        assert_eq!(read_with(declarations, content, doc), (expected.to_owned(), Read::Each), "{content}");
+    }
+    for content in [
+        // All nodes, a position in the path, or a look at the leaf's siblings or below its parent.
+        "<xsl:for-each select='//node()'><xsl:value-of select='name()'/></xsl:for-each>",
+        "<xsl:for-each select='//text()[2]'><xsl:value-of select='.'/></xsl:for-each>",
+        "<xsl:for-each select='//text()[following-sibling::*]'><xsl:value-of select='.'/></xsl:for-each>",
+        "<xsl:for-each select='//text()'><xsl:value-of select='count(../node())'/></xsl:for-each>",
+        "<xsl:for-each select='//text()'><xsl:value-of select='last()'/></xsl:for-each>",
+    ] {
+        assert_ne!(read_with("", content, doc).1, Read::Each, "{content}");
+    }
+    // A text node is one item, however it was written.
+    let content = "<xsl:for-each select='//text()'>[<xsl:value-of select='.'/>]</xsl:for-each>";
+    assert_eq!(read_with("", content, "<doc><a>p&amp;q<![CDATA[r]]>s</a>t</doc>"), ("[p&amp;qrs][t]".to_owned(), Read::Each));
+    // After an xsl:break the rest is not read.
+    let broken = "<doc>x<a>y</a><oops></doc>";
+    let content = "<xsl:iterate select='//text()'><xsl:choose><xsl:when test='. = \"y\"'><xsl:break/></xsl:when><xsl:otherwise><xsl:value-of select='.'/></xsl:otherwise></xsl:choose></xsl:iterate>";
+    let (streamed, _, _, eaches) = run("", &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), broken);
+    assert_eq!((streamed.as_str(), eaches), ("x", 1));
+}
+
+#[test]
 fn an_item_s_ancestors_may_be_gone_through_as_the_stream_is_read() {
     let doc = "<doc xmlns:q='urn:q' a='1'><z n='z1' q:m='2'><x n='1'><x n='2'/></x></z><x n='3'><b/></x></doc>";
     for (content, expected) in [
