@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::document::{Document, NodeKind, NodeRef, compare_order, in_scope_bindings};
-use super::stream::{StreamCursor, StreamStep};
+use super::stream::{Children, StreamCursor, StreamStep};
 use super::{Axis, iterate_axis, parse_document};
 use crate::xml::{ParseOptions, XmlPull};
 
@@ -380,4 +380,126 @@ fn trees_of_one_stream_share_their_names_and_a_stream_of_ever_new_names_still_re
         }
     }
     assert_eq!(seen, 3000);
+}
+
+/// Whether a node of a whole tree has children, as StreamCursor::children says it.
+fn children_in(n: &NodeRef) -> Children {
+    let mut seen = Children::None;
+    for c in iterate_axis(n, Axis::Child) {
+        let white = c.kind() == NodeKind::Text && c.string_value().bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        seen = seen.max(if white { Children::Whitespace } else { Children::Some });
+    }
+    seen
+}
+
+const LOOKS: &[&str] = &[
+    "<a/>",
+    "<a></a>",
+    "<a> </a>",
+    "<a>\n\t \r\n</a>",
+    "<a> <!--c--> </a>",
+    "<a> <?p d?></a>",
+    "<a> x </a>",
+    "<a>   <b/>  </a>",
+    "<a><![CDATA[ ]]></a>",
+    "<a><![CDATA[ ]]>  <![CDATA[x]]></a>",
+    "<a><![CDATA[]]></a>",
+    "<!DOCTYPE a [<!ENTITY s \" \"><!ENTITY e \"\">]><a>&s;&s; </a>",
+    "<!DOCTYPE a [<!ENTITY e \"\">]><a>&e;</a>",
+    "<!DOCTYPE a [<!ENTITY t \"<b/>\">]><a> &t; </a>",
+    "<!DOCTYPE r [<!ELEMENT r (x*)><!ELEMENT x EMPTY>]><r> <x/> \n <x/></r>",
+    "<!DOCTYPE r [<!ELEMENT r (x*)>]><r>   \n  </r>",
+    "<?top?><a><b><c/></b><b> </b><b>t</b></a><!--after-->",
+];
+
+#[test]
+fn a_cursor_that_looks_ahead_says_which_nodes_have_children() {
+    let mut texts: Vec<String> = LOOKS.iter().map(|t| (*t).to_owned()).collect();
+    texts.push(DOC.to_owned());
+    // A long run of white space, and one with a letter at its end: read in small chunks, as many events.
+    texts.push(format!("<a><b>{}</b><b>{}x</b></a>", " ".repeat(5000), "\n".repeat(5000)));
+    let options = options();
+    for text in &texts {
+        let tree = parse_document(text.as_bytes(), &options).expect("parses");
+        for chunk in [1, 3, 64 * 1024] {
+            for ask_at_start in [true, false] {
+                let pull = XmlPull::reading(Box::new(std::io::Cursor::new(text.clone().into_bytes())), &options, 7, 16, chunk).expect("reads");
+                let mut cursor = StreamCursor::new(pull);
+                cursor.look_ahead();
+                while let Some(step) = cursor.next_step().expect("steps") {
+                    let serial = cursor.current_serial().expect("a current node");
+                    let full = NodeRef::node(&tree, serial as u32);
+                    let asked = matches!(step, StreamStep::StartElement | StreamStep::StartDocument) == ask_at_start;
+                    if asked || matches!(step, StreamStep::EndElement | StreamStep::EndDocument) {
+                        assert_eq!(cursor.children().unwrap(), children_in(&full), "{text:?} chunk {chunk} {step:?} {serial}");
+                        // Asked again at the same step, the same.
+                        assert_eq!(cursor.children().unwrap(), children_in(&full));
+                    }
+                    let spine = cursor.spine().expect("spine");
+                    assert_eq!(dump(&spine)[0], dump(&full)[0], "{text:?} {step:?} {serial}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reading_ahead_moves_no_serial_line_or_cut() {
+    // The same steps, spines and cuts with and without looking ahead, the look taken at every start.
+    let options = options();
+    let mut texts: Vec<String> = LOOKS.iter().map(|t| (*t).to_owned()).collect();
+    texts.push(DOC.to_owned());
+    for text in &texts {
+        for snapshot in [false, true] {
+            let run = |looking: bool| {
+                let mut cursor = StreamCursor::new(XmlPull::from_str(text, &options));
+                if looking {
+                    cursor.look_ahead();
+                }
+                let mut out = Vec::new();
+                let mut cut_next = false;
+                while let Some(step) = cursor.next_step().unwrap() {
+                    if looking && matches!(step, StreamStep::StartElement | StreamStep::StartDocument) {
+                        cursor.children().unwrap();
+                    }
+                    out.push(format!("{step:?} {:?}", cursor.current_serial()));
+                    out.extend(dump(&cursor.spine().unwrap()));
+                    // Every other element is cut after the look.
+                    if step == StreamStep::StartElement {
+                        cut_next = !cut_next;
+                        if cut_next {
+                            let (cut, at) = cursor.cut(snapshot).unwrap();
+                            out.extend(dump(&NodeRef::node(&cut.doc, at)));
+                            out.push(format!("{:?}", cut.serials));
+                        }
+                    }
+                }
+                out
+            };
+            assert_eq!(run(true), run(false), "{text:?} {snapshot}");
+        }
+    }
+}
+
+#[test]
+fn a_cursor_that_does_not_look_ahead_says_so_and_reads_nothing_more() {
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str("<a> <b/></a>", &options));
+    cursor.next_step().unwrap();
+    cursor.next_step().unwrap();
+    let error = cursor.children().unwrap_err();
+    assert_eq!(error.code, "KXNI0001");
+}
+
+#[test]
+fn an_error_read_ahead_is_the_look_s_error() {
+    // Ill-formed after a start tag: the look meets it, one step early.
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str("<a><b>  </c></a>", &options));
+    cursor.look_ahead();
+    cursor.next_step().unwrap();
+    cursor.next_step().unwrap();
+    assert_eq!(cursor.children().unwrap(), Children::Some);
+    cursor.next_step().unwrap();
+    assert!(cursor.children().is_err());
 }

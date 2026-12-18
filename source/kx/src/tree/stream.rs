@@ -16,6 +16,7 @@
 //!
 //! Nothing here recurses with the document's depth.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::builder::{Leftovers, NameMemo, SpineSpare, TreeBuilder};
@@ -48,6 +49,19 @@ struct OpenElement {
     /// The URI of the external entity its start tag is in, when that is not its parent's.
     entity_base: Option<String>,
     serial: u64,
+    /// What has been read under it so far: kept only when the cursor looks ahead (StreamCursor::look_ahead).
+    seen: Children,
+}
+
+/// Whether a node has children (StreamCursor::children): what fn:has-children needs of a streamed node. A text node
+/// whose characters are all white space may be stripped (xsl:strip-space): whether it counts is not the stream's to
+/// say, so Whitespace says that such text nodes, and nothing else, are the node's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Children {
+    #[default]
+    None,
+    Whitespace,
+    Some,
 }
 
 /// A text node, comment or processing instruction: the current node of the step that read it.
@@ -74,8 +88,15 @@ pub struct StreamCursor<'a> {
     base_uri: String,
     /// The document-uri of the document read (set_document_uri): every tree made from the stream has it.
     document_uri: String,
-    /// An event read ahead (after a run of character data or a processing instruction).
-    ahead: Option<XmlEvent>,
+    /// Events read ahead, in the order read (after a run of character data or a processing instruction, or by
+    /// StreamCursor::children): the next steps take them first. Reading ahead changes no serial and no line.
+    ahead: VecDeque<XmlEvent>,
+    /// Whether the cursor says what the current node has under it (children): set by look_ahead.
+    looking: bool,
+    /// What children answered at this step, once asked.
+    children: Option<Children>,
+    /// What has been read under the document node so far (with looking).
+    document_seen: Children,
     open: Vec<OpenElement>,
     /// The element whose end was the last step: still the current node until the next step.
     closed: Option<OpenElement>,
@@ -138,7 +159,10 @@ impl<'a> StreamCursor<'a> {
             stream: new_document_number(),
             base_uri: String::new(),
             document_uri: String::new(),
-            ahead: None,
+            ahead: VecDeque::new(),
+            looking: false,
+            children: None,
+            document_seen: Children::None,
             open: Vec::new(),
             closed: None,
             leaf: None,
@@ -219,10 +243,83 @@ impl<'a> StreamCursor<'a> {
     }
 
     fn event(&mut self) -> Result<Option<XmlEvent>, XmlError> {
-        match self.ahead.take() {
+        match self.ahead.pop_front() {
             Some(e) => Ok(Some(e)),
             None => self.pull.next_event(),
         }
+    }
+
+    /// An event taken by event() and not used, given back to be the next one.
+    fn give_back(&mut self, event: Option<XmlEvent>) {
+        if let Some(e) = event {
+            self.ahead.push_front(e);
+        }
+    }
+
+    /// Makes the cursor able to say what the current node has under it (children), reading ahead past a start tag
+    /// when asked. Without it the cursor reads no event before its step needs it.
+    pub fn look_ahead(&mut self) {
+        self.looking = true;
+    }
+
+    /// Whether the current node has children (with look_ahead; KXNI0001 without). After an element's start step or the
+    /// document's, the events after it are read ahead, as far as the first that tells (all of a run of white space,
+    /// and the event after it): they are still the next steps', and no serial or line moves. After an end step it is
+    /// what was read under the node; a text node, comment or processing instruction has none.
+    pub fn children(&mut self) -> Result<Children, XmlError> {
+        if !self.looking {
+            return Err(unexpected("children asked of a cursor that does not look ahead"));
+        }
+        if let Some(c) = self.children {
+            return Ok(c);
+        }
+        let c = match self.last {
+            None => return Err(unexpected("children asked for before the first step")),
+            Some(StreamStep::StartElement | StreamStep::StartDocument) => self.read_ahead()?,
+            Some(StreamStep::EndElement) => self.closed.as_ref().map_or(Children::None, |e| e.seen),
+            Some(StreamStep::EndDocument) => self.document_seen,
+            Some(StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction) => Children::None,
+        };
+        self.children = Some(c);
+        Ok(c)
+    }
+
+    /// Reads events ahead after a start step to the first that says whether the node has children.
+    fn read_ahead(&mut self) -> Result<Children, XmlError> {
+        let mut white = false;
+        let mut i = 0;
+        loop {
+            if i == self.ahead.len() {
+                match self.pull.next_event()? {
+                    Some(e) => self.ahead.push_back(e),
+                    None => return Err(unexpected("the stream ended inside a node")),
+                }
+            }
+            match &self.ahead[i] {
+                XmlEvent::ElementLine(_) | XmlEvent::ElementContentWhitespace(_) | XmlEvent::InstructionEntityBase(_) => {}
+                XmlEvent::EndElement | XmlEvent::EndDocument => return Ok(if white { Children::Whitespace } else { Children::None }),
+                XmlEvent::Characters(t) | XmlEvent::CharactersUnescaped(t) => {
+                    if !is_white(t) {
+                        return Ok(Children::Some);
+                    }
+                    white |= !t.is_empty();
+                }
+                XmlEvent::StartElement { .. } | XmlEvent::Comment(_) | XmlEvent::ProcessingInstruction { .. } => return Ok(Children::Some),
+                XmlEvent::StartDocument { .. } | XmlEvent::EntityBase(_) | XmlEvent::Attribute { .. } | XmlEvent::EndStartTag => {
+                    return Err(unexpected("an event out of place after a start tag"));
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// With look_ahead: a child read under the innermost open element (or the document node).
+    fn mark_child(&mut self, under: usize, seen: Children) {
+        let mark = match under.checked_sub(1).and_then(|i| self.open.get_mut(i)) {
+            Some(e) => &mut e.seen,
+            None => &mut self.document_seen,
+        };
+        *mark = (*mark).max(seen);
     }
 
     fn serial(&mut self) -> u64 {
@@ -247,6 +344,7 @@ impl<'a> StreamCursor<'a> {
         if let Some(spine) = self.spine.take() {
             self.recycle(spine);
         }
+        self.children = None;
         let mut line = 0;
         let step = loop {
             let Some(event) = self.event()? else {
@@ -264,7 +362,10 @@ impl<'a> StreamCursor<'a> {
                 XmlEvent::StartElement { name, declared_here } => {
                     let serial = self.serial();
                     let attributes = self.spare_attributes.pop().unwrap_or_default();
-                    self.open.push(OpenElement { name, declared: declared_here, attributes, line, entity_base: None, serial });
+                    if self.looking {
+                        self.mark_child(self.open.len(), Children::Some);
+                    }
+                    self.open.push(OpenElement { name, declared: declared_here, attributes, line, entity_base: None, serial, seen: Children::None });
                     line = 0;
                 }
                 XmlEvent::EntityBase(uri) => self.open.last_mut().ok_or_else(|| unexpected("an entity base outside an element"))?.entity_base = Some(uri),
@@ -279,13 +380,13 @@ impl<'a> StreamCursor<'a> {
                 XmlEvent::Characters(mut text) | XmlEvent::CharactersUnescaped(mut text) => {
                     // A run of character data is one text node: read on to the next event that is no character data.
                     loop {
-                        match self.pull.next_event()? {
+                        match self.event()? {
                             Some(XmlEvent::Characters(more) | XmlEvent::CharactersUnescaped(more)) => {
                                 text.push_str(&more);
                                 self.pull.recycle(more);
                             }
                             other => {
-                                self.ahead = other;
+                                self.give_back(other);
                                 break;
                             }
                         }
@@ -294,24 +395,33 @@ impl<'a> StreamCursor<'a> {
                         self.pull.recycle(text);
                         continue;
                     }
+                    if self.looking {
+                        self.mark_child(self.open.len(), if is_white(&text) { Children::Whitespace } else { Children::Some });
+                    }
                     let serial = self.serial();
                     self.leaf = Some((Leaf::Text(text), serial));
                     break StreamStep::Text;
                 }
                 XmlEvent::ElementContentWhitespace(text) => self.pull.recycle(text),
                 XmlEvent::Comment(text) => {
+                    if self.looking {
+                        self.mark_child(self.open.len(), Children::Some);
+                    }
                     let serial = self.serial();
                     self.leaf = Some((Leaf::Comment(text), serial));
                     break StreamStep::Comment;
                 }
                 XmlEvent::ProcessingInstruction { target, data } => {
-                    let entity_base = match self.pull.next_event()? {
+                    let entity_base = match self.event()? {
                         Some(XmlEvent::InstructionEntityBase(uri)) => Some(uri),
                         other => {
-                            self.ahead = other;
+                            self.give_back(other);
                             None
                         }
                     };
+                    if self.looking {
+                        self.mark_child(self.open.len(), Children::Some);
+                    }
                     let serial = self.serial();
                     self.leaf = Some((Leaf::ProcessingInstruction { target, data, entity_base }, serial));
                     break StreamStep::ProcessingInstruction;
@@ -709,6 +819,11 @@ fn in_scope(ancestors: &[OpenElement], e: &OpenElement) -> Vec<NamespaceDecl> {
     }
     out.retain(|d| !d.uri.is_empty());
     out
+}
+
+/// Whether a text is all white space (XML's: space, tab, carriage return, line feed).
+fn is_white(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 fn start(b: &mut TreeBuilder, e: &OpenElement, declared: &[NamespaceDecl]) {
