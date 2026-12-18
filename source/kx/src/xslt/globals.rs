@@ -218,7 +218,7 @@ fn call_key(args: &[Sequence]) -> Option<Vec<String>> {
         for item in arg {
             key.push(match item {
                 Item::Node(n) => {
-                    let (a, b, c) = crate::xpath::expr_path::node_key(n);
+                    let (a, b, c) = crate::xpath::expr_path::tree_node_key(n);
                     format!("n{a}:{b}:{c}")
                 }
                 // A QName (and a NOTATION) by its namespace and local name: its string value has the prefix only.

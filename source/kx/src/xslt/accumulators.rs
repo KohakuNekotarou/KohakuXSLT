@@ -380,7 +380,7 @@ pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Seque
             index = s + (index - c);
             doc = copied.source.clone();
         }
-        let applicable = known.applicable.get(&doc.order_number()).is_none_or(|ap| ap.includes(a));
+        let applicable = known.applicable.get(&doc.values_number()).is_none_or(|ap| ap.includes(a));
         (doc, index, applicable)
     };
     if !applicable {
@@ -398,7 +398,9 @@ impl Transformer {
     /// Accumulator a's value before (or after) node index of doc: the traversal of its table advanced to it first.
     pub(super) fn accumulator_value(&self, a: usize, doc: &Arc<Document>, index: u32, after: bool, ctx: &mut Ctx<'_>) -> Result<Sequence, XPathError> {
         let acc = &self.stylesheet.accumulators[a];
-        if let Some(serial) = doc.stream_serial(index) {
+        if doc.is_spine()
+            && let Some(serial) = doc.stream_serial(index)
+        {
             return streamed_value(&ctx.state, a, acc, doc.order_number(), serial, after);
         }
         let table = ctx.state.accumulators().tables.entry((a, doc.document_number())).or_insert_with(|| Arc::new(Mutex::new(Table::new(doc.node_count())))).clone();
@@ -660,7 +662,7 @@ impl Transformer {
                 if let Some(v) = known.streams.get(&(a, stream)) {
                     table.failed = v.failed.clone();
                     for i in (0..at).chain([at]) {
-                        let serial = cut.serials[i as usize];
+                        let serial = cut.serials()[i as usize];
                         match &v.ended {
                             Some((s, before, after)) if *s == serial && !read_here => {
                                 put(&mut table, i, false, Some(before.clone()));
@@ -678,20 +680,20 @@ impl Transformer {
                         && doc.depth_of(top) >= doc.depth_of(i)
                     {
                         open.pop();
-                        let value = self.stream_event(a, stream, cut.serials[top as usize], doc, top, true, ctx)?;
+                        let value = self.stream_event(a, stream, cut.serials()[top as usize], doc, top, true, ctx)?;
                         put(&mut table, top, true, value);
                     }
-                    let value = self.stream_event(a, stream, cut.serials[i as usize], doc, i, false, ctx)?;
+                    let value = self.stream_event(a, stream, cut.serials()[i as usize], doc, i, false, ctx)?;
                     put(&mut table, i, false, value);
                     if doc.kind_of(i) == NodeKind::Element {
                         open.push(i);
                     } else {
-                        let value = self.stream_event(a, stream, cut.serials[i as usize], doc, i, true, ctx)?;
+                        let value = self.stream_event(a, stream, cut.serials()[i as usize], doc, i, true, ctx)?;
                         put(&mut table, i, true, value);
                     }
                 }
                 for top in open.into_iter().rev().chain([at]) {
-                    let value = self.stream_event(a, stream, cut.serials[top as usize], doc, top, true, ctx)?;
+                    let value = self.stream_event(a, stream, cut.serials()[top as usize], doc, top, true, ctx)?;
                     put(&mut table, top, true, value);
                 }
             }

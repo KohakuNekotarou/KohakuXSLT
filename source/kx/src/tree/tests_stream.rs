@@ -168,12 +168,17 @@ fn cuts_are_the_subtrees_of_the_whole_tree() {
             // The node and what is under it, with its in-scope namespaces, as in the whole tree.
             assert_eq!(dump(&copy), dump(&full), "{snapshot} {serial}");
             // Each node of the cut names the node of the stream it copies.
-            for (i, s) in cut.serials.iter().enumerate() {
+            for (i, s) in cut.serials().iter().enumerate() {
                 let c = NodeRef::node(&cut.doc, i as u32);
                 let f = NodeRef::node(&tree, *s as u32);
                 assert_eq!(dump(&c)[0].split(" ns[").next(), dump(&f)[0].split(" ns[").next());
             }
-            assert!(cut.doc.stream_serial(0).is_none(), "a cut is a tree of new nodes");
+            // A cut stands in for the streamed nodes: its node is the spine's node, in identity and document order,
+            // and the cut is no spine.
+            assert_eq!(cut.doc.stream_serial(at), Some(serial));
+            assert!(copy == spine, "{snapshot} {serial}");
+            assert_eq!(crate::tree::compare_order(&copy, &spine), std::cmp::Ordering::Equal);
+            assert!(!cut.doc.is_spine() && spine.doc.is_spine());
             if snapshot {
                 // The ancestors, each with no other child.
                 assert_eq!(names_up(&copy), names_up(&full));
@@ -293,7 +298,7 @@ fn the_whole_document_can_be_cut() {
     let (cut, at) = cursor.cut(false).unwrap();
     assert_eq!(at, 0);
     assert_eq!(dump(&NodeRef::root(&cut.doc)), dump(&NodeRef::root(&tree)));
-    assert_eq!(cut.serials, (0..tree.node_count() as u64).collect::<Vec<_>>());
+    assert_eq!(cut.serials(), (0..tree.node_count() as u64).collect::<Vec<_>>());
     assert_eq!(cursor.last_step(), Some(&StreamStep::EndDocument));
     assert!(cursor.next_step().unwrap().is_none());
 }
@@ -470,7 +475,7 @@ fn reading_ahead_moves_no_serial_line_or_cut() {
                         if cut_next {
                             let (cut, at) = cursor.cut(snapshot).unwrap();
                             out.extend(dump(&NodeRef::node(&cut.doc, at)));
-                            out.push(format!("{:?}", cut.serials));
+                            out.push(format!("{:?}", cut.serials()));
                         }
                     }
                 }
@@ -502,4 +507,59 @@ fn an_error_read_ahead_is_the_look_s_error() {
     assert_eq!(cursor.children().unwrap(), Children::Some);
     cursor.next_step().unwrap();
     assert!(cursor.children().is_err());
+}
+
+#[test]
+fn a_cut_stripped_and_a_spine_meeting_it_keep_the_streamed_nodes() {
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str("<r><a> <b>x</b> </a></r>", &options));
+    while cursor.next_step().unwrap() != Some(StreamStep::StartElement) || cursor.local_name() != Some("a") {}
+    let spine = cursor.spine().unwrap();
+    let (cut, at) = cursor.cut(true).unwrap();
+    // Without the white space: the nodes kept are the same streamed nodes, still a cut.
+    let keep: Vec<bool> = (0..cut.doc.node_count() as u32).map(|i| cut.doc.kind_of(i) != NodeKind::Text || cut.doc.text_of(i) != " ").collect();
+    let (stripped, place) = cut.doc.without(&keep);
+    let stripped = Arc::new(stripped);
+    assert_eq!(stripped.node_count(), cut.doc.node_count() - 2);
+    for i in 0..cut.doc.node_count() as u32 {
+        if place[i as usize] != Document::NONE {
+            assert_eq!(stripped.stream_serial(place[i as usize]), cut.doc.stream_serial(i));
+        }
+    }
+    let a = NodeRef::node(&stripped, place[at as usize]);
+    assert!(a == spine && !stripped.is_spine());
+    // A spine's copy and a cut's of one node, in either order, come out once: as the cut's, which has the children.
+    for items in [vec![a.clone(), spine.clone()], vec![spine.clone(), a.clone()]] {
+        let out = crate::xpath::expr_path::into_document_order(items.into_iter().map(crate::xdm::item::Item::Node).collect());
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], crate::xdm::item::Item::Node(n) if Arc::ptr_eq(&n.doc, &stripped)));
+    }
+    // Ordered against the spine's ancestor and the cut's descendants.
+    let r = NodeRef::node(&spine.doc, 1);
+    let b = iterate_axis(&a, Axis::Child).next().unwrap();
+    assert_eq!(compare_order(&r, &a), std::cmp::Ordering::Less);
+    assert_eq!(compare_order(&spine, &b), std::cmp::Ordering::Less);
+    assert_eq!(compare_order(&b, &spine), std::cmp::Ordering::Greater);
+}
+
+#[test]
+fn two_cuts_hold_the_same_root_but_are_kept_apart() {
+    use crate::xpath::expr_path::{node_key, tree_node_key};
+    let options = options();
+    let mut cursor = StreamCursor::new(XmlPull::from_str("<r><e><f/></e><e><f/><f/></e></r>", &options));
+    let mut roots = Vec::new();
+    cursor.next_step().unwrap();
+    let spine_root = NodeRef::root(&cursor.spine().unwrap().doc);
+    while let Some(step) = cursor.next_step().unwrap() {
+        if step == StreamStep::StartElement && cursor.local_name() == Some("e") {
+            roots.push(NodeRef::root(&cursor.cut(true).unwrap().0.doc));
+        }
+    }
+    // The same node: the stream's document node.
+    assert!(roots[0] == roots[1] && roots[0] == spine_root);
+    assert_eq!(node_key(&roots[0]), node_key(&roots[1]));
+    // What is made of one cut's tree (a key's index, a selection) is not the other's, nor a spine's.
+    assert_ne!(tree_node_key(&roots[0]), tree_node_key(&roots[1]));
+    assert_ne!(tree_node_key(&roots[0]), tree_node_key(&spine_root));
+    assert_eq!(tree_node_key(&spine_root), node_key(&spine_root));
 }

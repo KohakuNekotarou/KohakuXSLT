@@ -205,6 +205,10 @@ pub(crate) struct StreamIdentity {
     /// A spine holds nothing under its last node (an element or the document node): whether that node has children
     /// in the stream, when the cursor looked ahead to know (StreamCursor::look_ahead); None when it did not.
     pub last_children: Option<bool>,
+    /// Whether the copy is a cut (StreamCursor::cut: its last node, or its root, with all under it, standing in for
+    /// the streamed nodes it was read from) rather than a spine (StreamCursor::spine: nothing under its last node).
+    /// A cut's nodes have their own accumulator values (they are not the stream's now) and children of their own.
+    pub cut: bool,
 }
 
 impl Document {
@@ -212,12 +216,25 @@ impl Document {
     /// stream was not asked: never a wrong answer instead).
     pub(crate) fn has_children(&self, i: u32) -> Result<bool, XPathError> {
         if let Some(s) = &self.streamed
+            && !s.cut
             && i as usize + 1 == self.nodes.len()
             && matches!(self.kind_of(i), NodeKind::Element | NodeKind::Document)
         {
             return s.last_children.ok_or_else(|| XPathError::new("KXNI0001", "fn:has-children was asked of a streamed node whose children were not looked at"));
         }
         Ok(self.first_child_of(i) != Self::NONE)
+    }
+
+    /// Whether the document is a spine of a stream (StreamCursor::spine): a copy of the stream's open part as it is
+    /// now, not a cut.
+    pub(crate) fn is_spine(&self) -> bool {
+        self.streamed.as_ref().is_some_and(|s| !s.cut)
+    }
+
+    /// The number a document's accumulator values and applicable accumulators are kept under: a spine's are the
+    /// stream's; any other document's (a cut too) its own.
+    pub(crate) fn values_number(&self) -> u64 {
+        if self.is_spine() { self.order_number() } else { self.number }
     }
 }
 
@@ -365,6 +382,12 @@ impl Document {
         doc.unparsed_entities.clone_from(&self.unparsed_entities);
         doc.entity_bases = self.entity_bases.iter().filter(|(i, _)| keep[*i as usize]).map(|(i, uri)| (place[*i as usize], uri.clone())).collect();
         doc.lines = self.lines.iter().filter(|(i, _)| keep[*i as usize]).map(|&(i, line)| (place[i as usize], line)).collect();
+        // A copy of part of a stream keeps its nodes' identities: the nodes kept are the same streamed nodes.
+        doc.streamed = self.streamed.as_ref().map(|s| {
+            let serials = s.serials.iter().enumerate().filter(|&(i, _)| keep.get(i).copied().unwrap_or(false)).map(|(_, &serial)| serial).collect();
+            let last_kept = keep.last().copied().unwrap_or(false);
+            Box::new(StreamIdentity { stream: s.stream, serials, last_children: if last_kept { s.last_children } else { None }, cut: s.cut })
+        });
         (doc, place)
     }
 
@@ -750,10 +773,16 @@ fn namespace_uri_in_scope(doc: &Document, element: u32, prefix: PrefixCode) -> &
 /// Document order: Less when a comes first, Equal when they are the same node. Nodes of different documents order
 /// by the documents' numbers.
 pub fn compare_order(a: &NodeRef, b: &NodeRef) -> std::cmp::Ordering {
+    // Two nodes of one tree: their places in it, as a stream key would order them (serials follow document order)
+    // but for namespace nodes, which stream keys order by prefix text.
+    let same = Arc::ptr_eq(&a.doc, &b.doc);
+    if same && a.index != b.index && a.slot > -2 && b.slot > -2 {
+        return a.index.cmp(&b.index);
+    }
     if let (Some(x), Some(y)) = (stream_key(a), stream_key(b)) {
         return x.cmp(&y);
     }
-    if !Arc::ptr_eq(&a.doc, &b.doc) {
+    if !same {
         return a.doc.order_number().cmp(&b.doc.order_number());
     }
     if a.index != b.index {

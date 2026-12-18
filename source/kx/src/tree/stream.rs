@@ -11,8 +11,10 @@
 //!   stream's number and their serials (document::StreamIdentity), so two spines made at different times hold the
 //!   same node where the serials agree: in identity, document order and generate-id.
 //! - A cut (StreamCursor::cut) reads the rest of the current node's subtree and makes it a tree of its own: what
-//!   fn:copy-of makes of a streamed node, or with its ancestors, what fn:snapshot makes. The cut's nodes are new
-//!   nodes; Cut::serials says which streamed node each is a copy of (for accumulator values, section 18.2.10).
+//!   the shape fn:copy-of gives a streamed node, or with its ancestors, the shape fn:snapshot gives. The processor
+//!   cuts to evaluate what a spine cannot hold, so a cut's nodes stand in for the streamed nodes: they carry the
+//!   stream's number and their serials too (Cut::serials), and are the same nodes as the spines' and other cuts'
+//!   copies of them. What fn:copy-of and fn:snapshot themselves return is made by copying, and is new nodes.
 //!
 //! Nothing here recurses with the document's depth.
 
@@ -73,12 +75,19 @@ enum Leaf {
     ProcessingInstruction { target: String, data: String, entity_base: Option<String> },
 }
 
-/// A tree made of part of a stream: the tree, and for each of its tree nodes, the serial of the streamed node it is a
-/// copy of.
+/// A tree made of part of a stream: the tree, whose nodes stand in for the streamed nodes they were read from
+/// (Document::streamed, a cut's: the same nodes in identity, document order and generate-id as the spines' and
+/// other cuts' copies of them).
 #[derive(Debug)]
 pub struct Cut {
     pub doc: Arc<Document>,
-    pub serials: Vec<u64>,
+}
+
+impl Cut {
+    /// For each of the cut's tree nodes, the serial of the streamed node it is a copy of.
+    pub fn serials(&self) -> &[u64] {
+        self.doc.streamed.as_ref().map_or(&[], |s| &s.serials)
+    }
 }
 
 /// A document read as a stream of steps.
@@ -492,9 +501,10 @@ impl<'a> StreamCursor<'a> {
 
     /// Whether node is a node of this stream that a spine made now would hold: the current node, an ancestor of it
     /// or an attribute or namespace node of one of these. A streamed node that is not is one the stream has gone
-    /// past: using it is an error of the processor's (the streamability analysis should have refused it).
+    /// past: using it is an error of the processor's (the streamability analysis should have refused it). A cut's
+    /// node is not held: it is in a tree of its own, whole.
     pub fn holds(&self, node: &NodeRef) -> bool {
-        if node.doc.order_number() != self.stream {
+        if node.doc.order_number() != self.stream || !node.doc.is_spine() {
             return false;
         }
         let Some(serial) = node.doc.stream_serial(node.index) else {
@@ -552,10 +562,10 @@ impl<'a> StreamCursor<'a> {
         let last = (doc.nodes.len() - 1) as u32;
         doc.streamed = Some(match self.spare_identities.pop() {
             Some(mut identity) => {
-                *identity = StreamIdentity { stream: self.stream, serials, last_children };
+                *identity = StreamIdentity { stream: self.stream, serials, last_children, cut: false };
                 identity
             }
-            None => Box::new(StreamIdentity { stream: self.stream, serials, last_children }),
+            None => Box::new(StreamIdentity { stream: self.stream, serials, last_children, cut: false }),
         });
         let node = NodeRef::node(&Arc::new(doc), last);
         self.spine = Some(node.clone());
@@ -565,7 +575,7 @@ impl<'a> StreamCursor<'a> {
     /// Takes the buffers of a spine of this stream for the next spine when nothing else holds it (Arc::try_unwrap):
     /// the step's own, let go at the next step, or one its user is done with.
     pub fn recycle(&mut self, spine: NodeRef) {
-        if spine.doc.streamed.as_ref().is_none_or(|s| s.stream != self.stream) {
+        if spine.doc.streamed.as_ref().is_none_or(|s| s.stream != self.stream || s.cut) {
             return;
         }
         let Ok(mut doc) = Arc::try_unwrap(spine.doc) else {
@@ -741,8 +751,9 @@ impl<'a> StreamCursor<'a> {
         b.flush();
         self.cut_leftovers = b.leftovers();
         self.cut_serials = if serials.len() > ROOM_SERIALS { 0 } else { serials.len() };
-        let doc = self.done(b);
-        Ok((Cut { doc: Arc::new(doc), serials }, node))
+        let mut doc = self.done(b);
+        doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials, last_children: None, cut: true }));
+        Ok((Cut { doc: Arc::new(doc) }, node))
     }
 
     /// Reads the steps under the current node (an element just started, or the document) into b (and also, if

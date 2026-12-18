@@ -550,3 +550,12 @@ fn a_long_run_of_white_space_and_a_late_child_are_both_seen() {
     assert_eq!(out, "<top has=\"true\"><r has=\"true\" up=\"true\"><a has=\"false\" up=\"true\"/><b has=\"true\" up=\"true\"><x has=\"false\" up=\"true\"/></b></r></top>");
 }
 
+
+#[test]
+fn copies_made_of_a_cut_node_are_new_nodes() {
+    let rules = "<xsl:mode name='s' streamable='yes'/>
+        <xsl:template match='e' mode='s'><x self='{. is .}' copy='{copy-of(.) is .}' snap='{snapshot(.) is .}' up='{snapshot(.)/.. is ..}'/></xsl:template>";
+    let (out, _) = both(rules, "<xsl:apply-templates mode='s' select='.'/>", "<r><e><f/></e></r>");
+    assert_eq!(out, "<x self=\"true\" copy=\"false\" snap=\"false\" up=\"false\"/>");
+}
+
