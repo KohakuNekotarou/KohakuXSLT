@@ -13,7 +13,8 @@
 //! - what follows those steps, and every expression whose focus is an item it gives, stays within the item, its
 //!   subtree and its ancestors' names and attributes (stream_modes::within, Reach::Snapshot);
 //! - nothing else looks at the document node (".", "/", the functions that default to the context item) and nothing
-//!   tells the projection from the document (root, generate-id, path, base-uri and the like: stream_modes::OUTSIDE;
+//!   tells the projection from the document (root, path, base-uri and the like: stream_modes::OUTSIDE; generate-id
+//!   does not, as the projection's nodes carry the streamed nodes' identities;
 //!   is, << and >> are left out; union, intersect and except are not, as each operand selects within the
 //!   projection, which keeps the nodes of the document it holds in their order, or does not look at the document);
 //! - the instructions are ones that only evaluate expressions and build results (no named templates, no attribute
@@ -480,7 +481,7 @@ fn document_within_up(ast: &Ast, paths: &mut Vec<Target>, calls: &dyn Fn(&Ast) -
             }
             // The argument of a naming function, or one whose items are the value when that is only named, may end
             // in an upward step.
-            let naming = fn_namespace && NAMING.contains(&local);
+            let naming = fn_namespace && (NAMING.contains(&local) || local == "generate-id");
             ast.children.iter().enumerate().all(|(i, c)| document_within_up(c, paths, calls, naming || (bare_up && fn_namespace && passes_items(local, i))))
         }
         AstKind::Step | AstKind::Path => covered_path(ast, paths, calls, bare_up),

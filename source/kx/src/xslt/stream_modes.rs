@@ -79,7 +79,6 @@ pub(super) const OUTSIDE: &[&str] = &[
     "accumulator-before",
     "accumulator-after",
     "function-lookup",
-    "generate-id",
     "document-uri",
     "base-uri",
     "unparsed-entity-uri",
@@ -176,8 +175,10 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
                 return false;
             }
             // fn:has-children of a node a spine holds: an ancestor has (the next node of the spine), and the spine's
-            // last node was looked ahead of in the stream (Stylesheet::looks_ahead).
-            let naming = fn_namespace && (NAMING.contains(&local) || local == "has-children");
+            // last node was looked ahead of in the stream (Stylesheet::looks_ahead). fn:generate-id of one: spines,
+            // cuts and projections carry the streamed nodes' identities (StreamIdentity), so every copy gives the
+            // node's own.
+            let naming = fn_namespace && (NAMING.contains(&local) || matches!(local, "has-children" | "generate-id"));
             ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, naming || (bare_up && fn_namespace && passes_items(local, i)), calls))
         }
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),

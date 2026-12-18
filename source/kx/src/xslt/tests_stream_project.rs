@@ -154,7 +154,6 @@ fn other_contents_are_read_whole() {
         "<xsl:value-of select='count(/)'/>",
         "<xsl:value-of select='has-children()'/>",
         // What tells the projection from the document.
-        "<xsl:value-of select='generate-id(doc) = generate-id(doc)'/>",
         "<xsl:value-of select='path(doc/sec[2])'/>",
         "<xsl:value-of select='root(doc) is /'/>",
         "<xsl:value-of select='doc/sec[1] is doc/sec[1]'/>",
@@ -177,6 +176,13 @@ fn other_contents_are_read_whole() {
         let declarations = "<xsl:template name='t'>t</xsl:template><xsl:template match='*' mode='m'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template><xsl:attribute-set name='s'><xsl:attribute name='a' select='1'/></xsl:attribute-set>";
         assert!(!both_with(declarations, content, DOC).1, "{content}");
     }
+}
+
+#[test]
+fn generate_id_of_projected_nodes_is_the_streamed_nodes_id() {
+    // The projection's nodes carry the streamed nodes' identities: one node, one ID; two nodes, two.
+    let content = "<xsl:value-of select='generate-id(doc) = generate-id(doc), generate-id(doc/sec[1]) = generate-id(doc/sec[2]), generate-id(doc/sec[1]/item[1]) = generate-id((doc/sec/item)[1])'/>";
+    assert_eq!(both_with("", content, DOC), ("true false true".to_owned(), true));
 }
 
 #[test]

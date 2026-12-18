@@ -559,3 +559,39 @@ fn copies_made_of_a_cut_node_are_new_nodes() {
     assert_eq!(out, "<x self=\"true\" copy=\"false\" snap=\"false\" up=\"false\"/>");
 }
 
+
+/// The values of attribute name in out, in order.
+fn attribute_values(out: &str, name: &str) -> Vec<String> {
+    out.split(&format!(" {name}=\"")).skip(1).map(|rest| rest[..rest.find('"').unwrap()].to_owned()).collect()
+}
+
+#[test]
+fn generate_id_gives_a_streamed_node_one_id_on_its_spine_and_in_cuts() {
+    // The parent's ID taken on its spine (a shell), and seen from each child's cut (the child rule reads no further).
+    let rules = "<xsl:mode name='s' streamable='yes'/>
+        <xsl:template match='p' mode='s'><xsl:copy><xsl:attribute name='id' select='generate-id()'/><xsl:apply-templates mode='s'/></xsl:copy></xsl:template>
+        <xsl:template match='c' mode='s'><c up='{generate-id(..)}' me='{generate-id()}' copy='{generate-id(copy-of(.))}' snap='{generate-id(snapshot(.)/..)}'/></xsl:template>";
+    for streamable in ["yes", "no"] {
+        let before = CUTS.with(|n| n.get());
+        let (out, applies) = run(rules, &format!("<xsl:source-document href='{D}' streamable='{streamable}'><xsl:apply-templates mode='s'/></xsl:source-document>"), "<p><c><x/></c><c/><c>t</c></p>");
+        if streamable == "yes" {
+            assert_eq!((applies, CUTS.with(|n| n.get()) - before), (1, 3), "{out}");
+        }
+        let id = &attribute_values(&out, "id")[0];
+        let (up, me) = (attribute_values(&out, "up"), attribute_values(&out, "me"));
+        assert!(up.iter().all(|u| u == id), "{out}");
+        assert!(me[0] != me[1] && me[1] != me[2] && !me.contains(id), "{out}");
+        // Copies are new nodes: other IDs.
+        assert!(attribute_values(&out, "copy").iter().all(|c| !me.contains(c)), "{out}");
+        assert!(attribute_values(&out, "snap").iter().all(|s| s != id), "{out}");
+    }
+}
+
+#[test]
+fn generate_id_in_a_pattern_and_on_ancestors_streams() {
+    let rules = "<xsl:mode name='s' streamable='yes'/>
+        <xsl:template match='c[generate-id() != generate-id(..)]' mode='s'><n same='{generate-id(..) = generate-id(parent::node())}'/></xsl:template>";
+    let (out, streamed) = both(rules, "<xsl:apply-templates mode='s'/>", "<p><c/><c><d/></c></p>");
+    assert!(streamed);
+    assert_eq!(out, "<n same=\"true\"/><n same=\"true\"/>");
+}

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::document::{Document, NodeKind, NodeRef, compare_order, in_scope_bindings};
-use super::stream::{Children, StreamCursor, StreamStep};
+use super::stream::{Children, Projector, StreamCursor, StreamStep};
 use super::{Axis, iterate_axis, parse_document};
 use crate::xml::{ParseOptions, XmlPull};
 
@@ -562,4 +562,45 @@ fn two_cuts_hold_the_same_root_but_are_kept_apart() {
     assert_ne!(tree_node_key(&roots[0]), tree_node_key(&roots[1]));
     assert_ne!(tree_node_key(&roots[0]), tree_node_key(&spine_root));
     assert_eq!(tree_node_key(&spine_root), node_key(&spine_root));
+}
+
+#[test]
+fn a_projection_s_nodes_stand_in_for_the_streamed_nodes() {
+    let tree = whole();
+    let options = options();
+    // Kept three ways: the first item by keep, r's first text by keep_leaf (as the first text() is kept), deep by
+    // cut_kept.
+    let mut cursor = StreamCursor::new(XmlPull::from_str(DOC, &options));
+    cursor.next_step().unwrap();
+    let mut projector = Projector::new(&cursor);
+    let (mut first_item, mut kept_text) = (true, false);
+    while let Some(step) = cursor.next_step().unwrap() {
+        let name = cursor.local_name().map(str::to_owned);
+        match (step, name.as_deref()) {
+            (StreamStep::StartElement, Some("item")) if first_item => {
+                first_item = false;
+                projector.keep(&mut cursor).unwrap();
+            }
+            (StreamStep::StartElement, Some("deep")) => {
+                cursor.cut_kept(&mut projector).unwrap();
+            }
+            (StreamStep::Text, _) if !kept_text && cursor.spine().unwrap().parent().is_some_and(|p| p.local_name() == "r") => {
+                kept_text = true;
+                projector.keep_leaf(&cursor).unwrap();
+            }
+            _ => {}
+        }
+        if matches!(cursor.last_step(), Some(StreamStep::EndElement)) {
+            projector.ended(&cursor);
+        }
+    }
+    let projection = Arc::new(projector.finish());
+    let serials = projection.streamed.as_ref().unwrap().serials.clone();
+    assert_eq!(serials.len(), projection.node_count());
+    for (i, s) in serials.iter().enumerate() {
+        let p = NodeRef::node(&projection, i as u32);
+        let f = NodeRef::node(&tree, *s as u32);
+        assert_eq!(dump(&p)[0].split(" ns[").next(), dump(&f)[0].split(" ns[").next(), "{i}");
+    }
+    assert!(!projection.is_spine());
 }

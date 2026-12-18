@@ -689,6 +689,7 @@ impl<'a> StreamCursor<'a> {
         projector.open_ancestors(self);
         let cut = self.cut_into(true, Some(&mut projector.b))?;
         projector.b.end_element();
+        projector.serials.extend_from_slice(&cut.0.serials()[cut.1 as usize..]);
         Ok(cut)
     }
 
@@ -801,6 +802,10 @@ pub struct Projector {
     b: TreeBuilder,
     /// How many of the open elements (outermost first) have been started in the tree.
     opened: usize,
+    /// The stream, and the serial of each tree node added so far: the projection's nodes stand in for the streamed
+    /// nodes, as a cut's do.
+    stream: u64,
+    serials: Vec<u64>,
 }
 
 impl Projector {
@@ -809,7 +814,7 @@ impl Projector {
         let mut b = cursor.builder();
         b.start_document(&cursor.base_uri);
         b.set_document_uri(&cursor.document_uri);
-        Projector { b, opened: 0 }
+        Projector { b, opened: 0, stream: cursor.stream, serials: vec![0] }
     }
 
     /// The element the cursor's last step started kept, with all under it, and its ancestors not yet in the tree:
@@ -821,8 +826,8 @@ impl Projector {
         self.open_ancestors(cursor);
         let e = &cursor.open[cursor.open.len() - 1];
         start(&mut self.b, e, &e.declared);
-        let mut serials = Vec::new();
-        cursor.read_subtree(&mut self.b, None, &mut serials)?;
+        self.serials.push(e.serial);
+        cursor.read_subtree(&mut self.b, None, &mut self.serials)?;
         self.b.end_element();
         Ok(())
     }
@@ -830,23 +835,25 @@ impl Projector {
     /// The leaf the cursor's last step read (a text node, comment or processing instruction) kept, with its
     /// ancestors not yet in the tree.
     pub fn keep_leaf(&mut self, cursor: &StreamCursor<'_>) -> Result<(), XmlError> {
-        let Some((leaf, _)) = &cursor.leaf else {
+        let Some((leaf, serial)) = &cursor.leaf else {
             return Err(unexpected("a leaf kept that has not just been read"));
         };
-        let own = cursor.open.len();
-        for e in &cursor.open[self.opened.min(own)..own] {
-            start(&mut self.b, e, &e.declared);
-        }
-        self.opened = self.opened.max(own);
+        self.open_to(cursor, cursor.open.len());
         add_leaf(&mut self.b, leaf);
+        self.serials.push(*serial);
         Ok(())
     }
 
     /// The ancestors of the element the cursor's last step started that are not yet in the tree started in it.
     fn open_ancestors(&mut self, cursor: &StreamCursor<'_>) {
-        let own = cursor.open.len().saturating_sub(1);
+        self.open_to(cursor, cursor.open.len().saturating_sub(1));
+    }
+
+    /// The first own open elements started in the tree, those not yet in it.
+    fn open_to(&mut self, cursor: &StreamCursor<'_>, own: usize) {
         for e in &cursor.open[self.opened.min(own)..own] {
             start(&mut self.b, e, &e.declared);
+            self.serials.push(e.serial);
         }
         self.opened = self.opened.max(own);
     }
@@ -862,7 +869,9 @@ impl Projector {
     /// The tree, once the document's end has been read.
     pub fn finish(mut self) -> Document {
         self.b.flush();
-        self.b.into_document()
+        let mut doc = self.b.into_document();
+        doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials: self.serials, last_children: None, cut: true }));
+        doc
     }
 }
 
