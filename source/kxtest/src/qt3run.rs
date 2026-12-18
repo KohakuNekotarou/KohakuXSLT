@@ -1,4 +1,4 @@
-//! Running w3c/qt3tests: every test case that applies to XPath 3.1, evaluated in its environment and judged by its
+//! Running w3c/qt3tests: every test case that applies to XPath 3.1 (or with --lang xquery, to XQuery 3.1), evaluated in its environment and judged by its
 //! assertions the way the suite's guide (guide/running.html) and the catalog schema describe them ("kxtest qt3run"),
 //! and two runs compared ("kxtest qt3compare").
 
@@ -25,7 +25,7 @@ use kx::xpath::resources::{Resources, TextResource};
 use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
 use kx::core::uri::resolve_reference;
 
-use crate::qt3::applies_to_xpath31;
+use crate::qt3::{applies_to_xpath31, applies_to_xquery31};
 use crate::suite_xml::{attribute, child_elements, field, has_attribute, host, load, local_name, print};
 
 /// The stack an evaluation runs on (the parser's nesting limit needs far less; this leaves room).
@@ -49,11 +49,13 @@ pub struct Qt3RunOptions {
     pub max_bytes: u64,
     /// No summary on stdout.
     pub quiet: bool,
+    /// The cases that apply to XQuery 3.1, not to XPath 3.1.
+    pub xquery: bool,
 }
 
 impl Default for Qt3RunOptions {
     fn default() -> Self {
-        Self { prefix: String::new(), set: String::new(), test_case: String::new(), time_limit_ms: 5000, max_sequence_length: 2_000_000, max_bytes: 1 << 30, quiet: false }
+        Self { prefix: String::new(), set: String::new(), test_case: String::new(), time_limit_ms: 5000, max_sequence_length: 2_000_000, max_bytes: 1 << 30, quiet: false, xquery: false }
     }
 }
 
@@ -98,13 +100,15 @@ pub(crate) fn collations() -> Arc<Collations> {
         .clone()
 }
 
-/// Whether this processor has the feature, language, version ... a dependency names.
-fn has(kind: &str, value: &str) -> bool {
+/// Whether this processor has the feature, language, version ... a dependency names; xquery: for XQuery 3.1, which
+/// has modules and serialization (XQuery's optional features) and no XPath 1.0 compatibility mode.
+fn has(kind: &str, value: &str, xquery: bool) -> bool {
     match kind {
         "feature" => {
             // xpath-1.0-compatibility: a case that depends on it is evaluated in that mode (compatibility_wanted).
-            matches!(value, "fn-transform-XSLT" | "fn-transform-XSLT30" | "fn-format-integer-CLDR" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation" | "xpath-1.0-compatibility")
+            matches!(value, "fn-transform-XSLT" | "fn-transform-XSLT30" | "fn-format-integer-CLDR" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation")
                 || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
+                || if xquery { matches!(value, "moduleImport" | "serialization" | "fn-load-xquery-module") } else { value == "xpath-1.0-compatibility" }
         }
         "xsd-version" => value == "1.1",
         // A case for XML 1.0's characters or for XML 1.1's is evaluated with them (xml11_wanted); the editions of XML
@@ -144,7 +148,7 @@ struct Mode {
 }
 
 /// None when the dependency is satisfied, else what is missing.
-fn unsatisfied(dependency: &NodeRef) -> Option<String> {
+fn unsatisfied(dependency: &NodeRef, xquery: bool) -> Option<String> {
     let kind = attribute(dependency, "type");
     if kind == "spec" {
         return None;
@@ -152,7 +156,7 @@ fn unsatisfied(dependency: &NodeRef) -> Option<String> {
     let value = attribute(dependency, "value");
     let value = trim(&value);
     let wanted = trim(&attribute(dependency, "satisfied")) != "false";
-    if has(&kind, value) == wanted {
+    if has(&kind, value, xquery) == wanted {
         return None;
     }
     Some(format!("dependency {kind}={value}{}", if wanted { "" } else { " (absent)" }))
@@ -1025,11 +1029,26 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                     _ => {}
                 }
             }
-            if !applies_to_xpath31(&spec) {
+            if !(if options.xquery { applies_to_xquery31(&spec) } else { applies_to_xpath31(&spec) }) {
                 continue;
             }
-            let expression = test.as_ref().map(NodeRef::string_value).unwrap_or_default();
-            let mut verdict = dependencies.iter().find_map(unsatisfied).map(|missing| Verdict::new("n/a", missing));
+            let mut verdict = dependencies.iter().find_map(|d| unsatisfied(d, options.xquery)).map(|missing| Verdict::new("n/a", missing));
+            // A query may be in a file, which is then its static base URI (catalog-schema.xsd).
+            let mut query_base = set_base.clone();
+            let expression = match &test {
+                Some(t) if options.xquery && has_attribute(t, "file") => {
+                    let path = set_folder.join(attribute(t, "file"));
+                    query_base = file_uri(&path);
+                    match read_file(&path.to_string_lossy()) {
+                        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Err(e) => {
+                            verdict.get_or_insert_with(|| Verdict::new("n/a", format!("query file not read: {e}")));
+                            String::new()
+                        }
+                    }
+                }
+                _ => test.as_ref().map(NodeRef::string_value).unwrap_or_default(),
+            };
             let mode = Mode { compatibility: compatibility_wanted(&dependencies), xml11: xml11_wanted(&dependencies) };
             let mut env = None;
             if verdict.is_none() {
@@ -1057,7 +1076,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                     }
                 }
             }
-            if verdict.is_none() && test.as_ref().is_none_or(|t| has_attribute(t, "file")) {
+            if verdict.is_none() && test.as_ref().is_none_or(|t| !options.xquery && has_attribute(t, "file")) {
                 verdict = Some(Verdict::new("n/a", "expression in a file"));
             }
             let case_started = Instant::now();
@@ -1067,7 +1086,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                 (None, Some(result), Some(env)) => match child_elements(result).first() {
                     None => Verdict::new("n/a", "no assertion"),
                     Some(assertion) => run_with_stack(CASE_STACK, || {
-                        let outcome = run_case(env, &expression, options, &set_base, mode);
+                        let outcome = run_case(env, &expression, options, &query_base, mode);
                         judge_case(env, &outcome, assertion, options, &set_folder, mode)
                     })
                     .unwrap_or_else(|e| Verdict::new("fail", format!("EXCEPTION {e}"))),
@@ -1095,7 +1114,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
         return 0;
     }
     print(&format!("test sets\t{sets_run}"));
-    print(&format!("test cases (XPath 3.1)\t{}", total.all()));
+    print(&format!("test cases ({})\t{}", if options.xquery { "XQuery 3.1" } else { "XPath 3.1" }, total.all()));
     print(&format!("pass\t{}\t{} of all, {} of those run", total.pass, percent(total.pass, total.all()), percent(total.pass, total.run())));
     print(&format!("wrongError\t{}", total.wrong_error));
     print(&format!("fail\t{}", total.fail));
@@ -1368,6 +1387,34 @@ mod tests {
         }
         assert!(!v.contains_key("xquery-only")); // not XPath: not run, not counted
         assert_eq!(v.len(), expected.len());
+    }
+
+    #[test]
+    fn qt3run_runs_the_xquery_cases_with_xquery() {
+        let dir = scratch("qt3run-xquery");
+        write(&format!("{dir}\\catalog.xml"), r#"<catalog xmlns="http://www.w3.org/2010/09/qt-fots-catalog"><test-set name="q" file="q.xml"/></catalog>"#);
+        write(&format!("{dir}\\q.xq"), "ends-with(string(static-base-uri()), '/q.xq')");
+        write(
+            &format!("{dir}\\q.xml"),
+            r#"<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" name="q">
+  <dependency type="spec" value="XQ10+"/>
+  <test-case name="inline"><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="file"><test file="q.xq"/><result><assert-true/></result></test-case>
+  <test-case name="missing-file"><test file="none.xq"/><result><assert-true/></result></test-case>
+  <test-case name="module"><dependency type="feature" value="moduleImport"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="compatibility"><dependency type="feature" value="xpath-1.0-compatibility"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="schema"><dependency type="feature" value="schemaImport"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+  <test-case name="xpath"><dependency type="spec" value="XP31+"/><test>1</test><result><assert-eq>1</assert-eq></result></test-case>
+</test-set>"#,
+        );
+        let run = |xquery| {
+            let tsv = format!("{dir}\\{xquery}.tsv");
+            assert_eq!(run_qt3(&dir, &tsv, &Qt3RunOptions { quiet: true, xquery, ..Qt3RunOptions::default() }), 0);
+            verdicts(&tsv).into_iter().map(|(case, verdict)| format!("{case} {verdict}")).collect::<Vec<_>>().join(", ")
+        };
+        // A query in a file is read from it (its static base URI); XQuery has modules, no XPath 1.0 compatibility.
+        assert_eq!(run(true), "compatibility n/a, file pass, inline pass, missing-file n/a, module pass, schema n/a");
+        assert_eq!(run(false), "xpath pass");
     }
 
     #[test]

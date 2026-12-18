@@ -123,11 +123,19 @@ pub fn read_qt3(root: &str) -> (Vec<Qt3Case>, Option<String>) {
 /// True when a spec dependency's value includes XPath 3.1 - one of its words is XP31, XP31+, XP30+, XP20+ or
 /// XP10+ - or there is none (no restriction).
 pub fn applies_to_xpath31(spec: &str) -> bool {
+    applies(spec, &["XP31", "XP31+", "XP30+", "XP20+", "XP10+"])
+}
+
+/// True when a spec dependency's value includes XQuery 3.1 - one of its words is XQ31, XQ31+, XQ30+ or XQ10+ - or
+/// there is none.
+pub fn applies_to_xquery31(spec: &str) -> bool {
+    applies(spec, &["XQ31", "XQ31+", "XQ30+", "XQ10+"])
+}
+
+fn applies(spec: &str, words: &[&str]) -> bool {
     // No spec dependency is no restriction: the suite documents every dependency in its metadata (guide/running.html).
-    if spec.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
-        return true;
-    }
-    spec.split([' ', '\t', '\n', '\x0B', '\x0C', '\r']).any(|w| matches!(w, "XP31" | "XP31+" | "XP30+" | "XP20+" | "XP10+"))
+    let mut given = spec.split([' ', '\t', '\n', '\x0B', '\x0C', '\r']).filter(|w| !w.is_empty()).peekable();
+    given.peek().is_none() || given.any(|w| words.contains(&w))
 }
 
 /// "kxtest qt3parse <qt3tests root> <out.tsv>": parses every XPath 3.1 expression of the suite, writes one line per
@@ -257,6 +265,16 @@ mod tests {
         assert!(!applies_to_xpath31("XP20 XQ10"));
         // No spec dependency: no restriction (qt3tests guide/running.html - every dependency is in the metadata).
         assert!(applies_to_xpath31(""));
+    }
+
+    #[test]
+    fn qt3_applies_to_xquery31() {
+        assert!(applies_to_xquery31("XP20+ XQ10+"));
+        assert!(applies_to_xquery31("XQ31"));
+        assert!(applies_to_xquery31("XQ30+"));
+        assert!(!applies_to_xquery31("XP31+"));
+        assert!(!applies_to_xquery31("XQ10 XQ30"));
+        assert!(applies_to_xquery31(""));
     }
 
     fn case(expected_errors: &[&str], error_only: bool) -> Qt3Case {

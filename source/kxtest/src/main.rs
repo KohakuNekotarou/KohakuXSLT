@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use kxtest::qt3run::{Qt3RunOptions, compare_qt3, run_qt3};
 
-const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv>\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>";
+const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv>\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -24,6 +24,7 @@ fn main() -> ExitCode {
                     ["--prefix", p] => options.prefix = (*p).to_owned(),
                     ["--set", s] => options.set = (*s).to_owned(),
                     ["--case", c] => options.test_case = (*c).to_owned(),
+                    ["--lang", "xquery"] => options.xquery = true,
                     _ => {}
                 }
             }
