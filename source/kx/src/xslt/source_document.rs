@@ -414,6 +414,10 @@ impl Transformer {
         let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), &options).map_err(|e| unreadable(e.describe()))?;
         let mut cursor = StreamCursor::new(pull);
         cursor.set_document_uri(absolute);
+        if self.stylesheet.looks_ahead {
+            cursor.look_ahead();
+            cursor.strip_with(ctx.dc.document_filter());
+        }
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
         let result = work(self, &mut cursor, ctx, &unreadable);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;

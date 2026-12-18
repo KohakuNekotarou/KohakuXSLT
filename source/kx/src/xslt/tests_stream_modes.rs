@@ -492,3 +492,61 @@ fn rules_may_go_through_their_node_s_ancestors_and_attributes() {
     let (out, streamed) = streams(current);
     assert!(streamed && out.contains("<s>n 1<item"), "{out}");
 }
+
+/// What fn:has-children says of the nodes a shell template meets, streamed and read whole, and how many nodes were
+/// cut for it (none: the template ran on spines).
+fn children_said(declarations: &str, doc: &str) -> (String, usize) {
+    let before = CUTS.with(|n| n.get());
+    let (out, streamed) = both(declarations, "<xsl:apply-templates mode='s' select='.'/>", doc);
+    assert!(streamed, "{declarations}");
+    (out, CUTS.with(|n| n.get()) - before)
+}
+
+const SAY: &str = "<xsl:mode name='s' streamable='yes'/>
+    <xsl:template match='/' mode='s'><top has='{has-children()}'><xsl:apply-templates mode='s'/></top></xsl:template>
+    <xsl:template match='*' mode='s'><xsl:copy><xsl:attribute name='has' select='has-children(.)'/><xsl:attribute name='up' select='has-children(..)'/><xsl:apply-templates mode='s'/></xsl:copy></xsl:template>
+    <xsl:template match='text()' mode='s'/>";
+
+const SPACED: &str = "<r><e/><e></e><w> </w><w xml:space='preserve'>  </w><c> <!--x--> </c><k>t</k><n><e/></n><p xml:space='preserve'><w>
+</w></p></r>";
+
+#[test]
+fn has_children_is_said_on_spines_as_white_space_is_stripped() {
+    // No stripping: white space alone is a child.
+    let (kept, cuts) = children_said(SAY, SPACED);
+    assert_eq!(cuts, 0);
+    assert_eq!(
+        kept,
+        "<top has=\"true\"><r has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/><e has=\"false\" up=\"true\"/><w has=\"true\" up=\"true\"/><w has=\"true\" up=\"true\"/><c has=\"true\" up=\"true\"/><k has=\"true\" up=\"true\"/><n has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/></n><p has=\"true\" up=\"true\"><w has=\"true\" up=\"true\"/></p></r></top>"
+    );
+    // Stripped everywhere but where xml:space='preserve' is in effect.
+    let (stripped, cuts) = children_said(&format!("<xsl:strip-space elements='*'/>{SAY}"), SPACED);
+    assert_eq!(cuts, 0);
+    assert_eq!(
+        stripped,
+        "<top has=\"true\"><r has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/><e has=\"false\" up=\"true\"/><w has=\"false\" up=\"true\"/><w has=\"true\" up=\"true\"/><c has=\"true\" up=\"true\"/><k has=\"true\" up=\"true\"/><n has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/></n><p has=\"true\" up=\"true\"><w has=\"true\" up=\"true\"/></p></r></top>"
+    );
+    // Stripped by name, one name kept.
+    let (some, _) = children_said(&format!("<xsl:strip-space elements='*'/><xsl:preserve-space elements='w'/>{SAY}"), "<r><w> </w><x> </x></r>");
+    assert_eq!(some, "<top has=\"true\"><r has=\"true\" up=\"true\"><w has=\"true\" up=\"true\"/><x has=\"false\" up=\"true\"/></r></top>");
+}
+
+#[test]
+fn has_children_in_a_pattern_chooses_the_rule_on_the_spine() {
+    let rules = "<xsl:mode name='s' streamable='yes'/><xsl:strip-space elements='*'/>
+        <xsl:template match='*[has-children()]' mode='s'><xsl:copy><xsl:apply-templates mode='s'/></xsl:copy></xsl:template>
+        <xsl:template match='*[not(has-children())]' mode='s'><empty name='{name()}'/></xsl:template>";
+    let (out, cuts) = children_said(rules, "<r><a> <b/> </a><c>  </c><d>x</d></r>");
+    // b and c meet the rule that reads no further, so they are cut as such rules' nodes always are; the rules were
+    // chosen on the spine.
+    assert_eq!(cuts, 2);
+    assert_eq!(out, "<r><a><empty name=\"b\"/></a><empty name=\"c\"/><d>x</d></r>");
+}
+
+#[test]
+fn a_long_run_of_white_space_and_a_late_child_are_both_seen() {
+    let doc = format!("<r><a>{}</a><b>{}<x/></b></r>", " ".repeat(70_000), "\n".repeat(70_000));
+    let (out, _) = children_said(&format!("<xsl:strip-space elements='*'/>{SAY}"), &doc);
+    assert_eq!(out, "<top has=\"true\"><r has=\"true\" up=\"true\"><a has=\"false\" up=\"true\"/><b has=\"true\" up=\"true\"><x has=\"false\" up=\"true\"/></b></r></top>");
+}
+

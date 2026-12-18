@@ -477,6 +477,7 @@ pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, oute
         output_method_given: false,
         xhtml_by_default: !version_one(c.xsl_attribute(root, "version")),
         dynamic_evaluation: c.dynamic_evaluation,
+        looks_ahead: c.build.looks_ahead,
         allow_transform: options.allow_transform,
         build_tree: true,
         base_uri: c.base_uri,
@@ -1908,6 +1909,13 @@ impl Compiler {
         Ok(sc)
     }
 
+    /// Notes that text may call fn:has-children (Stylesheet::looks_ahead).
+    pub(super) fn note_children(&mut self, text: &str) {
+        if text.contains("has-children") {
+            self.build.looks_ahead = true;
+        }
+    }
+
     /// The XPath expression text written at e, compiled in e's static context with the variables in scope.
     pub(super) fn xpath(&mut self, e: u32, text: &str) -> Result<Expr, XPathError> {
         self.xpath_as(e, text, true)
@@ -1921,6 +1929,7 @@ impl Compiler {
             self.behave_1_0(e, &mut sc);
         }
         let xpath = compile_xpath(text, &sc)?;
+        self.note_children(text);
         self.mark_used(base, xpath.used_externals());
         Ok(Expr { xpath, vars })
     }
@@ -1938,6 +1947,7 @@ impl Compiler {
         self.behave_1_0(e, &mut sc);
         let mut patterns = Vec::new();
         let mut any_local = false;
+        self.note_children(text);
         for (mut pattern, _) in compile_pattern(text, &sc, &vars)? {
             let mut sees_local = false;
             for expr in pattern.exprs() {

@@ -411,6 +411,11 @@ impl DynamicContext {
     /// same nodes each time under one number, and other nodes under another.
     /// doc as the document filter in effect makes it (XSLT strips whitespace), for a document read without
     /// DynamicContext::document (a part of a streamed one): doc itself when there is none.
+    /// The filter in effect (set_document_filter), if any.
+    pub fn document_filter(&self) -> Option<DocumentFilter> {
+        self.document_filter.clone()
+    }
+
     pub fn filtered(&self, doc: Arc<Document>) -> Arc<Document> {
         match &self.document_filter {
             Some(filter) => filter(doc),

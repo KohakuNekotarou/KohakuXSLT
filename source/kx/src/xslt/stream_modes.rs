@@ -92,7 +92,7 @@ pub(super) const OUTSIDE: &[&str] = &[
 const VALUE_OF_CONTEXT: &[&str] = &["string", "data", "number", "normalize-space", "string-length"];
 
 /// Functions a pattern's predicate may be at its top: they give a boolean.
-const BOOLEAN: &[&str] = &["not", "exists", "empty", "boolean", "starts-with", "ends-with", "contains", "matches", "lang", "true", "false"];
+const BOOLEAN: &[&str] = &["not", "exists", "empty", "boolean", "has-children", "starts-with", "ends-with", "contains", "matches", "lang", "true", "false"];
 
 /// What a stylesheet function call (or a variable reference) is to within_calling: stream_project::StreamCalls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,10 +172,12 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
             if fn_namespace && OUTSIDE.contains(&local) {
                 return false;
             }
-            if fn_namespace && reach == Reach::Spine && (matches!(local, "current" | "has-children" | "position") || (ast.children.is_empty() && VALUE_OF_CONTEXT.contains(&local))) {
+            if fn_namespace && reach == Reach::Spine && (matches!(local, "current" | "position") || (ast.children.is_empty() && VALUE_OF_CONTEXT.contains(&local))) {
                 return false;
             }
-            let naming = fn_namespace && NAMING.contains(&local);
+            // fn:has-children of a node a spine holds: an ancestor has (the next node of the spine), and the spine's
+            // last node was looked ahead of in the stream (Stylesheet::looks_ahead).
+            let naming = fn_namespace && (NAMING.contains(&local) || local == "has-children");
             ast.children.iter().enumerate().all(|(i, c)| within_calling(c, reach, naming || (bare_up && fn_namespace && passes_items(local, i)), calls))
         }
         AstKind::Step | AstKind::Path => path_within(ast, reach, bare_up, calls),

@@ -33,6 +33,10 @@ pub struct Stylesheet {
     pub(crate) xhtml_by_default: bool,
     /// Whether xsl:evaluate is there (CompileOptions::dynamic_evaluation).
     pub(crate) dynamic_evaluation: bool,
+    /// Whether an expression or pattern of the stylesheet may call fn:has-children (its text names it): a document
+    /// read as a stream is then read with the cursor looking ahead, so that a spine says whether its node has
+    /// children (StreamCursor::look_ahead).
+    pub(crate) looks_ahead: bool,
     /// CompileOptions::allow_transform.
     pub(crate) allow_transform: bool,
     /// Whether the raw result is made a tree (section 2.3.6): the unnamed output definition's build-tree, else yes

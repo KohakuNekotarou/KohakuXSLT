@@ -770,6 +770,7 @@ impl Compiler {
             self.behave_1_0(e, &mut sc);
             let vars = self.global_variables(&mut sc);
             let alternatives = compile_pattern(&text, &sc, &vars)?;
+            self.note_children(&text);
             let motionless = super::stream_modes::motionless_pattern(&text);
             let modes = self.template_modes(e)?;
             match self.override_modes.clone() {

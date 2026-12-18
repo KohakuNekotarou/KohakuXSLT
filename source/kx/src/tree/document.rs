@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::ids::IdIndex;
+use crate::core::error::XPathError;
 use crate::xml::{UnparsedEntity, XML_NAMESPACE};
 
 pub type Fingerprint = u32;
@@ -201,6 +202,23 @@ pub(crate) fn new_document_number() -> u64 {
 pub(crate) struct StreamIdentity {
     pub stream: u64,
     pub serials: Vec<u64>,
+    /// A spine holds nothing under its last node (an element or the document node): whether that node has children
+    /// in the stream, when the cursor looked ahead to know (StreamCursor::look_ahead); None when it did not.
+    pub last_children: Option<bool>,
+}
+
+impl Document {
+    /// Whether tree node i has children: in a spine, for its last node, what the stream said (KXNI0001 where the
+    /// stream was not asked: never a wrong answer instead).
+    pub(crate) fn has_children(&self, i: u32) -> Result<bool, XPathError> {
+        if let Some(s) = &self.streamed
+            && i as usize + 1 == self.nodes.len()
+            && matches!(self.kind_of(i), NodeKind::Element | NodeKind::Document)
+        {
+            return s.last_children.ok_or_else(|| XPathError::new("KXNI0001", "fn:has-children was asked of a streamed node whose children were not looked at"));
+        }
+        Ok(self.first_child_of(i) != Self::NONE)
+    }
 }
 
 #[derive(Debug)]

@@ -24,6 +24,7 @@ use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document
 use crate::core::error::XmlError;
 use crate::core::uri::resolve_reference;
 use crate::xml::{DtdInfo, NamespaceDecl, OwnedName, Receiver, XML_NAMESPACE, XmlEvent, XmlPull};
+use crate::xpath::context::DocumentFilter;
 
 /// One step of a stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +98,9 @@ pub struct StreamCursor<'a> {
     children: Option<Children>,
     /// What has been read under the document node so far (with looking).
     document_seen: Children,
+    /// How the documents of the stream are stripped of white space (strip_with): what decides whether a run of white
+    /// space alone under a node makes it have children.
+    strip: Option<DocumentFilter>,
     open: Vec<OpenElement>,
     /// The element whose end was the last step: still the current node until the next step.
     closed: Option<OpenElement>,
@@ -163,6 +167,7 @@ impl<'a> StreamCursor<'a> {
             looking: false,
             children: None,
             document_seen: Children::None,
+            strip: None,
             open: Vec::new(),
             closed: None,
             leaf: None,
@@ -260,6 +265,47 @@ impl<'a> StreamCursor<'a> {
     /// when asked. Without it the cursor reads no event before its step needs it.
     pub fn look_ahead(&mut self) {
         self.looking = true;
+    }
+
+    /// With look_ahead: the documents of the stream are stripped of white space as filter strips them (for has_children
+    /// and the spines).
+    pub fn strip_with(&mut self, filter: Option<DocumentFilter>) {
+        self.strip = filter;
+    }
+
+    /// Whether the current node has children once white space is stripped as strip_with says (with look_ahead): a
+    /// run of white space alone counts when the filter keeps a text node of white space under the node (with the
+    /// node's ancestors, their names and xml:space, as they are).
+    pub fn has_children(&mut self) -> Result<bool, XmlError> {
+        Ok(match self.children()? {
+            Children::None => false,
+            Children::Some => true,
+            Children::Whitespace => match self.strip.clone() {
+                None => true,
+                Some(filter) => {
+                    let trial = Arc::new(self.white_trial());
+                    let count = trial.node_count();
+                    filter(trial).node_count() == count
+                }
+            },
+        })
+    }
+
+    /// A tree of the current node's ancestors and the node (an element), with a text node of white space under it.
+    fn white_trial(&self) -> Document {
+        let mut b = self.builder();
+        b.start_document(&self.base_uri);
+        let mut depth = 0;
+        for e in self.spine_elements() {
+            start(&mut b, e, &e.declared);
+            depth += 1;
+        }
+        b.characters(" ");
+        for _ in 0..depth {
+            b.end_element();
+        }
+        b.flush();
+        b.into_document()
     }
 
     /// Whether the current node has children (with look_ahead; KXNI0001 without). After an element's start step or the
@@ -487,6 +533,8 @@ impl<'a> StreamCursor<'a> {
         // The ancestors of the spine's last node: the elements but the last, or all of them before a leaf.
         let count = self.open.len() + usize::from(self.closed.is_some());
         let ancestors = if self.leaf.is_some() { count } else { count.saturating_sub(1) };
+        // Whether the last node has children: asked before the spine is made, the events it reads kept for the steps.
+        let last_children = if self.looking && self.leaf.is_none() { Some(self.has_children()?) } else { None };
         let (mut b, mut serials) = self.spine_start(ancestors);
         if self.leaf.is_none()
             && let Some(e) = self.spine_elements().nth(ancestors)
@@ -504,10 +552,10 @@ impl<'a> StreamCursor<'a> {
         let last = (doc.nodes.len() - 1) as u32;
         doc.streamed = Some(match self.spare_identities.pop() {
             Some(mut identity) => {
-                *identity = StreamIdentity { stream: self.stream, serials };
+                *identity = StreamIdentity { stream: self.stream, serials, last_children };
                 identity
             }
-            None => Box::new(StreamIdentity { stream: self.stream, serials }),
+            None => Box::new(StreamIdentity { stream: self.stream, serials, last_children }),
         });
         let node = NodeRef::node(&Arc::new(doc), last);
         self.spine = Some(node.clone());
