@@ -1,4 +1,5 @@
-//! The syntax tree of an XPath 3.1 expression as the parser builds it. Names are kept as written (their prefixes are
+//! The syntax tree of an XPath 3.1 expression (or an XQuery 3.1 one: the kinds after DynamicCall) as the parser
+//! builds it. Names are kept as written (their prefixes are
 //! resolved by static analysis). A chain of operators of one precedence level is one node, so the tree is never
 //! deeper than the expression's nesting - except for the bindings of for / let / some / every, which become nested
 //! single ones; what the grammar only spells is not kept (parentheses). Freeing and dumping a tree never recurse.
@@ -154,6 +155,8 @@ pub struct SequenceType {
     pub parenthesized: bool,
     /// None (exactly one), '?', '*' or '+'.
     pub occurrence: Option<char>,
+    /// XQuery: the names of a function test's annotations (they assert nothing here, XQuery 3.1 2.5.5.7).
+    pub annotations: Vec<QName>,
 }
 
 /// The type as XPath writes it: "xs:integer?", "item()*", "(function() as xs:int)?".
@@ -293,6 +296,91 @@ pub enum AstKind {
     SimpleMap,
     /// in an Arrow: children: the function expression, then the arguments
     DynamicCall,
+    // XQuery (XQuery 3.1 Appendix A.1); an InlineFunction may start with Annotation children
+    /// %name: children: its literals
+    Annotation,
+    /// children: the clauses (the first a ForBinding, Window or LetBinding), then the return expression
+    Flwor,
+    /// name; seq_type, if declared; text: "allowing empty" if written; children: the sequence, then a Param (the
+    /// positional variable) if "at" was written
+    ForBinding,
+    /// name; seq_type, if declared; children: the value
+    LetBinding,
+    /// text: "tumbling" or "sliding"; name; seq_type, if declared; children: the sequence, WindowStart, WindowEnd
+    /// if written
+    Window,
+    /// children: WindowVar..., then the condition
+    WindowStart,
+    /// text: "only" if written; as WindowStart
+    WindowEnd,
+    /// text: "current", "at", "previous" or "next"; name
+    WindowVar,
+    /// children: the condition
+    Where,
+    /// name
+    Count,
+    /// children: GroupingSpec...
+    GroupBy,
+    /// name; seq_type, if declared; text: the collation URI, if written; children: the value, if written
+    GroupingSpec,
+    /// text: "stable" if written; children: OrderSpec...
+    OrderBy,
+    /// children: the key; ops: "ascending" or "descending", "empty greatest" or "empty least", as written; text: the
+    /// collation URI, if written
+    OrderSpec,
+    /// children: the operand, SwitchCase..., then the default
+    Switch,
+    /// children: the case operands, then the return expression
+    SwitchCase,
+    /// children: the operand, then TypeswitchCase... (the last one the default)
+    Typeswitch,
+    /// name: the variable, if any; children: TypeAlt... (none for the default), then the return expression
+    TypeswitchCase,
+    /// seq_type
+    TypeAlt,
+    /// children: the try expression (Empty if none), then Catch...
+    TryCatch,
+    /// children: CatchName..., then the handler (Empty if none)
+    Catch,
+    /// test: the name test
+    CatchName,
+    /// children: Pragma..., then the expression, if written
+    Extension,
+    /// name; text: its contents
+    Pragma,
+    /// text: "lax", "strict", "type" or "" (none written); name: the type, for "type"; children: the expression
+    Validate,
+    /// text: "ordered" or "unordered"; children: the expression, if any
+    Ordered,
+    /// name; children: DirNamespace... and DirAttribute... as written, then the content: String (its characters),
+    /// DirElement, DirComment, DirPi and Enclosed
+    DirElement,
+    /// name.local: the prefix ("" for xmlns); text: the namespace URI
+    DirNamespace,
+    /// name; children: the value's parts: String and Enclosed
+    DirAttribute,
+    /// text
+    DirComment,
+    /// name.local: the target; text
+    DirPi,
+    /// { Expr? }: children: the expression, if any
+    Enclosed,
+    /// children: the content, if any
+    CompDocument,
+    /// name, or (name empty) the name expression as the first child; then the content, if any
+    CompElement,
+    /// as CompElement
+    CompAttribute,
+    /// name.local: the prefix, or (empty) the prefix expression as the first child; then the URI expression, if any
+    CompNamespace,
+    /// children: the content, if any
+    CompText,
+    /// children: the content, if any
+    CompComment,
+    /// name.local: the target, or (empty) the target expression as the first child; then the content, if any
+    CompPi,
+    /// children: String (characters) and Enclosed (interpolations)
+    StringConstructor,
 }
 
 #[derive(Debug)]
@@ -423,6 +511,76 @@ fn head(a: &Ast) -> String {
         K::Unary => if a.text == "-" { "minus".into() } else { "plus".into() },
         K::SimpleMap => "simple-map".into(),
         K::DynamicCall => "dynamic-call".into(),
+        K::Annotation => format!("%{}", a.name),
+        K::Flwor => "flwor".into(),
+        K::ForBinding | K::LetBinding | K::GroupingSpec => {
+            let word = match a.kind {
+                K::ForBinding => "for",
+                K::LetBinding => "let",
+                _ => "group",
+            };
+            let mut h = format!("{word} {}", a.name);
+            if let Some(t) = &a.seq_type {
+                h += &format!(" as {t}");
+            }
+            if !a.text.is_empty() {
+                h += &format!(" {}", if a.kind == K::GroupingSpec { quoted(&a.text) } else { a.text.clone() });
+            }
+            h
+        }
+        K::Window => format!("window {} {}{}", a.text, a.name, a.seq_type.as_ref().map_or_else(String::new, |t| format!(" as {t}"))),
+        K::WindowStart => "start".into(),
+        K::WindowEnd => if a.text.is_empty() { "end".into() } else { "only-end".into() },
+        K::WindowVar => format!("{} {}", a.text, a.name),
+        K::Where => "where".into(),
+        K::Count => format!("count {}", a.name),
+        K::GroupBy => "group-by".into(),
+        K::OrderBy => if a.text.is_empty() { "order-by".into() } else { "stable-order-by".into() },
+        K::OrderSpec => {
+            let mut h = "key".to_owned();
+            for op in &a.ops {
+                h += &format!(" {op}");
+            }
+            if !a.text.is_empty() {
+                h += &format!(" collation {}", quoted(&a.text));
+            }
+            h
+        }
+        K::Switch => "switch".into(),
+        K::SwitchCase => "case".into(),
+        K::Typeswitch => "typeswitch".into(),
+        K::TypeswitchCase => if a.name.local.is_empty() { "case".into() } else { format!("case {}", a.name) },
+        K::TypeAlt => a.seq_type.as_ref().map_or_else(|| "?".to_owned(), |t| format!("type {t}")),
+        K::TryCatch => "try".into(),
+        K::Catch => "catch".into(),
+        K::CatchName => a.test.as_ref().map_or_else(|| "?".to_owned(), |t| format!("error {t}")),
+        K::Extension => "extension".into(),
+        K::Pragma => format!("pragma {} {}", a.name, quoted(&a.text)),
+        K::Validate => match a.text.as_str() {
+            "" => "validate".into(),
+            "type" => format!("validate type {}", a.name),
+            mode => format!("validate {mode}"),
+        },
+        K::Ordered => a.text.clone(),
+        K::DirElement => format!("element <{}>", a.name),
+        K::DirNamespace => format!("xmlns {} {}", a.name.local, quoted(&a.text)),
+        K::DirAttribute => format!("attribute {}", a.name),
+        K::DirComment => format!("comment {}", quoted(&a.text)),
+        K::DirPi => format!("pi {} {}", a.name.local, quoted(&a.text)),
+        K::Enclosed => "enclosed".into(),
+        K::CompDocument => "document".into(),
+        K::CompElement | K::CompAttribute | K::CompNamespace | K::CompPi => {
+            let word = match a.kind {
+                K::CompElement => "element",
+                K::CompAttribute => "attribute",
+                K::CompNamespace => "namespace",
+                _ => "processing-instruction",
+            };
+            if a.name.local.is_empty() { format!("computed-{word}") } else { format!("computed-{word} {}", a.name) }
+        }
+        K::CompText => "computed-text".into(),
+        K::CompComment => "computed-comment".into(),
+        K::StringConstructor => "string-constructor".into(),
     }
 }
 

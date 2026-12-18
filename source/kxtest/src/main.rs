@@ -9,14 +9,15 @@ use std::process::ExitCode;
 
 use kxtest::qt3run::{Qt3RunOptions, compare_qt3, run_qt3};
 
-const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv>\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>";
+const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv> [--lang xquery]\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [_, "census", root] => ExitCode::from(kxtest::catalog::run_census(root)),
-        [_, "qt3parse", root, out] => ExitCode::from(kxtest::qt3::run_qt3_parse(root, out)),
+        [_, "qt3parse", root, out] => ExitCode::from(kxtest::qt3::run_qt3_parse(root, out, false)),
+        [_, "qt3parse", root, out, "--lang", "xquery"] => ExitCode::from(kxtest::qt3::run_qt3_parse(root, out, true)),
         [_, "qt3run", root, out, rest @ ..] => {
             let mut options = Qt3RunOptions::default();
             for pair in rest.chunks(2) {

@@ -4,9 +4,13 @@
 //! back into a whole expression goes through expr_single, which counts the nesting.
 
 use super::ast::{Ast, AstKind, NodeTest, NodeTestKind, QName, SequenceType, SequenceTypeKind};
-use super::lexer::{Token, TokenKind, tokenize};
+use super::lexer::{Lexer, Token, TokenKind, tokenize};
 use crate::core::error::{Place, XPathError};
 use crate::tree::Axis;
+
+mod xquery;
+
+pub(crate) use xquery::parse_xquery_module;
 
 /// How deeply expressions may stand inside one another (in parentheses, arguments, predicates, constructors, and
 /// the bodies of if, for, let, some and every). Deeper is XPST0003, not a crash. A level costs the parser about 0.9KB
@@ -83,7 +87,7 @@ fn compare_kind(op: &Token) -> AstKind {
 }
 
 /// Names no function may have unprefixed, since the syntax takes them (XPath 3.1 A.3).
-const RESERVED_FUNCTION_NAMES: &[&str] = &[
+pub(super) const RESERVED_FUNCTION_NAMES: &[&str] = &[
     "array",
     "attribute",
     "comment",
@@ -158,17 +162,26 @@ impl Climb {
     }
 }
 
-struct Parser {
-    /// Ends with an End token.
+/// How many tokens an XQuery parser keeps read past the current one (the most it looks ahead).
+const LOOKAHEAD: usize = 3;
+
+struct Parser<'a> {
+    /// Ends with an End token (XPath; XQuery: once the lexer has read that far).
     tokens: Vec<Token>,
     pos: usize,
     /// expr_single and item-type nesting.
     depth: usize,
+    /// XQuery: the lexer the tokens come from, read only LOOKAHEAD tokens ahead, so that what is read as
+    /// characters (a direct constructor's content) is not cut into tokens first. None for XPath: every token is
+    /// read at once.
+    lexer: Option<Lexer<'a>>,
+    /// XQuery: "declare boundary-space preserve" was read.
+    preserve_boundary_space: bool,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn new(expression: &str) -> Result<Self, XPathError> {
-        Ok(Self { tokens: tokenize(expression)?, pos: 0, depth: 0 })
+        Ok(Self { tokens: tokenize(expression)?, pos: 0, depth: 0, lexer: None, preserve_boundary_space: false })
     }
 
     fn run(&mut self) -> R<Box<Ast>> {
@@ -212,6 +225,9 @@ impl Parser {
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
+        if self.lexer.is_some() {
+            self.fill();
+        }
         i
     }
 
@@ -238,6 +254,10 @@ impl Parser {
     #[inline(never)]
     fn error_at(&self, at: usize, message: String) -> Box<XPathError> {
         let t = self.tok(at);
+        if t.kind == TokenKind::Error {
+            // What the lexer could not read is the error, whatever the parser expected there.
+            return Box::new(XPathError::at(t.local.clone(), t.text.clone(), Place { line: t.line, column: t.column }));
+        }
         Box::new(XPathError::at(SYNTAX, message, Place { line: t.line, column: t.column }))
     }
 
@@ -323,6 +343,11 @@ impl Parser {
     }
 
     fn expr_single_body(&mut self) -> R<Box<Ast>> {
+        if self.lexer.is_some()
+            && let Some(expression) = self.xquery_expr_single()
+        {
+            return expression;
+        }
         let t = self.peek(0);
         let bindings = if !self.at_symbol("$", 1) {
             None
@@ -360,6 +385,10 @@ impl Parser {
             }
             let mut binding = self.make(kind, dollar);
             self.take_eqname(&mut binding.name, "a variable name")?;
+            if self.lexer.is_some() {
+                // XQuery: some / every may declare a variable's type.
+                binding.seq_type = self.type_declaration()?;
+            }
             if kind == AstKind::Let {
                 self.expect_symbol(":=")?;
             } else {
@@ -559,7 +588,7 @@ impl Parser {
             self.take();
             signed = true;
         }
-        let operand = self.simple_map()?;
+        let operand = if self.lexer.is_some() { self.value_expr()? } else { self.simple_map()? };
         if !signed {
             return Ok(operand);
         }
@@ -611,6 +640,11 @@ impl Parser {
         let root = self.make(AstKind::Root, start);
         let lone = is_symbol(self.tok(start), "/");
         if lone && !self.at_relative_path_start() {
+            // XQuery reads "/ <" as a slash before a direct constructor, which a lone slash cannot have (XQuery 3.1
+            // A.2.1.2, leading-lone-slash).
+            if self.lexer.is_some() && self.at_symbol("<", 0) {
+                return Err(self.fail(self.pos, "a lone '/' before '<' must be written (/)"));
+            }
             return Ok(root);
         }
         let mut path = self.make(AstKind::Path, start);
@@ -652,6 +686,9 @@ impl Parser {
 
     /// True when the current token begins a PrimaryExpr (and so a PostfixExpr), not an AxisStep.
     fn at_primary(&self) -> bool {
+        if self.lexer.is_some() && self.at_xquery_primary() {
+            return true;
+        }
         let t = self.peek(0);
         match t.kind {
             TokenKind::Integer | TokenKind::Decimal | TokenKind::Double | TokenKind::String => true,
@@ -711,7 +748,8 @@ impl Parser {
             step.axis = Axis::Attribute;
             step.test = Some(Box::new(self.node_test()?));
         } else if t.kind == TokenKind::Name && t.prefix.is_empty() && self.at_symbol("::", 1) {
-            let Some(axis) = axis_named(&t.text) else {
+            // XQuery has no namespace axis (XQuery 3.1 3.3.2.1).
+            let Some(axis) = axis_named(&t.text).filter(|axis| *axis != Axis::Namespace || self.lexer.is_none()) else {
                 return Err(self.fail_about(at, "is not the name of an axis"));
             };
             step.axis = axis;
@@ -903,6 +941,9 @@ impl Parser {
     // ---- primary expressions
 
     fn primary(&mut self) -> R<Box<Ast>> {
+        if self.lexer.is_some() && self.at_xquery_primary() {
+            return self.xquery_primary();
+        }
         let at = self.pos;
         let t = self.tok(at);
         match t.kind {
@@ -1149,6 +1190,15 @@ impl Parser {
             ty.kind = K::KindTest;
             ty.kind_test = Some(Box::new(self.kind_test()?));
             return Ok(ty);
+        }
+        if self.lexer.is_some() && self.at_symbol("%", 0) {
+            while self.at_symbol("%", 0) {
+                let annotation = self.annotation()?;
+                ty.annotations.push(annotation.name.clone());
+            }
+            if !self.at_keyword("function", 0) || !self.at_symbol("(", 1) {
+                return Err(self.fail_expected(self.pos, "function", true));
+            }
         }
         let t = self.peek(0);
         let named = (self.at_symbol("(", 1) && t.kind == TokenKind::Name && t.prefix.is_empty() && matches!(t.text.as_str(), "item" | "function" | "map" | "array"))

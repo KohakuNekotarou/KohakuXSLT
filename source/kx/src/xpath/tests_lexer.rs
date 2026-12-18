@@ -19,6 +19,7 @@ fn dump(expression: &str) -> String {
             TokenKind::Double => Some(format!("F:{}", t.text)),
             TokenKind::String => Some(format!("T:{}", t.text)),
             TokenKind::Symbol => Some(format!("S:{}", t.text)),
+            TokenKind::Error => Some(format!("E:{}", t.text)),
         })
         .collect::<Vec<_>>()
         .join(" ")

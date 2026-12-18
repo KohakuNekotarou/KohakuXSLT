@@ -115,6 +115,47 @@ pub fn reads_focus(ast: &Ast) -> bool {
             | AstKind::CastAs
             | AstKind::Unary
             | AstKind::DynamicCall => pending.extend(children),
+            // XQuery's expressions are not compiled yet: everything under them counts until they are.
+            AstKind::Annotation
+            | AstKind::Flwor
+            | AstKind::ForBinding
+            | AstKind::LetBinding
+            | AstKind::Window
+            | AstKind::WindowStart
+            | AstKind::WindowEnd
+            | AstKind::WindowVar
+            | AstKind::Where
+            | AstKind::Count
+            | AstKind::GroupBy
+            | AstKind::GroupingSpec
+            | AstKind::OrderBy
+            | AstKind::OrderSpec
+            | AstKind::Switch
+            | AstKind::SwitchCase
+            | AstKind::Typeswitch
+            | AstKind::TypeswitchCase
+            | AstKind::TypeAlt
+            | AstKind::TryCatch
+            | AstKind::Catch
+            | AstKind::CatchName
+            | AstKind::Extension
+            | AstKind::Pragma
+            | AstKind::Validate
+            | AstKind::Ordered
+            | AstKind::DirElement
+            | AstKind::DirNamespace
+            | AstKind::DirAttribute
+            | AstKind::DirComment
+            | AstKind::DirPi
+            | AstKind::Enclosed
+            | AstKind::CompDocument
+            | AstKind::CompElement
+            | AstKind::CompAttribute
+            | AstKind::CompNamespace
+            | AstKind::CompText
+            | AstKind::CompComment
+            | AstKind::CompPi
+            | AstKind::StringConstructor => pending.extend(children),
         }
     }
     false

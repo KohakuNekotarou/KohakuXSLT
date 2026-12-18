@@ -5,6 +5,7 @@ use std::path::Path;
 
 use kx::tree::{Axis, NodeKind, NodeRef, iterate_axis};
 use kx::xpath::parser::parse_xpath;
+use kx::xquery::parse_xquery;
 
 use crate::suite_xml::{attribute, child_elements, field, has_attribute, load, local_name, print};
 
@@ -16,6 +17,8 @@ pub struct Qt3Case {
     pub expression: String,
     /// <test file="..."/>: the expression is in a file (not read here).
     pub from_file: bool,
+    /// That file's path.
+    pub file: String,
     /// Every <error code> in <result>, "*" for any error.
     pub expected_errors: Vec<String>,
     /// Every acceptable result is an error (an <error>, or an <any-of> of them).
@@ -102,7 +105,10 @@ pub fn read_qt3(root: &str) -> (Vec<Qt3Case>, Option<String>) {
                 match local_name(&child) {
                     "test" => {
                         c.from_file = has_attribute(&child, "file");
-                        if !c.from_file {
+                        if c.from_file {
+                            let set_file = folder.join(attribute(&set, "file"));
+                            c.file = set_file.parent().unwrap_or(folder).join(attribute(&child, "file")).to_string_lossy().into_owned();
+                        } else {
                             c.expression = child.string_value();
                         }
                     }
@@ -140,7 +146,7 @@ fn applies(spec: &str, words: &[&str]) -> bool {
 
 /// "kxtest qt3parse <qt3tests root> <out.tsv>": parses every XPath 3.1 expression of the suite, writes one line per
 /// case (class, set, case, expected errors, the parser's message, the expression) and prints the counts. Exit code 0.
-pub fn run_qt3_parse(root: &str, out_tsv: &str) -> u8 {
+pub fn run_qt3_parse(root: &str, out_tsv: &str, xquery: bool) -> u8 {
     let (cases, error) = read_qt3(root);
     if let Some(e) = error {
         print(&format!("catalog error\t{e}"));
@@ -152,15 +158,26 @@ pub fn run_qt3_parse(root: &str, out_tsv: &str) -> u8 {
         if c.spec.is_empty() {
             no_spec += 1;
         }
-        if !applies_to_xpath31(&c.spec) {
+        if !(if xquery { applies_to_xquery31(&c.spec) } else { applies_to_xpath31(&c.spec) }) {
             not_xpath += 1;
             continue;
         }
+        let mut expression = c.expression.clone();
         if c.from_file {
             from_file += 1;
-            continue;
+            if !xquery {
+                continue;
+            }
+            match kx::host::read_file(&c.file) {
+                Ok(bytes) => expression = String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => {
+                    print(&format!("query file not read\t{}\t{e}", c.file));
+                    continue;
+                }
+            }
         }
-        let (code, message) = match parse_xpath(&c.expression) {
+        let parsed = if xquery { parse_xquery(&expression).map(drop) } else { parse_xpath(&expression).map(drop) };
+        let (code, message) = match parsed {
             Ok(_) => (String::new(), String::new()),
             Err(e) => {
                 let message = e.describe();
@@ -169,10 +186,10 @@ pub fn run_qt3_parse(root: &str, out_tsv: &str) -> u8 {
         };
         let outcome = classify_parse(c, &code);
         *counts.entry(outcome).or_default() += 1;
-        tsv += &format!("{outcome}\t{}\t{}\t{}\t{}\t{}\n", c.set, c.name, c.expected_errors.join(" "), field(&message), field(&c.expression));
+        tsv += &format!("{outcome}\t{}\t{}\t{}\t{}\t{}\n", c.set, c.name, c.expected_errors.join(" "), field(&message), field(&expression));
     }
     print(&format!("test cases\t{}", cases.len()));
-    print(&format!("not XPath 3.1\t{not_xpath}\t(of which without a spec dependency: {no_spec})"));
+    print(&format!("{}\t{not_xpath}\t(of which without a spec dependency: {no_spec})", if xquery { "not XQuery 3.1" } else { "not XPath 3.1" }));
     print(&format!("expression in a file\t{from_file}"));
     for outcome in ["parsed", "rejected", "should-parse", "should-reject"] {
         print(&format!("{outcome}\t{}", counts.get(outcome).copied().unwrap_or(0)));
