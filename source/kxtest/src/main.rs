@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use kxtest::qt3run::{Qt3RunOptions, compare_qt3, run_qt3};
 
-const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv> [--lang xquery]\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] | x30compare <before.tsv> <after.tsv>";
+const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv> [--lang xquery]\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] [--claim streaming] | x30compare <before.tsv> <after.tsv>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -40,6 +40,7 @@ fn main() -> ExitCode {
                 match pair {
                     ["--set", s] => options.set = (*s).to_owned(),
                     ["--case", c] => options.test_case = (*c).to_owned(),
+                    ["--claim", "streaming"] => options.claim_streaming = true,
                     _ => {}
                 }
             }
