@@ -89,6 +89,14 @@ struct XPathRequest : kx_xpath_request
 	}
 };
 
+struct XQueryRequest : kx_xquery_request
+{
+	XQueryRequest() noexcept : kx_xquery_request{}
+	{
+		size = sizeof(kx_xquery_request);
+	}
+};
+
 // The entries of kx_job_result_events, all NULL to begin with.
 struct ResultEvents : kx_result_events
 {
@@ -98,7 +106,7 @@ struct ResultEvents : kx_result_events
 	}
 };
 
-// A transformation or an XPath expression on a thread of the library's own (kx_c.h says what each entry does). It
+// A transformation, an XPath expression or an XQuery query on a thread of the library's own (kx_c.h says what each entry does). It
 // is started, looked at now and then with Wait until that is true, and read. Destroying one that still runs stops
 // it and waits for its thread. The views last as long as the Job does: they are what a plug-in reads with, since
 // they make no string.
@@ -117,6 +125,11 @@ public:
 	static Job XPath(const kx_xpath_request& request) noexcept
 	{
 		return Job(kx_xpath_start(&request));
+	}
+
+	static Job XQuery(const kx_xquery_request& request) noexcept
+	{
+		return Job(kx_xquery_start(&request));
 	}
 
 	Job(Job&& other) noexcept : fJob(other.fJob)

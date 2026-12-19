@@ -503,6 +503,40 @@ void XPaths()
 	kx_job_free(job);
 }
 
+void XQueries(const std::string& folder)
+{
+	const std::string source = "<d><e>1</e><e>2</e></d>";
+	kx::XQueryRequest request;
+	request.source_bytes = source.data();
+	request.source_length = source.size();
+	request.query_text = "<n>{count(//e)}</n>";
+	kx::Job made = kx::Job::XQuery(request);
+	Same(Ended(made) && made.Succeeded() ? made.ResultView() : "", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><n>2</n>", "a query makes XML");
+	request.query_text = "declare namespace output = \"http://www.w3.org/2010/xslt-xquery-serialization\"; declare option output:method \"text\"; declare variable $p external; $p || '/' || /d/e[1]";
+	kx_param param{"p", "x"};
+	request.params = &param;
+	request.param_count = 1;
+	kx::Job texted = kx::Job::XQuery(request);
+	Same(Ended(texted) ? texted.ResultView() : "", "x/1", "output declarations and an external variable");
+	request.params = nullptr;
+	request.param_count = 0;
+	request.query_text = "declare variable $p external; $p";
+	kx::Job unbound = kx::Job::XQuery(request);
+	Check(Ended(unbound) && unbound.ErrorCodeView() == "XPDY0002", "an external variable with no value");
+	const std::string file = folder + "\\\xE6\x97\xA5\xE6\x9C\xAC query.xq";
+	WriteBytes(file, "string(/d/e[2])");
+	request.query_text = nullptr;
+	request.query_path = file.c_str();
+	kx::Job read = kx::Job::XQuery(request);
+	Same(Ended(read) ? read.ResultView() : "", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>2", "a query read from a Japanese path");
+	request.query_text = "1";
+	kx::Job both = kx::Job::XQuery(request);
+	Check(Ended(both) && both.ErrorCodeView() == "KXIO0002", "a query given twice is refused");
+	kx_job* job = kx_xquery_start(nullptr);
+	Check(job != nullptr && kx_job_wait(job, 0) == 1 && std::strcmp(kx_job_error_code(job), "KXIO0002") == 0, "a NULL query request is refused");
+	kx_job_free(job);
+}
+
 }	// namespace
 
 int main()
@@ -552,6 +586,7 @@ int main()
 	Versions(folder);
 	SecondaryPaths(folder);
 	XPaths();
+	XQueries(folder);
 
 	std::printf("capi: %d failed\n", failed);
 	return failed == 0 ? 0 : 1;

@@ -264,11 +264,11 @@ fn read_decimal_format(element: &NodeRef, formats: &mut DecimalFormats) -> Resul
 /// The value of text evaluated in env (its namespaces, variables and context item); result, when given, is bound to
 /// $result.
 fn evaluate_in(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>) -> Result<Sequence, XPathError> {
-    evaluate_in_mode(env, text, options, result, query_base, Mode::default())
+    evaluate_in_mode(env, text, options, result, query_base, Mode::default()).map(|(value, _)| value)
 }
 
-/// evaluate_in, as mode says.
-fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>, mode: Mode) -> Result<Sequence, XPathError> {
+/// evaluate_in, as mode says; with a query's serialization parameters.
+fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>, mode: Mode) -> Result<(Sequence, Option<SerializationParams>), XPathError> {
     let mut sc = static_context_of(env);
     sc.compatibility = mode.compatibility;
     sc.base_uri = match query_base {
@@ -295,7 +295,7 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
     dc.limits.max_sequence_length = options.max_sequence_length;
     dc.limits.max_bytes = options.max_bytes;
     let compiled = if mode.xquery { compile_xquery(text, &sc, &dc.resources)? } else { compile_xpath(text, &sc)? };
-    evaluate(&compiled, &mut dc)
+    Ok((evaluate(&compiled, &mut dc)?, compiled.output().cloned()))
 }
 
 /// The environment an <environment> element describes; folder: where its files are.
@@ -475,6 +475,8 @@ struct Outcome {
     /// "<line>:<column>", or "".
     place: String,
     value: Sequence,
+    /// A query's serialization parameters (None: an XPath expression's, the defaults).
+    output: Option<SerializationParams>,
 }
 
 impl Outcome {
@@ -486,13 +488,13 @@ impl Outcome {
 
 fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_base: &str, mode: Mode) -> Outcome {
     match evaluate_in_mode(env, expression, options, None, Some(query_base), mode) {
-        Ok(value) => Outcome { value, ..Outcome::default() },
+        Ok((value, output)) => Outcome { value, output, ..Outcome::default() },
         Err(e) => Outcome {
             error: true,
             place: if e.line != 0 { format!("{}:{}", e.line, e.column) } else { String::new() },
             code: e.code,
             message: e.message,
-            value: Sequence::new(),
+            ..Outcome::default()
         },
     }
 }
@@ -708,11 +710,41 @@ impl Judge<'_> {
                 }
                 if code == "*" || code == self.outcome.code { Tri::True } else { self.note(&format!("the error {code}")) }
             }
-            "serialization-matches" | "assert-serialization-error" => {
-                if self.why.is_empty() {
-                    self.why = format!("cannot judge {tag}");
+            // An error the query raised is no serialization error, but one its output declarations raised is.
+            "assert-serialization-error" => {
+                let code = attribute(assertion, "code");
+                let code = trim(&code);
+                let raised = if self.outcome.error { Err(self.outcome.code.clone()) } else { self.serialized().map_err(|e| e.code) };
+                match raised {
+                    Err(c) if code == "*" || c == code => Tri::True,
+                    Err(c) => self.note(&format!("the serialization error {code}, not {c}")),
+                    Ok(_) => self.note(&format!("the serialization error {code}")),
                 }
-                Tri::Unknown
+            }
+            "serialization-matches" => {
+                let regex = match attribute(assertion, "file") {
+                    file if !trim(&file).is_empty() => match read_file(&self.folder.join(trim(&file)).to_string_lossy()) {
+                        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Err(e) => return self.note(&format!("{tag} (its file not read: {e})")),
+                    },
+                    _ => assertion.string_value(),
+                };
+                let what = format!("{tag} {}", trim(&regex));
+                if self.outcome.error {
+                    return self.note(&what);
+                }
+                let serialized = match self.serialized() {
+                    Ok(s) => s,
+                    Err(e) => return self.note(&format!("{what} (not serialized: {} {})", e.code, e.message)),
+                };
+                // fn:matches with the assertion's flags, its three arguments as $result.
+                let atom = |s: &str| Item::Atomic(kx::xdm::item::Atomic::string(s));
+                let args = vec![atom(&serialized), atom(&regex), atom(&attribute(assertion, "flags"))];
+                match self.evaluate("matches($result[1], $result[2], $result[3])", self.options, Some(&args), None).and_then(|v| effective_boolean_value(&v)) {
+                    Ok(true) => Tri::True,
+                    Ok(false) => self.note(&format!("{what} (serialized: {})", serialized.chars().take(200).collect::<String>())),
+                    Err(e) => self.note(&format!("{what} (not matched: {} {})", e.code, e.message)),
+                }
             }
             _ if self.outcome.error => self.note(&format!("{tag} {}", trim(&assertion.string_value()))),
             _ => self.check_value(tag, assertion),
@@ -731,7 +763,12 @@ impl Judge<'_> {
 
     /// An assertion's expression, with the characters the case was evaluated with.
     fn evaluate(&self, text: &str, options: &Qt3RunOptions, result: Option<&Sequence>, query_base: Option<&str>) -> Result<Sequence, XPathError> {
-        evaluate_in_mode(self.env, text, options, result, query_base, Mode { xml11: self.mode.xml11, ..Mode::default() })
+        evaluate_in_mode(self.env, text, options, result, query_base, Mode { xml11: self.mode.xml11, ..Mode::default() }).map(|(value, _)| value)
+    }
+
+    /// The result serialized with the query's serialization parameters.
+    fn serialized(&self) -> Result<String, XPathError> {
+        serialize(&self.outcome.value, &self.outcome.output.clone().unwrap_or_default(), &mut || Ok(()))
     }
 
     /// A boolean expression with $result bound; false (noted) when it cannot be evaluated.

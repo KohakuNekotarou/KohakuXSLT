@@ -1,5 +1,5 @@
-//! The jobs of the C entry points (kx_c.h): a transformation or an XPath expression on a thread of the library's
-//! own, started from a request the caller fills in and read once it has ended. What the caller reads - the error,
+//! The jobs of the C entry points (kx_c.h): a transformation, an XPath expression or an XQuery query on a thread of
+//! the library's own, started from a request the caller fills in and read once it has ended. What the caller reads - the error,
 //! the result's bytes, the messages - is made ready when a wait first sees the job ended, and lasts as long as the
 //! job does.
 
@@ -12,9 +12,9 @@ use std::time::Duration;
 use kx::collation::Collations;
 use kx::core::error::XPathError;
 use kx::core::xmlchars::is_ncname;
-use kx::job::{Finished, Job, JobError, Serialized, Shape, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, XPathRequest, emit, shape, stylesheet_version};
+use kx::job::{Finished, Job, JobError, QuerySource, Serialized, Shape, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, XPathRequest, XQueryRequest, emit, shape, stylesheet_version};
 use kx::serialize::encoding::encoded;
-use kx::xdm::item::{Atomic, Item, QNameValue};
+use kx::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use kx::xdm::types::Type;
 use kx::xml::{Name, NamespaceDecl, Receiver};
 use kx::xpath::{HELD_TIMES, Limits};
@@ -69,6 +69,24 @@ pub struct KxXPathRequest {
     source_bytes: *const c_char,
     source_length: usize,
     source_base_uri: *const c_char,
+    time_limit_ms: c_uint,
+    max_bytes: c_ulonglong,
+}
+
+/// kx_xquery_request.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KxXQueryRequest {
+    size: usize,
+    query_path: *const c_char,
+    query_text: *const c_char,
+    query_base_uri: *const c_char,
+    source_path: *const c_char,
+    source_bytes: *const c_char,
+    source_length: usize,
+    source_base_uri: *const c_char,
+    params: *const KxParam,
+    param_count: usize,
     time_limit_ms: c_uint,
     max_bytes: c_ulonglong,
 }
@@ -191,6 +209,25 @@ fn collations() -> Arc<Collations> {
     Arc::new(Collations { uca: kx_win::icu::uca_provider(), ..Collations::default() })
 }
 
+/// The count parameters at p, each value an xs:untypedAtomic.
+///
+/// # Safety
+/// p must be null or point to count parameters whose strings are NUL-terminated.
+unsafe fn params(p: *const KxParam, count: usize) -> Result<Vec<(QNameValue, Sequence)>, Refused> {
+    if p.is_null() && count != 0 {
+        return Err("parameters are counted but not given".to_owned().into());
+    }
+    let mut given = Vec::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: p points to count parameters, by the contract above, and their strings are NUL-terminated.
+        let param = unsafe { p.add(i).read_unaligned() };
+        let named = name(unsafe { text_arg(param.name, "a parameter's name") }?, "the parameter name")?;
+        let value = unsafe { text_arg(param.value, "a parameter's value") }?;
+        given.push((named, vec![Item::Atomic(Atomic::from_string(value, Type::UntypedAtomic))]));
+    }
+    Ok(given)
+}
+
 /// The transformation r asks for, everything it points to copied.
 ///
 /// # Safety
@@ -201,16 +238,7 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
     let mut request = TransformRequest::new(stylesheet.map_or(StylesheetSource::Associated, |path| StylesheetSource::File(path.to_owned())));
     request.limits = limits(r.time_limit_ms, r.max_bytes);
     request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri, request.limits.max_bytes) }?;
-    if r.params.is_null() && r.param_count != 0 {
-        return Err("parameters are counted but not given".to_owned().into());
-    }
-    for i in 0..r.param_count {
-        // SAFETY: params points to param_count parameters, by the contract above.
-        let param = unsafe { r.params.add(i).read_unaligned() };
-        let named = name(unsafe { text_arg(param.name, "a parameter's name") }?, "the parameter name")?;
-        let value = unsafe { text_arg(param.value, "a parameter's value") }?;
-        request.params.push((named, vec![Item::Atomic(Atomic::from_string(value, Type::UntypedAtomic))]));
-    }
+    request.params = unsafe { params(r.params, r.param_count) }?;
     let template = unsafe { optional(r.initial_template, "the initial template") }?;
     let mode = unsafe { optional(r.initial_mode, "the initial mode") }?;
     request.initial = match (template, mode) {
@@ -239,6 +267,30 @@ unsafe fn xpath_request(r: &KxXPathRequest) -> Result<XPathRequest, Refused> {
     let mut request = XPathRequest::new(unsafe { text_arg(r.expression, "the expression") }?);
     request.limits = limits(r.time_limit_ms, r.max_bytes);
     request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri, request.limits.max_bytes) }?;
+    request.host = host();
+    request.collations = collations();
+    request.implicit_timezone = kx_win::local_timezone_minutes();
+    Ok(request)
+}
+
+/// The query r asks for, everything it points to copied.
+///
+/// # Safety
+/// Every pointer of r must be null or point to what kx_c.h says it points to.
+unsafe fn xquery_request(r: &KxXQueryRequest) -> Result<XQueryRequest, Refused> {
+    // SAFETY: passed on from the caller's contract, here and below.
+    let path = unsafe { optional(r.query_path, "the query path") }?;
+    let text = unsafe { optional(r.query_text, "the query") }?;
+    let query = match (path, text) {
+        (Some(path), None) => QuerySource::File(path.to_owned()),
+        (None, Some(text)) => QuerySource::Text { text: text.to_owned(), base_uri: unsafe { optional(r.query_base_uri, "the query's base URI") }?.unwrap_or_default().to_owned() },
+        (Some(_), Some(_)) => return Err("the query is given both as a path and as text".to_owned().into()),
+        (None, None) => return Err("there is no query".to_owned().into()),
+    };
+    let mut request = XQueryRequest::new(query);
+    request.limits = limits(r.time_limit_ms, r.max_bytes);
+    request.source = unsafe { source(r.source_path, r.source_bytes, r.source_length, r.source_base_uri, request.limits.max_bytes) }?;
+    request.params = unsafe { params(r.params, r.param_count) }?;
     request.host = host();
     request.collations = collations();
     request.implicit_timezone = kx_win::local_timezone_minutes();
@@ -342,7 +394,11 @@ impl Report {
         match finished {
             Finished::Transform(Ok(outcome)) => Self::transformed(outcome).unwrap_or_else(|e| Self::failed(&JobError { messages: outcome.messages.clone(), ..JobError::from(e) })),
             Finished::XPath(Ok(outcome)) => Self::succeeded(None, "UTF-8", &outcome.value),
-            Finished::Transform(Err(e)) | Finished::XPath(Err(e)) => Self::failed(e),
+            Finished::XQuery(Ok(outcome)) => match bytes_of(&outcome.text) {
+                Ok(bytes) => Self::succeeded(bytes, &outcome.text.encoding, &outcome.value),
+                Err(e) => Self::failed(&JobError::from(e)),
+            },
+            Finished::Transform(Err(e)) | Finished::XPath(Err(e)) | Finished::XQuery(Err(e)) => Self::failed(e),
         }
     }
 }
@@ -379,6 +435,7 @@ impl KxJob {
         match self.finished()? {
             Finished::Transform(Ok(outcome)) => Some(&outcome.principal),
             Finished::XPath(Ok(outcome)) => Some(&outcome.value),
+            Finished::XQuery(Ok(outcome)) => Some(&outcome.value),
             _ => None,
         }
     }
@@ -388,6 +445,7 @@ impl KxJob {
             (Some(bytes), Some(_)) => bytes,
             (None, Some(Finished::Transform(Ok(outcome)))) => outcome.principal_text.text.as_bytes(),
             (None, Some(Finished::XPath(Ok(outcome)))) => outcome.text.as_bytes(),
+            (None, Some(Finished::XQuery(Ok(outcome)))) => outcome.text.text.as_bytes(),
             _ => &[],
         }
     }
@@ -433,6 +491,23 @@ pub unsafe extern "C" fn kx_xpath_start(request: *const KxXPathRequest) -> *mut 
         let asked = unsafe { sized(request) }.ok_or_else(|| Refused::Request("there is no request, or it says no size".to_owned())).and_then(|r| unsafe { xpath_request(&r) });
         Some(match asked {
             Ok(request) => KxJob { job: Some(Job::start_xpath(request)), report: None },
+            Err(why) => KxJob::refused(&why),
+        })
+    });
+    started(job.unwrap_or_else(|| KxJob { job: None, report: Some(Report::internal("the job could not be started")) }))
+}
+
+/// Starts an XQuery query; a request that is none is a job that has ended with KXIO0002.
+///
+/// # Safety
+/// request must be null or point to a kx_xquery_request as kx_c.h describes it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kx_xquery_start(request: *const KxXQueryRequest) -> *mut KxJob {
+    let job = guarded(None, || {
+        // SAFETY: passed on from the caller's contract.
+        let asked = unsafe { sized(request) }.ok_or_else(|| Refused::Request("there is no request, or it says no size".to_owned())).and_then(|r| unsafe { xquery_request(&r) });
+        Some(match asked {
+            Ok(request) => KxJob { job: Some(Job::start_xquery(request)), report: None },
             Err(why) => KxJob::refused(&why),
         })
     });

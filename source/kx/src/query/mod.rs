@@ -1,11 +1,11 @@
-//! The host's XPath: an expression compiled once and evaluated over a tree the host builds, its nodes numbered by
+//! The host's XPath and XQuery: an expression or a query compiled once and evaluated over a tree the host builds, its nodes numbered by
 //! the host, so what the expression selects comes back as the host's own numbers.
 
 mod run;
 mod running;
 mod tree;
 
-pub use run::{EVALUATION_STACK, Hit, Query, QueryError, QueryOptions, RunOptions};
+pub use run::{EVALUATION_STACK, Hit, Language, Query, QueryError, QueryOptions, RunOptions};
 pub use running::Running;
 pub use tree::{HostTree, HostTreeBuilder, HostTreeError};
 

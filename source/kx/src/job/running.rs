@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::{JobError, TransformOutcome, TransformRequest, XPathOutcome, XPathRequest, transform, xpath};
+use super::{JobError, TransformOutcome, TransformRequest, XPathOutcome, XPathRequest, XQueryOutcome, XQueryRequest, transform, xpath, xquery};
 
 /// The stack a job's thread has: room for the deepest nesting the limits allow, of templates and functions calling
 /// one another and of expressions.
@@ -18,6 +18,7 @@ pub const JOB_STACK: usize = 64 << 20;
 pub enum Finished {
     Transform(Result<TransformOutcome, JobError>),
     XPath(Result<XPathOutcome, JobError>),
+    XQuery(Result<XQueryOutcome, JobError>),
 }
 
 /// A piece of work under way, or ended.
@@ -46,6 +47,14 @@ impl Job {
         let cancel = Arc::new(AtomicBool::new(false));
         request.limits.cancel = Some(cancel.clone());
         Self::start(cancel, move || Finished::XPath(xpath(&request)), |e| Finished::XPath(Err(e)))
+    }
+
+    /// Starts the query on a thread of its own with JOB_STACK; returns at once. The job's own flag takes the place of
+    /// the request's Limits::cancel.
+    pub fn start_xquery(mut request: XQueryRequest) -> Job {
+        let cancel = Arc::new(AtomicBool::new(false));
+        request.limits.cancel = Some(cancel.clone());
+        Self::start(cancel, move || Finished::XQuery(xquery(&request)), |e| Finished::XQuery(Err(e)))
     }
 
     /// work on a thread of its own; failed makes an error how the job ended. A panic is KXIE0001, a thread that

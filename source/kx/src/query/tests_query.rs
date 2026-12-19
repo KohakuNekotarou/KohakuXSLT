@@ -1,8 +1,8 @@
-//! XPath expressions applied to a host's tree: what they select comes back as the host's numbers and as strings.
+//! XPath expressions and XQuery queries applied to a host's tree: what they select comes back as the host's numbers and as strings.
 
 use std::sync::Arc;
 
-use super::{Hit, HostTree, HostTreeBuilder, Query, QueryOptions, RunOptions};
+use super::{Hit, HostTree, HostTreeBuilder, Language, Query, QueryOptions, RunOptions};
 use crate::collation::uca::{UcaProvider, UcaRequest};
 use crate::collation::{Collations, Collator, html_ascii_case_insensitive};
 
@@ -145,7 +145,7 @@ impl UcaProvider for HostUca {
 #[test]
 fn the_hosts_collations_are_used() {
     // fallback=no: only a host's UCA can answer.
-    let query = QueryOptions { default_collation: Some("http://www.w3.org/2013/collation/UCA?strength=primary;fallback=no".into()) };
+    let query = QueryOptions { default_collation: Some("http://www.w3.org/2013/collation/UCA?strength=primary;fallback=no".into()), ..QueryOptions::default() };
     assert_eq!(run_with(&book(), "'a' = 'A'", &query, &RunOptions::default()), Err("FOCH0002".into()));
     let run = RunOptions { collations: Arc::new(Collations { uca: Some(Arc::new(HostUca)), ..Collations::default() }), ..RunOptions::default() };
     assert_eq!(run_with(&book(), "'a' = 'A'", &query, &run), Ok(vec![value("true")]));
@@ -171,4 +171,19 @@ fn the_strings_results_become_are_counted() {
     let limited = run_with(&tree, text, &QueryOptions::default(), &RunOptions { max_bytes: 64 << 20, ..RunOptions::default() });
     assert_eq!(limited.map(|h| h.len()), Err("KXLM0003".to_owned()));
     assert_eq!(hits(&tree, text).len(), 1000);
+}
+
+#[test]
+fn xquery_over_the_tree() {
+    let tree = book();
+    let xquery = QueryOptions { language: Language::XQuery, ..QueryOptions::default() };
+    let q = |text: &str| run_with(&tree, text, &xquery, &RunOptions::default());
+    // The host's nodes are its numbers still; a node the query made is XML; a value is a string.
+    let made = q("declare function local:h($p) { $p/@style = 'H' }; for $p in //p[local:h(.)] return ($p, <h n='{$p}'>{$p/text()}</h>), 'x' || 1");
+    assert_eq!(made, Ok(vec![node(1), Hit::Xml("<h n=\"One\">One</h>".to_owned()), node(5), Hit::Xml("<h n=\"Three\">Three</h>".to_owned()), value("x1")]));
+    // The same text in XPath is no expression; XQuery reads nothing from outside.
+    assert_eq!(run_with(&tree, "<h/>", &QueryOptions::default(), &RunOptions::default()), Err("XPST0003".to_owned()));
+    assert_eq!(q("import module namespace m = 'urn:m' at 'file:///m.xq'; 1"), Err("XQST0059".to_owned()));
+    // A node of another tree in XPath is still its string value.
+    assert_eq!(hits(&tree, "parse-xml('<a>b</a>')"), vec![value("b")]);
 }

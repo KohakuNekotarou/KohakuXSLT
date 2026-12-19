@@ -34,7 +34,7 @@ int kx_check_xml_file(const char* path, char** error);
  * base_uri (NULL for none) names the document in errors and is the base for relative external identifiers. */
 int kx_copy_xml(const char* bytes, size_t length, const char* base_uri, char** out, char** error);
 
-/* --- Jobs: a transformation or an XPath expression on a thread of the library's own. ---
+/* --- Jobs: a transformation, an XPath expression or an XQuery query on a thread of the library's own. ---
  * The caller starts a job, looks now and then whether it has ended (kx_job_wait), may ask it to stop, reads how it
  * ended, and frees it. A job is used from one thread at a time. A request, and everything it points to, need only
  * stay valid during the call that starts the job: the library copies what it keeps.
@@ -82,10 +82,28 @@ typedef struct kx_xpath_request {
     unsigned long long max_bytes;   /* 0: 512 MiB */
 } kx_xpath_request;
 
+typedef struct kx_xquery_request {
+    size_t size;                    /* sizeof(kx_xquery_request) */
+    const char* query_path;         /* the query's file (a main module); or */
+    const char* query_text;         /* the query itself, with query_base_uri (NULL for none) its base URI. */
+    const char* query_base_uri;     /*   Neither, or both: the request is refused. */
+    const char* source_path;        /* the context item's document, as kx_transform_request's source */
+    const char* source_bytes;
+    size_t source_length;
+    const char* source_base_uri;
+    const kx_param* params;         /* param_count external variables, each an xs:untypedAtomic */
+    size_t param_count;
+    unsigned int time_limit_ms;     /* 0: 120000 */
+    unsigned long long max_bytes;   /* 0: 512 MiB */
+} kx_xquery_request;
+
 /* Starts the job and returns at once. Never NULL: a request that cannot be honoured (NULL, a size of nothing, a
  * string that is not UTF-8, a name that is none) is a job that has ended with the error KXIO0002. */
 kx_job* kx_transform_start(const kx_transform_request* request);
 kx_job* kx_xpath_start(const kx_xpath_request* request);
+/* The result is the query's value serialized as its output declarations say (XML, with an XML declaration, when
+ * it declares none); kx_job_result_shape and the events read the value itself, as for an XPath expression. */
+kx_job* kx_xquery_start(const kx_xquery_request* request);
 
 /* Waits at most ms milliseconds (0: only looks) for the job to end. 1: it has ended (and at once for NULL); 0: it is
  * still running. */

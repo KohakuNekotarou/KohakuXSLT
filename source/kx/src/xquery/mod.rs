@@ -66,6 +66,7 @@ pub(crate) mod constructors;
 pub(crate) mod expressions;
 pub(crate) mod flwor;
 pub(crate) mod load;
+pub(crate) mod output;
 pub(crate) mod prolog;
 
 #[cfg(test)]
@@ -78,3 +79,5 @@ mod tests_parser;
 mod tests_prolog;
 #[cfg(test)]
 mod tests_modules;
+#[cfg(test)]
+mod tests_output;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Finished, Job, JobError, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, XPathRequest, transform};
+use super::{Finished, Job, JobError, QuerySource, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, XPathRequest, XQueryRequest, transform};
 use crate::api::Host;
 use crate::xml::DecodeHook;
 use crate::xpath::Limits;
@@ -249,7 +249,8 @@ fn ended(job: &mut Job) -> String {
         None => "running".to_owned(),
         Some(Finished::Transform(Ok(outcome))) => outcome.principal_text.text.clone(),
         Some(Finished::XPath(Ok(outcome))) => outcome.text.clone(),
-        Some(Finished::Transform(Err(e)) | Finished::XPath(Err(e))) => e.code.clone(),
+        Some(Finished::XQuery(Ok(outcome))) => outcome.text.text.clone(),
+        Some(Finished::Transform(Err(e)) | Finished::XPath(Err(e)) | Finished::XQuery(Err(e))) => e.code.clone(),
     }
 }
 
@@ -593,4 +594,44 @@ fn an_error_in_a_stylesheet_given_as_text_is_where_it_was_run() {
     assert_eq!(e.code, "FOAR0001");
     assert!(e.file.ends_with("a.xsl") && e.line != 0, "{:?} {}", e.file, e.line);
     assert!(e.text.contains("(line 3 of the stylesheet given to fn:transform, 1:"), "{}", e.text);
+}
+
+/// A request for the query text, over the document of the bytes when there are some.
+fn query(text: &str, source: Option<&[u8]>) -> XQueryRequest {
+    let mut request = XQueryRequest::new(QuerySource::Text { text: text.to_owned(), base_uri: String::new() });
+    request.source = source.map(|bytes| SourceInput::Bytes { bytes: bytes.into(), base_uri: "file:///in.xml".to_owned() });
+    request
+}
+
+#[test]
+fn xquery_over_a_document() {
+    let source: &[u8] = b"<d><e>1</e><e>2</e></d>";
+    let mut job = Job::start_xquery(query("<n>{count(//e)}</n>", Some(source)));
+    let Some(Finished::XQuery(Ok(outcome))) = job.wait(Duration::from_secs(10)) else { panic!("{}", ended(&mut job)) };
+    assert_eq!((outcome.value.len(), outcome.text.text.as_str(), outcome.text.encoding.to_ascii_uppercase().as_str()), (1, r#"<?xml version="1.0" encoding="UTF-8"?><n>2</n>"#, "UTF-8"));
+    // Output declarations, an external variable, one with no value, an error and the limits.
+    let mut request = query(r#"declare namespace output = "http://www.w3.org/2010/xslt-xquery-serialization"; declare option output:method "text"; declare variable $p external; $p || '/' || /d/e[1]"#, Some(source));
+    request.params.push((crate::xdm::item::QNameValue { prefix: String::new(), uri: String::new(), local: "p".to_owned() }, vec![crate::xdm::item::Item::Atomic(crate::xdm::item::Atomic::string("x"))]));
+    assert_eq!(ended(&mut Job::start_xquery(request)), "x/1");
+    assert_eq!(ended(&mut Job::start_xquery(query("declare variable $p external; $p", None))), "XPDY0002");
+    assert_eq!(ended(&mut Job::start_xquery(query("declare namespace output = 'http://www.w3.org/2010/xslt-xquery-serialization'; declare option output:method 'none'; 1", None))), "SEPM0016");
+    assert_eq!(ended(&mut Job::start_xquery(query("1 +", None))), "XPST0003");
+    let mut limited = query("count(//e)", Some(source));
+    limited.limits = Limits { max_bytes: 100, ..Limits::default() };
+    assert_eq!(ended(&mut Job::start_xquery(limited)), "KXLM0003");
+    let mut spinning = query(ENDLESS, None);
+    spinning.limits = Limits { time_limit_ms: 200, ..Limits::default() };
+    assert_eq!(ended(&mut Job::start_xquery(spinning)), "KXLM0002");
+}
+
+#[test]
+fn xquery_from_a_file_imports_beside_it() {
+    let dir = folder("xquery \u{65E5}", &[
+        ("main.xq", b"import module namespace m = 'urn:m' at 'm.xq'; m:twice(21)"),
+        ("m.xq", b"module namespace m = 'urn:m'; declare function m:twice($n) { $n * 2 };"),
+    ]);
+    let mut request = XQueryRequest::new(QuerySource::File(path(&dir, "main.xq")));
+    request.limits = Limits::default();
+    assert_eq!(ended(&mut Job::start_xquery(request)), r#"<?xml version="1.0" encoding="UTF-8"?>42"#);
+    assert_eq!(ended(&mut Job::start_xquery(XQueryRequest::new(QuerySource::File(path(&dir, "none.xq"))))), "KXIO0001");
 }

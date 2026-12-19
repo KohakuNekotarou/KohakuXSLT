@@ -1,5 +1,6 @@
-//! Query: an XPath expression compiled once and evaluated over a HostTree as often as the host likes. What it selects
-//! comes back as Hits: the host's own number for a node of the tree, a string for anything else.
+//! Query: an XPath expression or an XQuery query compiled once and evaluated over a HostTree as often as the host
+//! likes. What it selects comes back as Hits: the host's own number for a node of the tree, a string for anything
+//! else.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -9,11 +10,21 @@ use crate::collation::Collations;
 use crate::core::error::XPathError;
 use crate::xdm::item::{Item, string_value};
 use crate::xpath::resources::Resources;
-use crate::xpath::{CompiledXPath, DynamicContext, Limits, StaticContext, compile_xpath, describe_sequence, evaluate};
+use crate::serialize::{SerializationParams, serialize_metered};
+use crate::xpath::{CompiledXPath, DynamicContext, Limits, StaticContext, compile_xpath, compile_xquery, describe_sequence, evaluate};
 
 /// The stack an evaluation runs on: room for RunOptions::max_call_depth calls of function items one inside another,
 /// and for the depth of the expression itself.
 pub const EVALUATION_STACK: usize = 16 * 1024 * 1024;
+
+/// The language of a query's text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    XPath,
+    /// An XQuery 3.1 main module, which imports no modules (nothing is read from outside).
+    XQuery,
+}
 
 /// What an expression is compiled with.
 #[derive(Clone, Debug, Default)]
@@ -21,6 +32,7 @@ pub struct QueryOptions {
     /// The URI of the default collation (None: the Unicode codepoint collation); RunOptions::collations is where it is
     /// found when the expression is evaluated.
     pub default_collation: Option<String>,
+    pub language: Language,
 }
 
 /// What an expression is evaluated with: the collations it can name, and its limits (0 for no time limit).
@@ -52,11 +64,13 @@ impl Default for RunOptions {
 }
 
 /// One item an expression gave: a node of the host's tree, by the host's number; anything else, as a string (a node
-/// of another tree or an atomic value, its string value; a map, array or function, described).
+/// of another tree or an atomic value, its string value; a map, array or function, described). In XQuery a node of
+/// another tree - one the query made - is Xml instead: the node serialized as XML, with no XML declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
     Node(u64),
     Value(String),
+    Xml(String),
 }
 
 /// What compiling or evaluating an expression raised: its code (XPST0003, FOAR0001 ... or the library's own:
@@ -82,11 +96,12 @@ impl From<XPathError> for QueryError {
     }
 }
 
-/// An XPath 3.1 expression, compiled. Its static context is the default one: the standard functions and namespaces,
-/// no variables, no base URI.
+/// An XPath 3.1 expression or an XQuery 3.1 query, compiled. Its static context is the default one: the standard
+/// functions and namespaces, no variables, no base URI.
 #[derive(Clone)]
 pub struct Query {
     compiled: Arc<CompiledXPath>,
+    language: Language,
 }
 
 impl Query {
@@ -96,7 +111,11 @@ impl Query {
         if let Some(collation) = &options.default_collation {
             sc.default_collation.clone_from(collation);
         }
-        Ok(Self { compiled: compile_xpath(text, &sc)? })
+        let compiled = match options.language {
+            Language::XPath => compile_xpath(text, &sc)?,
+            Language::XQuery => compile_xquery(text, &sc, &Resources::none())?,
+        };
+        Ok(Self { compiled, language: options.language })
     }
 }
 
@@ -123,13 +142,17 @@ pub(crate) fn run_here(query: &Query, tree: &HostTree, options: &RunOptions, can
         let hit = match &item {
             Item::Node(node) => match tree.id_of(node) {
                 Some(id) => Hit::Node(id),
+                None if query.language == Language::XQuery => {
+                    let meter = dc.meter();
+                    Hit::Xml(serialize_metered(std::slice::from_ref(&item), &SerializationParams::default(), &mut || dc.tick(), &meter)?)
+                }
                 None => Hit::Value(node.string_value()),
             },
             Item::Atomic(_) => Hit::Value(string_value(&item)?),
             Item::Map(_) | Item::Array(_) | Item::Function(_) => Hit::Value(describe_sequence(std::slice::from_ref(&item))),
         };
         // The strings made here are counted too (KXLM0003): many references to one large node are many strings.
-        if let Hit::Value(s) = &hit {
+        if let Hit::Value(s) | Hit::Xml(s) = &hit {
             dc.charge(s.len() as u64)?;
         }
         hits.push(hit);

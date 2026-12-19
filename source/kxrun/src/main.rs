@@ -15,6 +15,10 @@
 //!                                 --limit-mb stops a run that makes more megabytes than n (without it nothing is
 //!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it):
 //!                                 reading, compiling, running and serializing together
+//!   kxrun xquery [--limit-mb <n>] [--limit-seconds <n>] <xq> [<xml>] [-p name=value]...
+//!                                 runs an XQuery main module (the document its context item, each value an
+//!                                 xs:untypedAtomic external variable, the limits as xslt's) and prints its value
+//!                                 serialized as its output declarations say
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -23,7 +27,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use kx::api::Host;
-use kx::job::{SourceInput, StylesheetSource, TransformRequest};
+use kx::job::{QuerySource, SourceInput, StylesheetSource, TransformRequest, XQueryRequest};
 use kx::tree::NodeRef;
 use kx::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use kx::xdm::types::Type;
@@ -45,7 +49,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] <query> [<xml file>] [-p name=value]...");
     ExitCode::from(2)
 }
 
@@ -165,6 +169,42 @@ fn xslt_options<'a, 'b>(mut rest: &'a [&'b str]) -> Option<(XsltOptions, &'a [&'
     }
 }
 
+/// The limits --limit-mb and --limit-seconds ask for.
+fn limits(options: &XsltOptions) -> kx::xpath::Limits {
+    kx::xpath::Limits {
+        time_limit_ms: options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000)),
+        max_bytes: options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20)),
+        held: Some(kx_alloc::held),
+        ..kx::xpath::Limits::default()
+    }
+}
+
+fn collations() -> Arc<kx::collation::Collations> {
+    Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() })
+}
+
+/// Runs the query at query_path (kx::job, on a thread with EVALUATION_STACK) with the document at xml_path as the
+/// context item, and prints its value serialized.
+fn xquery(query_path: &str, xml_path: Option<&str>, params: Params, options: &XsltOptions) -> ExitCode {
+    let mut request = XQueryRequest::new(QuerySource::File(query_path.to_owned()));
+    request.source = xml_path.map(|path| SourceInput::File(path.to_owned()));
+    request.params = params;
+    request.limits = limits(options);
+    request.host = host();
+    request.implicit_timezone = kx_win::local_timezone_minutes();
+    request.collations = collations();
+    match kx::host::run_with_stack(EVALUATION_STACK, move || kx::job::xquery(&request).map_err(|e| e.text)).and_then(|r| r) {
+        Ok(outcome) => {
+            print(&outcome.text.text);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            print(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// stylesheet None: the one the document at xml_path names for itself.
 fn xslt(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static_params: Params, options: XsltOptions) -> ExitCode {
     let (stylesheet, xml_path) = (stylesheet.map(str::to_owned), xml_path.map(str::to_owned));
@@ -195,15 +235,10 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         if let Some(out) = &options.out {
             request.base_output_uri = file_uri(out);
         }
-        request.limits = kx::xpath::Limits {
-            time_limit_ms: options.limit_seconds.map_or(60_000, |seconds| seconds.saturating_mul(1000)),
-            max_bytes: options.limit_mb.map_or(0, |megabytes| megabytes.saturating_mul(1 << 20)),
-            held: Some(kx_alloc::held),
-            ..kx::xpath::Limits::default()
-        };
+        request.limits = limits(options);
         request.host = host();
         request.implicit_timezone = kx_win::local_timezone_minutes();
-        request.collations = Arc::new(kx::collation::Collations { uca: kx_win::icu::uca_provider(), ..kx::collation::Collations::default() });
+        request.collations = collations();
         let outcome = kx::job::transform(&request).map_err(|e| e.text)?;
         let Some(out) = &options.out else {
             for s in &outcome.secondary {
@@ -293,6 +328,13 @@ fn main() -> ExitCode {
                 [] => usage(),
             }
         }
+        ["xquery", rest @ ..] => match xslt_options(rest) {
+            Some((options, [query, more @ ..])) if !options.assertions && !options.associated && options.out.is_none() && options.packages.is_empty() => match xslt_arguments(more) {
+                Some((xml, params, static_params)) if static_params.is_empty() => xquery(query, xml, params, &options),
+                _ => usage(),
+            },
+            _ => usage(),
+        },
         _ => usage(),
     }
 }

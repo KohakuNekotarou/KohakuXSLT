@@ -1,5 +1,6 @@
 //! One piece of work for a host, start to end in one execution scope: a transformation that reads its stylesheet
-//! and its source, compiles, runs and serializes under one deadline and one count of bytes made.
+//! and its source, compiles, runs and serializes under one deadline and one count of bytes made; an XPath
+//! expression or an XQuery query the same way.
 
 mod events;
 mod read;
@@ -7,12 +8,14 @@ mod running;
 mod transform;
 mod version;
 mod xpath;
+mod xquery;
 
 pub use events::{Shape, emit, shape};
 pub use running::{Finished, JOB_STACK, Job};
 pub use transform::transform;
 pub use version::stylesheet_version;
 pub use xpath::{XPathOutcome, XPathRequest, xpath};
+pub use xquery::{QuerySource, XQueryOutcome, XQueryRequest, xquery};
 
 use std::sync::Arc;
 

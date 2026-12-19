@@ -43,9 +43,17 @@ pub struct CompiledXPath {
     external_count: usize,
     /// The external variables (indexes into StaticContext::variables) the expression refers to, in order.
     used_externals: Vec<usize>,
+    /// A query's serialization parameters, from its output declarations (None for an XPath expression).
+    output: Option<crate::serialize::SerializationParams>,
 }
 
 impl CompiledXPath {
+    /// The serialization parameters a query's output declarations set (the defaults when it has none); None for an
+    /// XPath expression.
+    pub fn output(&self) -> Option<&crate::serialize::SerializationParams> {
+        self.output.as_ref()
+    }
+
     /// The external variables the expression refers to: a host need give values to these only (XSLT's local and
     /// global variables, of which an expression sees many and uses few).
     pub fn used_externals(&self) -> &[usize] {
@@ -771,7 +779,7 @@ pub(crate) fn compile_ast(ast: &Ast, sc: &StaticContext) -> Result<Arc<CompiledX
     let mut compiler = Compiler::new(sc);
     let root = compiler.compile(ast)?;
     let used_externals = compiler.used_externals.into_iter().collect();
-    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals }))
+    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals, output: None }))
 }
 
 /// The value of expr in dc. An error that names no place gets the place of the innermost expression being evaluated.

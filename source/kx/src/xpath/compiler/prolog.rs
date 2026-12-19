@@ -144,6 +144,8 @@ struct Unit {
     target: Option<String>,
     /// The namespaces it imports.
     imports: Vec<String>,
+    /// A main module's output declarations: (serialization parameter, value).
+    outputs: Vec<(String, String)>,
     /// What it declares, as indices in Query's lists.
     functions: Vec<usize>,
     variables: Vec<usize>,
@@ -253,7 +255,7 @@ impl<'r> Query<'r> {
         // a module declaration or import, which another import of the namespace may bind again), the imports.
         let mut declared: Vec<&str> = Vec::new();
         let mut prefixes: Vec<(&str, Option<&str>)> = Vec::new();
-        let mut outputs: Vec<&str> = Vec::new();
+        let mut outputs: Vec<(String, String)> = Vec::new();
         let mut imports: Vec<(String, &[String], Place)> = Vec::new();
         let start = Place { line: 1, column: 1 };
         if let Some((prefix, target)) = &module.library {
@@ -332,18 +334,22 @@ impl<'r> Query<'r> {
                     return Err(XPathError::at("XQST0113", "a library module cannot give the context item a value", place));
                 }
                 // Each option is checked for its name (unprefixed: in XQuery's namespace); an output declaration
-                // names a serialization parameter once (section 4.19). None is acted on yet.
-                DeclKind::DeclareOption { name, .. } => {
+                // names a serialization parameter once (section 4.19). compile_xquery makes them the query's
+                // serialization parameters.
+                DeclKind::DeclareOption { name, value } => {
                     if resolve_uri(name, &sc, XQUERY_NAMESPACE, place)? != OUTPUT_NAMESPACE {
                         continue;
+                    }
+                    if module.library.is_some() {
+                        return Err(XPathError::at("XQST0108", format!("{name}: a library module has no output declarations"), place));
                     }
                     if !SERIALIZATION_PARAMETERS.contains(&name.local.as_str()) {
                         return Err(XPathError::at("XQST0109", format!("{name} is not a serialization parameter of XQuery"), place));
                     }
-                    if outputs.contains(&name.local.as_str()) {
+                    if outputs.iter().any(|(n, _)| *n == name.local) {
                         return Err(XPathError::at("XQST0110", format!("{name} is declared twice"), place));
                     }
-                    outputs.push(&name.local);
+                    outputs.push((name.local.clone(), value.clone()));
                 }
                 // Without schema types, strip and preserve build the same nodes; ordered and unordered give one
                 // order.
@@ -355,7 +361,7 @@ impl<'r> Query<'r> {
         let base = sc.base_uri.clone();
         let target = module.library.as_ref().map(|(_, t)| t.clone());
         let names = imports.iter().map(|(u, ..)| u.clone()).collect();
-        self.units.push(Unit { module, sc, settings, target, imports: names, functions: Vec::new(), variables: Vec::new() });
+        self.units.push(Unit { module, sc, settings, target, imports: names, outputs, functions: Vec::new(), variables: Vec::new() });
         for (uri, hints, place) in &imports {
             self.import(uri, hints, &base, *place)?;
         }
@@ -597,5 +603,6 @@ pub fn compile_xquery(text: &str, sc: &StaticContext, resources: &Resources) -> 
     let slot_count = compiler.frames[0].slot_count;
     let (default, external) = built.context_item.take().unwrap_or((None, true));
     let root = make_query_body(default, built.context_types, external, root, built.prolog, place_of(body));
-    Ok(Arc::new(CompiledXPath { root, slot_count, external_count: sc.variables.len(), used_externals: built.used_externals.into_iter().collect() }))
+    let output = Some(crate::xquery::output::output_params(&unit.outputs, &unit.sc, resources)?);
+    Ok(Arc::new(CompiledXPath { root, slot_count, external_count: sc.variables.len(), used_externals: built.used_externals.into_iter().collect(), output }))
 }
