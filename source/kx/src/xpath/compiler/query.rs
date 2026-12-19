@@ -9,10 +9,10 @@ use crate::core::uri::resolve_reference;
 use crate::xpath::ast::{Ast, AstKind};
 use crate::xpath::context::ERR_NAMESPACE;
 use crate::xpath::expr_core::make_empty;
-use crate::xpath::expr_functions::make_raise;
 use crate::xpath::node_test::resolve_node_test;
 use crate::xpath::sequence_types::{SeqTypeC, resolve_sequence_type};
 use crate::xquery::expressions::{Catch, ERROR_VARIABLES, Part, TypeCase, make_each_typed, make_string_constructor, make_switch, make_try_catch, make_typeswitch};
+use crate::xquery::apply::{make_copy_modify, make_transform_with};
 use crate::xquery::update::{Where, make_delete, make_insert, make_invoke_updating, make_rename, make_replace};
 use crate::xquery::flwor::{Clause, Flwor, GroupingSpec, OrderSpec, Window, WindowCondition, WindowVars, make_flwor};
 use crate::xml::{NamespaceDecl, XML_NAMESPACE, XMLNS_NAMESPACE};
@@ -445,7 +445,7 @@ impl Compiler<'_> {
 impl Compiler<'_> {
     /// The expressions of the XQuery Update Facility 3.0 (sections 5.1 to 5.7). insert, delete, replace, rename and
     /// invoke updating are updating expressions; copy ... modify and transform with take modify's updates for
-    /// themselves. What they do is made in a later version (KXNI0001), but invoke updating's call.
+    /// themselves and apply them to their copies.
     #[inline(never)]
     fn update(&mut self, ast: &Ast) -> C {
         let at = place_of(ast);
@@ -453,26 +453,32 @@ impl Compiler<'_> {
             AstKind::CopyModify => {
                 let base = self.frame().scope.len();
                 let (bindings, rest) = ast.children.split_at(ast.children.len() - 2);
+                let mut copies = Vec::with_capacity(bindings.len());
                 for binding in bindings {
-                    self.compile(&binding.children[0])?;
-                    self.bind_named(binding)?;
+                    let source = self.compile(&binding.children[0])?;
+                    copies.push((self.bind_named(binding)?, source));
                 }
                 let kept = self.updating.take();
-                self.compile(&rest[0])?;
+                let modify = self.compile(&rest[0]);
                 self.took_update();
                 self.updating = kept;
                 let ret = self.compile(&rest[1]);
                 self.frame().scope.truncate(base);
-                ret?;
+                Ok(make_copy_modify(copies, modify?, ret?, self.copy_namespaces.0, at))
             }
             AstKind::TransformWith => {
-                self.compile(&ast.children[0])?;
-                if let Some(update) = ast.children.get(1) {
-                    let kept = self.updating.take();
-                    self.compile(update)?;
-                    self.took_update();
-                    self.updating = kept;
-                }
+                let source = self.compile(&ast.children[0])?;
+                let update = match ast.children.get(1) {
+                    Some(update) => {
+                        let kept = self.updating.take();
+                        let update = self.compile(update)?;
+                        self.took_update();
+                        self.updating = kept;
+                        Some(update)
+                    }
+                    None => None,
+                };
+                Ok(make_transform_with(source, update, self.copy_namespaces.0, at))
             }
             AstKind::InvokeUpdating => {
                 let function = self.compile(&ast.children[0])?;
@@ -481,7 +487,7 @@ impl Compiler<'_> {
                     return Err(static_error("XPST0003", "invoke updating takes no argument placeholder", ast));
                 };
                 self.updating.get_or_insert(at);
-                return Ok(make_invoke_updating(function, args, at));
+                Ok(make_invoke_updating(function, args, at))
             }
             _ => {
                 let mut operands = Vec::with_capacity(2);
@@ -491,7 +497,7 @@ impl Compiler<'_> {
                 self.updating.get_or_insert(at);
                 let second = (operands.len() > 1).then(|| operands.pop()).flatten();
                 let (first, modes) = (operands.pop().expect("an update expression has an operand"), self.copy_namespaces);
-                return Ok(match (ast.kind, second) {
+                Ok(match (ast.kind, second) {
                     (AstKind::Insert, Some(target)) => {
                         let place = match ast.text.as_str() {
                             "first" => Where::First,
@@ -505,10 +511,8 @@ impl Compiler<'_> {
                     (AstKind::Replace, Some(source)) => make_replace(!ast.text.is_empty(), first, source, modes, at),
                     (AstKind::Rename, Some(name)) => make_rename(first, NameSpec::Computed(name, self.namespaces.clone()), at),
                     _ => make_delete(first, at),
-                });
+                })
             }
         }
-        let what = if ast.kind == AstKind::CopyModify { "copy ... modify is" } else { "transform with is" };
-        Ok(make_raise(XPathError::new("KXNI0001", format!("{what} not implemented yet")), at))
     }
 }

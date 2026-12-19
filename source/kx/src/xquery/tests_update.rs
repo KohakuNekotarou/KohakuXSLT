@@ -36,8 +36,6 @@ fn updating_expressions_stand_where_the_table_lets_them() {
         "insert node <b/> into <a/>",
         "replace value of node <a/> with 'x'",
         "rename node <a/> as 'b'",
-        "copy $c := <a/> modify delete node $c return $c",
-        "<a/> transform with { delete node b }",
     ] {
         assert_eq!(q(query), MADE, "{query}");
     }
@@ -71,8 +69,8 @@ fn updating_expressions_stand_nowhere_else() {
 #[test]
 fn modify_keeps_its_updates() {
     // copy ... modify and transform with are simple: they may stand where an updating expression may not.
-    assert_eq!(q("let $x := copy $c := <a/> modify delete node $c return $c return 1"), MADE);
-    assert_eq!(q("let $x := <a/> transform with { delete node b } return 1"), MADE);
+    assert_eq!(q("let $x := copy $c := <a><b/></a> modify delete node $c/b return $c return count($x/b)"), "integer 0");
+    assert_eq!(q("let $x := <a><b/></a> transform with { delete node b } return count($x/b)"), "integer 0");
     // The copies are bound in modify and return only.
     assert_eq!(q("copy $c := <a/> modify () return $c, $c"), "XPST0008");
 }
@@ -213,4 +211,92 @@ fn try_keeps_the_updates_only_of_a_body_that_succeeds() {
     );
     // The updates made before try stay.
     assert_eq!(pending(&format!("{r}(delete node $r/a, try {{ error() }} catch * {{ () }})")), "delete element a");
+}
+
+/// The XML copy ... modify gives (U5), or the code of the error it raises.
+fn copied(copy: &str, modify: &str) -> String {
+    let out = q(&format!("serialize(copy $c := {copy} modify ({modify}) return $c)"));
+    out.strip_prefix("string \"").and_then(|s| s.strip_suffix('"')).map_or(out.clone(), str::to_owned)
+}
+
+#[test]
+fn copy_modify_applies_each_kind_of_update() {
+    let r = "<r><a x='1'/>t<!--c--><?p v?></r>";
+    let cases = [
+        ("insert node <b/> into $c/a", "<r><a x=\"1\"><b/></a>t<!--c--><?p v?></r>"),
+        ("insert node <b/> as first into $c", "<r><b/><a x=\"1\"/>t<!--c--><?p v?></r>"),
+        ("insert node <b/> as last into $c", "<r><a x=\"1\"/>t<!--c--><?p v?><b/></r>"),
+        ("insert node <b/> before $c/a, insert node 'u' after $c/a", "<r><b/><a x=\"1\"/>ut<!--c--><?p v?></r>"),
+        ("insert node attribute y {2} into $c/a", "<r><a x=\"1\" y=\"2\"/>t<!--c--><?p v?></r>"),
+        ("delete node $c/a, delete node $c/comment()", "<r>t<?p v?></r>"),
+        ("delete node $c/a/@x", "<r><a/>t<!--c--><?p v?></r>"),
+        ("replace node $c/a with (<b/>, <d/>)", "<r><b/><d/>t<!--c--><?p v?></r>"),
+        ("replace node $c/a/@x with attribute z {3}", "<r><a z=\"3\"/>t<!--c--><?p v?></r>"),
+        ("replace value of node $c/a/@x with 'v'", "<r><a x=\"v\"/>t<!--c--><?p v?></r>"),
+        ("replace value of node $c/text() with 'u'", "<r><a x=\"1\"/>u<!--c--><?p v?></r>"),
+        ("replace value of node $c/comment() with 'd'", "<r><a x=\"1\"/>t<!--d--><?p v?></r>"),
+        ("replace value of node $c/processing-instruction() with 'w'", "<r><a x=\"1\"/>t<!--c--><?p w?></r>"),
+        ("replace value of node $c with 'e'", "<r>e</r>"),
+        ("rename node $c/a as 'b', rename node $c/a/@x as 'y'", "<r><b y=\"1\"/>t<!--c--><?p v?></r>"),
+        ("rename node $c/processing-instruction() as 'q'", "<r><a x=\"1\"/>t<!--c--><?q v?></r>"),
+        ("rename node $c as QName('http://e', 'p:s')", "<p:s xmlns:p=\"http://e\"><a x=\"1\"/>t<!--c--><?p v?></p:s>"),
+        ("()", "<r><a x=\"1\"/>t<!--c--><?p v?></r>"),
+    ];
+    for (modify, xml) in cases {
+        assert_eq!(copied(r, modify), xml, "{modify}");
+    }
+}
+
+#[test]
+fn the_steps_come_in_their_order() {
+    // Into after the children, before as last; a deleted or replaced node takes what is made inside it away.
+    assert_eq!(copied("<r><a/></r>", "insert node <l/> as last into $c, insert node <i/> into $c, insert node <f/> as first into $c"), "<r><f/><a/><i/><l/></r>");
+    assert_eq!(copied("<r><a/></r>", "insert node <b/> into $c/a, delete node $c/a"), "<r/>");
+    assert_eq!(copied("<r><a/></r>", "rename node $c/a as 'z', replace node $c/a with <b/>"), "<r><b/></r>");
+    // replace element content takes the place of every other change of the children; before and after stay.
+    assert_eq!(copied("<r><a><b/></a></r>", "insert node <i/> into $c/a, replace value of node $c/a with 'v', insert node <x/> after $c/a"), "<r><a>v</a><x/></r>");
+    // Text made adjacent is one text node; empty text is none.
+    assert_eq!(q("count((copy $c := <r>a<b/>c</r> modify delete node $c/b return $c)/node())"), "integer 1");
+    assert_eq!(copied("<r>a<b/></r>", "replace value of node $c/text() with ''"), "<r><b/></r>");
+}
+
+#[test]
+fn copy_modify_checks_what_it_is_given() {
+    assert_eq!(copied("(<a/>, <b/>)", "()"), "XUTY0013");
+    assert_eq!(copied("1", "()"), "XUTY0013");
+    assert_eq!(q("let $n := <a><b/></a> return copy $c := $n modify delete node $n/b return $c"), "XUDY0014");
+    assert_eq!(q("copy $c := <a/> modify put($c, 'http://e/x') return $c"), "XUDY0037");
+    assert_eq!(copied("<r><a/></r>", "rename node $c/a as 'b', rename node $c/a as 'c'"), "XUDY0015");
+    assert_eq!(copied("<r a='1'/>", "insert node attribute a {2} into $c"), "XUDY0021");
+    assert_eq!(copied("<r a='1' b='2'/>", "rename node $c/@a as 'b'"), "XUDY0021");
+    // The root cannot go: delete adds nothing, replace and insert beside it have no parent.
+    assert_eq!(copied("<r/>", "delete node $c"), "<r/>");
+    assert_eq!(copied("<r/>", "replace node $c with <s/>"), "XUDY0009");
+}
+
+#[test]
+fn copies_are_new_and_the_original_stays() {
+    assert_eq!(q("let $n := <a><b/></a> return (copy $c := $n modify delete node $c/b return ($c is $n, count($n/b), count($c/b)))"), "boolean false, integer 1, integer 0");
+    // Two copies at once, and a copy of a document node.
+    assert_eq!(q("serialize(copy $x := <a/>, $y := <b/> modify (rename node $x as 'c', insert node $x into $y) return ($x, $y))"), "string \"<c/><b><a/></b>\"");
+    assert_eq!(q("serialize(copy $d := document { <a/> } modify insert node <b/> into $d/a return $d)"), "string \"<a><b/></a>\"");
+    // A parentless attribute is renamed and given a new value.
+    assert_eq!(q("copy $a := attribute x {1} modify (rename node $a as 'y', replace value of node $a with 2) return ($a, name($a))"), "attribute y=\"2\", string \"y\"");
+    // The return clause may update what is outside.
+    assert_eq!(pending("let $r := <r><a/></r> return copy $c := <x/> modify () return delete node $r/a"), "delete element a");
+}
+
+#[test]
+fn nested_copies_apply_their_own_updates() {
+    let query = "copy $o := <o><i/></o> modify (insert node (copy $n := <n/> modify insert node <m/> into $n return $n) into $o/i) return $o";
+    assert_eq!(q(&format!("serialize({query})")), "string \"<o><i><n><m/></n></i></o>\"");
+}
+
+#[test]
+fn transform_with_is_a_copy_of_one_node_modified() {
+    assert_eq!(q("serialize(<r><a/></r> transform with { delete node a })"), "string \"<r/>\"");
+    assert_eq!(q("serialize(<r x='1'/> transform with { replace value of node @x with 2 })"), "string \"<r x=\"2\"/>\"");
+    assert_eq!(q("serialize(<r/> transform with {})"), "string \"<r/>\"");
+    assert_eq!(q("(<a/>, <b/>) transform with { () }"), "XUTY0013");
+    assert_eq!(q("let $n := <r><a/></r> return $n transform with { delete node $n/a }"), "XUDY0014");
 }

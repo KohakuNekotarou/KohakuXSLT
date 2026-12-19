@@ -64,6 +64,7 @@ pub fn parse_xquery(text: &str) -> Result<Module, XPathError> {
     crate::xpath::parser::parse_xquery_module(&text)
 }
 
+pub(crate) mod apply;
 pub(crate) mod constructors;
 pub(crate) mod expressions;
 pub(crate) mod flwor;
