@@ -412,22 +412,32 @@ fn json_children(call: &mut CallContext<'_>, doc: &Arc<Document>, element: u32) 
     Ok(children)
 }
 
-/// What xml-to-json still has to do: an element to write (and what holds it), or text to write.
+/// What xml-to-json still has to do: an element to write (what holds it, how deep it is), the comma between two
+/// members, or the end of a map or an array (its bracket, how deep it is, whether it has members).
 enum JsonWork {
-    Value(u32, Within),
-    Text(&'static str),
+    Value(u32, Within, usize),
+    Comma,
+    Close(&'static str, usize, bool),
 }
 
 /// fn:xml-to-json: an element (or a document node holding one element and no text) of the XML representation of
-/// JSON written as JSON text - no white space (indent is allowed to add none). The tree is walked with a stack of
-/// its own. FOJS0006 for what the schema of C.2 does not allow, FOJS0007 for an invalid escape.
+/// JSON written as JSON text - no white space, or with indent each member on a line of its own, two spaces deeper
+/// than what holds it, and a space after a key. The tree is walked with a stack of its own. FOJS0006 for what the
+/// schema of C.2 does not allow, FOJS0007 for an invalid escape.
 fn xml_to_json(call: &mut CallContext<'_>, a: &Args) -> R {
     let Some(node) = node_of(&a[0]).cloned() else {
         return Ok(Sequence::new());
     };
-    if let Some(arg) = a.get(1) {
-        boolean_option(options_map(arg)?, "indent")?;
-    }
+    let indent = match a.get(1) {
+        Some(arg) => boolean_option(options_map(arg)?, "indent")?.unwrap_or(false),
+        None => false,
+    };
+    let line = |out: &mut String, depth: usize| {
+        if indent {
+            out.push('\n');
+            out.extend(std::iter::repeat_n("  ", depth));
+        }
+    };
     let doc = node.doc.clone();
     let top = match node.kind() {
         NodeKind::Element => node.index,
@@ -441,16 +451,26 @@ fn xml_to_json(call: &mut CallContext<'_>, a: &Args) -> R {
         _ => return Err(not_json("xml-to-json takes an element or a document node")),
     };
     let mut out = String::new();
-    let mut work = vec![JsonWork::Value(top, Within::Top)];
+    let mut work = vec![JsonWork::Value(top, Within::Top, 0)];
     while let Some(next) = work.pop() {
         call.dynamic.tick()?;
-        let (element, within) = match next {
-            JsonWork::Text(text) => {
-                out.push_str(text);
+        let (element, within, depth) = match next {
+            JsonWork::Comma => {
+                out.push(',');
                 continue;
             }
-            JsonWork::Value(element, within) => (element, within),
+            JsonWork::Close(close, depth, members) => {
+                if members {
+                    line(&mut out, depth);
+                }
+                out.push_str(close);
+                continue;
+            }
+            JsonWork::Value(element, within, depth) => (element, within, depth),
         };
+        if within != Within::Top {
+            line(&mut out, depth);
+        }
         let kind = json_kind(&doc, element)?;
         let (key, escaped_key, escaped) = json_attributes(&doc, element, kind, within)?;
         if within == Within::Map
@@ -458,7 +478,7 @@ fn xml_to_json(call: &mut CallContext<'_>, a: &Args) -> R {
         {
             out.push('"');
             write_string(&mut out, key, escaped_key).map_err(invalid_escape)?;
-            out.push_str("\":");
+            out.push_str(if indent { "\": " } else { "\":" });
         }
         let JsonChildren { elements: children, text, non_space_text } = json_children(call, &doc, element)?;
         let value = || NodeRef::node(&doc, element).string_value();
@@ -480,11 +500,11 @@ fn xml_to_json(call: &mut CallContext<'_>, a: &Args) -> R {
                 }
                 let (open, close) = if kind == JsonKind::Map { ("{", "}") } else { ("[", "]") };
                 out.push_str(open);
-                work.push(JsonWork::Text(close));
+                work.push(JsonWork::Close(close, depth, !children.is_empty()));
                 for (i, &child) in children.iter().enumerate().rev() {
-                    work.push(JsonWork::Value(child, child_within));
+                    work.push(JsonWork::Value(child, child_within, depth + 1));
                     if i > 0 {
-                        work.push(JsonWork::Text(","));
+                        work.push(JsonWork::Comma);
                     }
                 }
             }

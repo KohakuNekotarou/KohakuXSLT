@@ -223,7 +223,8 @@ fn xml_to_json_values() {
     on(r#"<array xmlns="FN"><number>1</number><string>is</string><boolean>1</boolean></array>"#, &[
         ("xml-to-json(/*)", r#"string "[1,"is",true]""#),
         ("xml-to-json(/)", r#"string "[1,"is",true]""#),
-        ("xml-to-json(/*, map{'indent':true()})", r#"string "[1,"is",true]""#),
+        ("xml-to-json(/*, map{'indent':true()})", "string \"[\n  1,\n  \"is\",\n  true\n]\""),
+        ("xml-to-json(/*, map{'indent':false()})", r#"string "[1,"is",true]""#),
         ("xml-to-json(/*, map{'indent':'yes'})", "XPTY0004"),
     ]);
     on(r#"<map xmlns="FN"><number key="Sunday">1</number><number key="Monday">2</number></map>"#, &[("xml-to-json(/*)", r#"string "{"Sunday":1,"Monday":2}""#)]);
@@ -242,6 +243,7 @@ fn xml_to_json_values() {
         (r#"xml-to-json(json-to-xml('{"A":true}'))"#, r#"string "{"A":true}""#),
         (r#"xml-to-json(json-to-xml('{"a":[1,{"b":null}],"c":"%u0041"}'))"#, r#"string "{"a":[1,{"b":null}],"c":"A"}""#),
         ("xml-to-json(())", "()"),
+        (r#"xml-to-json(json-to-xml('{"a":[1,{}],"b":{}}'), map{'indent':true()})"#, "string \"{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": {}\n}\""),
     ]);
     on(r#"<number xmlns="FN"> 1e10 </number>"#, &[("xml-to-json(/*)", r#"string "1.0E10""#)]);
     on(r#"<number xmlns="FN">-0</number>"#, &[("xml-to-json(/*)", r#"string "-0""#)]);
