@@ -17,7 +17,7 @@ pub(crate) fn call_function(index: usize, call: &mut crate::xpath::functions::Ca
         return Err(XPathError::new("XTDE0041", "a stylesheet function is called outside a transformation of its stylesheet"));
     };
     let transformer = &state.transformer;
-    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
+    let mut ctx = Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), passing: Arc::new(Vec::new()), state: state.clone(), breaking: false };
     transformer.call_function_in(index, args.iter_mut().map(std::mem::take).collect(), &mut ctx)
 }
 
@@ -218,7 +218,7 @@ fn call_key(args: &[Sequence]) -> Option<Vec<String>> {
         for item in arg {
             key.push(match item {
                 Item::Node(n) => {
-                    let (a, b, c) = crate::xpath::expr_path::node_key(n);
+                    let (a, b, c) = crate::xpath::expr_path::tree_node_key(n);
                     format!("n{a}:{b}:{c}")
                 }
                 // A QName (and a NOTATION) by its namespace and local name: its string value has the prefix only.

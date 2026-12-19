@@ -55,6 +55,9 @@ fn copies_of_a_path_are_processed_one_by_one() {
     // Relative, with a wildcard, and with fn:.
     let body = "<xsl:for-each select='fn:copy-of(*/sec)' xmlns:fn='http://www.w3.org/2005/xpath-functions'><xsl:value-of select='position(), @n, count(item)'/>;</xsl:for-each>";
     assert_eq!(both("", "", body, DOC), ("1 1 2;2 2 1;".to_owned(), true));
+    // A named template that asks for no last().
+    let body = "<xsl:for-each select='copy-of(//item)'><xsl:call-template name='t'/></xsl:for-each>";
+    assert_eq!(both("<xsl:template name='t'><xsl:value-of select='position(), @id'/>;</xsl:template>", "", body, DOC), ("1 i1;2 i2;3 i3;".to_owned(), true));
     // Nothing selected: nothing out.
     assert_eq!(both("", "", "<xsl:for-each select='copy-of(/doc/none)'>x</xsl:for-each>", DOC), (String::new(), true));
 }
@@ -86,9 +89,9 @@ fn names_are_those_of_the_select() {
 #[test]
 fn other_shapes_are_read_whole() {
     let each = |select: &str| format!("<xsl:for-each select='{select}'><xsl:value-of select='@id'/>;</xsl:for-each>");
-    // last() in the body, or a named template that could ask for it.
+    // last() in the body, or a named template that asks for it.
     assert!(!both("", "", "<xsl:for-each select='copy-of(//item)'><xsl:value-of select='last()'/></xsl:for-each>", DOC).1);
-    assert!(!both("<xsl:template name='t'/>", "", "<xsl:for-each select='copy-of(//item)'><xsl:call-template name='t'/></xsl:for-each>", DOC).1);
+    assert!(!both("<xsl:template name='t'><xsl:value-of select='last()'/></xsl:template>", "", "<xsl:for-each select='copy-of(//item)'><xsl:call-template name='t'/></xsl:for-each>", DOC).1);
     // A predicate, an attribute step, another function, a sort, more than the for-each.
     for select in ["copy-of(//item[1])", "copy-of(//item/@id)", "data(//item)"] {
         assert!(!both("", "", &each(select), DOC).1, "{select}");

@@ -17,7 +17,7 @@ use crate::core::xmlchars;
 use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
 use crate::xdm::deep_equal::atomic_equal;
 use crate::xdm::item::{Atomic, Item, QNameValue, Sequence};
-use crate::xpath::expr_path::node_key;
+use crate::xpath::expr_path::tree_node_key;
 
 /// A key (section 20.2.1): the xsl:key declarations of one name.
 pub(crate) struct KeyDef {
@@ -163,7 +163,7 @@ impl Transformer {
     /// Key k's index of the tree whose root is root, made on first use; XTDE0640 when making it needs it (a key whose
     /// pattern or key specifier calls key() on itself).
     pub(super) fn key_index(&self, k: usize, root: &NodeRef, ctx: &mut Ctx<'_>) -> Result<Arc<KeyIndex>, XPathError> {
-        let id = (k, node_key(root));
+        let id = (k, tree_node_key(root));
         if let Some(index) = ctx.state.begin_key(id)? {
             return Ok(index);
         }

@@ -126,7 +126,12 @@ impl Transformer {
                 Fed::Whole { source, items } => Feed { source, whole: items.into_iter(), stream: None, pending: VecDeque::new(), head: None, previous: None },
                 Fed::Stream { source, absolute, bytes } => {
                     let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), options).map_err(|e| XPathError::new("FODC0002", format!("cannot read {absolute}: {}", e.describe())))?;
-                    Feed { source, whole: Vec::new().into_iter(), stream: Some((StreamCursor::new(pull), absolute)), pending: VecDeque::new(), head: None, previous: None }
+                    let mut cursor = StreamCursor::new(pull);
+                    if self.stylesheet.looks_ahead {
+                        cursor.look_ahead();
+                        cursor.strip_with(ctx.dc.document_filter());
+                    }
+                    Feed { source, whole: Vec::new().into_iter(), stream: Some((cursor, absolute)), pending: VecDeque::new(), head: None, previous: None }
                 }
             });
         }

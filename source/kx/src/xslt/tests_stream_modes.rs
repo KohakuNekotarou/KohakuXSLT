@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::source_document::STREAM_APPLIES;
+use super::source_document::{CUTS, STREAM_APPLIES};
 use super::test_helpers::{XSL, run_xsl_dc};
 use crate::xml::{EntityResolver, Fetched};
 
@@ -62,6 +62,11 @@ fn shells_wrap_the_children_as_they_are_read() {
     let root = format!("{rules}<xsl:template match='/'><out><xsl:apply-templates/><end/></out></xsl:template>");
     assert_eq!(both(&root, "<xsl:apply-templates select='.'/>", DOC), (format!("<out>{expected}<end/></out>"), true));
     assert_eq!(both(rules, "<xsl:apply-templates select='.'/>", DOC), (expected.to_owned(), true));
+    // The same written otherwise.
+    for apply in ["<xsl:apply-templates select='node()'/>", "<xsl:apply-templates select=' child::node( ) '/>", "<xsl:apply-templates select='/'/>", "<xsl:apply-templates select='self::node()'/>"] {
+        assert_eq!(both(rules, apply, DOC), (expected.to_owned(), true), "{apply}");
+    }
+    assert_eq!(both(&root, "<xsl:apply-templates select='/'/>", DOC), (format!("<out>{expected}<end/></out>"), true));
 }
 
 #[test]
@@ -116,6 +121,48 @@ fn other_stylesheets_are_read_whole() {
     }
     // Templates that only look at the node, its subtree and its ancestors' attributes are fine.
     assert!(streams("<xsl:template match='sec[@n = \"2\"]'><xsl:copy-of select='.'/><xsl:value-of select='count(.//*), name(..)'/></xsl:template>"));
+}
+
+#[test]
+fn rules_of_modes_that_are_not_reached_do_not_stop_a_stream() {
+    let apply = "<xsl:apply-templates mode='s'/>";
+    // Rules of modes never applied from here, however they look (the default mode's included).
+    let others = "<xsl:template match='item' mode='s'>[<xsl:value-of select='@id'/>]</xsl:template>\
+        <xsl:template match='item[1]' mode='u'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>\
+        <xsl:template match='/'><xsl:value-of select='count(//item)'/></xsl:template>";
+    assert_eq!(both(others, apply, DOC), ("[i1][i2][i3]".to_owned(), true));
+    // A mode that a rule applied here applies in turn, by name or as the default mode: its rules may meet a cut.
+    let fine = "<xsl:template match='sec' mode='s'><xsl:apply-templates mode='u'/></xsl:template><xsl:template match='item' mode='u'><xsl:value-of select='@id'/></xsl:template>";
+    assert_eq!(both(fine, apply, DOC), ("i1i2i3".to_owned(), true));
+    for reached in [
+        "<xsl:template match='sec' mode='s'><xsl:apply-templates mode='u'/></xsl:template><xsl:template match='item[1]' mode='u'>first</xsl:template>",
+        "<xsl:template match='sec' mode='s'><b><xsl:apply-templates select='item'/></b></xsl:template><xsl:template match='item[last()]'>last</xsl:template>",
+        "<xsl:template match='sec' mode='s'><xsl:apply-templates mode='u'/></xsl:template><xsl:template match='item' mode='u'><xsl:apply-templates select='.' mode='v'/></xsl:template>\
+            <xsl:template match='item' mode='v'><xsl:value-of select='count(preceding-sibling::*)'/></xsl:template>",
+    ] {
+        assert!(!both(reached, apply, DOC).1, "{reached}");
+    }
+}
+
+#[test]
+fn rules_that_filter_the_item_by_its_kind_are_motionless() {
+    let apply = "<xsl:apply-templates mode='s'/>";
+    let xs = "xmlns:xs='http://www.w3.org/2001/XMLSchema'";
+    // ".[p]" with an instance-of test of the item's kind or name, as a path's predicate may be.
+    let rules = format!(
+        "<xsl:template match='.[. instance of element(item)]' mode='s'>[<xsl:value-of select='@id'/>]</xsl:template>\
+        <xsl:template match='.[. instance of xs:integer]' mode='s' {xs}>#</xsl:template>"
+    );
+    assert_eq!(both(&rules, apply, DOC), ("[i1][i2][i3]".to_owned(), true));
+    // A test of what is under the node, a position or a value is no such test.
+    for under in [
+        "<xsl:template match='.[. instance of document-node(element(doc))]' mode='s'>d</xsl:template>".to_owned(),
+        "<xsl:template match='.[1]' mode='s'>f</xsl:template>".to_owned(),
+        "<xsl:template match='.[. instance of element(item) and . = \"one\"]' mode='s'>o</xsl:template>".to_owned(),
+        format!("<xsl:template match='.[. instance of xs:integer]' mode='s' {xs}><xsl:value-of select='count(../*)'/></xsl:template>"),
+    ] {
+        assert!(!both(&under, apply, DOC).1, "{under}");
+    }
 }
 
 #[test]
@@ -178,6 +225,174 @@ fn the_content_may_apply_templates_to_a_path_of_children() {
 }
 
 #[test]
+fn what_templates_are_applied_to_may_be_chosen_by_the_document_node_alone() {
+    let rules = format!("{ITEMS}<xsl:template match='item' mode='m'><xsl:value-of select='@id'/></xsl:template>");
+    let items = "<i p=\"1\" sec=\"1\">one</i><i p=\"2\" sec=\"1\">two</i><i p=\"3\" sec=\"2\"/>";
+    for (content, expected) in [
+        // xslt30-test si-choose-001 to 005.
+        ("<out><xsl:choose><xsl:when test='current-date() lt current-date()'><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item'/></xsl:otherwise></xsl:choose></out>".to_owned(), format!("<out>{items}</out>")),
+        ("<xsl:choose><xsl:when test='1 = 1'><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item'/></xsl:otherwise></xsl:choose>".to_owned(), "i1i2i3".to_owned()),
+        ("<in/><xsl:if test='true()'><b><xsl:apply-templates select='doc/sec/item' mode='m'/></b></xsl:if><in/>".to_owned(), "<in/><b>i1i2i3</b><in/>".to_owned()),
+        // A branch decided by the document node alone, or none taken.
+        ("<xsl:choose><xsl:when test='1 = 2'><none/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:otherwise></xsl:choose>".to_owned(), "i1i2i3".to_owned()),
+        ("<xsl:choose><xsl:when test='1 = 1'><xsl:value-of select='name()'/>none</xsl:when><xsl:otherwise><xsl:apply-templates/></xsl:otherwise></xsl:choose>".to_owned(), "none".to_owned()),
+        ("<xsl:if test='false()'><xsl:apply-templates/></xsl:if><end/>".to_owned(), "<end/>".to_owned()),
+        // The test may look at the document node.
+        ("<xsl:choose><xsl:when test='not(name())'><xsl:apply-templates select='doc/sec/item' mode='m'/></xsl:when><xsl:otherwise>no</xsl:otherwise></xsl:choose>".to_owned(), "i1i2i3".to_owned()),
+    ] {
+        assert_eq!(both(&rules, &content, DOC), (expected, true), "{content}");
+    }
+    for content in [
+        // The branches apply templates to different nodes, or a test looks below the document node.
+        "<xsl:choose><xsl:when test='1 = 1'><xsl:apply-templates/></xsl:when><xsl:otherwise><xsl:apply-templates select='doc/sec/item'/></xsl:otherwise></xsl:choose>",
+        "<xsl:if test='doc/@a = 1'><xsl:apply-templates/></xsl:if>",
+        "<xsl:choose><xsl:when test='exists(doc)'><xsl:apply-templates/></xsl:when></xsl:choose>",
+        // Two holes in a branch, or one beside the xsl:choose.
+        "<xsl:if test='true()'><xsl:apply-templates/><xsl:apply-templates/></xsl:if>",
+        "<xsl:if test='true()'><xsl:apply-templates/></xsl:if><xsl:apply-templates/>",
+    ] {
+        assert!(!both(&rules, content, DOC).1, "{content}");
+    }
+}
+
+#[test]
+fn the_content_may_pass_tunnel_parameters_that_hold_no_node_of_the_document() {
+    // xslt30-test si-apply-templates-005: they reach templates at every depth, through the built-in rules too.
+    let rules = "<xsl:mode name='t' streamable='yes'/>
+        <xsl:template match='sec' mode='t'><xsl:param name='a' tunnel='yes'/><xsl:param name='c' tunnel='yes'/>(<xsl:value-of select='@n, $a, $c'/><xsl:apply-templates mode='t'><xsl:with-param name='c' select='string(@n)' tunnel='yes'/></xsl:apply-templates>)</xsl:template>
+        <xsl:template match='item' mode='t'><xsl:param name='a' tunnel='yes'/><xsl:param name='b' tunnel='yes'/><xsl:param name='c' tunnel='yes'/>[<xsl:value-of select='@id, $a, $b, $c'/>]</xsl:template>";
+    for (content, expected) in [
+        ("<xsl:apply-templates mode='t'><xsl:with-param name='a' select='concat(\"x\", 1 + 1)' tunnel='yes'/><xsl:with-param name='b' tunnel='yes'><t n='1'/></xsl:with-param><xsl:with-param name='c' select='()' tunnel='yes'/></xsl:apply-templates>", "(1 x2[i1 x2  1][i2 x2  1])(2 x2[i3 x2  2])"),
+        ("<out><xsl:apply-templates select='doc/sec' mode='t'><xsl:with-param name='a' select='name()' tunnel='yes'/></xsl:apply-templates></out>", "<out>(1  [i1   1][i2   1])(2  [i3   2])</out>"),
+    ] {
+        assert_eq!(both(rules, content, DOC), (expected.to_owned(), true), "{content}");
+    }
+    for content in [
+        // The document node itself, a copy of what is below it.
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='.' tunnel='yes'/></xsl:apply-templates>",
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='copy-of(doc/sec)' tunnel='yes'/></xsl:apply-templates>",
+        "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='count(//item)' tunnel='yes'/></xsl:apply-templates>",
+    ] {
+        assert!(!both(rules, content, DOC).1, "{content}");
+    }
+}
+
+#[test]
+fn the_content_may_pass_parameters_by_name_to_what_it_applies_to() {
+    // xslt30-test streamable-063: they reach the templates applied to what the content applies to, through the
+    // built-in rules too, and no further.
+    let rules = "<xsl:mode name='t' streamable='yes'/>
+        <xsl:template match='sec' mode='t'><xsl:param name='a' select='\"-\"'/>(<xsl:value-of select='@n, $a'/><xsl:apply-templates mode='t'/>)</xsl:template>
+        <xsl:template match='item' mode='t'><xsl:param name='a' select='\"-\"'/><xsl:param name='b' select='\"-\"' tunnel='yes'/>[<xsl:value-of select='@id, $a, $b'/>]</xsl:template>
+        <xsl:template match='other' mode='t'><xsl:param name='a' select='\"-\"'/>{<xsl:value-of select='$a'/>}</xsl:template>";
+    let by = "(1 x[i1 - -][i2 - -]){x}(2 x[i3 - -])";
+    for (content, expected) in [
+        ("<xsl:apply-templates mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>", by.to_owned()),
+        ("<xsl:apply-templates select='.' mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>", by.to_owned()),
+        ("<out><xsl:apply-templates select='doc/sec' mode='t'><xsl:with-param name='a' select='name()'/><xsl:with-param name='b' select='1' tunnel='yes'/></xsl:apply-templates></out>", "<out>(1 [i1 - 1][i2 - 1])(2 [i3 - 1])</out>".to_owned()),
+    ] {
+        assert_eq!(both(rules, content, DOC), (expected, true), "{content}");
+    }
+    // A rule whose own xsl:apply-templates passes one is given its node whole.
+    let passing = format!("{rules}<xsl:template match='doc' mode='t'><xsl:param name='a'/><xsl:apply-templates mode='t'><xsl:with-param name='a' select='concat($a, @a)'/></xsl:apply-templates></xsl:template>");
+    let content = "<xsl:apply-templates mode='t'><xsl:with-param name='a' select='\"x\"'/></xsl:apply-templates>";
+    assert_eq!(both(&passing, content, DOC), ("(1 x1[i1 - -][i2 - -]){x1}(2 x1[i3 - -])".to_owned(), true));
+}
+
+#[test]
+fn the_built_in_deep_copy_rule_copies_as_the_document_is_read() {
+    let doc = "<doc xmlns:p='urn:p' a='1'><!--c--><sec n='1'>\n  <item id='i1' p:x='y'>one<?pi data?></item>\n  <item id='i2'><b>two</b> <q:c xmlns:q='urn:q'/></item></sec><other/><sec n='2'><item id='i3'/></sec></doc>";
+    let rules = "<xsl:mode on-no-match='deep-copy'/><xsl:template match='doc'><top>[<xsl:apply-templates/>]</top></xsl:template>";
+    let before = CUTS.with(|n| n.get());
+    let expected = "<top>[<!--c--><sec xmlns:p=\"urn:p\" n=\"1\">\n  <item id=\"i1\" p:x=\"y\">one<?pi data?></item>\n  <item id=\"i2\"><b>two</b> <q:c xmlns:q=\"urn:q\"/></item></sec><other xmlns:p=\"urn:p\"/><sec xmlns:p=\"urn:p\" n=\"2\"><item id=\"i3\"/></sec>]</top>";
+    assert_eq!(both(rules, AT, doc), (expected.to_owned(), true));
+    // Stripped whitespace is not copied; nothing was cut from the stream.
+    let stripped = format!("<xsl:strip-space elements='*'/>{rules}");
+    assert_eq!(both(&stripped, AT, doc), (expected.replace("\n  ", "").replace("</b> <", "</b><"), true));
+    assert_eq!(CUTS.with(|n| n.get()), before);
+}
+
+#[test]
+fn the_content_may_copy_the_children_as_they_are_read() {
+    let doc = "<!--c--><doc xmlns:p='urn:p' a='1'><sec n='1'>\n  <item p:x='y'>one<?pi data?></item>\n  <item><b>two</b> <q:c xmlns:q='urn:q'/></item></sec></doc><?end?>";
+    let copied = "<!--c--><doc xmlns:p=\"urn:p\" a=\"1\"><sec n=\"1\">\n  <item p:x=\"y\">one<?pi data?></item>\n  <item><b>two</b> <q:c xmlns:q=\"urn:q\"/></item></sec></doc><?end?>";
+    let before = CUTS.with(|n| n.get());
+    for (content, expected) in [
+        ("<w><xsl:copy-of select='child::node()'/></w>", format!("<w>{copied}</w>")),
+        ("<head/><xsl:element name='w'><xsl:copy-of select=' node( ) ' copy-namespaces='yes'/></xsl:element><tail/>", format!("<head/><w>{copied}</w><tail/>")),
+        ("<xsl:choose><xsl:when test='false()'/><xsl:otherwise><w><xsl:copy-of select='node()'/></w></xsl:otherwise></xsl:choose>", format!("<w>{copied}</w>")),
+    ] {
+        assert_eq!(both("", content, doc), (expected, true), "{content}");
+    }
+    let stripped = copied.replace("\n  ", "").replace("</b> <", "</b><");
+    assert_eq!(both("<xsl:strip-space elements='*'/>", "<w><xsl:copy-of select='node()'/></w>", doc), (format!("<w>{stripped}</w>"), true));
+    assert_eq!(CUTS.with(|n| n.get()), before);
+    // Not without namespaces, nor with the accumulators, nor the document node itself.
+    for content in ["<w><xsl:copy-of select='node()' copy-namespaces='no'/></w>", "<w><xsl:copy-of select='node()' copy-accumulators='yes'/></w>", "<w><xsl:copy-of select='.'/></w>", "<w><xsl:copy-of select='node()'/><xsl:copy-of select='node()'/></w>"] {
+        assert!(!both("", content, doc).1, "{content}");
+    }
+}
+
+#[test]
+fn a_copy_of_the_document_node_in_an_element_is_copied_as_it_is_read() {
+    let doc = "<!--c--><doc xmlns:p='urn:p' a='1'><sec n='1'><item p:x='y'>one<?pi data?></item></sec></doc>";
+    let copied = "<!--c--><doc xmlns:p=\"urn:p\" a=\"1\"><sec n=\"1\"><item p:x=\"y\">one<?pi data?></item></sec></doc>";
+    let in_out = |holder: &str, content: &str| {
+        let (start, end) = match holder {
+            "out" => ("<out>".to_owned(), "</out>".to_owned()),
+            other => (format!("<{other}>"), format!("</{}>", other.split(' ').next().unwrap_or(other))),
+        };
+        let (streamed, applies) = run("", &format!("{start}<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>{end}"), doc);
+        let (whole, none) = run("", &format!("{start}<xsl:source-document href='{D}'>{content}</xsl:source-document>{end}"), doc);
+        assert_eq!(none, 0);
+        assert_eq!(streamed, whole, "streamed and whole differ for {content}");
+        (streamed, applies == 1)
+    };
+    let before = CUTS.with(|n| n.get());
+    for content in [
+        "<head/><xsl:copy-of select='.'/><tail/>",
+        "<head/><xsl:copy><xsl:copy-of select='child::node()'/></xsl:copy><tail/>",
+        "<head/><xsl:document><xsl:copy-of select='node()'/></xsl:document><tail/>",
+    ] {
+        for holder in ["out", "xsl:element name='out'"] {
+            assert_eq!(in_out(holder, content), (format!("<out><head/>{copied}<tail/></out>"), true), "{holder} {content}");
+        }
+    }
+    assert_eq!(CUTS.with(|n| n.get()), before);
+    // Not where the document node could be kept as it is, nor where its copy could be given attributes or be validated.
+    assert!(!in_out("xsl:sequence", "<xsl:copy-of select='.'/>").1);
+    for content in [
+        "<xsl:copy-of select='.' copy-namespaces='no'/>",
+        "<xsl:copy><xsl:attribute name='a'/><xsl:copy-of select='node()'/></xsl:copy>",
+        "<xsl:copy validation='strip'><xsl:copy-of select='node()'/></xsl:copy>",
+        "<xsl:document validation='strip'><xsl:copy-of select='node()'/></xsl:document>",
+        "<w><xsl:copy><xsl:copy-of select='node()'/></xsl:copy></w>",
+    ] {
+        assert!(!in_out("out", content).1, "{content}");
+    }
+}
+
+#[test]
+fn template_rules_may_copy_the_children_as_they_are_read() {
+    let doc = "<doc xmlns:p='urn:p'><sec n='1'>\n  <item p:x='y'>one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n='2'/></doc>";
+    let before = CUTS.with(|n| n.get());
+    for (rules, expected) in [
+        (
+            "<xsl:template match='sec'><section n='{@n}'>[<xsl:copy-of select='node()'/>]</section></xsl:template>",
+            "<section n=\"1\">[\n  <item xmlns:p=\"urn:p\" p:x=\"y\">one<?pi data?></item>\n  <item xmlns:p=\"urn:p\"><b>two</b> <!--c--></item>]</section><section n=\"2\">[]</section>",
+        ),
+        (
+            "<xsl:template match='doc'><xsl:copy><xsl:copy-of select='child::node()'/></xsl:copy><end/></xsl:template>",
+            "<doc xmlns:p=\"urn:p\"><sec n=\"1\">\n  <item p:x=\"y\">one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n=\"2\"/></doc><end/>",
+        ),
+        ("<xsl:template match='/'><all><xsl:copy-of select='node()'/></all></xsl:template>", "<all><doc xmlns:p=\"urn:p\"><sec n=\"1\">\n  <item p:x=\"y\">one<?pi data?></item>\n  <item><b>two</b> <!--c--></item></sec><sec n=\"2\"/></doc></all>"),
+    ] {
+        assert_eq!(both(rules, "<xsl:apply-templates select='.'/>", doc), (expected.to_owned(), true), "{rules}");
+    }
+    assert_eq!(CUTS.with(|n| n.get()), before);
+}
+
+#[test]
 fn other_contents_are_read_whole() {
     for content in [
         // Looking below the document node beside the hole.
@@ -189,9 +404,8 @@ fn other_contents_are_read_whole() {
         "<xsl:apply-templates select='doc/sec/@n'/>",
         "<xsl:apply-templates select='doc/sec/text()'/>",
         "<xsl:apply-templates select='doc/..'/>",
-        // Two holes, parameters, a sort, xsl:copy of the document node.
+        // Two holes, a sort, xsl:copy of the document node.
         "<xsl:apply-templates/><xsl:apply-templates/>",
-        "<xsl:apply-templates select='doc/sec'><xsl:with-param name='p' select='1'/></xsl:apply-templates>",
         "<xsl:apply-templates select='doc/sec'><xsl:sort select='@n' order='descending'/></xsl:apply-templates>",
         "<xsl:copy><xsl:apply-templates/></xsl:copy>",
         // A hole whose output is weighed.
@@ -235,6 +449,25 @@ fn template_rules_may_call_functions_and_use_attribute_sets_that_stay_within_a_c
 }
 
 #[test]
+fn rules_may_hand_their_node_on_and_test_its_ancestors_in_their_patterns() {
+    let streams = |rules: &str| both(&format!("<xsl:mode on-no-match='shallow-copy'/>{rules}"), AT, DOC);
+    // xsl:next-match applies the mode's next rules to the same node; current() in a pattern is the node matched.
+    let next = "<xsl:template match='item' priority='2'><n><xsl:next-match/></n></xsl:template>
+        <xsl:template match='item[current()/../@n = \"2\"]' priority='1'><two><xsl:next-match/></two></xsl:template>";
+    assert_eq!(streams(next), ("<doc a=\"1\"><sec n=\"1\"><n><item id=\"i1\">one</item></n><n><item id=\"i2\"><b>two</b></item></n></sec><other/><sec n=\"2\"><n><two><item id=\"i3\"/></two></n></sec></doc>".to_owned(), true));
+    // A predicate of nodes asks whether there are any: of ancestors, the spine has them.
+    for (pattern, matched) in [("item[..[@n = current()/../@n]]", 3), ("b[ancestor::*[name() = name(current()/..)]]", 1), ("item[ancestor::doc[@a]]", 3), ("*[ancestor::*[2]]", 3)] {
+        let (out, streamed) = streams(&format!("<xsl:template match='{pattern}'><m/></xsl:template>"));
+        assert!(streamed, "{pattern}");
+        assert_eq!(out.matches("<m/>").count(), matched, "{pattern}: {out}");
+    }
+    // Not what is below the node or beside it.
+    for pattern in ["item[string(current()) = 'one']", "item[../other]", "sec[..[other]]", "item[current()/b]"] {
+        assert!(!streams(&format!("<xsl:template match=\"{pattern}\"><m/></xsl:template>")).1, "{pattern}");
+    }
+}
+
+#[test]
 fn rules_may_go_through_their_node_s_ancestors_and_attributes() {
     let streams = |rules: &str| both(rules, AT, DOC);
     // Each ancestor's name and attributes, and each attribute's value, are in a spine.
@@ -258,4 +491,107 @@ fn rules_may_go_through_their_node_s_ancestors_and_attributes() {
     let current = "<xsl:mode on-no-match='shallow-copy'/><xsl:template match='sec'><s><xsl:for-each select='@*'><xsl:value-of select='name(current()), string(current())'/></xsl:for-each><xsl:apply-templates/></s></xsl:template>";
     let (out, streamed) = streams(current);
     assert!(streamed && out.contains("<s>n 1<item"), "{out}");
+}
+
+/// What fn:has-children says of the nodes a shell template meets, streamed and read whole, and how many nodes were
+/// cut for it (none: the template ran on spines).
+fn children_said(declarations: &str, doc: &str) -> (String, usize) {
+    let before = CUTS.with(|n| n.get());
+    let (out, streamed) = both(declarations, "<xsl:apply-templates mode='s' select='.'/>", doc);
+    assert!(streamed, "{declarations}");
+    (out, CUTS.with(|n| n.get()) - before)
+}
+
+const SAY: &str = "<xsl:mode name='s' streamable='yes'/>
+    <xsl:template match='/' mode='s'><top has='{has-children()}'><xsl:apply-templates mode='s'/></top></xsl:template>
+    <xsl:template match='*' mode='s'><xsl:copy><xsl:attribute name='has' select='has-children(.)'/><xsl:attribute name='up' select='has-children(..)'/><xsl:apply-templates mode='s'/></xsl:copy></xsl:template>
+    <xsl:template match='text()' mode='s'/>";
+
+const SPACED: &str = "<r><e/><e></e><w> </w><w xml:space='preserve'>  </w><c> <!--x--> </c><k>t</k><n><e/></n><p xml:space='preserve'><w>
+</w></p></r>";
+
+#[test]
+fn has_children_is_said_on_spines_as_white_space_is_stripped() {
+    // No stripping: white space alone is a child.
+    let (kept, cuts) = children_said(SAY, SPACED);
+    assert_eq!(cuts, 0);
+    assert_eq!(
+        kept,
+        "<top has=\"true\"><r has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/><e has=\"false\" up=\"true\"/><w has=\"true\" up=\"true\"/><w has=\"true\" up=\"true\"/><c has=\"true\" up=\"true\"/><k has=\"true\" up=\"true\"/><n has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/></n><p has=\"true\" up=\"true\"><w has=\"true\" up=\"true\"/></p></r></top>"
+    );
+    // Stripped everywhere but where xml:space='preserve' is in effect.
+    let (stripped, cuts) = children_said(&format!("<xsl:strip-space elements='*'/>{SAY}"), SPACED);
+    assert_eq!(cuts, 0);
+    assert_eq!(
+        stripped,
+        "<top has=\"true\"><r has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/><e has=\"false\" up=\"true\"/><w has=\"false\" up=\"true\"/><w has=\"true\" up=\"true\"/><c has=\"true\" up=\"true\"/><k has=\"true\" up=\"true\"/><n has=\"true\" up=\"true\"><e has=\"false\" up=\"true\"/></n><p has=\"true\" up=\"true\"><w has=\"true\" up=\"true\"/></p></r></top>"
+    );
+    // Stripped by name, one name kept.
+    let (some, _) = children_said(&format!("<xsl:strip-space elements='*'/><xsl:preserve-space elements='w'/>{SAY}"), "<r><w> </w><x> </x></r>");
+    assert_eq!(some, "<top has=\"true\"><r has=\"true\" up=\"true\"><w has=\"true\" up=\"true\"/><x has=\"false\" up=\"true\"/></r></top>");
+}
+
+#[test]
+fn has_children_in_a_pattern_chooses_the_rule_on_the_spine() {
+    let rules = "<xsl:mode name='s' streamable='yes'/><xsl:strip-space elements='*'/>
+        <xsl:template match='*[has-children()]' mode='s'><xsl:copy><xsl:apply-templates mode='s'/></xsl:copy></xsl:template>
+        <xsl:template match='*[not(has-children())]' mode='s'><empty name='{name()}'/></xsl:template>";
+    let (out, cuts) = children_said(rules, "<r><a> <b/> </a><c>  </c><d>x</d></r>");
+    // b and c meet the rule that reads no further, so they are cut as such rules' nodes always are; the rules were
+    // chosen on the spine.
+    assert_eq!(cuts, 2);
+    assert_eq!(out, "<r><a><empty name=\"b\"/></a><empty name=\"c\"/><d>x</d></r>");
+}
+
+#[test]
+fn a_long_run_of_white_space_and_a_late_child_are_both_seen() {
+    let doc = format!("<r><a>{}</a><b>{}<x/></b></r>", " ".repeat(70_000), "\n".repeat(70_000));
+    let (out, _) = children_said(&format!("<xsl:strip-space elements='*'/>{SAY}"), &doc);
+    assert_eq!(out, "<top has=\"true\"><r has=\"true\" up=\"true\"><a has=\"false\" up=\"true\"/><b has=\"true\" up=\"true\"><x has=\"false\" up=\"true\"/></b></r></top>");
+}
+
+
+#[test]
+fn copies_made_of_a_cut_node_are_new_nodes() {
+    let rules = "<xsl:mode name='s' streamable='yes'/>
+        <xsl:template match='e' mode='s'><x self='{. is .}' copy='{copy-of(.) is .}' snap='{snapshot(.) is .}' up='{snapshot(.)/.. is ..}'/></xsl:template>";
+    let (out, _) = both(rules, "<xsl:apply-templates mode='s' select='.'/>", "<r><e><f/></e></r>");
+    assert_eq!(out, "<x self=\"true\" copy=\"false\" snap=\"false\" up=\"false\"/>");
+}
+
+
+/// The values of attribute name in out, in order.
+fn attribute_values(out: &str, name: &str) -> Vec<String> {
+    out.split(&format!(" {name}=\"")).skip(1).map(|rest| rest[..rest.find('"').unwrap()].to_owned()).collect()
+}
+
+#[test]
+fn generate_id_gives_a_streamed_node_one_id_on_its_spine_and_in_cuts() {
+    // The parent's ID taken on its spine (a shell), and seen from each child's cut (the child rule reads no further).
+    let rules = "<xsl:mode name='s' streamable='yes'/>
+        <xsl:template match='p' mode='s'><xsl:copy><xsl:attribute name='id' select='generate-id()'/><xsl:apply-templates mode='s'/></xsl:copy></xsl:template>
+        <xsl:template match='c' mode='s'><c up='{generate-id(..)}' me='{generate-id()}' copy='{generate-id(copy-of(.))}' snap='{generate-id(snapshot(.)/..)}'/></xsl:template>";
+    for streamable in ["yes", "no"] {
+        let before = CUTS.with(|n| n.get());
+        let (out, applies) = run(rules, &format!("<xsl:source-document href='{D}' streamable='{streamable}'><xsl:apply-templates mode='s'/></xsl:source-document>"), "<p><c><x/></c><c/><c>t</c></p>");
+        if streamable == "yes" {
+            assert_eq!((applies, CUTS.with(|n| n.get()) - before), (1, 3), "{out}");
+        }
+        let id = &attribute_values(&out, "id")[0];
+        let (up, me) = (attribute_values(&out, "up"), attribute_values(&out, "me"));
+        assert!(up.iter().all(|u| u == id), "{out}");
+        assert!(me[0] != me[1] && me[1] != me[2] && !me.contains(id), "{out}");
+        // Copies are new nodes: other IDs.
+        assert!(attribute_values(&out, "copy").iter().all(|c| !me.contains(c)), "{out}");
+        assert!(attribute_values(&out, "snap").iter().all(|s| s != id), "{out}");
+    }
+}
+
+#[test]
+fn generate_id_in_a_pattern_and_on_ancestors_streams() {
+    let rules = "<xsl:mode name='s' streamable='yes'/>
+        <xsl:template match='c[generate-id() != generate-id(..)]' mode='s'><n same='{generate-id(..) = generate-id(parent::node())}'/></xsl:template>";
+    let (out, streamed) = both(rules, "<xsl:apply-templates mode='s'/>", "<p><c/><c><d/></c></p>");
+    assert!(streamed);
+    assert_eq!(out, "<n same=\"true\"/><n same=\"true\"/>");
 }

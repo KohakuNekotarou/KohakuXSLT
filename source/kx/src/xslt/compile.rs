@@ -163,6 +163,8 @@ pub(super) struct Compiler {
     pub(super) set_decls: Vec<(usize, usize, u32)>,
     /// Each stylesheet function in scope (the winner of its name and arity): name, arity, module and element.
     pub(super) function_decls: Vec<(QNameValue, usize, usize, u32)>,
+    /// Each named template declared in this package: its index, module and element.
+    pub(super) template_decls: Vec<(usize, usize, u32)>,
     /// What streamed content may call and use (super::stream_project), worked out when first asked for.
     pub(super) stream_calls: Option<super::stream_project::StreamCalls>,
     /// The xsl:key declarations read: each one's name, composite, collation and pattern and key specifier.
@@ -369,6 +371,7 @@ impl Compiler {
             global_wins: Vec::new(),
             set_decls: Vec::new(),
             function_decls: Vec::new(),
+            template_decls: Vec::new(),
             stream_calls: None,
             statics: Vec::new(),
             static_values: HashMap::new(),
@@ -462,7 +465,7 @@ pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, oute
         return Err(static_error("XTSE0150", "a literal result element used as the stylesheet needs an xsl:version attribute"));
     }
     let body = vec![c.literal_element(root)?];
-    let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size, snapshot_safe: false, shell: None };
+    let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: c.frame_size, snapshot_safe: false, shell: None, applies: Vec::new() };
     let rules = vec![Rule { patterns: vec![Pattern::Root], priority: -0.5, template: 0, precedence: 0, low: 0, motionless: true }];
     Ok(Arc::new(Stylesheet {
         templates: vec![template],
@@ -474,6 +477,7 @@ pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, oute
         output_method_given: false,
         xhtml_by_default: !version_one(c.xsl_attribute(root, "version")),
         dynamic_evaluation: c.dynamic_evaluation,
+        looks_ahead: c.build.looks_ahead,
         allow_transform: options.allow_transform,
         build_tree: true,
         base_uri: c.base_uri,
@@ -655,6 +659,7 @@ impl Compiler {
                         Some(name) => {
                             named.push((self.qname(d.element, name)?, index, d.precedence));
                             named_visibility.push((index, self.declared_visibility(d.element)?));
+                            self.template_decls.push((index, d.module, d.element));
                         }
                         None if self.attribute(d.element, "visibility").is_some() => {
                             return Err(static_error("XTSE0500", "an xsl:template without a name has no visibility"));
@@ -1239,7 +1244,7 @@ impl Compiler {
         self.scope.clear();
         self.frame_size = 0;
         let body = vec![self.literal_element(root)?];
-        let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size, snapshot_safe: false, shell: None };
+        let template = Template { params: Vec::new(), body, as_type: None, context_use: ContextUse::Optional, context_as: None, frame_size: self.frame_size, snapshot_safe: false, shell: None, applies: Vec::new() };
         let rule = Rule { patterns: vec![Pattern::Root], priority: -0.5, template: index, precedence: self.precedence, low: self.level_low, motionless: true };
         self.rules.push((rule, RuleModes::Some(vec![0])));
         Ok(template)
@@ -1635,8 +1640,12 @@ impl Compiler {
             "variable" => self.variable(e)?,
             "copy-of" => {
                 let select = self.required_xpath(e, "select")?;
-                Instr::CopyOf { select, copy_namespaces: self.yes_no(e, "copy-namespaces", true)?, accumulators: self.yes_no(e, "copy-accumulators", false)?, base: self.element_base_uri(e).into() }
+                let (copy_namespaces, accumulators) = (self.yes_no(e, "copy-namespaces", true)?, self.yes_no(e, "copy-accumulators", false)?);
+                let children = copy_namespaces && !accumulators && (self.copies_children(e) || self.flat_document(e));
+                Instr::CopyOf { select, copy_namespaces, accumulators, base: self.element_base_uri(e).into(), children }
             }
+            // A copy of the document node into an element's content is its children's copy (Compiler::flat_document).
+            "copy" | "document" if self.flat_document(e) => Instr::Block(self.body(e)?),
             "copy" => {
                 let select = self.optional_xpath(e, "select")?;
                 let copy_namespaces = self.yes_no(e, "copy-namespaces", true)?;
@@ -1900,6 +1909,13 @@ impl Compiler {
         Ok(sc)
     }
 
+    /// Notes that text may call fn:has-children (Stylesheet::looks_ahead).
+    pub(super) fn note_children(&mut self, text: &str) {
+        if text.contains("has-children") {
+            self.build.looks_ahead = true;
+        }
+    }
+
     /// The XPath expression text written at e, compiled in e's static context with the variables in scope.
     pub(super) fn xpath(&mut self, e: u32, text: &str) -> Result<Expr, XPathError> {
         self.xpath_as(e, text, true)
@@ -1913,6 +1929,7 @@ impl Compiler {
             self.behave_1_0(e, &mut sc);
         }
         let xpath = compile_xpath(text, &sc)?;
+        self.note_children(text);
         self.mark_used(base, xpath.used_externals());
         Ok(Expr { xpath, vars })
     }
@@ -1930,6 +1947,7 @@ impl Compiler {
         self.behave_1_0(e, &mut sc);
         let mut patterns = Vec::new();
         let mut any_local = false;
+        self.note_children(text);
         for (mut pattern, _) in compile_pattern(text, &sc, &vars)? {
             let mut sees_local = false;
             for expr in pattern.exprs() {

@@ -75,8 +75,11 @@ fn root_value(node: Option<&NodeRef>) -> Sequence {
     node.map(|n| vec![Item::Node(root_of(n))]).unwrap_or_default()
 }
 
-fn has_children_value(node: Option<&NodeRef>) -> Sequence {
-    boolean_value(node.is_some_and(|n| n.is_tree_node() && n.doc.first_child_of(n.index) != Document::NONE))
+fn has_children_value(node: Option<&NodeRef>) -> Result<Sequence, XPathError> {
+    Ok(boolean_value(match node {
+        Some(n) if n.is_tree_node() => n.doc.has_children(n.index)?,
+        _ => false,
+    }))
 }
 
 /// fn:nilled: false for an element (there is no schema validation, so none is nilled), empty for any other node.
@@ -251,8 +254,8 @@ pub fn register_node_functions(lib: &mut FunctionLibrary) {
     define(lib, fn_, "namespace-uri", &["node()?"], |_, a| Ok(namespace_uri_value(node_of(&a[0]))));
     define(lib, fn_, "root", &[], |call, _| Ok(root_value(Some(&context_node(call, "fn:root")?))));
     define(lib, fn_, "root", &["node()?"], |_, a| Ok(root_value(node_of(&a[0]))));
-    define(lib, fn_, "has-children", &[], |call, _| Ok(has_children_value(Some(&context_node(call, "fn:has-children")?))));
-    define(lib, fn_, "has-children", &["node()?"], |_, a| Ok(has_children_value(node_of(&a[0]))));
+    define(lib, fn_, "has-children", &[], |call, _| has_children_value(Some(&context_node(call, "fn:has-children")?)));
+    define(lib, fn_, "has-children", &["node()?"], |_, a| has_children_value(node_of(&a[0])));
     define(lib, fn_, "innermost", &["node()*"], |_, a| Ok(innermost(std::mem::take(&mut a[0]))));
     define(lib, fn_, "outermost", &["node()*"], |_, a| Ok(outermost(std::mem::take(&mut a[0]))));
     define(lib, fn_, "generate-id", &[], |call, _| Ok(generate_id_value(Some(&context_node(call, "fn:generate-id")?))));

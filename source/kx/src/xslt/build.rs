@@ -54,6 +54,8 @@ pub(super) struct Build {
     /// The packages being compiled, the outermost first: each one's name and version (XTSE3005 for one that would
     /// use itself).
     pub using: Vec<(String, super::package_version::PackageVersion)>,
+    /// Whether an expression or pattern may call fn:has-children (Stylesheet::looks_ahead).
+    pub looks_ahead: bool,
 }
 
 /// The first places of an instance's own templates, global variables, functions and attribute sets.
@@ -164,6 +166,7 @@ impl Build {
             output_method_given: top.output_method_given,
             xhtml_by_default: top.xhtml_by_default,
             dynamic_evaluation: top.dynamic_evaluation,
+            looks_ahead: self.looks_ahead,
             allow_transform: true,
             build_tree: top.build_tree,
             base_uri: top.base_uri,

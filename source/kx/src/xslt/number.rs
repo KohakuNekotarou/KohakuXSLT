@@ -26,7 +26,7 @@ use crate::xdm::cast::cast;
 use crate::xdm::item::{Item, Sequence, atomize};
 use crate::xdm::types::Type;
 use crate::xpath::context::DecimalFormats;
-use crate::xpath::expr_path::node_key;
+use crate::xpath::expr_path::tree_node_key;
 use crate::xpath::fn_core::round_half_up;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,7 +418,7 @@ impl Transformer {
             }
             return Ok(k);
         }
-        let key = (n.id, counter.key(), node_key(&parent));
+        let key = (n.id, counter.key(), tree_node_key(&parent));
         let table = match ctx.state.number_table(&key) {
             Some(table) => table,
             None => {
@@ -475,7 +475,7 @@ impl Transformer {
             }
             return Ok(c);
         }
-        let key = (n.id, counter.key(), node_key(&root));
+        let key = (n.id, counter.key(), tree_node_key(&root));
         let table = match ctx.state.number_table(&key) {
             Some(table) => table,
             None => {

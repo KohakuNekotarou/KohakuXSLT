@@ -33,6 +33,10 @@ pub struct Stylesheet {
     pub(crate) xhtml_by_default: bool,
     /// Whether xsl:evaluate is there (CompileOptions::dynamic_evaluation).
     pub(crate) dynamic_evaluation: bool,
+    /// Whether an expression or pattern of the stylesheet may call fn:has-children (its text names it): a document
+    /// read as a stream is then read with the cursor looking ahead, so that a spine says whether its node has
+    /// children (StreamCursor::look_ahead).
+    pub(crate) looks_ahead: bool,
     /// CompileOptions::allow_transform.
     pub(crate) allow_transform: bool,
     /// Whether the raw result is made a tree (section 2.3.6): the unnamed output definition's build-tree, else yes
@@ -115,6 +119,9 @@ pub(crate) struct Template {
     pub snapshot_safe: bool,
     /// Some when its body only wraps the processing of the node's children (stream_modes::Shell).
     pub shell: Option<super::stream_modes::Shell>,
+    /// When snapshot_safe: the modes its xsl:apply-templates name (stream_modes::Compiler::applied_modes), which a
+    /// rule applied to a cut applies in turn.
+    pub applies: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,7 +265,10 @@ pub(crate) enum Instr {
     /// accumulators: copy-accumulators="yes" (section 18.2.10).
     /// base: the instruction's base URI (xsl:copy's too), which an xml:base attribute of a copy without a parent
     /// is resolved against.
-    CopyOf { select: Expr, copy_namespaces: bool, accumulators: bool, base: Box<str> },
+    /// children: select is child::node() (or node()), copy-namespaces and copy-accumulators as by default, and no
+    /// validation or type: of a streamed document node it copies the children as they are read
+    /// (stream_modes::Applied::Copied).
+    CopyOf { select: Expr, copy_namespaces: bool, accumulators: bool, base: Box<str>, children: bool },
     Copy { select: Option<Expr>, copy_namespaces: bool, inherit: bool, sets: Vec<usize>, body: Body, base: Box<str> },
     /// xsl:element: the name (and namespace) value templates, and the namespaces in scope to resolve a prefix by.
     ComputedElement { name: Avt, namespace: Option<Avt>, bindings: Vec<(String, String)>, sets: Vec<usize>, inherit: bool, body: Body },

@@ -7,13 +7,66 @@ use super::document::{AttributeEntry, Document, NameTable, NamespaceBinding, Nod
 use crate::core::error::XmlError;
 use crate::xml::{DtdInfo, Name, NamespaceDecl, ParseOptions, Receiver, UnparsedEntity, parse_xml_bytes};
 
+#[derive(Clone)]
 struct Open {
     index: u32,
     last_child: u32,
 }
 
+/// Names a builder has looked up, with their codes: carried from tree to tree of one stream (tree::stream), whose
+/// trees' tables each start from the one before, so that a code found once holds for the next. A short list, looked
+/// through in order: no hash is computed for a name in it.
+#[derive(Default)]
+pub(crate) struct NameMemo {
+    entries: Vec<(String, String, String, NodeName)>,
+}
+
+/// The most names a NameMemo holds.
+const MEMO_ENTRIES: usize = 32;
+
+/// What a builder leaves for the next of a run of like trees (tree::stream's cuts): its work buffers, emptied, and
+/// how far its document's parts grew, which the next document's start out holding room for.
+#[derive(Default)]
+pub(crate) struct Leftovers {
+    open: Vec<Open>,
+    pending_text: String,
+    held_space: String,
+    nodes: usize,
+    attributes: usize,
+    text: usize,
+}
+
+/// What the spines of a stream (tree::stream) leave for the next ones: documents and open lists no longer used,
+/// a few, whose buffers the next copies are made in.
+#[derive(Default)]
+pub(crate) struct SpineSpare {
+    docs: Vec<Document>,
+    opens: Vec<Vec<Open>>,
+}
+
+/// The most documents and open lists a SpineSpare keeps: as many as spines are held at once in most streams (a node's
+/// and its children's).
+const SPARE_SPINES: usize = 8;
+
+impl SpineSpare {
+    /// Keeps doc's buffers for a next spine while they are small and few (a spine much larger than the next is let
+    /// go).
+    pub(crate) fn keep(&mut self, doc: Document) {
+        if self.docs.len() < SPARE_SPINES && doc.nodes.capacity() <= ROOM_NODES && doc.attributes.capacity() <= ROOM_NODES && doc.text.capacity() <= ROOM_BYTES {
+            self.docs.push(doc);
+        }
+    }
+}
+
+/// The largest sizes Leftovers passes on as room to make (larger trees are not taken for the next one's shape), and
+/// the largest work buffer kept.
+const ROOM_NODES: usize = 4096;
+const ROOM_BYTES: usize = 1 << 16;
+
 pub struct TreeBuilder {
     doc: Document,
+    /// Names looked up before, when the builder was given them (with_names_memo).
+    memo: Option<NameMemo>,
     open: Vec<Open>,
     pending_text: String,
     /// The byte ranges of pending_text whose output escaping is disabled.
@@ -29,7 +82,7 @@ pub struct TreeBuilder {
 
 impl Default for TreeBuilder {
     fn default() -> Self {
-        Self { doc: Document::new(), open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false, next_line: 0 }
+        Self { doc: Document::new(), memo: None, open: Vec::new(), pending_text: String::new(), pending_marks: Vec::new(), held_space: String::new(), too_large: false, next_line: 0 }
     }
 }
 
@@ -40,6 +93,46 @@ impl TreeBuilder {
         let mut b = Self::default();
         b.doc.names = names;
         b
+    }
+
+    /// TreeBuilder::with_names, with the names memo has: every code in it must be the same in names (names is the
+    /// table they were found in, or one copied from it). The memo comes back with the document (into_parts).
+    pub(crate) fn with_names_memo(names: Arc<NameTable>, memo: NameMemo) -> Self {
+        let mut b = Self::with_names(names);
+        b.memo = Some(memo);
+        b
+    }
+
+    /// The builder, not yet given any event, takes over what another one left: its buffers, and room in the document
+    /// for as much as that one's held.
+    pub(crate) fn reuse(&mut self, left: Leftovers) {
+        let Leftovers { open, pending_text, held_space, nodes, attributes, text } = left;
+        (self.open, self.pending_text, self.held_space) = (open, pending_text, held_space);
+        self.doc.nodes.reserve_exact(nodes);
+        self.doc.attributes.reserve_exact(attributes);
+        self.doc.text.reserve_exact(text);
+    }
+
+    /// What the builder leaves for the next of a run of like trees (TreeBuilder::reuse); its own buffers are left
+    /// empty, so that only flushed text is in the document.
+    pub(crate) fn leftovers(&mut self) -> Leftovers {
+        let mut open = std::mem::take(&mut self.open);
+        open.clear();
+        let kept = |s: &mut String| {
+            let mut s = std::mem::take(s);
+            s.clear();
+            if s.capacity() > ROOM_BYTES { String::new() } else { s }
+        };
+        let (pending_text, held_space) = (kept(&mut self.pending_text), kept(&mut self.held_space));
+        let room = |n: usize, most: usize| if n > most { 0 } else { n };
+        Leftovers {
+            open,
+            pending_text,
+            held_space,
+            nodes: room(self.doc.nodes.len(), ROOM_NODES),
+            attributes: room(self.doc.attributes.len(), ROOM_NODES),
+            text: room(self.doc.text.len(), ROOM_BYTES),
+        }
     }
 
     /// The URI the document was retrieved from (its document-uri property); none unless set.
@@ -76,6 +169,51 @@ impl TreeBuilder {
     /// The document built so far, as it is (no limit checked): for a tree of part of a stream (tree::stream).
     pub(crate) fn into_document(self) -> Document {
         self.doc
+    }
+
+    /// A copy of the builder as it is, its document a document of its own (Document::copy_into: with room for as many
+    /// more nodes, attributes and bytes of text, made in spare's buffers when it has some), with memo (whose codes
+    /// must hold in its names, as with_names_memo says).
+    pub(crate) fn fork_into(&self, spare: &mut SpineSpare, memo: Option<NameMemo>, nodes: usize, attributes: usize, text: usize) -> Self {
+        let mut open = spare.opens.pop().unwrap_or_default();
+        open.reserve_exact(self.open.len() + nodes);
+        open.extend_from_slice(&self.open);
+        Self {
+            doc: self.doc.copy_into(spare.docs.pop(), nodes, attributes, text),
+            memo,
+            open,
+            pending_text: self.pending_text.clone(),
+            pending_marks: self.pending_marks.clone(),
+            held_space: self.held_space.clone(),
+            too_large: self.too_large,
+            next_line: self.next_line,
+        }
+    }
+
+    /// Gives spare the open list's buffer, when it is small, for the next fork_into: the builder is done with it.
+    pub(crate) fn leave_open(&mut self, spare: &mut SpineSpare) {
+        if spare.opens.len() < SPARE_SPINES && self.open.capacity() <= ROOM_NODES {
+            let mut open = std::mem::take(&mut self.open);
+            open.clear();
+            spare.opens.push(open);
+        }
+    }
+
+    /// Gives spare the builder's document and open list, when they are small, for the next fork_into: the builder is
+    /// done with.
+    pub(crate) fn leave(mut self, spare: &mut SpineSpare) {
+        self.leave_open(spare);
+        spare.keep(self.doc);
+    }
+
+    /// Whether the document's names are the table names (not a copy).
+    pub(crate) fn shares_names(&self, names: &Arc<NameTable>) -> bool {
+        Arc::ptr_eq(&self.doc.names, names)
+    }
+
+    /// TreeBuilder::into_document, and the memo the builder was given, with the names looked up since.
+    pub(crate) fn into_parts(self) -> (Document, NameMemo) {
+        (self.doc, self.memo.unwrap_or_default())
     }
 
     /// The bytes the document holds so far (Document::bytes), with the characters that are not in a node yet.
@@ -163,7 +301,8 @@ impl TreeBuilder {
         if self.pending_text.is_empty() {
             return;
         }
-        let text = std::mem::take(&mut self.pending_text);
+        // Taken out while it is stored, and put back empty unless large: its room is kept for the next text.
+        let mut text = std::mem::take(&mut self.pending_text);
         let index = self.add_node(NodeKind::Text, NodeName::default(), &text);
         if !self.pending_marks.is_empty() {
             let node = &self.doc.nodes[index as usize];
@@ -172,6 +311,10 @@ impl TreeBuilder {
                 self.doc.unescaped.extend(self.pending_marks.iter().map(|&(a, b)| (start + a, start + b)));
             }
             self.pending_marks.clear();
+        }
+        if text.capacity() <= ROOM_BYTES {
+            text.clear();
+            self.pending_text = text;
         }
     }
 
@@ -184,7 +327,18 @@ impl TreeBuilder {
     }
 
     fn intern(&mut self, name: Name<'_>) -> NodeName {
-        NodeName { fp: self.doc.name_code(name.uri, name.local), prefix: self.doc.prefix_code(name.prefix) }
+        if let Some(memo) = &self.memo
+            && let Some((_, _, _, code)) = memo.entries.iter().find(|(p, u, l, _)| l == name.local && u == name.uri && p == name.prefix)
+        {
+            return *code;
+        }
+        let code = NodeName { fp: self.doc.name_code(name.uri, name.local), prefix: self.doc.prefix_code(name.prefix) };
+        if let Some(memo) = &mut self.memo
+            && memo.entries.len() < MEMO_ENTRIES
+        {
+            memo.entries.push((name.prefix.to_owned(), name.uri.to_owned(), name.local.to_owned(), code));
+        }
+        code
     }
 }
 

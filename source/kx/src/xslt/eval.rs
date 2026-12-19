@@ -136,6 +136,10 @@ pub(super) struct Ctx<'a> {
     pub(super) rule: Option<(usize, usize)>,
     /// The tunnel parameters in effect (section 10.1.3).
     pub(super) tunnel: Arc<Params>,
+    /// The parameters passed by name that the nodes a stream applies templates to are given: those of a streamed
+    /// xsl:source-document's xsl:apply-templates, passed on by the built-in rules (section 6.8), and none under a
+    /// template rule's (stream_modes).
+    pub(super) passing: Arc<Params>,
     pub(super) state: Arc<XsltState>,
     /// Whether an xsl:break has ended the iteration of the innermost xsl:iterate (section 7.2).
     pub(super) breaking: bool,
@@ -359,7 +363,7 @@ impl Transformer {
     fn start(&self, dc: &mut DynamicContext, state: Arc<XsltState>) -> Result<Sequence, XPathError> {
         self.check_required_parameters()?;
         let s = &self.stylesheet;
-        let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state, breaking: false };
+        let mut ctx = Ctx { dc, frame: Vec::new(), item: None, position: 0, size: 0, mode: s.default_mode, rule: None, tunnel: Arc::new(Vec::new()), passing: Arc::new(Vec::new()), state, breaking: false };
         if let Some(item) = self.global_focus() {
             (ctx.item, ctx.position, ctx.size) = (Some(item.clone()), 1, 1);
         }
@@ -634,19 +638,7 @@ impl Transformer {
         };
         match node.kind() {
             NodeKind::Element => {
-                let name = OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() };
-                let namespaces: Vec<crate::xml::NamespaceDecl> = if copy_namespaces {
-                    let names = node.doc.names();
-                    crate::tree::in_scope_bindings(&node.doc, node.index)
-                        .iter()
-                        .map(|b| crate::xml::NamespaceDecl { prefix: names.prefix(b.prefix).to_owned(), uri: names.uri_text(b.uri).to_owned() })
-                        .filter(|d| d.prefix != "xml")
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                say_copy_bases(node, base, out);
-                out.start_element(&name, &namespaces)?;
+                start_copy(node, copy_namespaces, base, out)?;
                 content(self, ctx, out)?;
                 out.end_element()
             }
@@ -853,6 +845,11 @@ impl Transformer {
                 Instr::ApplyTemplates { select, implicit, mode, params, sort } => {
                     if ctx.state.is_hole(instruction) {
                         // A streamed template rule's: its items are processed by the streaming that ran the rule.
+                        // The parameters it passes (a streamed xsl:source-document's may) are kept for it.
+                        if !params.is_empty() {
+                            let (normal, tunnel) = self.passed(params, ctx)?;
+                            ctx.state.set_hole_params(Some((Arc::new(normal), tunnel)));
+                        }
                         out.hole()?;
                         continue;
                     }
@@ -904,7 +901,11 @@ impl Transformer {
     /// it).
     fn other_instruction(&self, instruction: &Instr, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         match instruction {
-            Instr::CopyOf { select, copy_namespaces, accumulators, base } => {
+            Instr::CopyOf { .. } if ctx.state.is_hole(instruction) => {
+                // A streamed xsl:source-document's: the children are copied as the stream is read.
+                out.hole()?;
+            }
+            Instr::CopyOf { select, copy_namespaces, accumulators, base, .. } => {
                 for item in self.eval(select, ctx)? {
                     match &item {
                         // copy-accumulators="yes": the copy a raw sequence would hold, its nodes noted as copies; in a
@@ -1082,6 +1083,23 @@ impl Transformer {
         }
         Ok(())
     }
+}
+
+/// The start of a copy of the element node (copy_item): its name and, with copy_namespaces, its in-scope namespaces.
+pub(super) fn start_copy(node: &NodeRef, copy_namespaces: bool, base: &str, out: &mut dyn Out) -> Result<(), XPathError> {
+    let name = OutName { prefix: node.prefix().to_owned(), uri: node.namespace_uri().to_owned(), local: node.local_name().to_owned() };
+    let namespaces: Vec<crate::xml::NamespaceDecl> = if copy_namespaces {
+        let names = node.doc.names();
+        crate::tree::in_scope_bindings(&node.doc, node.index)
+            .iter()
+            .map(|b| crate::xml::NamespaceDecl { prefix: names.prefix(b.prefix).to_owned(), uri: names.uri_text(b.uri).to_owned() })
+            .filter(|d| d.prefix != "xml")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    say_copy_bases(node, base, out);
+    out.start_element(&name, &namespaces)
 }
 
 /// Tells out the base URIs of the copy of node it is given next (Out::copy_bases): for a node that has one of its

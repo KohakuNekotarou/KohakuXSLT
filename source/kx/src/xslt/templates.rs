@@ -9,7 +9,7 @@ use super::instructions::{ContextUse, Expr, OnNoMatch, Rule, Template, WithParam
 use super::out::{Out, SequenceOut};
 use super::functions::NodeKey;
 use super::patterns::{Matching, Pattern};
-use crate::xpath::expr_path::node_key;
+use crate::xpath::expr_path::{node_key, tree_node_key};
 use crate::core::error::XPathError;
 use crate::tree::{Axis, NodeKind, NodeRef, iterate_axis};
 use crate::xdm::item::{Item, QNameValue, Sequence};
@@ -57,7 +57,7 @@ impl Matching for RuleMatching<'_, '_> {
 
     fn selected(&mut self, e: &Expr, root: &NodeRef, node: &NodeRef) -> Result<bool, XPathError> {
         let state = self.ctx.state.clone();
-        let key = (std::ptr::from_ref(e) as usize, node_key(root));
+        let key = (std::ptr::from_ref(e) as usize, tree_node_key(root));
         if let Some(nodes) = state.selection(&key) {
             return Ok(nodes.contains(&node_key(node)));
         }

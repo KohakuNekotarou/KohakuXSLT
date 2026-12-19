@@ -62,7 +62,9 @@ pub fn into_document_order(mut items: Sequence) -> Sequence {
     if items.windows(2).all(|w| node_order(&w[0], &w[1]) == Ordering::Less) {
         return items;
     }
-    items.sort_by(node_order);
+    // A streamed node met as a spine's copy and as a cut's is kept as the cut's: the spine's has no children.
+    let spine = |x: &Item| matches!(x, Item::Node(n) if n.doc.is_spine());
+    items.sort_by(|x, y| node_order(x, y).then_with(|| spine(x).cmp(&spine(y))));
     items.dedup_by(|x, y| node_order(x, y) == Ordering::Equal);
     items
 }
@@ -490,6 +492,16 @@ pub(crate) fn node_key(node: &NodeRef) -> (u64, u64, i64) {
         -1
     };
     (doc.order_number(), serial, slot)
+}
+
+/// The key of a tree's node for what is kept of that tree (key indexes, selections, xsl:number's counts, a cached
+/// function's results): node_key, but a cut's node (tree::stream::Cut) by its own tree. A cut holds other nodes
+/// than a spine or another cut of the same stream, though its nodes are the same nodes.
+pub(crate) fn tree_node_key(node: &NodeRef) -> (u64, u64, i64) {
+    if node.doc.streamed.as_ref().is_some_and(|s| s.cut) {
+        return (node.doc.document_number(), u64::from(node.index), i64::from(node.slot));
+    }
+    node_key(node)
 }
 
 /// operands[0] ops[0] operands[1] ops[1] ..., grouped from the left.

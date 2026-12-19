@@ -6,12 +6,12 @@
 //! in the document or in the external entity it is in (for an error inside an internal entity's replacement text:
 //! the reference that brought it in); the line and column are worked out only when an error is made.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Read;
 use std::rc::Rc;
 
 use super::decoder::{BadBytes, StreamDecoder, decode_xml_text, line_and_column};
-use super::pull::XmlEvent;
+use super::pull::{EventQueue, XmlEvent};
 use super::dtd::{AttributeDecl, AttributeType, DtdInfo, DtdModel, EntityDecl, UnparsedEntity, normalize_tokenized};
 use super::receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver};
 use super::{Fetched, ParseOptions, XML_NAMESPACE, XMLNS_NAMESPACE};
@@ -153,7 +153,7 @@ const TEXT_BYTES_A_STEP: usize = 16;
 /// Where the events go: to a receiver as they are made, or into a queue a puller takes them from.
 enum Sink<'a> {
     Push(&'a mut dyn Receiver),
-    Queue(VecDeque<XmlEvent>),
+    Queue(EventQueue),
 }
 
 /// The receiver the events go to (a macro, not a method, so that the other fields stay free to borrow).
@@ -207,6 +207,9 @@ struct Parser<'a> {
     stage: Stage,
     /// For a document read a piece at a time.
     feed: Option<Feed<'a>>,
+    /// For a document read a piece at a time: the text in memory (its address and length) and the place of the last
+    /// '<' in it, so ensure_next need not scan a tag twice.
+    last_lt: (usize, usize, Option<usize>),
     /// The line and column of the document where its text in memory begins (1, 1 but for a document read a piece at
     /// a time).
     origin: (u32, u32),
@@ -276,6 +279,7 @@ impl<'a> Parser<'a> {
             sink,
             stage: Stage::Prolog,
             feed: None,
+            last_lt: (0, 0, None),
             origin: (1, 1),
             text_limit: usize::MAX,
             stream_text_limit: usize::MAX,
@@ -1902,6 +1906,10 @@ impl<'a> Parser<'a> {
             }
             let found = if p >= bytes.len() {
                 Scan::More
+            } else if !outside && before_last_lt(&mut self.last_lt, bytes, p) {
+                // A '<' further on ends character data and a reference, and a tag (not "<!" or "<?") too: no '<'
+                // may stand inside one, so a tag that runs past it is an error found at that '<' all the same.
+                Scan::Complete
             } else if bytes[p] == b'<' || bytes[p] == b'&' || outside {
                 markup_end(bytes, p)
             } else {
@@ -1940,6 +1948,7 @@ impl<'a> Parser<'a> {
         self.origin = after_origin(self.origin, line, column);
         let kept: Rc<str> = Rc::from(&self.s[shift..]);
         self.s = kept.clone();
+        self.last_lt = (0, 0, None);
         self.inputs[0].text = kept;
         self.pos = 0;
         if let Some(bad) = self.inputs[0].bad.take() {
@@ -1976,11 +1985,25 @@ impl<'a> Parser<'a> {
         let text: Rc<str> = Rc::from(text);
         self.s = text.clone();
         self.inputs[0].text = text;
+        self.last_lt = (0, 0, None);
         if let Some(error) = piece.bad {
             self.inputs[0].bad = Some(Rc::new(BadBytes { at, error }));
         }
         Ok(())
     }
+}
+
+/// Whether a '<' stands in `bytes` after `p` and what starts at `p` ends before it: character data, a reference,
+/// or a start or end tag. `cache` keeps the text's address and length with the place of its last '<'.
+fn before_last_lt(cache: &mut (usize, usize, Option<usize>), bytes: &[u8], p: usize) -> bool {
+    let key = (bytes.as_ptr() as usize, bytes.len());
+    if (cache.0, cache.1) != key {
+        *cache = (key.0, key.1, bytes.iter().rposition(|&b| b == b'<'));
+    }
+    let Some(last) = cache.2 else {
+        return false;
+    };
+    last > p && (bytes[p] != b'<' || !matches!(bytes[p + 1], b'!' | b'?'))
 }
 
 /// Whether the text in memory holds the whole of what comes next.
@@ -2185,7 +2208,7 @@ pub struct XmlPull<'a> {
 impl<'a> XmlPull<'a> {
     /// A document that is already UTF-8.
     pub fn from_str(text: &str, options: &'a ParseOptions) -> Self {
-        let mut parser = Parser::new(Rc::from(text), options, Sink::Queue(VecDeque::new()));
+        let mut parser = Parser::new(Rc::from(text), options, Sink::Queue(EventQueue::default()));
         parser.text_chunk = TEXT_CHUNK;
         Self { parser, bad: None }
     }
@@ -2197,7 +2220,7 @@ impl<'a> XmlPull<'a> {
 
     /// from_reader with the sizes of its reads, of its window and of the pieces of character data given.
     pub(crate) fn reading(reader: Box<dyn Read + 'a>, options: &'a ParseOptions, read_size: usize, trim_at: usize, text_chunk: usize) -> Result<Self, XmlError> {
-        let mut parser = reading_parser(reader, options, Sink::Queue(VecDeque::new()), read_size, trim_at)?;
+        let mut parser = reading_parser(reader, options, Sink::Queue(EventQueue::default()), read_size, trim_at)?;
         parser.text_chunk = text_chunk.max(1);
         let bad = parser.inputs[0].bad.as_ref().map(|b| b.error.clone());
         Ok(Self { parser, bad })
@@ -2207,7 +2230,7 @@ impl<'a> XmlPull<'a> {
     pub fn next_event(&mut self) -> Result<Option<XmlEvent>, XmlError> {
         loop {
             if let Sink::Queue(queue) = &mut self.parser.sink
-                && let Some(event) = queue.pop_front()
+                && let Some(event) = queue.events.pop_front()
             {
                 return Ok(Some(event));
             }
@@ -2219,6 +2242,13 @@ impl<'a> XmlPull<'a> {
                 };
             }
             self.parser.advance()?;
+        }
+    }
+
+    /// A string of an event given back, done with: its room is used for a later event's characters.
+    pub fn recycle(&mut self, text: String) {
+        if let Sink::Queue(queue) = &mut self.parser.sink {
+            queue.recycle(text);
         }
     }
 

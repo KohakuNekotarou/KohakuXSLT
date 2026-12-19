@@ -59,7 +59,13 @@ pub(crate) struct XsltState {
     /// (stream_project); folding: whether there are any.
     folds: Mutex<Vec<Folded>>,
     folding: std::sync::atomic::AtomicBool,
+    /// The parameters (by name, and tunnel) the hole's xsl:apply-templates passed when the content reached it
+    /// (set_hole_params).
+    hole_params: Mutex<Option<HoleParams>>,
 }
+
+/// The parameters a hole's xsl:apply-templates passed: by name, and tunnel.
+pub(super) type HoleParams = (Arc<super::eval::Params>, Arc<super::eval::Params>);
 
 /// A folded select's address (Transformer::selected) and its value, or the error evaluating it raised.
 pub(crate) type Folded = (usize, Result<Sequence, XPathError>);
@@ -107,6 +113,7 @@ impl XsltState {
             hole: std::sync::atomic::AtomicUsize::new(0),
             folds: Mutex::default(),
             folding: std::sync::atomic::AtomicBool::new(false),
+            hole_params: Mutex::default(),
         }
     }
 
@@ -136,6 +143,11 @@ impl XsltState {
     /// Puts back what set_hole returned.
     pub(crate) fn restore_hole(&self, before: usize) {
         self.hole.store(before, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Keeps the parameters the hole's xsl:apply-templates passed (None: none kept); the ones before are returned.
+    pub(super) fn set_hole_params(&self, params: Option<HoleParams>) -> Option<HoleParams> {
+        std::mem::replace(&mut *lock(&self.hole_params), params)
     }
 
     /// Whether instruction is the one that says Out::hole.
@@ -362,7 +374,7 @@ fn key_function(call: &mut crate::xpath::functions::CallContext<'_>, args: &mut 
         .collect();
     let values = if transformer.stylesheet.keys[k].strings { super::keys::as_strings(values) } else { values };
     let tz = call.dynamic.implicit_timezone;
-    let mut ctx = super::eval::Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), state: state.clone(), breaking: false };
+    let mut ctx = super::eval::Ctx { dc: call.dynamic, frame: Vec::new(), item: None, position: 0, size: 0, mode: transformer.stylesheet.default_mode, rule: None, tunnel: Arc::new(Vec::new()), passing: Arc::new(Vec::new()), state: state.clone(), breaking: false };
     let index = transformer.key_index(k, &root, &mut ctx)?;
     let mut nodes = index.lookup(&values, tz)?;
     if args.len() == 3 && top != root {

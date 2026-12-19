@@ -262,3 +262,44 @@ fn a_corpus_read_every_way_gives_the_same_events() {
     }
     eprintln!("{count} documents");
 }
+
+/// Lines and columns counted over pieces are those counted a byte at a time, wherever the pieces are cut.
+#[test]
+fn lines_counted_a_piece_at_a_time() {
+    use super::decoder::LineCounter;
+    let one_by_one = |text: &[u8]| {
+        let (mut line, mut column, mut cr) = (1u32, 1u32, false);
+        for &c in text {
+            if c == b'\n' {
+                if !cr {
+                    line += 1;
+                    column = 1;
+                }
+                cr = false;
+            } else if c == b'\r' {
+                line += 1;
+                column = 1;
+                cr = true;
+            } else {
+                cr = false;
+                if c & 0xC0 != 0x80 {
+                    column += 1;
+                }
+            }
+        }
+        (line, column)
+    };
+    for text in ["", "a", "ab\ncd", "\n\n", "x\r\ny\rz\n", "\u{e9}\u{3042}\nq\u{1F600}", "a\r", "\r\n\r\n\n\rk"] {
+        let bytes = text.as_bytes();
+        let expected = one_by_one(bytes);
+        for cut in 0..=bytes.len() {
+            for cut2 in cut..=bytes.len() {
+                let mut c = LineCounter::default();
+                c.feed(&bytes[..cut]);
+                c.feed(&bytes[cut..cut2]);
+                c.feed(&bytes[cut2..]);
+                assert_eq!((c.line, c.column), expected, "{text:?} cut at {cut} and {cut2}");
+            }
+        }
+    }
+}
