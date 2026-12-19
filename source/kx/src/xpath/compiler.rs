@@ -30,6 +30,9 @@ use crate::xdm::operators::{ArithOp, CompareOp};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 use crate::xml::XML_NAMESPACE;
 
+mod query;
+pub use query::{LOCAL_NAMESPACE, compile_xquery};
+
 /// An expression compiled against a static context: immutable, so one may be evaluated any number of times, and in
 /// several dynamic contexts at once (it is Send and Sync).
 pub struct CompiledXPath {
@@ -118,6 +121,8 @@ struct Compiler<'a> {
     next_id: u32,
     /// The external variables referred to so far.
     used_externals: std::collections::BTreeSet<usize>,
+    /// XQuery's default order for empty keys ("declare default order empty greatest").
+    empty_greatest: bool,
 }
 
 type C = Result<ExprPtr, XPathError>;
@@ -131,7 +136,7 @@ impl<'a> Compiler<'a> {
         let mut bindings = sc.namespaces.clone();
         bindings.insert("xml".to_owned(), XML_NAMESPACE.to_owned());
         let namespaces = Arc::new(StaticNamespaces { bindings, default_element_namespace: sc.default_element_namespace.clone() });
-        Self { sc, namespaces, frames: vec![Frame::default()], next_id: 0, used_externals: std::collections::BTreeSet::new() }
+        Self { sc, namespaces, frames: vec![Frame::default()], next_id: 0, used_externals: std::collections::BTreeSet::new(), empty_greatest: false }
     }
 
     fn frame(&mut self) -> &mut Frame {
@@ -208,6 +213,14 @@ impl<'a> Compiler<'a> {
             AstKind::MapConstructor => self.map_constructor(ast),
             AstKind::InlineFunction => self.inline_function(ast),
             AstKind::NamedFunctionRef => self.named_function_ref(ast),
+            AstKind::Flwor
+            | AstKind::Switch
+            | AstKind::Typeswitch
+            | AstKind::TryCatch
+            | AstKind::StringConstructor
+            | AstKind::Ordered
+            | AstKind::Extension
+            | AstKind::Validate => self.xquery_expression(ast),
             _ => Err(Self::not_yet_kind(ast)),
         }
     }
@@ -333,6 +346,7 @@ impl<'a> Compiler<'a> {
     /// body inside it.
     fn binding(&mut self, ast: &Ast) -> C {
         let bound = self.compile(&ast.children[0])?;
+        let bound = self.typed_binding(bound, ast)?;
         let uri = self.uri_of(&ast.name, "", ast)?;
         let slot = self.bind(uri, ast.name.local.clone());
         let body = self.compile(&ast.children[1]);

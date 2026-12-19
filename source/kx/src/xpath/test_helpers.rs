@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use super::compiler::{compile_xpath, evaluate};
+use super::compiler::{compile_xpath, compile_xquery, evaluate};
 use super::context::{DecimalFormats, DynamicContext, Limits, StaticContext};
 use super::describe::describe_sequence;
 use super::resources::Resources;
@@ -42,6 +42,8 @@ pub(crate) struct EvalSetup {
     pub compatibility: bool,
     /// The version of XML whose characters strings may hold.
     pub xml_version: crate::core::xmlchars::XmlVersion,
+    /// The expression is an XQuery 3.1 main module.
+    pub xquery: bool,
 }
 
 /// Compiles and evaluates; the value described, or what compiling or evaluating raised.
@@ -57,7 +59,7 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
         sc.default_collation.clone_from(&setup.default_collation);
     }
     sc.compatibility = setup.compatibility;
-    let compiled = compile_xpath(expression, &sc)?;
+    let compiled = if setup.xquery { compile_xquery(expression, &sc)? } else { compile_xpath(expression, &sc)? };
     let mut dc = DynamicContext::default();
     if !setup.xml.is_empty() {
         let doc = parse_document(setup.xml.as_bytes(), &ParseOptions::default()).unwrap_or_else(|e| panic!("{}", e.describe()));

@@ -45,7 +45,7 @@ pub mod spec_signatures;
 pub mod subtype;
 pub mod text_decode;
 #[cfg(test)]
-mod test_helpers;
+pub(crate) mod test_helpers;
 #[cfg(test)]
 mod tests_compat;
 #[cfg(test)]
@@ -119,7 +119,7 @@ mod tests_parser_path;
 #[cfg(test)]
 mod tests_predicates;
 
-pub use compiler::{CompiledXPath, compile_xpath, evaluate, evaluate_with_focus};
+pub use compiler::{CompiledXPath, compile_xpath, compile_xquery, evaluate, evaluate_with_focus};
 pub use context::{DynamicContext, Focus, HELD_TIMES, HeldBytes, Limits, Meter, StaticContext, TransformHost};
 pub use functions::{FunctionLibrary, core_functions};
 pub use describe::describe_sequence;

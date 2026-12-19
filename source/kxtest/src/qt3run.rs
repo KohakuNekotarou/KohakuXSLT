@@ -22,7 +22,7 @@ use kx::xpath::context::{CODEPOINT_COLLATION, DecimalFormats};
 use kx::xpath::describe::describe_sequence_within;
 use kx::xpath::sequence_types::{coerce_argument, parse_resolved_sequence_type};
 use kx::xpath::resources::{Resources, TextResource};
-use kx::xpath::{DynamicContext, StaticContext, compile_xpath, evaluate};
+use kx::xpath::{DynamicContext, StaticContext, compile_xpath, compile_xquery, evaluate};
 use kx::core::uri::resolve_reference;
 
 use crate::qt3::{applies_to_xpath31, applies_to_xquery31};
@@ -145,6 +145,8 @@ struct Mode {
     compatibility: bool,
     /// XML 1.1's characters, not XML 1.0's.
     xml11: bool,
+    /// The test's query is XQuery 3.1 (its assertions stay XPath).
+    xquery: bool,
 }
 
 /// None when the dependency is satisfied, else what is missing.
@@ -292,7 +294,7 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
     dc.limits.time_limit_ms = options.time_limit_ms;
     dc.limits.max_sequence_length = options.max_sequence_length;
     dc.limits.max_bytes = options.max_bytes;
-    let compiled = compile_xpath(text, &sc)?;
+    let compiled = if mode.xquery { compile_xquery(text, &sc)? } else { compile_xpath(text, &sc)? };
     evaluate(&compiled, &mut dc)
 }
 
@@ -1049,7 +1051,7 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                 }
                 _ => test.as_ref().map(NodeRef::string_value).unwrap_or_default(),
             };
-            let mode = Mode { compatibility: compatibility_wanted(&dependencies), xml11: xml11_wanted(&dependencies) };
+            let mode = Mode { compatibility: compatibility_wanted(&dependencies), xml11: xml11_wanted(&dependencies), xquery: options.xquery };
             let mut env = None;
             if verdict.is_none() {
                 env = match &environment {
