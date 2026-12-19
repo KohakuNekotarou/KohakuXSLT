@@ -192,7 +192,7 @@ type EnvPtr = Arc<Environment>;
 /// A static context with env's namespaces: a zero-length prefix declares the default namespace for elements and
 /// types (catalog-schema.xsd, the namespace element).
 fn static_context_of(env: &Environment) -> StaticContext {
-    let mut sc = StaticContext::default();
+    let mut sc = StaticContext { collations: Some(collations()), ..StaticContext::default() };
     for (prefix, uri) in &env.namespaces {
         if prefix.is_empty() {
             sc.default_element_namespace.clone_from(uri);
@@ -288,8 +288,12 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
         sc.variables.push(QNameValue { prefix: String::new(), uri: String::new(), local: "result".into() });
         dc.variables.push(result.clone().into());
     }
-    if let Some(item) = &env.context_item {
-        dc.set_context_item(item.clone());
+    // An assertion over a result of one item, where the environment gives none, has it as the context item (the
+    // assertions of some module tests are paths from it).
+    match (&env.context_item, result.map(Vec::as_slice)) {
+        (Some(item), _) => dc.set_context_item(item.clone()),
+        (None, Some([item])) => dc.set_context_item(item.clone()),
+        _ => {}
     }
     dc.limits.time_limit_ms = options.time_limit_ms;
     dc.limits.max_sequence_length = options.max_sequence_length;
@@ -492,7 +496,8 @@ fn run_case(env: &Environment, expression: &str, options: &Qt3RunOptions, query_
         Err(e) => Outcome {
             error: true,
             place: if e.line != 0 { format!("{}:{}", e.line, e.column) } else { String::new() },
-            code: e.code,
+            // An error in a namespace other than err's is written as the catalogue writes it: Q{uri}local.
+            code: e.code_namespace.map_or(e.code.clone(), |uri| format!("Q{{{uri}}}{}", e.code)),
             message: e.message,
             ..Outcome::default()
         },

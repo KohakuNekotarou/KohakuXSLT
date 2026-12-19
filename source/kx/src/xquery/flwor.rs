@@ -350,7 +350,11 @@ impl Flwor {
     }
 
     fn collation(&self, named: Option<&String>, dc: &mut DynamicContext) -> Result<std::sync::Arc<Collation>, XPathError> {
-        dc.collation(named.unwrap_or(&self.default_collation)).map_err(|e| XPathError::new("XQST0076", e.message))
+        // An order spec's own collation is XQST0076 when unknown; the default collation's error stands (FOCH0002).
+        match named {
+            Some(uri) => dc.collation(uri).map_err(|e| XPathError::new("XQST0076", e.message)),
+            None => dc.collation(&self.default_collation),
+        }
     }
 
     /// group by: the tuples partitioned by their keys (deep-equal, each spec's collation), in the order the groups

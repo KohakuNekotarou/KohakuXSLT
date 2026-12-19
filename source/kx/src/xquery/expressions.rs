@@ -118,14 +118,14 @@ impl Expr for TryCatch {
             return Err(error);
         };
         let XPathError { code, message, detail, line, column, .. } = error;
-        let prefix = if uri == ERR_NAMESPACE { "err" } else { "" };
-        let (value, described) = match detail {
-            Some(d) => (d.value().to_vec(), d.described()),
-            None => (Vec::new(), true),
+        let (value, described, prefix) = match detail {
+            Some(d) => (d.value().to_vec(), d.described(), d.prefix().to_owned()),
+            None => (Vec::new(), true, String::new()),
         };
+        let prefix = if uri == ERR_NAMESPACE { "err".to_owned() } else { prefix };
         let number = |n: u32| -> Sequence { if n == 0 { Vec::new() } else { vec![Item::Atomic(Atomic::integer(Integer::from(i64::from(n))))] } };
         let values = [
-            vec![Item::Atomic(Atomic::qname(QNameValue { prefix: prefix.to_owned(), uri, local: code }))],
+            vec![Item::Atomic(Atomic::qname(QNameValue { prefix, uri, local: code }))],
             if described { vec![Item::Atomic(Atomic::string(message))] } else { Vec::new() },
             value,
             Vec::new(),

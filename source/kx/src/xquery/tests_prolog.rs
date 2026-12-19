@@ -75,3 +75,21 @@ fn options_and_uri_literals() {
     assert_eq!(q("declare option Q{urn:x}y 'whatever'; 1"), "integer 1");
     assert_eq!(q("declare base-uri ' http://example.org/a '; static-base-uri()"), "anyURI \"http://example.org/a\"");
 }
+
+#[test]
+fn xquery_error_codes() {
+    // A default collation this processor does not know; an order by on the default collation keeps its error.
+    assert_eq!(q("declare default collation 'http://www.example.org/'; 1"), "XQST0038");
+    assert_eq!(q("declare default collation 'http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive'; 'a' eq 'A'"), "boolean true");
+    // A cast to a type that is not there; namespace-node() as a step; schema imports wrong as written.
+    assert_eq!(q("3 cast as xs:doesNotExist"), "XQST0052");
+    assert_eq!(q("3 castable as xs:doesNotExist"), "XQST0052");
+    assert_eq!(q("<a/>/namespace-node()"), "XQST0134");
+    assert_eq!(q("import schema namespace foo = '' at 'http://www.w3.org/'; 1"), "XQST0057");
+    assert_eq!(q("import schema namespace xml = 'http://www.example.org/'; 1"), "XQST0070");
+    assert_eq!(q("import schema 'http://www.example.org/'; 1"), "XQST0009");
+    // err:code keeps the prefix fn:error was given.
+    assert_eq!(q("try { error(QName('urn:x', 'p:E')) } catch Q{urn:x}E { prefix-from-QName($err:code) }"), "NCName \"p\"");
+    // An attribute that carries no type annotation is an xs:anyType.
+    assert_eq!(q("count(<b foo='1'/>/attribute(foo, xs:anyType))"), "integer 1");
+}

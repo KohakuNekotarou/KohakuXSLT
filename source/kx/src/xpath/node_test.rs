@@ -62,8 +62,9 @@ pub enum NodeTestCKind {
 }
 
 /// What a type name in element(name, type) or attribute(name, type) admits of nodes without type annotations (every
-/// node here: there is no schema validation): Untyped for xs:untyped and xs:anyType (elements) and xs:untypedAtomic,
-/// xs:anyAtomicType and xs:anySimpleType (attributes), Never for any other type.
+/// node here: there is no schema validation): Untyped for xs:untyped and xs:anyType (elements) and xs:untypedAtomic
+/// and the types it derives from, xs:anyAtomicType, xs:anySimpleType and xs:anyType (attributes), Never for any other
+/// type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TypeMatch {
     #[default]
@@ -127,7 +128,7 @@ fn type_match_of(type_name: &QName, element: bool, sc: &StaticContext, at: Place
     let untyped = if element {
         matches!(type_name.local.as_str(), "untyped" | "anyType")
     } else {
-        matches!(type_name.local.as_str(), "untypedAtomic" | "anyAtomicType" | "anySimpleType")
+        matches!(type_name.local.as_str(), "untypedAtomic" | "anyAtomicType" | "anySimpleType" | "anyType")
     };
     Ok(if untyped { TypeMatch::Untyped } else { TypeMatch::Never })
 }

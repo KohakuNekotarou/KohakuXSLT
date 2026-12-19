@@ -53,6 +53,9 @@ pub struct StaticContext {
     /// has it so for a function outside the fn namespace (XSLT 3.0 section 3.9.1); None: XPST0017 when the
     /// expression is compiled.
     pub missing_function: Option<&'static str>,
+    /// The collations the host adds by name (DynamicContext::collations), which an XQuery default collation
+    /// declaration may name besides the code point, HTML ASCII case-insensitive and UCA ones (XQST0038).
+    pub collations: Option<Arc<crate::collation::Collations>>,
 }
 
 /// The statically known decimal formats (XPath 3.1 section 2.1.1): the unnamed one, and the named ones by
@@ -88,6 +91,7 @@ impl Default for StaticContext {
             default_collation: CODEPOINT_COLLATION.to_owned(),
             compatibility: false,
             missing_function: None,
+            collations: None,
         }
     }
 }

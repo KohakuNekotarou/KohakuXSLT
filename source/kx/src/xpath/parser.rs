@@ -761,6 +761,12 @@ impl<'a> Parser<'a> {
             let test = self.node_test()?;
             step.axis = match test.kind {
                 NodeTestKind::Attribute | NodeTestKind::SchemaAttribute => Axis::Attribute,
+                // In XQuery it would be the namespace axis, which XQuery has not (XQuery 3.1 3.3.2.1).
+                NodeTestKind::NamespaceNode if self.lexer.is_some() => {
+                    let mut e = self.fail(at, "namespace-node() cannot be a step: XQuery has no namespace axis");
+                    e.code = "XQST0134".into();
+                    return Err(e);
+                }
                 NodeTestKind::NamespaceNode => Axis::Namespace,
                 _ => Axis::Child,
             };

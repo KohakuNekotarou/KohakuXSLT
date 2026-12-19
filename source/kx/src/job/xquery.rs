@@ -87,7 +87,7 @@ fn run(request: &XQueryRequest, dc: &mut DynamicContext) -> Result<XQueryOutcome
         dc.adopt_document(&document);
         dc.set_context_item(Item::Node(NodeRef::root(&document)));
     }
-    let mut sc = StaticContext { base_uri, ..StaticContext::default() };
+    let mut sc = StaticContext { base_uri, collations: Some(request.collations.clone()), ..StaticContext::default() };
     for (name, value) in &request.params {
         sc.variables.push(name.clone());
         dc.variables.push(value.clone().into());

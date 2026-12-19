@@ -46,14 +46,19 @@ pub struct Place {
 }
 
 /// What an error carries besides its code and message: a value (fn:error's third argument, the document of a
-/// terminating xsl:message or a failed xsl:assert), and whether a description was given (fn:error called with fewer
-/// than two arguments has none). Two errors' details are equal when they are the same detail.
+/// terminating xsl:message or a failed xsl:assert), whether a description was given (fn:error called with fewer
+/// than two arguments has none), and the prefix its code was written with. Two errors' details are equal when they
+/// are the same detail.
 #[derive(Clone)]
-pub struct ErrorDetail(pub Arc<(Vec<Item>, bool)>);
+pub struct ErrorDetail(Arc<(Vec<Item>, bool, String)>);
 
 impl ErrorDetail {
     pub fn new(value: Vec<Item>, described: bool) -> Self {
-        Self(Arc::new((value, described)))
+        Self::with_prefix(value, described, String::new())
+    }
+
+    pub fn with_prefix(value: Vec<Item>, described: bool, prefix: String) -> Self {
+        Self(Arc::new((value, described, prefix)))
     }
 
     pub fn value(&self) -> &[Item] {
@@ -62,6 +67,11 @@ impl ErrorDetail {
 
     pub fn described(&self) -> bool {
         self.0.1
+    }
+
+    /// The prefix of the code's QName as fn:error was given it ("" when none).
+    pub fn prefix(&self) -> &str {
+        &self.0.2
     }
 }
 

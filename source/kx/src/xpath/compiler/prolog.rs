@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use super::{CompiledXPath, Compiler, Globals, global_key, place_of, static_error};
+use crate::collation::{CODEPOINT, HTML_ASCII_CASE_INSENSITIVE, UCA};
 use crate::core::error::{Place, XPathError};
 use crate::core::uri::resolve_reference;
 use crate::format::number::DecimalFormat;
@@ -131,6 +132,7 @@ impl<'a> Compiler<'a> {
         compiler.globals = globals.clone();
         compiler.hidden = hidden;
         compiler.prolog = prolog.clone();
+        compiler.xquery = true;
         compiler
     }
 }
@@ -236,6 +238,7 @@ impl<'r> Query<'r> {
                 functions: self.host.functions.clone(),
                 default_collation: self.host.default_collation.clone(),
                 missing_function: self.host.missing_function,
+                collations: self.host.collations.clone(),
                 ..StaticContext::default()
             };
             sc.namespaces.insert("local".into(), LOCAL_NAMESPACE.into());
@@ -304,10 +307,24 @@ impl<'r> Query<'r> {
                 }
                 DeclKind::DefaultNamespace { function: true, uri } => sc.default_function_namespace.clone_from(uri),
                 DeclKind::DefaultNamespace { function: false, uri } => sc.default_element_namespace.clone_from(uri),
-                DeclKind::DefaultCollation(uri) => sc.default_collation = resolve_reference(uri, &sc.base_uri).unwrap_or_else(|| uri.clone()),
+                DeclKind::DefaultCollation(uri) => {
+                    let uri = resolve_reference(uri, &sc.base_uri).unwrap_or_else(|| uri.clone());
+                    let named = sc.collations.as_ref().is_some_and(|c| c.named.contains_key(&uri));
+                    if uri != CODEPOINT && uri != HTML_ASCII_CASE_INSENSITIVE && !uri.starts_with(UCA) && !named {
+                        return Err(XPathError::at("XQST0038", format!("the default collation {uri} is not one this processor knows"), place));
+                    }
+                    sc.default_collation = uri;
+                }
                 DeclKind::BaseUri(uri) => sc.base_uri = resolve_reference(uri, &sc.base_uri).unwrap_or_else(|| uri.clone()),
                 DeclKind::EmptyOrder { greatest } => settings.empty_greatest = *greatest,
                 DeclKind::CopyNamespaces { preserve, inherit } => settings.copy_namespaces = (*preserve, *inherit),
+                // Checked as written before the import is refused (XQuery 3.1 4.11).
+                DeclKind::ImportSchema { prefix: Some(prefix), .. } if prefix == "xml" || prefix == "xmlns" => {
+                    return Err(XPathError::at("XQST0070", format!("the prefix {prefix} cannot be bound by a schema import"), place));
+                }
+                DeclKind::ImportSchema { prefix: Some(_), uri, .. } if uri.is_empty() => {
+                    return Err(XPathError::at("XQST0057", "a schema import that binds a prefix needs a target namespace", place));
+                }
                 DeclKind::ImportSchema { .. } => return Err(XPathError::at("XQST0009", "this processor does not import schemas (the Schema Aware Feature)", place)),
                 DeclKind::ImportModule { prefix, uri, locations } => {
                     if uri.is_empty() {

@@ -146,6 +146,8 @@ struct Compiler<'a> {
     /// whose initializer is compiled, which does not see itself.
     globals: Arc<Globals>,
     hidden: Option<u32>,
+    /// Whether an XQuery module is compiled (some errors have XQuery's codes).
+    xquery: bool,
     prolog: std::sync::Weak<crate::xquery::prolog::Prolog>,
 }
 
@@ -185,6 +187,7 @@ impl<'a> Compiler<'a> {
             enclosing_shared: None,
             globals: Arc::default(),
             hidden: None,
+            xquery: false,
             prolog: std::sync::Weak::new(),
         }
     }
@@ -361,7 +364,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        Err(static_error("XPST0051", format!("the type {} is not an atomic type", ty.atomic), at))
+        // XQuery: the type named in a cast must be a simple type in the in-scope schema types (XQuery 3.1 3.14.2).
+        Err(static_error(if self.xquery { "XQST0052" } else { "XPST0051" }, format!("the type {} is not an atomic type", ty.atomic), at))
     }
 
     #[inline(never)]
