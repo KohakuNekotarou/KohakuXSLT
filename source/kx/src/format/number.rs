@@ -69,6 +69,27 @@ impl DecimalFormat {
         Ok(())
     }
 
+    /// Sets the property named as XSLT's xsl:decimal-format and XQuery's decimal format declaration name it (a
+    /// character property takes the first character of value); false for a name that is none of them.
+    pub fn set(&mut self, property: &str, value: &str) -> bool {
+        let c = value.chars().next().unwrap_or_default();
+        match property {
+            "decimal-separator" => self.decimal_separator = c,
+            "grouping-separator" => self.grouping_separator = c,
+            "minus-sign" => self.minus_sign = c,
+            "exponent-separator" => self.exponent_separator = c,
+            "percent" => self.percent = c,
+            "per-mille" => self.per_mille = c,
+            "zero-digit" => self.zero_digit = c,
+            "digit" => self.digit = c,
+            "pattern-separator" => self.pattern_separator = c,
+            "infinity" => self.infinity = value.to_owned(),
+            "NaN" => self.nan = value.to_owned(),
+            _ => return false,
+        }
+        true
+    }
+
     /// The value of c when it is one of the ten digits from zero-digit.
     fn digit_value(&self, c: char) -> Option<u8> {
         let v = (c as u32).checked_sub(self.zero_digit as u32)?;

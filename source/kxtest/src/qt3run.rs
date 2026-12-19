@@ -448,7 +448,8 @@ fn evaluate_parts(env: &mut Environment, params: &[NodeRef], context_item: Optio
         let name = attribute(param, "name");
         let name = trim(&name);
         let (uri, local) = match name.split_once(':') {
-            Some((prefix, local)) => (env.namespaces.get(prefix).cloned().unwrap_or_default(), local),
+            // The prefix is declared on the <param> element itself, or in the environment.
+            Some((prefix, local)) => (uri_in_scope(param, prefix).or_else(|| env.namespaces.get(prefix).cloned()).unwrap_or_default(), local),
             None => (String::new(), name),
         };
         env.variable_names.push(QNameValue { prefix: String::new(), uri, local: local.to_owned() });

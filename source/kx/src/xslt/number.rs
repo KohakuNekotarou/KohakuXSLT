@@ -203,7 +203,7 @@ impl Compiler {
                     let which = name.as_ref().map_or_else(|| "the unnamed decimal format".to_owned(), |(_, local)| format!("the decimal format {local}"));
                     return Err(static_error("XTSE1290", format!("{which} has two values of {attribute} at one import precedence")));
                 }
-                set_property(&mut format, attribute, &value);
+                format.set(attribute, &value);
             }
             if digit_zero(format.zero_digit) != Some(format.zero_digit) {
                 return Err(static_error("XTSE1295", format!("zero-digit {} is not a digit with the value zero", format.zero_digit)));
@@ -223,24 +223,6 @@ impl Compiler {
 /// The attributes of xsl:decimal-format that are one character, and the others (section 5.4).
 const CHARACTERS: [&str; 9] = ["decimal-separator", "grouping-separator", "minus-sign", "exponent-separator", "percent", "per-mille", "zero-digit", "digit", "pattern-separator"];
 const STRINGS: [&str; 2] = ["infinity", "NaN"];
-
-fn set_property(format: &mut DecimalFormat, attribute: &str, value: &str) {
-    let c = value.chars().next().unwrap_or_default();
-    match attribute {
-        "decimal-separator" => format.decimal_separator = c,
-        "grouping-separator" => format.grouping_separator = c,
-        "minus-sign" => format.minus_sign = c,
-        "exponent-separator" => format.exponent_separator = c,
-        "percent" => format.percent = c,
-        "per-mille" => format.per_mille = c,
-        "zero-digit" => format.zero_digit = c,
-        "digit" => format.digit = c,
-        "pattern-separator" => format.pattern_separator = c,
-        "infinity" => format.infinity = value.to_owned(),
-        "NaN" => format.nan = value.to_owned(),
-        _ => {}
-    }
-}
 
 /// What xsl:number counts: the nodes its count pattern matches, or without one the nodes of the numbered node's kind
 /// and name (section 12.3).

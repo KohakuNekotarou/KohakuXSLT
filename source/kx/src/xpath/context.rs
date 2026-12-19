@@ -263,6 +263,9 @@ pub struct DynamicContext {
     /// What axis steps asked again and again whether a node is down them learned, by the step's number: a few,
     /// emptied when full.
     reaches: HashMap<u64, Reach>,
+    /// The values of an XQuery prolog's global variables computed so far, by prolog and variable (None while one is
+    /// being computed): one evaluation's.
+    pub(crate) query_globals: HashMap<(usize, u32), Option<Sequence>>,
     /// What fn:doc and the other functions that read may read (files only, unless the host says otherwise).
     pub resources: Arc<Resources>,
     /// What fn:doc has read (or failed to), by absolute URI: the same URI is the same answer from then on.
@@ -461,6 +464,11 @@ impl DynamicContext {
 
     pub(crate) fn initial_item(&self) -> Option<&Item> {
         self.initial.as_ref()
+    }
+
+    /// Puts item in place of the initial context item, and gives that back.
+    pub(crate) fn replace_initial(&mut self, item: Option<Item>) -> Option<Item> {
+        std::mem::replace(&mut self.initial, item)
     }
 
     /// The local variable in slot.
@@ -848,6 +856,7 @@ impl DynamicContext {
             self.call_depth = 0;
             self.item_calls = 0;
             self.transform_depth = 0;
+            self.query_globals.clear();
             self.implicit_seed = None;
             self.current = None;
             self.deadline = (self.limits.time_limit_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(self.limits.time_limit_ms)));

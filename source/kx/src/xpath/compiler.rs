@@ -30,8 +30,9 @@ use crate::xdm::operators::{ArithOp, CompareOp};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 use crate::xml::XML_NAMESPACE;
 
+mod prolog;
 mod query;
-pub use query::{LOCAL_NAMESPACE, compile_xquery};
+pub use prolog::{LOCAL_NAMESPACE, compile_xquery};
 
 /// An expression compiled against a static context: immutable, so one may be evaluated any number of times, and in
 /// several dynamic contexts at once (it is Send and Sync).
@@ -129,6 +130,9 @@ struct Compiler<'a> {
     /// The namespace declaration attributes of the direct element constructors around what is compiled, outermost
     /// first: the namespaces of an element built inside them (XQuery 3.1 section 3.9.4).
     enclosing_namespaces: Vec<crate::xml::NamespaceDecl>,
+    /// An XQuery prolog's global variables in scope (namespace URI, local name, index), and the prolog they are in.
+    globals: Vec<(String, String, u32)>,
+    prolog: std::sync::Weak<crate::xquery::prolog::Prolog>,
 }
 
 type C = Result<ExprPtr, XPathError>;
@@ -156,6 +160,8 @@ impl<'a> Compiler<'a> {
             empty_greatest: false,
             copy_namespaces: (true, true),
             enclosing_namespaces: Vec::new(),
+            globals: Vec::new(),
+            prolog: std::sync::Weak::new(),
         }
     }
 
@@ -360,6 +366,9 @@ impl<'a> Compiler<'a> {
                 let slot = if f == innermost { slot } else { self.capture(f, id, CaptureSource::Slot(slot)) };
                 return Ok(make_local_variable(slot, place_of(ast)));
             }
+        }
+        if let Some(&(_, _, index)) = self.globals.iter().find(|(u, l, _)| *l == local && *u == uri) {
+            return Ok(crate::xquery::prolog::make_global_variable(self.prolog.clone(), index, place_of(ast)));
         }
         if let Some(i) = self.sc.variables.iter().position(|v| v.local == local && v.uri == uri) {
             self.used_externals.insert(i);
@@ -634,7 +643,14 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn inline_function(&mut self, ast: &Ast) -> C {
         let at = place_of(ast);
-        let (params_ast, body_ast) = ast.children.split_at(ast.children.len() - 1);
+        // XQuery's annotations come first (%public and %private belong to declarations: XQST0125).
+        let annotated = ast.children.iter().take_while(|c| c.kind == AstKind::Annotation).count();
+        for a in &ast.children[..annotated] {
+            if crate::xquery::prolog::is_visibility(&a.name, &self.sc, place_of(a))? {
+                return Err(static_error("XQST0125", "an inline function may not be %public or %private", a));
+            }
+        }
+        let (params_ast, body_ast) = ast.children[annotated..].split_at(ast.children.len() - annotated - 1);
         let mut names: Vec<(String, String)> = Vec::with_capacity(params_ast.len());
         let mut params = Vec::with_capacity(params_ast.len());
         for p in params_ast {

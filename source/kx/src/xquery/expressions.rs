@@ -103,8 +103,8 @@ impl Expr for TryCatch {
             Ok(value) => return Ok(value),
             Err(e) => e,
         };
-        // Limits, and what this processor does not have, are not caught.
-        if error.code.starts_with("KX") {
+        // Limits, what this processor does not have, and what computing a global variable raised are not caught.
+        if error.code.starts_with("KX") || error.from_global {
             return Err(error);
         }
         let uri = error.code_namespace.clone().unwrap_or_else(|| ERR_NAMESPACE.to_owned());

@@ -65,6 +65,7 @@ pub fn parse_xquery(text: &str) -> Result<Module, XPathError> {
 pub(crate) mod constructors;
 pub(crate) mod expressions;
 pub(crate) mod flwor;
+pub(crate) mod prolog;
 
 #[cfg(test)]
 mod tests_constructors;
@@ -72,3 +73,5 @@ mod tests_constructors;
 mod tests_eval;
 #[cfg(test)]
 mod tests_parser;
+#[cfg(test)]
+mod tests_prolog;

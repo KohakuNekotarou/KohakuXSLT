@@ -135,7 +135,7 @@ impl<'a> Parser<'a> {
             self.take();
             let prefix = self.ncname("a prefix")?;
             self.expect_symbol("=")?;
-            let uri = self.uri_literal()?;
+            let uri = self.uri()?;
             self.expect_symbol(";")?;
             module.library = Some((prefix, uri));
         }
@@ -197,6 +197,11 @@ impl<'a> Parser<'a> {
         Ok(self.tok(i).text.clone())
     }
 
+    /// A URILiteral: a string literal, its white space collapsed as xs:anyURI's is (section 2.4.5).
+    fn uri(&mut self) -> R<String> {
+        self.uri_literal().map(|text| crate::xpath::lexer::collapse_whitespace(&text))
+    }
+
     /// One of words, taken: its index in words.
     fn one_of(&mut self, words: &[&str]) -> R<usize> {
         match words.iter().position(|w| self.at_keyword(w, 0)) {
@@ -253,9 +258,9 @@ impl<'a> Parser<'a> {
                 match what {
                     0 | 1 => {
                         self.expect_keyword("namespace")?;
-                        DeclKind::DefaultNamespace { function: what == 1, uri: self.uri_literal()? }
+                        DeclKind::DefaultNamespace { function: what == 1, uri: self.uri()? }
                     }
-                    2 => DeclKind::DefaultCollation(self.uri_literal()?),
+                    2 => DeclKind::DefaultCollation(self.uri()?),
                     3 => {
                         self.expect_keyword("empty")?;
                         DeclKind::EmptyOrder { greatest: self.one_of(&["greatest", "least"])? == 0 }
@@ -268,7 +273,7 @@ impl<'a> Parser<'a> {
                 self.preserve_boundary_space = preserve;
                 DeclKind::BoundarySpace { preserve }
             }
-            "base-uri" => DeclKind::BaseUri(self.uri_literal()?),
+            "base-uri" => DeclKind::BaseUri(self.uri()?),
             "construction" => DeclKind::Construction { preserve: self.one_of(&["preserve", "strip"])? == 0 },
             "ordering" => DeclKind::Ordering { ordered: self.one_of(&["ordered", "unordered"])? == 0 },
             "copy-namespaces" => {
@@ -284,7 +289,7 @@ impl<'a> Parser<'a> {
             _ => {
                 let prefix = self.ncname("a prefix")?;
                 self.expect_symbol("=")?;
-                DeclKind::Namespace { prefix, uri: self.uri_literal()? }
+                DeclKind::Namespace { prefix, uri: self.uri()? }
             }
         })
     }
@@ -318,12 +323,12 @@ impl<'a> Parser<'a> {
             self.expect_keyword("namespace")?;
             default_element = true;
         }
-        let uri = self.uri_literal()?;
+        let uri = self.uri()?;
         let mut locations = Vec::new();
         if self.at_keyword("at", 0) {
             self.take();
             loop {
-                locations.push(self.uri_literal()?);
+                locations.push(self.uri()?);
                 if !self.at_symbol(",", 0) {
                     break;
                 }
@@ -639,7 +644,7 @@ impl<'a> Parser<'a> {
             }
             if self.at_keyword("collation", 0) {
                 self.take();
-                spec.text = self.uri_literal()?;
+                spec.text = self.uri()?;
             }
             group.children.push(spec);
             if !self.at_symbol(",", 0) {
@@ -674,7 +679,7 @@ impl<'a> Parser<'a> {
             }
             if self.at_keyword("collation", 0) {
                 self.take();
-                spec.text = self.uri_literal()?;
+                spec.text = self.uri()?;
             }
             order.children.push(spec);
             if !self.at_symbol(",", 0) {

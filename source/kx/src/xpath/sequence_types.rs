@@ -125,6 +125,15 @@ fn member_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<Opti
 
 /// The type ast writes, resolved in sc. Errors at at: XPST0051 (a name that is not a generalized atomic type:
 /// unknown, a list type, xs:anyType ...), XPST0081, XPST0008, XQST0070.
+/// An XQuery function test with annotations: they assert nothing, but none may be in a reserved namespace (XQST0045).
+#[inline(never)]
+fn annotated_function_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<SeqTypeC, XPathError> {
+    for name in &ast.annotations {
+        crate::xquery::prolog::is_visibility(name, sc, at)?;
+    }
+    resolve_sequence_type(&SequenceType { annotations: Vec::new(), ..ast.clone() }, sc, at)
+}
+
 pub fn resolve_sequence_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<SeqTypeC, XPathError> {
     use SequenceTypeKind as K;
     let kind = |kind| ItemTypeC { kind, ..ItemTypeC::default() };
@@ -139,6 +148,7 @@ pub fn resolve_sequence_type(ast: &SequenceType, sc: &StaticContext, at: Place) 
             ItemTypeC { kind: ItemTypeCKind::Node, node, ..ItemTypeC::default() }
         }
         K::Atomic => atomic_item_type(&ast.atomic, sc, at)?,
+        K::AnyFunction | K::TypedFunction if !ast.annotations.is_empty() => return annotated_function_type(ast, sc, at),
         K::AnyFunction => kind(ItemTypeCKind::AnyFunction),
         K::TypedFunction => {
             let params = ast.params.iter().map(|p| resolve_sequence_type(p, sc, at)).collect::<Result<Vec<_>, _>>()?;

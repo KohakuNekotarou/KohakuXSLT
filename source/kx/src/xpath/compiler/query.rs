@@ -1,27 +1,19 @@
-//! Compiling XQuery 3.1: a main module's prolog (the settings it declares, its variables as lets around the body),
-//! and the expressions XQuery adds to XPath's - into the same expression tree, by the same compiler.
+//! Compiling the expressions XQuery 3.1 adds to XPath's - into the same expression tree, by the same compiler.
 
-use std::sync::Arc;
-
-use super::{C, CompiledXPath, Compiler, ExprPtr, not_yet, place_of, static_error, static_namespaces};
+use super::{C, Compiler, ExprPtr, not_yet, place_of, static_error, static_namespaces};
 use crate::core::error::XPathError;
 use crate::core::uri::resolve_reference;
 use crate::xpath::ast::{Ast, AstKind};
-use crate::xpath::context::{ERR_NAMESPACE, StaticContext};
-use crate::xpath::expr_core::{make_empty, make_external_variable};
-use crate::xpath::expr_functions::make_raise;
-use crate::xpath::node_test::{resolve_node_test, resolve_uri};
+use crate::xpath::context::ERR_NAMESPACE;
+use crate::xpath::expr_core::make_empty;
+use crate::xpath::node_test::resolve_node_test;
 use crate::xpath::sequence_types::{SeqTypeC, resolve_sequence_type};
 use crate::xquery::expressions::{Catch, ERROR_VARIABLES, Part, TypeCase, make_each_typed, make_string_constructor, make_switch, make_try_catch, make_typeswitch};
 use crate::xquery::flwor::{Clause, Flwor, GroupingSpec, OrderSpec, Window, WindowCondition, WindowVars, make_flwor};
 use crate::xml::{NamespaceDecl, XML_NAMESPACE, XMLNS_NAMESPACE};
 use crate::xpath::expr::placed;
 use crate::xquery::constructors::{AttributeConstructor, Content, DocumentConstructor, ElementConstructor, Leaf, LeafConstructor, NameSpec, NamespaceConstructor};
-use crate::xquery::{DeclKind, parse_xquery};
 use crate::xslt::{OutName, Rules};
-
-/// The namespace of local:, bound in every XQuery module (XQuery 3.1 section 4.13).
-pub const LOCAL_NAMESPACE: &str = "http://www.w3.org/2005/xquery-local-functions";
 
 impl Compiler<'_> {
     /// The expressions only XQuery has.
@@ -427,102 +419,4 @@ impl Compiler<'_> {
             None => sequence,
         })
     }
-}
-
-/// Parses text as an XQuery 3.1 main module and compiles it against sc, as its prolog changes sc: XPathError for a
-/// query that is not right, KXNI0001 for what this version does not do yet (functions declared, modules imported,
-/// constructors ...). The prolog's variables become lets around the body; an external one takes the host's value of
-/// the variable of its name (sc.variables), or its default.
-pub fn compile_xquery(text: &str, sc: &StaticContext) -> Result<Arc<CompiledXPath>, XPathError> {
-    let module = parse_xquery(text)?;
-    let at = |line, column| crate::core::error::Place { line, column };
-    if module.library.is_some() {
-        return Err(XPathError::at("XPST0003", "a library module is not a query: it has no query body", at(1, 1)));
-    }
-    let mut sc = sc.clone();
-    sc.namespaces.insert("local".into(), LOCAL_NAMESPACE.into());
-    let mut empty_greatest = false;
-    let mut copy_namespaces = (true, true);
-    // The settings declared so far (each may be declared once, section 4), and the prefixes.
-    let mut declared: Vec<&str> = Vec::new();
-    let mut prefixes: Vec<&str> = Vec::new();
-    for decl in &module.prolog {
-        let place = at(decl.line, decl.column);
-        let once = match &decl.kind {
-            DeclKind::BoundarySpace { .. } => Some("XQST0068"),
-            DeclKind::DefaultCollation(_) => Some("XQST0038"),
-            DeclKind::BaseUri(_) => Some("XQST0032"),
-            DeclKind::Construction { .. } => Some("XQST0067"),
-            DeclKind::Ordering { .. } => Some("XQST0065"),
-            DeclKind::EmptyOrder { .. } => Some("XQST0069"),
-            DeclKind::CopyNamespaces { .. } => Some("XQST0055"),
-            DeclKind::DefaultNamespace { function: true, .. } => Some("XQST0066 function"),
-            DeclKind::DefaultNamespace { function: false, .. } => Some("XQST0066 element"),
-            _ => None,
-        };
-        if let Some(once) = once {
-            if declared.contains(&once) {
-                return Err(XPathError::at(&once[..8], "this setting is declared twice", place));
-            }
-            declared.push(once);
-        }
-        match &decl.kind {
-            DeclKind::Namespace { prefix, uri } => {
-                if matches!(prefix.as_str(), "xml" | "xmlns") || uri == XML_NAMESPACE || uri == XMLNS_NAMESPACE {
-                    return Err(XPathError::at("XQST0070", format!("the prefix {prefix} may not be bound to {uri}"), place));
-                }
-                if prefixes.contains(&prefix.as_str()) {
-                    return Err(XPathError::at("XQST0033", format!("the prefix {prefix} is declared twice"), place));
-                }
-                prefixes.push(prefix);
-                sc.namespaces.insert(prefix.clone(), uri.clone());
-            }
-            DeclKind::DefaultNamespace { uri, .. } if uri == XML_NAMESPACE || uri == XMLNS_NAMESPACE => {
-                return Err(XPathError::at("XQST0070", format!("{uri} cannot be a default namespace"), place));
-            }
-            DeclKind::DefaultNamespace { function: true, uri } => sc.default_function_namespace.clone_from(uri),
-            DeclKind::DefaultNamespace { function: false, uri } => sc.default_element_namespace.clone_from(uri),
-            DeclKind::DefaultCollation(uri) => sc.default_collation = resolve_reference(uri, &sc.base_uri).unwrap_or_else(|| uri.clone()),
-            DeclKind::BaseUri(uri) => sc.base_uri = resolve_reference(uri, &sc.base_uri).unwrap_or_else(|| uri.clone()),
-            DeclKind::EmptyOrder { greatest } => empty_greatest = *greatest,
-            DeclKind::CopyNamespaces { preserve, inherit } => copy_namespaces = (*preserve, *inherit),
-            // Without schema types, strip and preserve build the same nodes.
-            DeclKind::Construction { .. } => {}
-            DeclKind::BoundarySpace { .. } | DeclKind::Ordering { .. } | DeclKind::DeclareOption { .. } | DeclKind::Variable { .. } => {}
-            DeclKind::ContextItem { value: None, external: true, .. } => {}
-            DeclKind::ImportSchema { .. } => return Err(XPathError::at("XQST0009", "this processor does not import schemas (the Schema Aware Feature)", place)),
-            _ => return Err(XPathError::at("KXNI0001", "this declaration is not implemented yet", place)),
-        }
-    }
-    let Some(body) = &module.body else {
-        return Err(XPathError::at("XPST0003", "a main module needs a query body", at(1, 1)));
-    };
-    let mut compiler = Compiler::new(&sc);
-    compiler.empty_greatest = empty_greatest;
-    compiler.copy_namespaces = copy_namespaces;
-    let mut clauses = Vec::new();
-    for decl in &module.prolog {
-        let DeclKind::Variable { name, seq_type, value, external, .. } = &decl.kind else {
-            continue;
-        };
-        let place = at(decl.line, decl.column);
-        let uri = resolve_uri(name, &sc, "", place)?;
-        let host = sc.variables.iter().position(|v| v.local == name.local && v.uri == uri);
-        let value = match (host, value) {
-            (Some(i), _) if *external => {
-                compiler.used_externals.insert(i);
-                make_external_variable(i, place)
-            }
-            (_, Some(v)) => compiler.compile(v)?,
-            _ => make_raise(XPathError::new("XPDY0002", format!("the external variable ${name} has no value")), place),
-        };
-        let ty = seq_type.as_ref().map(|t| resolve_sequence_type(t, &sc, place)).transpose()?;
-        clauses.push(Clause::Let { slot: compiler.bind(uri, name.local.clone()), value, ty });
-    }
-    let mut root = compiler.compile(body)?;
-    if !clauses.is_empty() {
-        root = make_flwor(Flwor { clauses, ret: root, default_collation: sc.default_collation.clone() }, at(body.line, body.column));
-    }
-    let used_externals = compiler.used_externals.into_iter().collect();
-    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals }))
 }
