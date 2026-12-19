@@ -130,7 +130,7 @@ fn updated(dc: &mut DynamicContext, input: Option<&Arc<Document>>) -> Result<Vec
     if updates.is_empty() {
         return Ok(Vec::new());
     }
-    let rebuilt = apply(&updates, dc)?;
+    let rebuilt = apply(&updates.iter().collect::<Vec<_>>(), dc)?;
     let mut read: Vec<&Rebuilt> = rebuilt.iter().filter(|r| input.is_some_and(|i| Arc::ptr_eq(i, &r.before)) || dc.read_document(&r.before)).collect();
     let meter = dc.meter();
     let mut serialized = |node: NodeRef, uri: &str, params: &SerializationParams, put: bool| -> Result<Updated, XPathError> {

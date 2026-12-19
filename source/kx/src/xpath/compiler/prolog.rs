@@ -640,10 +640,11 @@ pub fn compile_xquery(text: &str, sc: &StaticContext, resources: &Resources) -> 
     let weak = Arc::downgrade(&built.prolog);
     let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[0], None, &weak);
     let root = compiler.compile(body)?;
+    let updating = compiler.took_update().is_some();
     built.used_externals.extend(std::mem::take(&mut compiler.used_externals));
     let slot_count = compiler.frames[0].slot_count;
     let (default, external) = built.context_item.take().unwrap_or((None, true));
     let root = make_query_body(default, built.context_types, external, root, built.prolog, place_of(body));
     let output = Some(crate::xquery::output::output_params(&unit.outputs, &unit.sc, resources)?);
-    Ok(Arc::new(CompiledXPath { root, slot_count, external_count: sc.variables.len(), used_externals: built.used_externals.into_iter().collect(), output }))
+    Ok(Arc::new(CompiledXPath { root, slot_count, external_count: sc.variables.len(), used_externals: built.used_externals.into_iter().collect(), output, updating }))
 }

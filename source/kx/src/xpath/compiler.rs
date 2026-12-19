@@ -46,6 +46,8 @@ pub struct CompiledXPath {
     used_externals: Vec<usize>,
     /// A query's serialization parameters, from its output declarations (None for an XPath expression).
     output: Option<crate::serialize::SerializationParams>,
+    /// A query whose body is an updating expression (XQuery Update Facility 3.0 section 2.4).
+    updating: bool,
 }
 
 impl CompiledXPath {
@@ -53,6 +55,11 @@ impl CompiledXPath {
     /// XPath expression.
     pub fn output(&self) -> Option<&crate::serialize::SerializationParams> {
         self.output.as_ref()
+    }
+
+    /// Whether the query's body is an updating expression: what it gives is a pending update list.
+    pub fn is_updating(&self) -> bool {
+        self.updating
     }
 
     /// The external variables the expression refers to: a host need give values to these only (XSLT's local and
@@ -907,7 +914,7 @@ pub(crate) fn compile_ast(ast: &Ast, sc: &StaticContext) -> Result<Arc<CompiledX
     let mut compiler = Compiler::new(sc);
     let root = compiler.compile(ast)?;
     let used_externals = compiler.used_externals.into_iter().collect();
-    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals, output: None }))
+    Ok(Arc::new(CompiledXPath { root, slot_count: compiler.frames[0].slot_count, external_count: sc.variables.len(), used_externals, output: None, updating: false }))
 }
 
 /// The value of expr in dc. An error that names no place gets the place of the innermost expression being evaluated.

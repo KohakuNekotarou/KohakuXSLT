@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::tree::HostTree;
+use super::updates::{Updating, host_updates};
 use crate::collation::Collations;
 use crate::core::error::XPathError;
 use crate::xdm::item::{Item, string_value};
@@ -117,11 +118,26 @@ impl Query {
         };
         Ok(Self { compiled, language: options.language })
     }
+
+    /// Whether the query's body is an updating expression (XQuery Update Facility 3.0): Query::evaluate refuses
+    /// it (KXNI0001), Query::evaluate_updating gives its updates.
+    pub fn is_updating(&self) -> bool {
+        self.compiled.is_updating()
+    }
 }
 
 /// The expression evaluated on the calling thread: nothing is read from outside (no files, no network, no
 /// environment variables), and the evaluation stops when cancel becomes true.
 pub(crate) fn run_here(query: &Query, tree: &HostTree, options: &RunOptions, cancel: Arc<AtomicBool>) -> Result<Vec<Hit>, QueryError> {
+    Ok(run(query, tree, options, cancel, false)?.hits)
+}
+
+/// The same, with the updates it ends with checked and listed for the host (query::updates).
+pub(crate) fn run_updating_here(query: &Query, tree: &HostTree, options: &RunOptions, cancel: Arc<AtomicBool>) -> Result<Updating, QueryError> {
+    run(query, tree, options, cancel, true)
+}
+
+fn run(query: &Query, tree: &HostTree, options: &RunOptions, cancel: Arc<AtomicBool>, updating: bool) -> Result<Updating, QueryError> {
     let mut dc = DynamicContext::default();
     dc.resources = Arc::new(Resources::none());
     dc.collations = options.collations.clone();
@@ -136,6 +152,7 @@ pub(crate) fn run_here(query: &Query, tree: &HostTree, options: &RunOptions, can
         ..Limits::default()
     };
     dc.set_context_item(Item::Node(tree.root()));
+    dc.applies_updates = updating;
     let items = evaluate(&query.compiled, &mut dc)?;
     let mut hits = Vec::with_capacity(items.len());
     for item in items {
@@ -157,5 +174,6 @@ pub(crate) fn run_here(query: &Query, tree: &HostTree, options: &RunOptions, can
         }
         hits.push(hit);
     }
-    Ok(hits)
+    let updates = std::mem::take(&mut dc.updates);
+    Ok(Updating { hits, updates: host_updates(&updates, tree, &mut dc)? })
 }

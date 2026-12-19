@@ -187,3 +187,48 @@ fn xquery_over_the_tree() {
     // A node of another tree in XPath is still its string value.
     assert_eq!(hits(&tree, "parse-xml('<a>b</a>')"), vec![value("b")]);
 }
+
+/// What the updating query gave over book(): its updates, or its error's code.
+fn updates(text: &str) -> Result<Vec<super::Update>, String> {
+    let xquery = QueryOptions { language: Language::XQuery, ..QueryOptions::default() };
+    let outcome = Query::compile(text, &xquery).and_then(|q| q.evaluate_updating(&book(), &RunOptions::default())).map_err(|e| e.code)?;
+    assert!(outcome.hits.is_empty(), "{:?}", outcome.hits);
+    Ok(outcome.updates)
+}
+
+#[test]
+fn an_updating_query_lists_its_updates_of_the_host_tree_in_the_order_they_are_applied() {
+    use super::{InsertPlace, Piece, Update};
+    let text = |s: &str| Piece::Text(s.to_owned());
+    let list = updates(
+        "delete node /book/p[3], insert node <q/> before /book/p[1], rename node /book/p[2] as 'h', \
+         replace value of node /book/p[1]/@style with 'X', insert node attribute n {1} into /book/p[2], \
+         insert node /book/p[3] as first into /book, replace node /book/p[2]/text() with 'T', replace value of node /book/p[1] with 'C'",
+    );
+    assert_eq!(list, Ok(vec![
+        Update::Rename { target: 3, name: "h".to_owned() },
+        Update::ReplaceValue { target: 11, value: "X".to_owned() },
+        Update::InsertAttributes { target: 3, attributes: vec![("n".to_owned(), "1".to_owned())] },
+        Update::Insert { place: InsertPlace::Before, target: 1, content: vec![Piece::Xml { xml: "<q/>".to_owned(), origin: None }] },
+        Update::Insert { place: InsertPlace::First, target: 100, content: vec![Piece::Xml { xml: r#"<p style="H">Three</p>"#.to_owned(), origin: Some(5) }] },
+        Update::ReplaceNode { target: 4, content: vec![text("T")] },
+        Update::ReplaceContent { target: 1, text: "C".to_owned() },
+        Update::Delete { target: 5 },
+    ]));
+    assert_eq!(updates("replace node /book/p[1]/@style with attribute class {'c'}"), Ok(vec![Update::ReplaceAttribute { target: 11, attributes: vec![("class".to_owned(), "c".to_owned())] }]));
+    // fn:put puts a node of the tree as the updates change it.
+    assert_eq!(updates("put(/book/p[1], 'file:///p.xml'), replace value of node /book/p[1]/@style with 'X'"), Ok(vec![
+        Update::ReplaceValue { target: 11, value: "X".to_owned() },
+        Update::Put { uri: "file:///p.xml".to_owned(), text: r#"<p style="X">One</p>"#.to_owned() },
+    ]));
+    // Checked first: an error gives no list. A tree the query made is changed for its errors only.
+    assert_eq!(updates("insert node attribute style {'Y'} into /book/p[1]"), Err("XUDY0021".to_owned()));
+    assert_eq!(updates("replace node /book/p[1] with 1, replace node /book/p[1] with 2"), Err("XUDY0016".to_owned()));
+    assert_eq!(updates("delete node <r><a/></r>/a"), Ok(Vec::new()));
+    assert_eq!(updates("let $r := <r/> return (insert node attribute a {1} into $r, insert node attribute a {2} into $r)"), Err("XUDY0021".to_owned()));
+    // The query says whether it updates; evaluate refuses one that does.
+    let xquery = QueryOptions { language: Language::XQuery, ..QueryOptions::default() };
+    let updating = Query::compile("delete node //p", &xquery).unwrap();
+    assert!(updating.is_updating() && !Query::compile("//p", &xquery).unwrap().is_updating());
+    assert_eq!(updating.evaluate(&book(), &RunOptions::default()).map_err(|e| e.code), Err("KXNI0001".to_owned()));
+}

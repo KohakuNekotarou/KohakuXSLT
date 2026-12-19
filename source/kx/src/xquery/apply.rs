@@ -118,16 +118,16 @@ impl Rebuilt {
 
 /// The trees the updates change, in the order first changed. fn:put's primitives change nothing; the nodes they put
 /// are found in the trees built again.
-pub(crate) fn apply(updates: &[Primitive], dc: &mut DynamicContext) -> Result<Vec<Rebuilt>, XPathError> {
-    let mut docs: Vec<(Arc<Document>, Vec<&Primitive>)> = Vec::new();
-    for p in updates {
+pub(crate) fn apply<'a>(updates: &[&'a Primitive], dc: &mut DynamicContext) -> Result<Vec<Rebuilt>, XPathError> {
+    let mut docs: Vec<(Arc<Document>, Vec<&'a Primitive>)> = Vec::new();
+    for &p in updates {
         let Some(target) = p.target() else { continue };
         match docs.iter_mut().find(|(d, _)| Arc::ptr_eq(d, &target.doc)) {
             Some((_, list)) => list.push(p),
             None => docs.push((target.doc.clone(), vec![p])),
         }
     }
-    for p in updates {
+    for &p in updates {
         if let Primitive::Put { node, .. } = p
             && let Some((_, list)) = docs.iter_mut().find(|(d, _)| Arc::ptr_eq(d, &node.doc))
         {
@@ -141,6 +141,15 @@ pub(crate) fn apply(updates: &[Primitive], dc: &mut DynamicContext) -> Result<Ve
             Ok(Rebuilt { before: doc.clone(), after, moved: builder.moved.into_inner() })
         })
         .collect()
+}
+
+/// XUDY0021 for updates that give an element of doc two attributes of one name; the tree is not built again.
+pub(crate) fn check_attributes(doc: &Arc<Document>, updates: &[&Primitive]) -> R {
+    let plan = Plan::of(doc, updates);
+    let builder = Builder { doc, plan: &plan, moved: RefCell::default() };
+    let none = Edits::default();
+    let elements: HashSet<u32> = plan.edits.iter().filter(|((_, slot), e)| *slot >= 0 || !e.attributes.is_empty()).map(|((j, _), _)| *j).collect();
+    elements.into_iter().try_for_each(|j| builder.attributes(j, plan.get(j, -1).unwrap_or(&none)).map(drop))
 }
 
 fn name_of(n: &NodeRef) -> OutName {
@@ -317,7 +326,7 @@ fn modified(dc: &mut DynamicContext, copies: &mut [NodeRef], modify: impl FnOnce
         }
     }
     check_compatible(&updates)?;
-    for rebuilt in apply(&updates, dc)? {
+    for rebuilt in apply(&updates.iter().collect::<Vec<_>>(), dc)? {
         for c in copies.iter_mut().filter(|c| Arc::ptr_eq(&c.doc, &rebuilt.before)) {
             c.doc = rebuilt.after.clone();
         }

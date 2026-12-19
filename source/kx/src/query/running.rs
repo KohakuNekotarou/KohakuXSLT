@@ -8,29 +8,42 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::run::{EVALUATION_STACK, Hit, Query, QueryError, RunOptions, run_here};
+use super::run::{EVALUATION_STACK, Hit, Query, QueryError, RunOptions, run_here, run_updating_here};
 use super::tree::HostTree;
+use super::updates::Updating;
 
-type Outcome = Result<Vec<Hit>, QueryError>;
+type Outcome<T> = Result<T, QueryError>;
 
-/// An evaluation under way, or ended.
-pub struct Running {
+/// An evaluation under way, or ended: of Query::start (its hits) or Query::start_updating (its hits and updates).
+pub struct Running<T = Vec<Hit>> {
     cancel: Arc<AtomicBool>,
     /// Where the evaluation's thread sends its outcome; None once it has (or when no thread started).
-    receiver: Option<Receiver<Outcome>>,
+    receiver: Option<Receiver<Outcome<T>>>,
     thread: Option<JoinHandle<()>>,
-    outcome: Option<Outcome>,
+    outcome: Option<Outcome<T>>,
 }
+
+type Run<T> = fn(&Query, &HostTree, &RunOptions, Arc<AtomicBool>) -> Outcome<T>;
 
 impl Query {
     /// Starts the evaluation of the expression over tree on a thread of its own with EVALUATION_STACK, which holds
     /// its own references to the expression and the tree: the host may drop its own at once.
     pub fn start(&self, tree: &HostTree, options: &RunOptions) -> Running {
+        self.spawn(tree, options, run_here)
+    }
+
+    /// Starts an updating query's evaluation as start does: its outcome is its updates (query::Update) as well,
+    /// checked and in the order they are applied, for the host to apply to its tree.
+    pub fn start_updating(&self, tree: &HostTree, options: &RunOptions) -> Running<Updating> {
+        self.spawn(tree, options, run_updating_here)
+    }
+
+    fn spawn<T: Send + 'static>(&self, tree: &HostTree, options: &RunOptions, run: Run<T>) -> Running<T> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
         let (query, tree, options, flag) = (self.clone(), tree.clone(), options.clone(), cancel.clone());
         let spawned = std::thread::Builder::new().stack_size(EVALUATION_STACK).spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(|| run_here(&query, &tree, &options, flag)))
+            let outcome = catch_unwind(AssertUnwindSafe(|| run(&query, &tree, &options, flag)))
                 .unwrap_or_else(|_| Err(QueryError::new("KXIE0001", "the evaluation panicked")));
             // The host may have stopped waiting: then nobody needs the outcome.
             let _ = sender.send(outcome);
@@ -47,20 +60,28 @@ impl Query {
     }
 
     /// The outcome of the expression over tree, the calling thread waiting for it to end.
-    pub fn evaluate(&self, tree: &HostTree, options: &RunOptions) -> Outcome {
-        let mut running = self.start(tree, options);
+    pub fn evaluate(&self, tree: &HostTree, options: &RunOptions) -> Outcome<Vec<Hit>> {
+        self.start(tree, options).finish()
+    }
+
+    /// The outcome of an updating query over tree, as start_updating gives it, the calling thread waiting for it.
+    pub fn evaluate_updating(&self, tree: &HostTree, options: &RunOptions) -> Outcome<Updating> {
+        self.start_updating(tree, options).finish()
+    }
+}
+
+impl<T: Clone> Running<T> {
+    fn finish(mut self) -> Outcome<T> {
         loop {
-            if let Some(outcome) = running.wait(Duration::from_secs(3600)) {
+            if let Some(outcome) = self.wait(Duration::from_secs(3600)) {
                 return outcome;
             }
         }
     }
-}
 
-impl Running {
     /// The outcome, waiting at most timeout for it (Duration::ZERO: only a look); None while the evaluation runs on.
     /// Once it has ended, the same outcome every time.
-    pub fn wait(&mut self, timeout: Duration) -> Option<Outcome> {
+    pub fn wait(&mut self, timeout: Duration) -> Option<Outcome<T>> {
         if self.outcome.is_none() {
             let received = self.receiver.as_ref()?.recv_timeout(timeout);
             let outcome = match received {
@@ -76,14 +97,16 @@ impl Running {
         }
         self.outcome.clone()
     }
+}
 
+impl<T> Running<T> {
     /// Asks the evaluation to stop: it ends with KXLM0002 soon after (nothing changes once it has ended).
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
-impl Drop for Running {
+impl<T> Drop for Running<T> {
     fn drop(&mut self) {
         self.cancel();
         if let Some(thread) = self.thread.take() {

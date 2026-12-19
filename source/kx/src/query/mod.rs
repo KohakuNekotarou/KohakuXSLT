@@ -4,10 +4,12 @@
 mod run;
 mod running;
 mod tree;
+mod updates;
 
 pub use run::{EVALUATION_STACK, Hit, Language, Query, QueryError, QueryOptions, RunOptions};
 pub use running::Running;
 pub use tree::{HostTree, HostTreeBuilder, HostTreeError};
+pub use updates::{InsertPlace, Piece, Update, Updating};
 
 #[cfg(test)]
 mod tests_hostile;
