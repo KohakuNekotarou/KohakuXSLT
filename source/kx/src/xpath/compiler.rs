@@ -29,6 +29,7 @@ use crate::xdm::item::{Atomic, QNameValue, Sequence};
 use crate::xdm::operators::{ArithOp, CompareOp};
 use crate::xdm::types::{Type, XS_NAMESPACE};
 use crate::xml::XML_NAMESPACE;
+use crate::xquery::update::make_updating;
 
 mod prolog;
 mod query;
@@ -67,6 +68,47 @@ fn place_of(ast: &Ast) -> Place {
 
 fn static_error(code: &str, message: impl Into<String>, at: &Ast) -> XPathError {
     XPathError::at(code, message, place_of(at))
+}
+
+/// XUST0001: an updating expression where none may stand.
+fn not_updating(at: Place) -> XPathError {
+    XPathError::at("XUST0001", "an updating expression is not allowed here", at)
+}
+
+/// Whether an updating expression may stand among ast's operands, making ast one (XQuery Update Facility 3.0 sections
+/// 2.2, 5.6, 7): a sequence, a conditional's, switch's, typeswitch's and FLWOR's results (their kinds check the other
+/// operands), try/catch, an extension or ordered expression, a call's arguments and an arrow's calls (its operand is
+/// checked), the constructors, the update expressions themselves. Every other kind's operands are simple.
+fn lets_updates_stand(ast: &Ast) -> bool {
+    match ast.kind {
+        AstKind::Postfix => ast.children[1..].iter().all(|c| c.kind == AstKind::Arguments),
+        AstKind::Sequence
+        | AstKind::Arrow
+        | AstKind::If
+        | AstKind::Switch
+        | AstKind::Typeswitch
+        | AstKind::Flwor
+        | AstKind::TryCatch
+        | AstKind::Extension
+        | AstKind::Ordered
+        | AstKind::FunctionCall
+        | AstKind::InvokeUpdating
+        | AstKind::DirElement
+        | AstKind::CompDocument
+        | AstKind::CompElement
+        | AstKind::CompAttribute
+        | AstKind::CompNamespace
+        | AstKind::CompText
+        | AstKind::CompComment
+        | AstKind::CompPi
+        | AstKind::Insert
+        | AstKind::Delete
+        | AstKind::Replace
+        | AstKind::Rename
+        | AstKind::CopyModify
+        | AstKind::TransformWith => true,
+        _ => false,
+    }
 }
 
 fn not_yet(what: &str, at: &Ast) -> XPathError {
@@ -152,6 +194,9 @@ struct Compiler<'a> {
     /// Whether an XQuery module is compiled (some errors have XQuery's codes).
     xquery: bool,
     prolog: std::sync::Weak<crate::xquery::prolog::Prolog>,
+    /// Where the first updating expression compiled since the current kind's compile began is (XQuery Update
+    /// Facility 3.0): compile takes it before each kind and gives it back after, with the kind's own.
+    updating: Option<Place>,
 }
 
 type C = Result<ExprPtr, XPathError>;
@@ -193,6 +238,7 @@ impl<'a> Compiler<'a> {
             hidden: None,
             xquery: false,
             prolog: std::sync::Weak::new(),
+            updating: None,
         }
     }
 
@@ -241,7 +287,8 @@ impl<'a> Compiler<'a> {
     /// thin frame and its own kind's - not the frames of every kind inlined into compile (which took a level to
     /// 2KB, past what eval_deep_nesting's 512KB holds).
     fn compile(&mut self, ast: &Ast) -> C {
-        match ast.kind {
+        let outer = self.updating.take();
+        let compiled = match ast.kind {
             AstKind::Integer | AstKind::Decimal | AstKind::Double | AstKind::String => self.literal(ast),
             AstKind::VarRef => self.variable(ast),
             AstKind::ContextItem | AstKind::Empty | AstKind::Root | AstKind::UnaryLookup => self.leaf(ast),
@@ -287,9 +334,54 @@ impl<'a> Compiler<'a> {
             | AstKind::CompNamespace
             | AstKind::CompText
             | AstKind::CompComment
-            | AstKind::CompPi => self.xquery_expression(ast),
+            | AstKind::CompPi
+            | AstKind::Insert
+            | AstKind::Delete
+            | AstKind::Replace
+            | AstKind::Rename
+            | AstKind::CopyModify
+            | AstKind::TransformWith
+            | AstKind::InvokeUpdating => self.xquery_expression(ast),
             _ => Err(Self::not_yet_kind(ast)),
+        };
+        self.classified(ast, compiled, outer)
+    }
+
+    /// What compile gives for ast, classified (XQuery Update Facility 3.0 section 2.2): an updating expression - one
+    /// that is, or has an updating expression where its kind lets one stand - is kept from shortcuts and marks the
+    /// expression around; XUST0001 where its kind lets none stand.
+    #[inline(never)]
+    fn classified(&mut self, ast: &Ast, compiled: C, outer: Option<Place>) -> C {
+        let compiled = compiled?;
+        let Some(at) = self.updating else {
+            self.updating = outer;
+            return Ok(compiled);
+        };
+        if !lets_updates_stand(ast) {
+            return Err(not_updating(at));
         }
+        self.updating = outer.or(Some(at));
+        Ok(make_updating(compiled))
+    }
+
+    /// XUST0001 if an updating expression was compiled since this kind's compile began: for what is compiled where
+    /// none may stand (a FLWOR's clauses, a condition, an operand of switch or typeswitch).
+    fn simple_so_far(&mut self) -> Result<(), XPathError> {
+        self.updating.take().map_or(Ok(()), |at| Err(not_updating(at)))
+    }
+
+    /// ast compiled where no updating expression may stand (XUST0001): a variable's or the context item's initial
+    /// value (XQuery Update Facility 3.0 sections 4.3, 4.4).
+    fn compile_simple(&mut self, ast: &Ast) -> C {
+        let compiled = self.compile(ast)?;
+        self.simple_so_far()?;
+        Ok(compiled)
+    }
+
+    /// Whether an updating expression was compiled since this kind's compile began, forgotten: for what may be one
+    /// but does not make the expression around one (the body of an inline function, modify).
+    fn took_update(&mut self) -> Option<Place> {
+        self.updating.take()
     }
 
     /// ., (), / and ?key: no subexpression to compile but a lookup's.
@@ -434,6 +526,7 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn conditional(&mut self, ast: &Ast) -> C {
         let condition = self.compile(&ast.children[0])?;
+        self.simple_so_far()?;
         let then = self.compile(&ast.children[1])?;
         let otherwise = self.compile(&ast.children[2])?;
         Ok(make_if(condition, then, otherwise, place_of(ast)))
@@ -583,6 +676,9 @@ impl<'a> Compiler<'a> {
         if args.iter().any(Option::is_none) {
             return Ok(make_partial_static_call(def, name, args, site, place_of(call)));
         }
+        if def.updating {
+            self.updating.get_or_insert(place_of(call));
+        }
         let args = args.into_iter().flatten().collect();
         Ok(if self.sc.compatibility && converts(&def) { make_compat_function_call(def, args, site, place_of(call)) } else { make_function_call(def, args, site, place_of(call)) })
     }
@@ -631,6 +727,7 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn arrow(&mut self, ast: &Ast) -> C {
         let operand = self.compile(&ast.children[0])?;
+        self.simple_so_far()?;
         let mut steps = Vec::with_capacity(ast.children.len() - 1);
         for call in &ast.children[1..] {
             if call.kind == AstKind::FunctionCall {
@@ -640,6 +737,9 @@ impl<'a> Compiler<'a> {
                     // The whole chain is the error: evaluated, it calls the function.
                     Err(e) => return self.missing_function(call, e),
                 };
+                if def.updating && args.iter().all(Option::is_some) {
+                    self.updating.get_or_insert(place_of(call));
+                }
                 let compatible = self.sc.compatibility && converts(&def);
                 steps.push(ArrowStep::Static { def, name, args, site, compatible });
             } else {
@@ -677,11 +777,11 @@ impl<'a> Compiler<'a> {
         let at = place_of(ast);
         // XQuery's annotations come first (%public and %private belong to declarations: XQST0125).
         let annotated = ast.children.iter().take_while(|c| c.kind == AstKind::Annotation).count();
-        for a in &ast.children[..annotated] {
-            if crate::xquery::prolog::is_visibility(&a.name, &self.sc, place_of(a))? {
-                return Err(static_error("XQST0125", "an inline function may not be %public or %private", a));
-            }
+        let annotations = prolog::check_annotations(&ast.children[..annotated], &self.sc, "XQST0125")?;
+        if let Some((_, place)) = annotations.visibility {
+            return Err(XPathError::at("XQST0125", "an inline function may not be %public or %private", place));
         }
+        let updating = annotations.updating.is_some_and(|u| u.0);
         let (params_ast, body_ast) = ast.children[annotated..].split_at(ast.children.len() - annotated - 1);
         let mut names: Vec<(String, String)> = Vec::with_capacity(params_ast.len());
         let mut params = Vec::with_capacity(params_ast.len());
@@ -706,7 +806,11 @@ impl<'a> Compiler<'a> {
         }
         let body = self.compile(&body_ast[0]);
         let frame = self.frames.pop().unwrap_or_default();
-        let body = Arc::new(InlineBody { expr: body?, slot_count: frame.slot_count, param_count: params.len() as u32 });
+        // A simple function's body is simple (XQuery Update Facility 3.0 section 4.2); the function's own value is.
+        if let Some(place) = self.took_update().filter(|_| !updating) {
+            return Err(not_updating(place));
+        }
+        let body = Arc::new(InlineBody { expr: body?, slot_count: frame.slot_count, param_count: params.len() as u32, updating });
         let captures = frame.captures.into_iter().map(|c| (c.slot, c.source)).collect();
         Ok(make_inline_function(FunctionSignature::new(params, result), body, captures, at))
     }

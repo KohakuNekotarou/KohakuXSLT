@@ -238,6 +238,7 @@ impl Compiler {
                         params: signature.0.clone(),
                         result: signature.1.clone(),
                         variadic: false,
+                        updating: false,
                         implementation: Box::new(move |call, args| super::globals::call_function(place, call, args)),
                     });
                     self.library = Arc::new(library);
@@ -329,6 +330,7 @@ impl Compiler {
                         params: signature.0.clone(),
                         result: signature.1.clone(),
                         variadic: false,
+                        updating: false,
                         implementation: Box::new(move |call, args| super::globals::call_function(original, call, args)),
                     };
                     library.add_static_only(XSLT_NAMESPACE, "original", def, name);

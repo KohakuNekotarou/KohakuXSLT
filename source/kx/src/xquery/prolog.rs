@@ -28,16 +28,20 @@ pub(crate) const XQUERY_NAMESPACE: &str = "http://www.w3.org/2012/xquery";
 /// The namespaces no function, variable or annotation may be declared in (sections 4.15, 4.16, 4.18).
 pub(crate) const RESERVED: [&str; 8] = [XML_NAMESPACE, XS_NAMESPACE, XSI_NAMESPACE, FN_NAMESPACE, MATH_NAMESPACE, MAP_NAMESPACE, ARRAY_NAMESPACE, XQUERY_NAMESPACE];
 
-/// Whether the annotation name is %public or %private; XQST0045 for another in a reserved namespace.
-pub(crate) fn is_visibility(name: &QName, sc: &StaticContext, at: Place) -> Result<bool, XPathError> {
+/// Which of the annotations XQuery and the Update Facility define the annotation name is (%public, %private:
+/// XQuery 3.1 section 4.15; %updating, %simple: XQuery Update Facility 3.0 section 4.2); None for one in no reserved
+/// namespace, XQST0045 for another in a reserved namespace.
+pub(crate) fn known_annotation(name: &QName, sc: &StaticContext, at: Place) -> Result<Option<&'static str>, XPathError> {
     let uri = resolve_uri(name, sc, XQUERY_NAMESPACE, at)?;
-    if uri == XQUERY_NAMESPACE && matches!(name.local.as_str(), "public" | "private") {
-        return Ok(true);
+    if uri == XQUERY_NAMESPACE
+        && let Some(known) = ["public", "private", "updating", "simple"].into_iter().find(|w| *w == name.local)
+    {
+        return Ok(Some(known));
     }
     if RESERVED.contains(&uri.as_str()) {
         return Err(XPathError::at("XQST0045", format!("the annotation %{name} is in a reserved namespace"), at));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The variables and functions of every module of a query, each set once it is compiled.

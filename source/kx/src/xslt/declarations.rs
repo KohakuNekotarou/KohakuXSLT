@@ -621,6 +621,7 @@ impl Compiler {
                 params: types,
                 result,
                 variadic: false,
+                updating: false,
                 implementation: Box::new(move |call, args| super::globals::call_function(place, call, args)),
             });
         }

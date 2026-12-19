@@ -581,6 +581,7 @@ fn add_static_functions(lib: &mut FunctionLibrary) {
         params: params.iter().map(|p| signature_type(p)).collect(),
         result: signature_type(result),
         variadic: false,
+        updating: false,
         implementation,
     };
     lib.add(def(
@@ -642,6 +643,7 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
             params: params.iter().map(|p| signature_type(p)).collect(),
             result: signature_type(result),
             variadic: false,
+            updating: false,
             implementation,
         });
     };
@@ -774,6 +776,7 @@ fn add_functions_to_come(lib: &mut FunctionLibrary) {
         params: vec![signature_type("item()*")],
         result: signature_type("item()*"),
         variadic: false,
+        updating: false,
         implementation: Box::new(|_, args| Ok(args[0].clone())),
     });
 }
@@ -817,7 +820,7 @@ pub(crate) fn library_of(instance: usize) -> Arc<FunctionLibrary> {
         return library();
     }
     let mut lib = (*library()).clone();
-    let same = |def: &Arc<FunctionDef>, implementation| FunctionDef { uri: def.uri.clone(), local: def.local.clone(), params: def.params.clone(), result: def.result.clone(), variadic: def.variadic, implementation };
+    let same = |def: &Arc<FunctionDef>, implementation| FunctionDef { uri: def.uri.clone(), local: def.local.clone(), params: def.params.clone(), result: def.result.clone(), variadic: def.variadic, updating: def.updating, implementation };
     lib.rewrap(FN_NAMESPACE, "key", |def| same(def, Box::new(move |call, args| key_function(call, args, instance))));
     for (local, after) in [("accumulator-before", false), ("accumulator-after", true)] {
         lib.rewrap(FN_NAMESPACE, local, |def| same(def, Box::new(move |call, args| super::accumulators::accumulator_function(call, args, after, instance))));
@@ -859,6 +862,7 @@ pub(crate) fn without_evaluate(lib: &FunctionLibrary) -> Arc<FunctionLibrary> {
                 params: def.params.clone(),
                 result: def.result.clone(),
                 variadic: def.variadic,
+                updating: def.updating,
                 implementation: Box::new(move |call, args| match eqname(&string_argument(args, 0)?, call, code, "") {
                     Ok((uri, local)) if uri == super::XSLT_NAMESPACE && local == name => Ok(answer()),
                     _ => (inner.implementation)(call, args),
@@ -881,6 +885,7 @@ pub(crate) fn library() -> Arc<FunctionLibrary> {
                 params: Vec::new(),
                 result: signature_type("item()"),
                 variadic: false,
+                updating: false,
                 implementation: Box::new(|call, _| {
                     // Section 20.4.1: by a dynamic function call (current#0()), as if the context item were absent.
                     let item = if call.dynamic_call { None } else { state(call.dynamic).and_then(XsltState::current) };

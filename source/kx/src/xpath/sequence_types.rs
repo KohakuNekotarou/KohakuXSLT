@@ -125,11 +125,18 @@ fn member_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<Opti
 
 /// The type ast writes, resolved in sc. Errors at at: XPST0051 (a name that is not a generalized atomic type:
 /// unknown, a list type, xs:anyType ...), XPST0081, XPST0008, XQST0070.
-/// An XQuery function test with annotations: they assert nothing, but none may be in a reserved namespace (XQST0045).
+/// An XQuery function test with annotations: they assert nothing, but none may be in a reserved namespace but
+/// XQuery's own (XQST0045), and %updating and %simple are one of a kind (XUST0034; XQuery Update Facility 3.0).
 #[inline(never)]
 fn annotated_function_type(ast: &SequenceType, sc: &StaticContext, at: Place) -> Result<SeqTypeC, XPathError> {
+    let mut updating = 0;
     for name in &ast.annotations {
-        crate::xquery::prolog::is_visibility(name, sc, at)?;
+        if let Some("updating" | "simple") = crate::xquery::prolog::known_annotation(name, sc, at)? {
+            updating += 1;
+        }
+    }
+    if updating > 1 {
+        return Err(error("XUST0034", "a function test has more than one of %updating and %simple", at));
     }
     resolve_sequence_type(&SequenceType { annotations: Vec::new(), ..ast.clone() }, sc, at)
 }

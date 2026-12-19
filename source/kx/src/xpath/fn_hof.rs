@@ -309,6 +309,7 @@ static NEXT: LazyLock<Arc<FunctionDef>> = LazyLock::new(|| {
         params: vec![signature_type("xs:integer")],
         result: signature_type("map(xs:string, item())"),
         variadic: false,
+        updating: false,
         implementation: Box::new(|call, args| generator(state_argument(&args[0])?, call.site)),
     })
 });
@@ -322,6 +323,7 @@ static PERMUTE: LazyLock<Arc<FunctionDef>> = LazyLock::new(|| {
         params: vec![signature_type("xs:integer"), signature_type("item()*")],
         result: signature_type("item()*"),
         variadic: false,
+        updating: false,
         implementation: Box::new(|call, args| {
             let mut state = state_argument(&args[0])? ^ 0xD1B5_4A32_D192_ED03;
             let mut items = std::mem::take(&mut args[1]);

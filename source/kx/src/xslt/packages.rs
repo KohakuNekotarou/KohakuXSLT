@@ -322,6 +322,7 @@ pub(super) fn bind_dynamically(build: &mut super::build::Build, library: &mut cr
             params: params.to_vec(),
             result: result.clone(),
             variadic: false,
+            updating: false,
             implementation: Box::new(move |call, args| super::globals::call_declared_function(decl, call, args)),
         }
     });
@@ -448,6 +449,7 @@ impl Compiler {
                         params: signature.0.clone(),
                         result: signature.1.clone(),
                         variadic: false,
+                        updating: false,
                         implementation: Box::new(move |call, args| super::globals::call_function(place, call, args)),
                     });
                     self.library = Arc::new(library);

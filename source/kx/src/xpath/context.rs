@@ -258,6 +258,9 @@ pub struct DynamicContext {
     /// Calls of function items (call_function) under way: a host language's function may answer otherwise inside
     /// them (XSLT's current output URI is absent).
     item_calls: u32,
+    /// Whether the call about to be made is invoke updating's (XQuery Update Facility 3.0 section 5.5): only that
+    /// one may call an updating function item (XUDY0038); call_function takes it.
+    pub(crate) invoke_updating: bool,
     /// The seed fn:random-number-generator takes when it is given none, chosen once an evaluation.
     implicit_seed: Option<u64>,
     /// The current dateTime, read from the clock once an evaluation.

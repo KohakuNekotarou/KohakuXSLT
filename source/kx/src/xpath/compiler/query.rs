@@ -9,9 +9,11 @@ use crate::core::uri::resolve_reference;
 use crate::xpath::ast::{Ast, AstKind};
 use crate::xpath::context::ERR_NAMESPACE;
 use crate::xpath::expr_core::make_empty;
+use crate::xpath::expr_functions::make_raise;
 use crate::xpath::node_test::resolve_node_test;
 use crate::xpath::sequence_types::{SeqTypeC, resolve_sequence_type};
 use crate::xquery::expressions::{Catch, ERROR_VARIABLES, Part, TypeCase, make_each_typed, make_string_constructor, make_switch, make_try_catch, make_typeswitch};
+use crate::xquery::update::make_invoke_updating;
 use crate::xquery::flwor::{Clause, Flwor, GroupingSpec, OrderSpec, Window, WindowCondition, WindowVars, make_flwor};
 use crate::xml::{NamespaceDecl, XML_NAMESPACE, XMLNS_NAMESPACE};
 use crate::xpath::expr::placed;
@@ -32,6 +34,7 @@ impl Compiler<'_> {
             }
             AstKind::Switch => self.switch(ast),
             AstKind::Typeswitch => self.typeswitch(ast),
+            AstKind::Insert | AstKind::Delete | AstKind::Replace | AstKind::Rename | AstKind::CopyModify | AstKind::TransformWith | AstKind::InvokeUpdating => self.update(ast),
             AstKind::TryCatch => self.try_catch(ast),
             AstKind::StringConstructor => {
                 let mut parts = Vec::with_capacity(ast.children.len());
@@ -304,6 +307,7 @@ impl Compiler<'_> {
                 _ => return Err(not_yet("this clause is", c)),
             });
         }
+        self.simple_so_far()?;
         let ret = self.compile(&ret[0])?;
         Ok(make_flwor(Flwor { clauses, ret, default_collation: self.sc.default_collation.clone() }, place_of(ast)))
     }
@@ -369,11 +373,16 @@ impl Compiler<'_> {
 
     fn switch(&mut self, ast: &Ast) -> C {
         let operand = self.compile(&ast.children[0])?;
+        self.simple_so_far()?;
         let (default, cases_ast) = ast.children[1..].split_last().expect("a switch has its default");
         let mut cases = Vec::with_capacity(cases_ast.len());
         for case in cases_ast {
             let (result, operands) = case.children.split_last().expect("a case has its return");
-            cases.push((self.compile_all(operands)?, self.compile(result)?));
+            let results = self.updating.take();
+            let operands = self.compile_all(operands)?;
+            self.simple_so_far()?;
+            self.updating = results;
+            cases.push((operands, self.compile(result)?));
         }
         let default = self.compile(default)?;
         Ok(make_switch(operand, cases, default, self.sc.default_collation.clone(), place_of(ast)))
@@ -381,6 +390,7 @@ impl Compiler<'_> {
 
     fn typeswitch(&mut self, ast: &Ast) -> C {
         let operand = self.compile(&ast.children[0])?;
+        self.simple_so_far()?;
         let mut cases = Vec::with_capacity(ast.children.len() - 1);
         for case in &ast.children[1..] {
             let (result, alternatives) = case.children.split_last().expect("a case has its return");
@@ -429,5 +439,62 @@ impl Compiler<'_> {
             Some(ty) => make_each_typed(sequence, ty, place_of(ast)),
             None => sequence,
         })
+    }
+}
+
+impl Compiler<'_> {
+    /// The expressions of the XQuery Update Facility 3.0 (sections 5.1 to 5.7). insert, delete, replace, rename and
+    /// invoke updating are updating expressions; copy ... modify and transform with take modify's updates for
+    /// themselves. What they do is made in a later version (KXNI0001), but invoke updating's call.
+    #[inline(never)]
+    fn update(&mut self, ast: &Ast) -> C {
+        let at = place_of(ast);
+        match ast.kind {
+            AstKind::CopyModify => {
+                let base = self.frame().scope.len();
+                let (bindings, rest) = ast.children.split_at(ast.children.len() - 2);
+                for binding in bindings {
+                    self.compile(&binding.children[0])?;
+                    self.bind_named(binding)?;
+                }
+                let kept = self.updating.take();
+                self.compile(&rest[0])?;
+                self.took_update();
+                self.updating = kept;
+                let ret = self.compile(&rest[1]);
+                self.frame().scope.truncate(base);
+                ret?;
+            }
+            AstKind::TransformWith => {
+                self.compile(&ast.children[0])?;
+                if let Some(update) = ast.children.get(1) {
+                    let kept = self.updating.take();
+                    self.compile(update)?;
+                    self.took_update();
+                    self.updating = kept;
+                }
+            }
+            AstKind::InvokeUpdating => {
+                let function = self.compile(&ast.children[0])?;
+                let args = self.arguments(&ast.children[1..])?;
+                let Some(args) = args.into_iter().collect::<Option<Vec<_>>>() else {
+                    return Err(static_error("XPST0003", "invoke updating takes no argument placeholder", ast));
+                };
+                self.updating.get_or_insert(at);
+                return Ok(make_invoke_updating(function, args, at));
+            }
+            _ => {
+                for operand in &ast.children {
+                    self.compile(operand)?;
+                }
+                self.updating.get_or_insert(at);
+            }
+        }
+        let what = match ast.kind {
+            AstKind::CopyModify => "copy ... modify is",
+            AstKind::TransformWith => "transform with is",
+            _ => "an update is",
+        };
+        Ok(make_raise(XPathError::new("KXNI0001", format!("{what} not implemented yet")), at))
     }
 }

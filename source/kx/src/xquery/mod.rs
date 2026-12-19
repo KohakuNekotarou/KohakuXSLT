@@ -70,6 +70,7 @@ pub(crate) mod flwor;
 pub(crate) mod load;
 pub(crate) mod output;
 pub(crate) mod prolog;
+pub(crate) mod update;
 
 #[cfg(test)]
 mod tests_constructors;
@@ -85,3 +86,5 @@ mod tests_modules;
 mod tests_output;
 #[cfg(test)]
 mod tests_limits;
+#[cfg(test)]
+mod tests_update;

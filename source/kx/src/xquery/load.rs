@@ -102,7 +102,7 @@ pub(crate) fn load_xquery_module(call: &mut CallContext<'_>, args: &mut [Sequenc
         let name = QNameValue { prefix: String::new(), uri: def.uri.clone(), local: def.local.clone() };
         let arity = def.params.len();
         let implementation = loaded_function(built.prolog.clone(), index, def.result.clone());
-        let item_def = Arc::new(FunctionDef { uri: def.uri.clone(), local: def.local.clone(), params: def.params.clone(), result: def.result.clone(), variadic: false, implementation: Box::new(implementation) });
+        let item_def = Arc::new(FunctionDef { uri: def.uri.clone(), local: def.local.clone(), params: def.params.clone(), result: def.result.clone(), variadic: false, updating: def.updating, implementation: Box::new(implementation) });
         let item = builtin_item(&item_def, &name, arity, call.site, Focus::ABSENT);
         let key = Atomic::integer(Integer::from(arity as i64));
         match by_name.iter_mut().find(|(n, _)| n.uri == name.uri && n.local == name.local) {

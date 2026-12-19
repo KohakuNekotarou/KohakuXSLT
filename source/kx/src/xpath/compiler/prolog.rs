@@ -25,7 +25,7 @@ use crate::xpath::node_test::resolve_uri;
 use crate::xpath::resources::Resources;
 use crate::xpath::sequence_types::{SeqTypeC, resolve_sequence_type};
 use crate::xpath::text_decode::decode_text;
-use crate::xquery::prolog::{Global, Prolog, RESERVED, XQUERY_NAMESPACE, declared_function, is_visibility, make_query_body};
+use crate::xquery::prolog::{Global, Prolog, RESERVED, XQUERY_NAMESPACE, declared_function, known_annotation, make_query_body};
 use crate::xquery::{Decl, DeclKind, Module, parse_xquery};
 
 /// The namespace of local:, bound in every XQuery module (XQuery 3.1 section 4.13).
@@ -68,20 +68,30 @@ struct Settings {
     copy_namespaces: (bool, bool),
 }
 
-
-/// Whether a declaration's annotations make it %private (XQST0045 for one in a reserved namespace that XQuery does
-/// not define; twice is the code for %public or %private given twice or together).
-fn check_annotations(annotations: &[Box<Ast>], sc: &StaticContext, twice: &str) -> Result<bool, XPathError> {
-    let mut visibility = None;
+/// What a declaration's or an inline function's annotations say: %public or %private, and %updating or %simple
+/// (true for %updating), each with its place - twice for two of the first pair, XUST0033 for two of the second.
+pub(super) fn check_annotations(annotations: &[Box<Ast>], sc: &StaticContext, twice: &str) -> Result<Annotations, XPathError> {
+    let mut found = Annotations::default();
     for a in annotations {
-        if is_visibility(&a.name, sc, place_of(a))? {
-            if visibility.is_some() {
-                return Err(static_error(twice, "%public or %private is given twice", a));
-            }
-            visibility = Some(a.name.local == "private");
+        let (slot, code, said) = match known_annotation(&a.name, sc, place_of(a))? {
+            Some(word @ ("public" | "private")) => (&mut found.visibility, twice, word == "private"),
+            Some(word) => (&mut found.updating, "XUST0033", word == "updating"),
+            None => continue,
+        };
+        if slot.is_some() {
+            return Err(static_error(code, format!("%{} is given with another of its kind", a.name), a));
         }
+        *slot = Some((said, place_of(a)));
     }
-    Ok(visibility == Some(true))
+    Ok(found)
+}
+
+#[derive(Default)]
+pub(super) struct Annotations {
+    /// Some(true) for %private.
+    pub(super) visibility: Option<(bool, Place)>,
+    /// Some(true) for %updating.
+    pub(super) updating: Option<(bool, Place)>,
 }
 
 /// The prolog's decimal formats (section 4.10): XQST0111 for a name declared twice, XQST0114 for a property given
@@ -424,7 +434,9 @@ impl<'r> Query<'r> {
                         if unit.target.as_ref().is_some_and(|t| *t != uri) {
                             return Err(XPathError::at("XQST0048", format!("the function {name} is not in the module's namespace"), place));
                         }
-                        let private = check_annotations(annotations, sc, "XQST0106")?;
+                        let annotated = check_annotations(annotations, sc, "XQST0106")?;
+                        let private = annotated.visibility.is_some_and(|v| v.0);
+                        let updating = annotated.updating.is_some_and(|u| u.0);
                         if *external {
                             return Err(XPathError::at("XPST0017", format!("there is no external function {name}"), place));
                         }
@@ -450,12 +462,16 @@ impl<'r> Query<'r> {
                             None => super::any_sequence(),
                         };
                         let implementation = declared_function(weak.clone(), self.functions.len(), result.clone());
-                        let def = Arc::new(FunctionDef { uri, local: name.local.clone(), params, result, variadic: false, implementation: Box::new(implementation) });
+                        let def = Arc::new(FunctionDef { uri, local: name.local.clone(), params, result, variadic: false, updating, implementation: Box::new(implementation) });
                         functions.push(self.functions.len());
                         self.functions.push(Function { def, private, unit: u, decl: d });
                     }
                     DeclKind::Variable { annotations, name, seq_type, external, .. } => {
-                        let private = check_annotations(annotations, sc, "XQST0116")?;
+                        let annotated = check_annotations(annotations, sc, "XQST0116")?;
+                        if let Some((_, place)) = annotated.updating {
+                            return Err(XPathError::at("XUST0032", format!("the variable ${name} is %updating or %simple"), place));
+                        }
+                        let private = annotated.visibility.is_some_and(|v| v.0);
                         let uri = resolve_uri(name, sc, "", place)?;
                         if RESERVED.contains(&uri.as_str()) {
                             return Err(XPathError::at("XQST0045", format!("the variable ${name} is in a reserved namespace"), place));
@@ -540,7 +556,7 @@ impl<'r> Query<'r> {
             };
             let value = match (given, value) {
                 (Some(given), _) => given,
-                (_, Some(v)) => compiler.compile(v)?,
+                (_, Some(v)) => compiler.compile_simple(v)?,
                 _ => make_raise(XPathError::new("XPDY0002", format!("the external variable ${name} has no value")), place),
             };
             let global = Global { name: name.to_string(), value, slot_count: compiler.frames[0].slot_count, ty: var.ty.clone() };
@@ -558,7 +574,7 @@ impl<'r> Query<'r> {
                 }
                 if u == 0 && unit.target.is_none() {
                     let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[u], None, weak);
-                    let value = value.as_ref().map(|v| compiler.compile(v)).transpose()?;
+                    let value = value.as_ref().map(|v| compiler.compile_simple(v)).transpose()?;
                     built.used_externals.extend(std::mem::take(&mut compiler.used_externals));
                     built.context_item = Some((value, *external));
                 }
@@ -581,8 +597,12 @@ impl<'r> Query<'r> {
                 compiler.bind(uri, p.name.local.clone());
             }
             let expr = compiler.compile(&function.children[arity])?;
+            if let Some(place) = compiler.took_update().filter(|_| !f.def.updating) {
+                return Err(XPathError::at("XUST0001", format!("the body of the simple function {}#{arity} is an updating expression", f.def.local), place));
+            }
             built.used_externals.extend(std::mem::take(&mut compiler.used_externals));
-            let _ = built.prolog.functions[index].set(InlineBody { expr, slot_count: compiler.frames[0].slot_count, param_count: arity as u32 });
+            let body = InlineBody { expr, slot_count: compiler.frames[0].slot_count, param_count: arity as u32, updating: f.def.updating };
+            let _ = built.prolog.functions[index].set(body);
         }
         Ok(())
     }

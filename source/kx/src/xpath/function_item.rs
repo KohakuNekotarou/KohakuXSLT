@@ -65,6 +65,8 @@ pub struct InlineBody {
     pub expr: ExprPtr,
     pub slot_count: u32,
     pub param_count: u32,
+    /// Whether the function is an updating function (XQuery Update Facility 3.0 section 4.2).
+    pub updating: bool,
 }
 
 pub enum FunctionKind {
@@ -182,6 +184,9 @@ fn arity_error(arity: usize, given: usize) -> XPathError {
 /// body or implementation run, an inline function's value converted to its result type. Each call is a level of
 /// nesting (KXLM0004 past the limit).
 pub fn call_function(function: &Item, args: Vec<Sequence>, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+    if !std::mem::take(&mut dc.invoke_updating) && is_updating(function) {
+        return Err(XPathError::new("XUDY0038", "an updating function is called without invoke updating"));
+    }
     let Some(signature) = signature_of(function) else {
         return Err(XPathError::new("XPTY0004", "an item that is not a function is called"));
     };
@@ -194,6 +199,26 @@ pub fn call_function(function: &Item, args: Vec<Sequence>, dc: &mut DynamicConte
     dc.leave_item_call();
     dc.leave_call();
     result
+}
+
+/// Whether function is an updating function item (XQuery Update Facility 3.0 section 4.2): one of an updating
+/// declaration or inline function, or made from one.
+pub fn is_updating(function: &Item) -> bool {
+    let Item::Function(f) = function else {
+        return false;
+    };
+    match f.as_any().downcast_ref::<FunctionItem>().map(|item| &item.kind) {
+        Some(FunctionKind::Builtin { def, .. }) => def.updating,
+        Some(FunctionKind::Inline { body, .. }) => body.updating,
+        Some(FunctionKind::Partial { base, .. } | FunctionKind::Coerced { base } | FunctionKind::Homed { base, .. }) => base.first().is_some_and(is_updating),
+        None => false,
+    }
+}
+
+/// The call of the function another is made from, which call_function has already let through.
+fn call_base(base: &Item, args: Vec<Sequence>, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
+    dc.invoke_updating = true;
+    call_function(base, args, dc)
 }
 
 fn call_checked(function: &Item, mut args: Vec<Sequence>, dc: &mut DynamicContext) -> Result<Sequence, XPathError> {
@@ -248,15 +273,15 @@ fn call_checked(function: &Item, mut args: Vec<Sequence>, dc: &mut DynamicContex
                 FunctionKind::Partial { base, fixed } => {
                     let mut supplied = args.into_iter();
                     let all = fixed.iter().map(|f| f.clone().unwrap_or_else(|| supplied.next().unwrap_or_default())).collect();
-                    call_function(&base[0], all, dc)
+                    call_base(&base[0], all, dc)
                 }
                 FunctionKind::Coerced { base } => {
-                    let value = call_function(&base[0], args, dc)?;
+                    let value = call_base(&base[0], args, dc)?;
                     coerce_argument(value, &item.signature.result)
                 }
                 FunctionKind::Homed { base, home } => {
                     let saved = dc.enter_home(home);
-                    let value = call_function(&base[0], args, dc);
+                    let value = call_base(&base[0], args, dc);
                     dc.leave_home(saved);
                     value
                 }

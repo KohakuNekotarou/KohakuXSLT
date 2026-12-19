@@ -53,6 +53,9 @@ pub struct FunctionDef {
     pub result: SeqTypeC,
     /// The last parameter may repeat (fn:concat): any arity from params.len() up.
     pub variadic: bool,
+    /// An updating function (XQuery Update Facility 3.0 section 4.2): a static call of it is an updating expression,
+    /// a dynamic one needs invoke updating (XUDY0038).
+    pub updating: bool,
     pub implementation: FunctionImpl,
 }
 
@@ -232,7 +235,7 @@ pub fn define_with(
         signature_type(spec.result)
     };
     let params = params.iter().map(|p| signature_type(p)).collect();
-    library.add(FunctionDef { uri: uri.to_owned(), local: local.to_owned(), params, result, variadic, implementation: Box::new(implementation) });
+    library.add(FunctionDef { uri: uri.to_owned(), local: local.to_owned(), params, result, variadic, updating: false, implementation: Box::new(implementation) });
 }
 
 /// The functions of F&O 3.1 this version has, and the constructor functions of its atomic types. Built once;
