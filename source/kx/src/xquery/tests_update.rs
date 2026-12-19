@@ -300,3 +300,15 @@ fn transform_with_is_a_copy_of_one_node_modified() {
     assert_eq!(q("(<a/>, <b/>) transform with { () }"), "XUTY0013");
     assert_eq!(q("let $n := <r><a/></r> return $n transform with { delete node $n/a }"), "XUDY0014");
 }
+
+#[test]
+fn hostile_updates_end() {
+    // A node inserted into itself is a copy of it, made before the update.
+    assert_eq!(copied("<r><a/></r>", "insert node $c/a into $c/a"), "<r><a><a/></a></r>");
+    // Names that cannot be.
+    assert!(copied("<r a='1'/>", "rename node $c/@a as 'xmlns'").starts_with("XQDY0044"));
+    assert!(copied("<r/>", "rename node $c as '1x'").starts_with("XQDY0074"));
+    // A change deep down: the tree is built again without a deep stack.
+    let deep = "parse-xml(string-join(((1 to 200000) ! '<a>', (1 to 200000) ! '</a>')))";
+    assert_eq!(q(&format!("copy $c := {deep} modify delete node ($c//a)[last()] return count($c//a)")), "integer 199999");
+}

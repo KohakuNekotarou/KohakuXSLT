@@ -493,6 +493,20 @@ mod tests {
     }
 
     #[test]
+    fn updated_documents_are_written_into_the_folder_by_name_or_not_at_all() {
+        let folder = std::env::temp_dir().join(format!("kxrun-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let updated = |uri: &str| kx::job::Updated { text: kx::job::Serialized { uri: uri.to_owned(), encoding: "UTF-8".to_owned(), text: "<a/>".to_owned() }, put: true };
+        let written = write_updated(&folder, &[updated("file:///x/../../etc/a.xml")]).unwrap();
+        assert_eq!(written, [folder.join("a.xml").display().to_string()]);
+        assert_eq!(std::fs::read_to_string(folder.join("a.xml")).unwrap(), "<a/>");
+        assert!(write_updated(&folder, &[updated("http://example.com/")]).is_err());
+        assert!(write_updated(&folder, &[updated("file:///p/b.xml"), updated("file:///q/b.xml")]).is_err());
+        assert!(!folder.join("b.xml").exists() && !folder.join("b.xml.kxpart").exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn the_samples_give_their_expected_results() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
         for (name, params, expected) in [

@@ -181,12 +181,60 @@ impl Builder<'_> {
         } else {
             TreeOut::parentless_with_base(doc.base_uri(), &meter).with_rules(rules)
         };
-        self.node(dc, &mut out, 0, true)?;
+        self.tree(dc, &mut out, 0)?;
         out.finish()
     }
 
-    /// Tree node j, its edits applied, and its subtree.
-    fn node(&self, dc: &mut DynamicContext, out: &mut TreeOut, j: u32, root: bool) -> R {
+    /// Tree node j0, its edits applied, and its subtree: walked with a stack of the nodes open, not by recursion, so
+    /// that a deep tree needs no deep stack. A node's children come after its as-first insertions, each with its
+    /// before and after insertions and in its place its replacement, nothing (deleted) or itself; then its into and
+    /// as-last insertions.
+    fn tree(&self, dc: &mut DynamicContext, out: &mut TreeOut, j0: u32) -> R {
+        let doc = self.doc;
+        let none = Edits::default();
+        let edits = |j: u32| self.plan.get(j, -1).unwrap_or(&none);
+        // Each node open, with the next of its children to build.
+        let mut open: Vec<(u32, u32)> = Vec::new();
+        if let Some(first) = self.start(out, j0, true)? {
+            open.push((j0, first));
+        }
+        while let Some(&(j, child)) = open.last() {
+            if child == Document::NONE {
+                open.pop();
+                let e = edits(j);
+                e.into.iter().chain(&e.last).try_for_each(|c| self.content(out, c))?;
+                if doc.kind_of(j) == NodeKind::Element {
+                    out.end_element()?;
+                }
+                if !open.is_empty() {
+                    e.after.iter().try_for_each(|c| self.content(out, c))?;
+                }
+                continue;
+            }
+            let top = open.len() - 1;
+            open[top].1 = doc.next_sibling_of(child);
+            dc.tick()?;
+            let e = edits(child);
+            e.before.iter().try_for_each(|c| self.content(out, c))?;
+            match e.replace {
+                Some(c) => self.content(out, c)?,
+                None if e.deleted => {}
+                None if self.plan.dirty.contains(&child) => {
+                    if let Some(first) = self.start(out, child, false)? {
+                        open.push((child, first));
+                        continue;
+                    }
+                }
+                None => out.copy(&NodeRef::node(doc, child), true)?,
+            }
+            e.after.iter().try_for_each(|c| self.content(out, c))?;
+        }
+        Ok(())
+    }
+
+    /// The start of tree node j, its edits applied: with its as-first insertions, and the first of its children when
+    /// they are to be built (Document::NONE for none); None for a node made whole here.
+    fn start(&self, out: &mut TreeOut, j: u32, root: bool) -> Result<Option<u32>, XPathError> {
         let doc = self.doc;
         let none = Edits::default();
         let e = self.plan.get(j, -1).unwrap_or(&none);
@@ -195,7 +243,7 @@ impl Builder<'_> {
             self.moved.borrow_mut().insert(j, if j == 0 { 0 } else { out.next_index()? });
         }
         match doc.kind_of(j) {
-            NodeKind::Document => self.children(dc, out, j, e),
+            NodeKind::Document => {}
             NodeKind::Element => {
                 let names = doc.names();
                 // The root keeps what it inherits.
@@ -210,20 +258,29 @@ impl Builder<'_> {
                 for (name, value) in self.attributes(j, e)? {
                     out.attribute(&name, &value)?;
                 }
-                match e.content {
-                    Some(text) => out.text(text)?,
-                    None => self.children(dc, out, j, e)?,
+                if let Some(text) = e.content {
+                    out.text(text)?;
+                    out.end_element()?;
+                    return Ok(None);
                 }
-                out.end_element()
             }
-            NodeKind::Text => out.text(e.value.unwrap_or_else(|| doc.text_of(j))),
-            NodeKind::Comment => out.comment(e.value.unwrap_or_else(|| doc.text_of(j))),
+            NodeKind::Text => {
+                out.text(e.value.unwrap_or_else(|| doc.text_of(j)))?;
+                return Ok(None);
+            }
+            NodeKind::Comment => {
+                out.comment(e.value.unwrap_or_else(|| doc.text_of(j)))?;
+                return Ok(None);
+            }
             NodeKind::ProcessingInstruction => {
                 let target = e.rename.map_or_else(|| name(j).local, |n| n.local.clone());
-                out.processing_instruction(&target, e.value.unwrap_or_else(|| doc.text_of(j)))
+                out.processing_instruction(&target, e.value.unwrap_or_else(|| doc.text_of(j)))?;
+                return Ok(None);
             }
-            _ => Ok(()),
+            _ => return Ok(None),
         }
+        e.first.iter().try_for_each(|c| self.content(out, c))?;
+        Ok(Some(doc.first_child_of(j)))
     }
 
     /// Element j's attributes: its own, less those deleted or replaced, renamed and their values replaced, with the
@@ -260,28 +317,6 @@ impl Builder<'_> {
             }
         }
         Ok(attributes)
-    }
-
-    /// The children of j, its edits and theirs applied.
-    fn children(&self, dc: &mut DynamicContext, out: &mut TreeOut, j: u32, e: &Edits<'_>) -> R {
-        let doc = self.doc;
-        let none = Edits::default();
-        e.first.iter().try_for_each(|c| self.content(out, c))?;
-        let mut c = doc.first_child_of(j);
-        while c != Document::NONE {
-            dc.tick()?;
-            let ce = self.plan.get(c, -1).unwrap_or(&none);
-            ce.before.iter().try_for_each(|x| self.content(out, x))?;
-            match ce.replace {
-                Some(x) => self.content(out, x)?,
-                None if ce.deleted => {}
-                None if self.plan.dirty.contains(&c) => self.node(dc, out, c, false)?,
-                None => out.copy(&NodeRef::node(doc, c), true)?,
-            }
-            ce.after.iter().try_for_each(|x| self.content(out, x))?;
-            c = doc.next_sibling_of(c);
-        }
-        e.into.iter().chain(&e.last).try_for_each(|c| self.content(out, c))
     }
 
     /// What an insertion or a replacement puts in, copied by its copy-namespaces mode.

@@ -712,3 +712,15 @@ fn xquery_updates_the_documents_it_read_and_puts() {
     let read: Vec<(String, String)> = updated(request).expect("it updates").into_iter().map(|(uri, text, _)| (uri, text)).collect();
     assert_eq!(read, [(uri(&dir, "a.xml"), "<d/>".to_owned()), (uri(&dir, "b.xml"), "<d/>".to_owned())]);
 }
+
+#[test]
+fn an_updating_query_stops_at_its_limits() {
+    // A million insertions into one node are counted as they are made.
+    let million = "copy $c := <r/> modify (for $i in 1 to 1000000 return insert node <a/> into $c) return count($c/a)";
+    let mut limited = query(million, None);
+    limited.limits = Limits { max_bytes: 10 << 20, ..Limits::default() };
+    assert_eq!(ended(&mut Job::start_xquery(limited)), "KXLM0003");
+    let mut timed = query(million, None);
+    timed.limits = Limits { time_limit_ms: 50, ..Limits::default() };
+    assert_eq!(ended(&mut Job::start_xquery(timed)), "KXLM0002");
+}
