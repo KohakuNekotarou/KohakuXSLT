@@ -205,6 +205,12 @@ public:
 		return View(kx_job_result_encoding(fJob));
 	}
 
+	// Whether the transformation read its source as a stream (TransformRequest's stream_source).
+	bool Streamed() const noexcept
+	{
+		return kx_job_streamed(fJob) != 0;
+	}
+
 	// 1 one element; 0 nothing; 2 text at the top; 3 two elements or more; 4 no tree; -1 no result.
 	int Shape() const noexcept
 	{

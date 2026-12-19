@@ -119,9 +119,14 @@ pub(crate) struct Template {
     pub snapshot_safe: bool,
     /// Some when its body only wraps the processing of the node's children (stream_modes::Shell).
     pub shell: Option<super::stream_modes::Shell>,
-    /// When snapshot_safe: the modes its xsl:apply-templates name (stream_modes::Compiler::applied_modes), which a
-    /// rule applied to a cut applies in turn.
+    /// When snapshot_safe or document_only: the modes its xsl:apply-templates name
+    /// (stream_modes::Compiler::applied_modes), which a rule applied to a cut applies in turn.
     pub applies: Vec<usize>,
+    /// It is the rule match="/", and the modes it applies are known: streamed, it is applied to the document node
+    /// alone, which has nothing beside it or above it.
+    pub document_only: bool,
+    /// For document_only with no parameters: its body as it may be run on the document read as a stream.
+    pub document_plan: Option<Box<super::source_document::StreamPlan>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +150,8 @@ pub(crate) struct Global {
     pub visible: bool,
     /// Declared in a library package: evaluated without the global context item (section 3.5.6).
     pub library: bool,
+    /// Its value may read the global context item: a select that reads the focus, or content (taken to).
+    pub focused: bool,
     /// Where it is declared: the module's URI and the line (0: not known).
     pub at: (Arc<str>, u32),
 }

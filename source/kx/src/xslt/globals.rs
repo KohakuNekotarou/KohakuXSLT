@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use super::eval::{Ctx, Initial, Transformer, retyped, same_name};
+use super::instructions::ContextUse;
 use super::functions::XsltState;
 use super::out::{Out, SequenceOut};
 use crate::core::error::XPathError;
@@ -36,20 +37,55 @@ pub(crate) fn call_declared_function(decl: usize, call: &mut crate::xpath::funct
 const KEPT_RESULT_BYTES: usize = 64;
 
 impl Transformer {
+    /// The mode templates are first applied in: the initial mode, or the default mode.
+    fn initial_mode(&self) -> Result<usize, XPathError> {
+        let s = &self.stylesheet;
+        match &self.initial {
+            Initial::Mode { unnamed: true, name: None, .. } => Ok(0),
+            // Section 2.3.3: a mode that is not public and that no template rule names is not an initial mode.
+            // Packages may each have a mode of the name: the one the top-level package sees.
+            Initial::Mode { name: Some(n), .. } => (0..s.modes.len())
+                .find(|&m| s.modes[m].initial && s.mode_names[m].as_ref().is_some_and(|m| same_name(m, n)))
+                .ok_or_else(|| XPathError::new("XTDE0045", format!("the stylesheet has no mode named {} that can be the initial mode", n.local))),
+            _ => Ok(s.default_mode),
+        }
+    }
+
+    /// Whether the source may be read as a stream (stream_source) and give what the tree would: templates are applied
+    /// to it in an initial mode this processor streams (streamable_mode) with no accumulators, and nothing else looks
+    /// at it - no initial template, no initial match selection given, no global variable that may read the global
+    /// context item, none required.
+    pub fn can_stream_source(&self) -> bool {
+        let s = &self.stylesheet;
+        let applies = match &self.initial {
+            Initial::Default => s.named(&initial_template()).is_none() && s.simplified.is_none(),
+            Initial::Mode { select, .. } => select.is_none(),
+            Initial::Template(_) | Initial::Function { .. } => false,
+        };
+        let Ok(mode) = self.initial_mode() else { return false };
+        applies
+            && s.global_context.0 != ContextUse::Required
+            && s.accumulators.is_empty()
+            && !s.globals.iter().any(|g| g.focused && !g.library)
+            && self.streamable_mode(mode)
+    }
+
     /// How the transformation is entered (section 2.3.3): a named template (xsl:initial-template by default), templates
     /// applied in a mode to the initial match selection, or a stylesheet function. Without xsl:initial-template, a
     /// simplified stylesheet without a global context item runs its template.
     pub(super) fn initial_call(&self, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
         let s = &self.stylesheet;
         let (normal, tunnel) = (&self.initial_params, Arc::new(self.initial_tunnel_params.clone()));
+        if let Some(source) = &self.stream_source {
+            return self.stream_initial(source, self.initial_mode()?, ctx, out);
+        }
         match &self.initial {
             Initial::Template(name) => {
                 let t = s.named(name).ok_or_else(|| XPathError::new("XTDE0040", format!("the stylesheet has no template named {}", name.local)))?;
                 self.invoke(&s.templates[t], normal, tunnel, ctx, out)
             }
             Initial::Default => {
-                let initial = QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: "initial-template".into() };
-                if let Some(t) = s.named(&initial) {
+                if let Some(t) = s.named(&initial_template()) {
                     return self.invoke(&s.templates[t], normal, tunnel, ctx, out);
                 }
                 if let (Some(t), None) = (s.simplified, &self.global_context_item) {
@@ -64,16 +100,8 @@ impl Transformer {
                 super::accumulators::set_applicable(&ctx.state, std::slice::from_ref(&item), &s.modes[s.default_mode].accumulators);
                 self.apply(vec![item], s.default_mode, normal, &tunnel, ctx, out)
             }
-            Initial::Mode { unnamed, name, select } => {
-                let mode = match name {
-                    None if *unnamed => 0,
-                    None => s.default_mode,
-                    // Section 2.3.3: a mode that is not public and that no template rule names is not an initial mode.
-                    // Packages may each have a mode of the name: the one the top-level package sees.
-                    Some(n) => (0..s.modes.len())
-                        .find(|&m| s.modes[m].initial && s.mode_names[m].as_ref().is_some_and(|m| same_name(m, n)))
-                        .ok_or_else(|| XPathError::new("XTDE0045", format!("the stylesheet has no mode named {} that can be the initial mode", n.local)))?,
-                };
+            Initial::Mode { select, .. } => {
+                let mode = self.initial_mode()?;
                 let items = match (select, &self.global_context_item) {
                     (Some(items), _) => items.clone(),
                     (None, Some(item)) => vec![item.clone()],
@@ -231,4 +259,9 @@ fn call_key(args: &[Sequence]) -> Option<Vec<String>> {
         }
     }
     Some(key)
+}
+
+/// xsl:initial-template, the name of the template a transformation starts with by default.
+fn initial_template() -> QNameValue {
+    QNameValue { prefix: "xsl".into(), uri: super::XSLT_NAMESPACE.into(), local: "initial-template".into() }
 }

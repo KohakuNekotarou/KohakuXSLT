@@ -13,6 +13,7 @@ use kx::collation::Collations;
 use kx::core::error::XPathError;
 use kx::core::xmlchars::is_ncname;
 use kx::job::{Finished, Job, JobError, QuerySource, Serialized, Shape, SourceInput, StylesheetSource, TransformOutcome, TransformRequest, XPathRequest, XQueryRequest, emit, shape, stylesheet_version};
+use kx::serialize::SerializationParams;
 use kx::serialize::encoding::encoded;
 use kx::xdm::item::{Atomic, Item, QNameValue, Sequence};
 use kx::xdm::types::Type;
@@ -57,6 +58,9 @@ pub struct KxTransformRequest {
     forbid_evaluate: c_int,
     forbid_transform: c_int,
     base_output_uri: *const c_char,
+    stream_source: c_int,
+    output_sink: *const KxOutputSink,
+    output_context: *mut c_void,
 }
 
 /// kx_xpath_request.
@@ -103,6 +107,79 @@ pub struct KxResultEvents {
     comment: Option<unsafe extern "C" fn(*mut c_void, *const c_char, usize)>,
     processing_instruction: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, usize)>,
     end_element: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+/// kx_output_sink.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KxOutputSink {
+    size: usize,
+    open: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void>,
+    write: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char, usize) -> c_int>,
+    close: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+}
+
+/// The caller's output sink and its context, which the job's thread calls.
+#[derive(Clone, Copy)]
+struct Sink {
+    table: KxOutputSink,
+    context: *mut c_void,
+}
+
+// SAFETY: kx_c.h asks the caller for a sink and a context that may be called from the job's thread while the job runs.
+unsafe impl Send for Sink {}
+// SAFETY: as above; the job calls the sink from its one thread.
+unsafe impl Sync for Sink {}
+
+/// A result the caller's sink takes: closed once, whether or not it was all written.
+struct SinkResult {
+    sink: Sink,
+    handle: *mut c_void,
+    encoding: String,
+    complete: bool,
+}
+
+fn not_taken(message: &str) -> XPathError {
+    XPathError::new("KXIO0004", message.to_owned())
+}
+
+impl kx::xslt::ResultSink for Sink {
+    fn open(&self, uri: &str, params: &SerializationParams) -> Result<Box<dyn kx::xslt::ResultWriter>, XPathError> {
+        let (uri, encoding) = (c_text(uri), c_text(&params.encoding.to_ascii_uppercase()));
+        let open = self.table.open.ok_or_else(|| not_taken("the output sink has no open"))?;
+        // SAFETY: the caller's open, as kx_c.h describes it.
+        let handle = unsafe { open(self.context, uri.as_ptr(), encoding.as_ptr()) };
+        if handle.is_null() {
+            return Err(not_taken(&format!("the output sink did not take the result {}", uri.to_string_lossy())));
+        }
+        Ok(Box::new(SinkResult { sink: *self, handle, encoding: params.encoding.clone(), complete: false }))
+    }
+}
+
+impl kx::xslt::ResultWriter for SinkResult {
+    fn write(&mut self, text: &str) -> Result<(), XPathError> {
+        let bytes = encoded(&self.encoding, text)?;
+        let write = self.sink.table.write.ok_or_else(|| not_taken("the output sink has no write"))?;
+        // SAFETY: the caller's write, as kx_c.h describes it; bytes outlive the call.
+        match unsafe { write(self.sink.context, self.handle, bytes.as_ptr().cast(), bytes.len()) } {
+            0 => Err(not_taken("the output sink did not take what was written")),
+            _ => Ok(()),
+        }
+    }
+
+    fn close(mut self: Box<Self>) -> Result<(), XPathError> {
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl Drop for SinkResult {
+    fn drop(&mut self) {
+        if let Some(close) = self.sink.table.close {
+            // SAFETY: the caller's close, as kx_c.h describes it, once for the handle its open gave.
+            unsafe { close(self.sink.context, self.handle, c_int::from(self.complete)) };
+        }
+    }
 }
 
 /// The caller's request or table at p, read as far as the size it begins with says: what is past that is zero. A
@@ -252,6 +329,14 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
     request.base_output_uri = unsafe { optional(r.base_output_uri, "the base output URI") }?.unwrap_or_default().to_owned();
     request.dynamic_evaluation = r.forbid_evaluate == 0;
     request.allow_transform = r.forbid_transform == 0;
+    request.stream_source = r.stream_source != 0;
+    // SAFETY: passed on from the caller's contract.
+    if let Some(table) = unsafe { sized(r.output_sink) } {
+        if table.open.is_none() || table.write.is_none() {
+            return Err("the output sink has no open or no write".to_owned().into());
+        }
+        request.sink = Some(Arc::new(Sink { table, context: r.output_context }));
+    }
     request.host = host();
     request.collations = collations();
     request.implicit_timezone = kx_win::local_timezone_minutes();
@@ -666,6 +751,14 @@ pub unsafe extern "C" fn kx_job_result_shape(job: *const KxJob) -> c_int {
     unsafe { ended(job, -1, |_, report| report.shape) }
 }
 
+/// # Safety
+/// job must be null or a job this library started and has not freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kx_job_streamed(job: *const KxJob) -> c_int {
+    // SAFETY: passed on from the caller's contract.
+    unsafe { ended(job, 0, |job, _| c_int::from(matches!(job.finished(), Some(Finished::Transform(Ok(outcome))) if outcome.streamed))) }
+}
+
 /// A result's events to the caller's functions. Names go as NUL-terminated copies in buffers kept between events.
 struct ToCaller {
     table: KxResultEvents,
@@ -850,7 +943,91 @@ pub unsafe extern "C" fn kx_stylesheet_version(path: *const c_char, error: *mut 
 
 #[cfg(test)]
 mod tests {
-    use super::{limits, sized};
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    use super::{KxOutputSink, KxTransformRequest, kx_job_error_code, kx_job_free, kx_job_streamed, kx_job_succeeded, kx_job_wait, kx_transform_start, limits, sized};
+
+    /// What a sink was given: its calls, and each result's bytes.
+    #[derive(Default)]
+    struct Kept {
+        log: String,
+        results: Vec<Vec<u8>>,
+        refuse: bool,
+    }
+
+    unsafe extern "C" fn open(context: *mut c_void, uri: *const c_char, encoding: *const c_char) -> *mut c_void {
+        // SAFETY: the test's own Kept; the strings are the library's, valid for the call.
+        let (kept, uri, encoding) = unsafe { (&mut *context.cast::<Kept>(), CStr::from_ptr(uri), CStr::from_ptr(encoding)) };
+        if kept.refuse {
+            return std::ptr::null_mut();
+        }
+        kept.log += &format!("open {} {}; ", uri.to_string_lossy(), encoding.to_string_lossy());
+        kept.results.push(Vec::new());
+        std::ptr::without_provenance_mut(kept.results.len())
+    }
+
+    unsafe extern "C" fn write(context: *mut c_void, result: *mut c_void, bytes: *const c_char, length: usize) -> c_int {
+        // SAFETY: as above; bytes points to length bytes for the call.
+        let (kept, bytes) = unsafe { (&mut *context.cast::<Kept>(), std::slice::from_raw_parts(bytes.cast::<u8>(), length)) };
+        kept.results[result.addr() - 1].extend_from_slice(bytes);
+        1
+    }
+
+    unsafe extern "C" fn close(context: *mut c_void, result: *mut c_void, complete: c_int) {
+        // SAFETY: as above.
+        let kept = unsafe { &mut *context.cast::<Kept>() };
+        kept.log += &format!("close {} {complete}; ", result.addr());
+    }
+
+    /// Runs sheet on source with kept as the sink: whether it succeeded, its error's code, and whether it streamed.
+    fn run(name: &str, sheet: &str, source: &str, kept: &mut Kept) -> (bool, String, bool) {
+        let folder = std::env::temp_dir().join("kx-capi-sink");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (sheet_path, source_path) = (folder.join(format!("{name}.xsl")), folder.join(format!("{name}.xml")));
+        std::fs::write(&sheet_path, sheet).unwrap();
+        std::fs::write(&source_path, source).unwrap();
+        let (sheet_path, source_path) = (std::ffi::CString::new(sheet_path.to_str().unwrap()).unwrap(), std::ffi::CString::new(source_path.to_str().unwrap()).unwrap());
+        let table = KxOutputSink { size: size_of::<KxOutputSink>(), open: Some(open), write: Some(write), close: Some(close) };
+        // SAFETY: every field is valid zeroed.
+        let mut request: KxTransformRequest = unsafe { std::mem::zeroed() };
+        request.size = size_of::<KxTransformRequest>();
+        request.stylesheet_path = sheet_path.as_ptr();
+        request.source_path = source_path.as_ptr();
+        request.base_output_uri = c"file:///out/main.xml".as_ptr();
+        request.stream_source = 1;
+        request.output_sink = &raw const table;
+        request.output_context = (&raw mut *kept).cast();
+        // SAFETY: the request points to what kx_c.h says; the job is waited for and freed here.
+        unsafe {
+            let job = kx_transform_start(&raw const request);
+            assert_eq!(kx_job_wait(job, 60_000), 1);
+            let ended = (kx_job_succeeded(job) == 1, CStr::from_ptr(kx_job_error_code(job)).to_string_lossy().into_owned(), kx_job_streamed(job) == 1);
+            kx_job_free(job);
+            ended
+        }
+    }
+
+    const STREAMED: &str = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output omit-xml-declaration="yes"/><xsl:mode streamable="yes" on-no-match="shallow-copy"/><xsl:template match="p"><q><xsl:value-of select="."/></q></xsl:template></xsl:stylesheet>"#;
+
+    #[test]
+    fn a_sink_takes_the_results_of_a_streamed_source() {
+        let mut kept = Kept::default();
+        assert_eq!(run("streamed", STREAMED, "<doc><p>a</p><p>b</p></doc>", &mut kept), (true, String::new(), true));
+        assert_eq!(kept.log, "open file:///out/main.xml UTF-8; close 1 1; ");
+        assert_eq!(kept.results, [b"<doc><q>a</q><q>b</q></doc>".to_vec()]);
+    }
+
+    #[test]
+    fn a_sink_that_refuses_or_a_job_that_fails_ends_each_result() {
+        let mut refused = Kept { refuse: true, ..Kept::default() };
+        let (succeeded, code, _) = run("refused", STREAMED, "<doc/>", &mut refused);
+        assert_eq!((succeeded, code.as_str(), refused.log.as_str()), (false, "KXIO0004", ""));
+        let failing = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><r><xsl:result-document href="s.xml"><s/></xsl:result-document><xsl:value-of select="error()"/></r></xsl:template></xsl:stylesheet>"#;
+        let mut kept = Kept::default();
+        let (succeeded, code, streamed) = run("failing", failing, "<doc/>", &mut kept);
+        assert_eq!((succeeded, code.as_str(), streamed), (false, "FOER0000", false));
+        assert_eq!(kept.log.matches("open").count(), kept.log.matches("close").count(), "{}", kept.log);
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]

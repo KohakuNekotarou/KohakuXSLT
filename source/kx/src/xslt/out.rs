@@ -85,6 +85,11 @@ pub(crate) trait Out {
     fn hole(&mut self) -> R {
         Ok(())
     }
+    /// Whether a document node's content may be written here as it is made, not built into a document first: where
+    /// a document node written would only add its children (the top of a final result tree).
+    fn takes_document_content(&self) -> bool {
+        false
+    }
 }
 
 /// The base URIs Out::copy_bases is told: the base URI of the node copied, and the instruction's.
@@ -588,6 +593,10 @@ impl Out for TreeOut {
 
     fn keeps_marks(&self) -> bool {
         self.marks
+    }
+
+    fn takes_document_content(&self) -> bool {
+        self.final_result && self.pending.is_none() && self.inherits.is_empty()
     }
 
     fn comment(&mut self, text: &str) -> R {

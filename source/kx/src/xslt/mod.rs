@@ -141,7 +141,7 @@ pub use compile::{CompileOptions, compile};
 pub(crate) use compile::compile_within;
 pub use embedded::{embedded_module, stylesheet_module_at};
 pub use packages::{MAX_INSTANCES, MAX_USE_DEPTH, PackageSource};
-pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};
+pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, StreamedSource, Transformer};
 pub use flow::{ResultSink, ResultWriter};
 pub use instructions::Stylesheet;
 pub use transform_fn::TransformFn;

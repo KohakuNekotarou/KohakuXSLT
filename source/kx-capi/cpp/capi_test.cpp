@@ -365,6 +365,80 @@ void Shapes(const std::string& folder)
 	}
 }
 
+// A sink that keeps what it is given, as a caller writing each result to its own file would.
+struct Kept
+{
+	std::string log;
+	std::string results[4];
+	int opened = 0;
+	bool refuse = false;
+};
+
+void* OnOpen(void* context, const char* uri, const char* encoding)
+{
+	Kept& kept = *static_cast<Kept*>(context);
+	if (kept.refuse || kept.opened == 4)
+		return nullptr;
+	kept.log += std::string("open ") + uri + " " + encoding + "; ";
+	return &kept.results[kept.opened++];
+}
+
+int OnWrite(void*, void* result, const char* bytes, size_t length)
+{
+	static_cast<std::string*>(result)->append(bytes, length);
+	return 1;
+}
+
+void OnClose(void* context, void* result, int complete)
+{
+	Kept& kept = *static_cast<Kept*>(context);
+	kept.log += "close " + std::to_string(static_cast<std::string*>(result) - kept.results) + (complete != 0 ? " whole; " : " cut; ");
+}
+
+// Results written to the caller's sink as they are made, from a source read as a stream.
+void Sinks(const std::string& folder)
+{
+	const std::string source = folder + "\\stream.xml";
+	WriteBytes(source, "<doc><p>a</p><p>b</p></doc>");
+	const std::string streamed = std::string("<xsl:stylesheet version=\"3.0\" ") + kXsl + "><xsl:output omit-xml-declaration=\"yes\"/>"
+		"<xsl:mode streamable=\"yes\" on-no-match=\"shallow-copy\"/><xsl:template match=\"p\"><q><xsl:value-of select=\".\"/></q></xsl:template></xsl:stylesheet>";
+	kx_output_sink sink = {};
+	sink.size = sizeof(kx_output_sink);
+	sink.open = OnOpen;
+	sink.write = OnWrite;
+	sink.close = OnClose;
+	const auto request = [&](Kept& kept)
+	{
+		kx::TransformRequest r;
+		r.source_path = source.c_str();
+		r.base_output_uri = "file:///C:/out/main.xml";
+		r.stream_source = 1;
+		r.output_sink = &sink;
+		r.output_context = &kept;
+		return r;
+	};
+	{
+		Kept kept;
+		kx::Job job = Ran(folder, "stream.xsl", streamed, request(kept));
+		Check(job.Succeeded() && job.Streamed(), "a streamable stylesheet reads its source as a stream");
+		Same(kept.log, "open file:///C:/out/main.xml UTF-8; close 0 whole; ", "the sink takes the principal result");
+		Same(kept.results[0], "<doc><q>a</q><q>b</q></doc>", "as it was made");
+		Check(job.ResultView().empty(), "and the job keeps none of it");
+	}
+	{
+		Kept kept;
+		kept.refuse = true;
+		kx::Job job = Ran(folder, "stream.xsl", streamed, request(kept));
+		Check(!job.Succeeded() && job.ErrorCodeView() == "KXIO0004" && kept.log.empty(), "a result the sink does not take ends the job");
+	}
+	{
+		Kept kept;
+		kx::Job job = Ran(folder, "fails.xsl", Sheet("", "<r><xsl:result-document href=\"s.xml\"><s/></xsl:result-document><xsl:value-of select=\"error()\"/></r>"), request(kept));
+		Check(!job.Succeeded() && !job.Streamed(), "a stylesheet with a template to start from reads a tree");
+		Check(kept.log.find(" cut; ") != std::string::npos || kept.log.find("open") == std::string::npos, "a result the job did not finish is closed as cut");
+	}
+}
+
 // Requests that are none, and reading what is not there.
 void Refusals(const std::string& folder)
 {
@@ -583,6 +657,7 @@ int main()
 	Failures(folder);
 	Shapes(folder);
 	Refusals(folder);
+	Sinks(folder);
 	Versions(folder);
 	SecondaryPaths(folder);
 	XPaths();

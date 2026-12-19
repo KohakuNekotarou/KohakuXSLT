@@ -76,6 +76,9 @@ pub struct TransformRequest {
     /// Where the results are written as they are made (crate::xslt::ResultSink); every result goes there then, and
     /// none is kept in the outcome. None: they are kept.
     pub sink: Option<Arc<dyn crate::xslt::ResultSink>>,
+    /// Read the source as a stream when the stylesheet lets it give what the tree would (Transformer::can_stream_source);
+    /// else it is built as a tree.
+    pub stream_source: bool,
 }
 
 impl TransformRequest {
@@ -97,6 +100,7 @@ impl TransformRequest {
             collations: Arc::default(),
             implicit_timezone: 0,
             sink: None,
+            stream_source: false,
         }
     }
 }
@@ -124,6 +128,8 @@ pub struct TransformOutcome {
     pub warnings: Vec<String>,
     /// The bytes the whole of it counted (0 when Limits::max_bytes is 0).
     pub bytes_made: u64,
+    /// The source was read as a stream (TransformRequest::stream_source).
+    pub streamed: bool,
 }
 
 /// Why a piece of work failed. code: the error's name ("XTSE0010", "KXLM0003", "XML-WF" ...; "KXIO0001" when a

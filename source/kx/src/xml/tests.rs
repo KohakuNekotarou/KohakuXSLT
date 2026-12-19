@@ -332,6 +332,15 @@ fn ns_duplicate_expanded_attribute_errors() {
 }
 
 #[test]
+fn many_attributes_find_the_one_given_twice() {
+    let many: String = (0..40).map(|i| format!(" a{i}=\"1\"")).collect();
+    assert_eq!(error_at(&format!("<a{many} a7=\"2\"/>")), format!("XML-WF 1:{}", many.len() + 4));
+    assert_eq!(events(&format!("<a{many}/>")).matches("|@a").count(), 40);
+    let prefixed = format!("<a xmlns:p=\"u\" xmlns:q=\"u\"{many} p:x=\"1\" q:x=\"2\"/>");
+    assert_eq!(error_at(&prefixed), format!("XML-NS 1:{}", prefixed.rfind("q:x").unwrap() + 1));
+}
+
+#[test]
 fn ns_xml_prefix_is_predeclared() {
     assert_eq!(events("<a xml:lang=\"en\"/>"), "startdoc|<a|@{http://www.w3.org/XML/1998/namespace}xml:lang=en|>|</|enddoc");
     assert_eq!(events("<a xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/>"), "startdoc|<a|>|</|enddoc");

@@ -608,7 +608,7 @@ impl Transformer {
                 _ => {}
             }
         }
-        Ok(ctx.dc.filtered(Arc::new(projector.finish())))
+        Ok(ctx.dc.filtered(Arc::new(projector.finish(cursor))))
     }
 }
 
@@ -986,7 +986,7 @@ impl Transformer {
         if let Some(leaf) = &fold.leaf {
             self.fold_leaves(cursor, fold, leaf, &mut folding, ctx, unreadable)?;
             let values = self.fold_values(fold, folding, ctx)?;
-            return Ok((Arc::new(empty.finish()), values));
+            return Ok((Arc::new(empty.finish(cursor)), values));
         }
         while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
             ctx.dc.tick()?;
@@ -1009,7 +1009,7 @@ impl Transformer {
             }
         }
         let values = self.fold_values(fold, folding, ctx)?;
-        Ok((Arc::new(empty.finish()), values))
+        Ok((Arc::new(empty.finish(cursor)), values))
     }
 
     /// Folds into folding the items fold's calls' paths select on each leaf's spine (each leaf a step of the stream
@@ -2752,7 +2752,7 @@ impl Transformer {
         let read = self.fork_read(cursor, fork, &mut running, &mut folding, &mut projector, direct, out, &mut held, ctx, unreadable);
         ctx.breaking = breaking;
         read?;
-        let projection = projector.map(|p| ctx.dc.filtered(Arc::new(p.finish())));
+        let projection = projector.map(|p| ctx.dc.filtered(Arc::new(p.finish(cursor))));
         for (k, run) in &mut running {
             let o: &mut dyn Out = if direct && *k == 0 { &mut *out } else { &mut held[*k] };
             match run {

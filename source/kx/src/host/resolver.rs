@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::xml::{EntityResolver, Fetched};
+use crate::xml::{EntityResolver, Fetched, Opened};
 
 /// The largest file FileEntityResolver reads unless told otherwise.
 pub const MAX_ENTITY_FILE_BYTES: u64 = 64 << 20;
@@ -208,53 +208,78 @@ pub fn file_uri_of(path: &Path) -> String {
     out
 }
 
-impl EntityResolver for FileEntityResolver {
-    fn fetch(&self, system_id: &str, base_uri: &str) -> Fetched {
+impl FileEntityResolver {
+    /// The file system_id names, checked, as fetch reads it: its path, its size and the URI to give it; or why not.
+    fn found(&self, system_id: &str, base_uri: &str) -> Result<(String, u64, String), Fetched> {
         if system_id.contains('#') {
-            return Fetched::Failed("a system identifier cannot have a fragment identifier (#)".into());
+            return Err(Fetched::Failed("a system identifier cannot have a fragment identifier (#)".into()));
         }
         let target = match as_path(system_id) {
             Ok(p) => p,
-            Err(why) => return Fetched::Refused(why),
+            Err(why) => return Err(Fetched::Refused(why)),
         };
         // Before anything touches the path: no other machine, no device (as written, and again once resolved).
         let base = if base_uri.is_empty() { None } else { as_path(base_uri).ok() };
         let base_text = base.as_ref().map(|b| b.to_string_lossy().into_owned()).unwrap_or_default();
         if let Err(why) = may_read_entity_file(&target.to_string_lossy(), &base_text) {
-            return Fetched::Refused(why);
+            return Err(Fetched::Refused(why));
         }
         let target = if target.is_absolute() {
             target
         } else {
             let Some(base) = &base else {
-                return Fetched::Refused(if base_uri.is_empty() {
+                return Err(Fetched::Refused(if base_uri.is_empty() {
                     "there is no base URI to resolve it against".into()
                 } else {
                     format!("it is relative to {base_uri}, which is not a file")
-                });
+                }));
             };
             // A path with a root directory but no drive keeps the base's drive.
             base.parent().unwrap_or(Path::new("")).join(&target)
         };
         let resolved = lexically_normal(&target).to_string_lossy().into_owned();
         if let Err(why) = may_read_entity_file(&resolved, &base_text) {
-            return Fetched::Refused(why);
+            return Err(Fetched::Refused(why));
         }
         let metadata = match std::fs::metadata(&resolved) {
             Ok(m) if m.is_file() => m,
-            Ok(_) => return Fetched::Failed(format!("cannot open {resolved} (it is not a file)")),
-            Err(_) => return Fetched::Failed(format!("cannot open {resolved}")),
+            Ok(_) => return Err(Fetched::Failed(format!("cannot open {resolved} (it is not a file)"))),
+            Err(_) => return Err(Fetched::Failed(format!("cannot open {resolved}"))),
         };
-        if metadata.len() > self.max_bytes {
-            return Fetched::Failed(format!("{resolved} is larger than {} bytes", self.max_bytes));
-        }
         // Where it was read from, written as the document says where it is itself: a file: URI for a document named
         // by one (the base URI of the elements read from the entity), a path for one named by a path.
         let is_file_uri = |text: &str| text.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
         let resolved_uri = if is_file_uri(base_uri) || is_file_uri(system_id) { file_uri_of(Path::new(&resolved)) } else { resolved.clone() };
+        Ok((resolved, metadata.len(), resolved_uri))
+    }
+}
+
+impl EntityResolver for FileEntityResolver {
+    fn fetch(&self, system_id: &str, base_uri: &str) -> Fetched {
+        let (resolved, size, resolved_uri) = match self.found(system_id, base_uri) {
+            Ok(found) => found,
+            Err(why) => return why,
+        };
+        if size > self.max_bytes {
+            return Fetched::Failed(format!("{resolved} is larger than {} bytes", self.max_bytes));
+        }
         match std::fs::read(&resolved) {
             Ok(bytes) => Fetched::Read { bytes, resolved_uri },
             Err(e) => Fetched::Failed(format!("cannot read {resolved}: {e}")),
+        }
+    }
+
+    /// The file read as it is taken: of any size, as it is not held.
+    fn open(&self, system_id: &str, base_uri: &str) -> Opened {
+        let (resolved, _, resolved_uri) = match self.found(system_id, base_uri) {
+            Ok(found) => found,
+            Err(Fetched::Refused(why)) => return Opened::Refused(why),
+            // found gives no Read.
+            Err(Fetched::Failed(why) | Fetched::Read { resolved_uri: why, .. }) => return Opened::Failed(why),
+        };
+        match std::fs::File::open(&resolved) {
+            Ok(file) => Opened::Read { reader: Box::new(file), resolved_uri },
+            Err(e) => Opened::Failed(format!("cannot read {resolved}: {e}")),
         }
     }
 }

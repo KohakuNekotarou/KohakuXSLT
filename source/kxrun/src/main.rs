@@ -4,7 +4,7 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] [--stream] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
 //!                                 Q{uri}local or local) and prints the result; with --out, writes the principal
@@ -12,6 +12,8 @@
 //!                                 its folder, and prints the paths written; each --package file holds a
 //!                                 package the stylesheet's xsl:use-package can name; --associated runs the
 //!                                 stylesheet the document names with an xml-stylesheet processing instruction;
+//!                                 --stream reads the document as a stream, not held whole, when the stylesheet
+//!                                 lets it give the same result (its tree is built otherwise);
 //!                                 --limit-mb stops a run that makes more megabytes than n (without it nothing is
 //!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it):
 //!                                 reading, compiling, running and serializing together
@@ -49,7 +51,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] <query> [<xml file>] [-p name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--stream] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] <query> [<xml file>] [-p name=value]...");
     ExitCode::from(2)
 }
 
@@ -137,6 +139,8 @@ fn xslt_arguments<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, Params, Para
 struct XsltOptions {
     /// --assertions: xsl:assert is evaluated.
     assertions: bool,
+    /// --stream: the source is read as a stream when the stylesheet lets it.
+    stream: bool,
     /// --out: the file the principal result is written to, its folder the one secondary results are written under.
     out: Option<PathBuf>,
     /// --package, each: the file of a package xsl:use-package can name.
@@ -156,6 +160,7 @@ fn xslt_options<'a, 'b>(mut rest: &'a [&'b str]) -> Option<(XsltOptions, &'a [&'
     loop {
         match rest {
             ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
+            ["--stream", more @ ..] => (options.stream, rest) = (true, more),
             ["--associated", more @ ..] => (options.associated, rest) = (true, more),
             ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
             ["--package", file, more @ ..] => {
@@ -232,6 +237,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         request.static_params = static_params;
         request.packages = options.packages.iter().map(|path| path.to_string_lossy().into_owned()).collect();
         request.assertions = options.assertions;
+        request.stream_source = options.stream;
         if let Some(out) = &options.out {
             request.base_output_uri = file_uri(out);
         }
@@ -391,7 +397,7 @@ fn main() -> ExitCode {
             }
         }
         ["xquery", rest @ ..] => match xslt_options(rest) {
-            Some((options, [query, more @ ..])) if !options.assertions && !options.associated && options.out.is_none() && options.packages.is_empty() => match xslt_arguments(more) {
+            Some((options, [query, more @ ..])) if !options.assertions && !options.stream && !options.associated && options.out.is_none() && options.packages.is_empty() => match xslt_arguments(more) {
                 Some((xml, params, static_params)) if static_params.is_empty() => xquery(query, xml, params, &options),
                 _ => usage(),
             },

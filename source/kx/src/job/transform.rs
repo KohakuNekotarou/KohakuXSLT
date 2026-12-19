@@ -9,7 +9,8 @@ use crate::tree::{Document, NodeRef};
 use crate::xdm::item::{Item, string_value};
 use crate::xpath::DynamicContext;
 use crate::xpath::resources::Resources;
-use crate::xslt::{CompileOptions, Message, PackageSource, TransformFn, Transformer, associated_module, compile_within};
+use crate::host::may_read_named_file;
+use crate::xslt::{CompileOptions, Message, PackageSource, StreamedSource, TransformFn, Transformer, associated_module, compile_within};
 
 /// Runs the transformation on the calling thread, which needs the stack an evaluation needs
 /// (query::EVALUATION_STACK).
@@ -91,12 +92,16 @@ impl Work<'_> {
         transformer.assertions = request.assertions;
         transformer.base_output_uri = request.base_output_uri.clone();
         transformer.sink = request.sink.clone();
-        if let Some(input) = &request.source {
-            let document = match source {
-                Some(read) => read,
-                None => self.source(input)?,
-            };
-            transformer.global_context_item = Some(Item::Node(NodeRef::root(&document)));
+        match (&request.source, source) {
+            (Some(input), None) if request.stream_source && transformer.can_stream_source() => transformer.stream_source = Some(streamed(input)?),
+            (Some(input), read) => {
+                let document = match read {
+                    Some(read) => read,
+                    None => self.source(input)?,
+                };
+                transformer.global_context_item = Some(Item::Node(NodeRef::root(&document)));
+            }
+            (None, _) => {}
         }
         // fn:transform may name the packages given (package-name).
         self.dc.transform_host = Some(Arc::new(TransformFn { packages: compile_options.packages.clone(), dynamic_evaluation: request.dynamic_evaluation }));
@@ -125,6 +130,24 @@ impl Work<'_> {
             }
             principal_text = Serialized { uri: request.base_output_uri.clone(), encoding: format.params.encoding.clone(), text: String::new() };
         }
-        Ok(TransformOutcome { principal: results.principal, principal_text, secondary, written, messages: Vec::new(), warnings: results.warnings, bytes_made: self.dc.bytes_made() })
+        Ok(TransformOutcome { principal: results.principal, principal_text, secondary, written, messages: Vec::new(), warnings: results.warnings, bytes_made: self.dc.bytes_made(), streamed: transformer.stream_source.is_some() })
     }
+}
+
+/// The source as Transformer::stream_source reads it: a file as it is read, or the bytes given.
+fn streamed(input: &SourceInput) -> Result<StreamedSource, JobError> {
+    Ok(match input {
+        SourceInput::File(path) => {
+            may_read_named_file(path).map_err(JobError::input)?;
+            let path = path.clone();
+            StreamedSource {
+                uri: read::file_uri(&path),
+                open: Arc::new(move || std::fs::File::open(&path).map(|f| Box::new(f) as Box<dyn std::io::Read + Send>).map_err(|e| format!("cannot read {path}: {e}"))),
+            }
+        }
+        SourceInput::Bytes { bytes, base_uri } => {
+            let bytes = bytes.clone();
+            StreamedSource { uri: base_uri.clone(), open: Arc::new(move || Ok(Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn std::io::Read + Send>)) }
+        }
+    })
 }

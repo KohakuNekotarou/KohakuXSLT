@@ -12,18 +12,21 @@
 //! (stream_project); Fold: content whose only looks at the document are aggregates (count, sum and the like) over
 //! such paths, folded as the stream is read with nothing kept (stream_project).
 
+use std::io::Read;
+use std::sync::Arc;
+
 use super::accumulators::Applicable;
 use super::compile::Compiler;
-use super::eval::{Ctx, Transformer};
+use super::eval::{Ctx, StreamedSource, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
-use super::stream_modes::{Applied, applied_holes, hole_where};
+use super::stream_modes::{Applied, Unreadable, applied_holes, hole_where};
 use super::stream_project::{BranchPlan, Fold, FoldSite, Projection, StreamEach, StreamFork};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
 use crate::tree::stream::{StreamCursor, StreamStep};
-use crate::xml::{ParseOptions, XmlPull};
+use crate::xml::{Opened, ParseOptions, XmlPull};
 use crate::xdm::item::Item;
 use crate::xpath::ast::{Ast, AstKind, NodeTestKind};
 use crate::tree::axis::Axis;
@@ -78,6 +81,12 @@ pub(crate) struct SourceDocumentC {
     accumulators: Applicable,
     /// Its base URI, which a relative href is resolved against.
     base_uri: String,
+    plan: StreamPlan,
+}
+
+/// Content run with a document node as its focus (a streamable xsl:source-document's, or a template rule's for the
+/// document node), and the shapes it may be run in as the document is read as a stream.
+pub(crate) struct StreamPlan {
     body: Body,
     /// Some when the document is read as a stream.
     burst: Option<Burst>,
@@ -102,15 +111,20 @@ impl Compiler {
         let streamable = self.yes_no(e, "streamable", false)?;
         let accumulators = self.applicable(e)?;
         let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
+        let plan = if candidate { self.stream_plan(e)? } else { StreamPlan { body: self.body(e)?, burst: None, stream_apply: None, each: None, fold: None, fork: None, projection: None } };
+        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), plan })))
+    }
+
+    /// The content of e (a streamable xsl:source-document, or a template rule for the document node with no
+    /// parameters) compiled, with the shapes it may be streamed in.
+    pub(super) fn stream_plan(&mut self, e: u32) -> Result<StreamPlan, XPathError> {
         // The folded instructions are known before the content is compiled, so that their selects' addresses are
         // noted as they are.
-        if candidate {
-            self.learn_stream_calls();
-        }
-        let sites = if candidate { self.fold_sites(e) } else { None };
+        self.learn_stream_calls();
+        let sites = self.fold_sites(e);
         // Or the content is a shell around an xsl:fork whose branches are run as the stream is read, its folded
         // branches as Fold's sites are.
-        let mut plans = if candidate && sites.is_none() { self.fork_plan(e) } else { None };
+        let mut plans = if sites.is_none() { self.fork_plan(e) } else { None };
         let fork_sites: Vec<FoldSite> = match &mut plans {
             Some(plans) => plans
                 .iter_mut()
@@ -140,16 +154,16 @@ impl Compiler {
         let plans = plans.filter(|_| !folded || fork_fold.is_some());
         self.folds.truncate(watched);
         let body = body?;
-        let burst = if candidate { self.burst(e, &body)? } else { None };
-        let stream_apply = if candidate && burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
-        let each = if candidate && burst.is_none() && stream_apply.is_none() && hole_where(&body, true, is_for_each).is_some() { self.stream_each(e) } else { None };
+        let burst = self.burst(e, &body)?;
+        let stream_apply = if burst.is_none() { self.document_shell(e).map(|applied| StreamApply { applied }) } else { None };
+        let each = if burst.is_none() && stream_apply.is_none() && hole_where(&body, true, is_for_each).is_some() { self.stream_each(e) } else { None };
         let fold = fold.filter(|_| burst.is_none() && stream_apply.is_none() && each.is_none());
         let fork = match plans {
             Some(plans) if burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() && hole_where(&body, true, is_fork).is_some() => self.stream_fork(plans, fork_fold),
             _ => None,
         };
-        let projection = if candidate && burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() && fork.is_none() { self.projection(e)? } else { None };
-        Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), body, burst, stream_apply, each, fold, fork, projection })))
+        let projection = if burst.is_none() && stream_apply.is_none() && each.is_none() && fold.is_none() && fork.is_none() { self.projection(e)? } else { None };
+        Ok(StreamPlan { body, burst, stream_apply, each, fold, fork, projection })
     }
 
     /// The Burst e's content is, if it is one.
@@ -258,111 +272,12 @@ impl Transformer {
         } else {
             crate::core::uri::resolve_reference(&reference, &sd.base_uri).unwrap_or(reference)
         };
-        if let Some(burst) = &sd.burst
-            && fragment.is_none()
-            && !ctx.dc.resources.documents.contains_key(&absolute)
-            && ctx.dc.resources.resolver.is_some()
-        {
-            return self.burst(sd, burst, &absolute, ctx, out);
-        }
-        if let Some(apply) = &sd.stream_apply
-            && fragment.is_none()
-            && !ctx.dc.resources.documents.contains_key(&absolute)
-            && ctx.dc.resources.resolver.is_some()
-        {
-            // Every xsl:apply-templates the content may reach, whichever branch of an xsl:choose is taken, must apply
-            // a streamable mode before the document is read.
-            let holes = applied_holes(&sd.body);
-            let streams = |hole: &&Instr| match hole {
-                Instr::ApplyTemplates { mode, sort, .. } if sort.is_empty() => self.streamable_mode(match mode {
-                    super::instructions::ModeRef::Current => ctx.mode,
-                    super::instructions::ModeRef::Mode(m) => *m,
-                }),
-                Instr::CopyOf { children: true, .. } => true,
-                _ => false,
-            };
-            if !holes.is_empty() && holes.iter().all(streams) {
-                return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
-                    match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                        Some(StreamStep::StartDocument) => {}
-                        _ => return Err(unreadable("the stream does not start with a document".to_owned())),
-                    }
-                    #[cfg(test)]
-                    STREAM_APPLIES.with(|n| n.set(n.get() + 1));
-                    s.stream_document(cursor, &sd.body, apply.applied, ctx, out, unreadable)
-                });
-            }
-        }
-        if let Some(each) = &sd.each
-            && self.each_streams(each)
-            && fragment.is_none()
-            && !ctx.dc.resources.documents.contains_key(&absolute)
-            && ctx.dc.resources.resolver.is_some()
-            && let Some(hole) = hole_where(&sd.body, true, is_for_each)
-        {
-            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
+        if fragment.is_none() && !ctx.dc.resources.documents.contains_key(&absolute) && ctx.dc.resources.resolver.is_some() && self.plan_streams(&sd.plan, ctx) {
+            return self.read_stream(&sd.base_uri, &absolute, ctx, |s, cursor, ctx, unreadable| {
                 match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                    Some(StreamStep::StartDocument) => {}
-                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+                    Some(StreamStep::StartDocument) => s.run_plan(&sd.plan, cursor, ctx, out, unreadable),
+                    _ => Err(unreadable("the stream does not start with a document".to_owned())),
                 }
-                #[cfg(test)]
-                EACHES.with(|n| n.set(n.get() + 1));
-                s.stream_each(cursor, &sd.body, hole, each, ctx, out, unreadable)
-            });
-        }
-        if let Some(fork) = &sd.fork
-            && self.fork_streams(fork)
-            && fragment.is_none()
-            && !ctx.dc.resources.documents.contains_key(&absolute)
-            && ctx.dc.resources.resolver.is_some()
-            && let Some(hole) = hole_where(&sd.body, true, is_fork)
-        {
-            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
-                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                    Some(StreamStep::StartDocument) => {}
-                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
-                }
-                #[cfg(test)]
-                FORKS.with(|n| n.set(n.get() + 1));
-                s.stream_fork(cursor, &sd.body, hole, fork, ctx, out, unreadable)
-            });
-        }
-        if let Some(fold) = &sd.fold
-            && fragment.is_none()
-            && !ctx.dc.resources.documents.contains_key(&absolute)
-            && ctx.dc.resources.resolver.is_some()
-        {
-            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
-                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                    Some(StreamStep::StartDocument) => {}
-                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
-                }
-                #[cfg(test)]
-                FOLDS.with(|n| n.set(n.get() + 1));
-                let (doc, values) = s.fold_stream(cursor, fold, ctx, unreadable)?;
-                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
-                let before = ctx.state.set_folds(values);
-                let result = s.body(&sd.body, ctx, out);
-                ctx.state.set_folds(before);
-                result
-            });
-        }
-        if let Some(projection) = &sd.projection
-            && (!projection.applies || (0..self.stylesheet.modes.len()).all(|m| self.streamable_mode(m)))
-            && fragment.is_none()
-            && !ctx.dc.resources.documents.contains_key(&absolute)
-            && ctx.dc.resources.resolver.is_some()
-        {
-            return self.read_stream(sd, &absolute, ctx, |s, cursor, ctx, unreadable| {
-                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                    Some(StreamStep::StartDocument) => {}
-                    _ => return Err(unreadable("the stream does not start with a document".to_owned())),
-                }
-                #[cfg(test)]
-                PROJECTIONS.with(|n| n.set(n.get() + 1));
-                let doc = s.project(cursor, projection, ctx, unreadable)?;
-                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
-                s.body(&sd.body, ctx, out)
             });
         }
         let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable, sd.instance)?;
@@ -375,43 +290,120 @@ impl Transformer {
         };
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(node)), 1, 1);
-        let result = self.body(&sd.body, ctx, out);
+        let result = self.body(&sd.plan.body, ctx, out);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
         result
     }
 }
 
 impl Transformer {
-    /// xsl:source-document read as a stream (Burst): the document at absolute read a step at a time, each element P
-    /// selects cut from it with its ancestors when its start has been read, and the for-each run on what its select
-    /// gives on that cut. Output is written as the stream is read, so an error late in the document comes after
-    /// output for the subtrees before it.
-    fn burst(&self, sd: &SourceDocumentC, burst: &Burst, absolute: &str, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
-        let Instr::ForEach { select, body, .. } = &sd.body[burst.for_each] else {
-            return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
-        };
-        self.read_stream(sd, absolute, ctx, |s, cursor, ctx, unreadable| {
-            #[cfg(test)]
-            BURSTS.with(|n| n.set(n.get() + 1));
-            s.bursting(cursor, burst, select, body, ctx, out, unreadable)
-        })
+    /// Whether plan is run on its document read as a stream (run_plan), here: a shape it has that may be streamed
+    /// in the modes it applies (known when it runs, as a mode may be #current).
+    pub(super) fn plan_streams(&self, plan: &StreamPlan, ctx: &Ctx<'_>) -> bool {
+        plan.burst.is_some()
+            || (plan.stream_apply.is_some() && self.applies_streamable(&plan.body, ctx))
+            || plan.each.as_ref().is_some_and(|each| self.each_streams(each) && hole_where(&plan.body, true, is_for_each).is_some())
+            || plan.fork.as_ref().is_some_and(|fork| self.fork_streams(fork) && hole_where(&plan.body, true, is_fork).is_some())
+            || plan.fold.is_some()
+            || plan.projection.as_ref().is_some_and(|projection| self.projection_streams(projection))
     }
 
-    /// The document at absolute read as a stream by work, with no focus and no current template rule; an error
-    /// reading it is FODC0002.
-    fn read_stream(&self, sd: &SourceDocumentC, absolute: &str, ctx: &mut Ctx<'_>, work: impl FnOnce(&Self, &mut StreamCursor<'_>, &mut Ctx<'_>, &dyn Fn(String) -> XPathError) -> Result<(), XPathError>) -> Result<(), XPathError> {
+    /// Whether every xsl:apply-templates body may reach, whichever branch of an xsl:choose is taken, applies a
+    /// streamable mode: known before the document is read.
+    fn applies_streamable(&self, body: &Body, ctx: &Ctx<'_>) -> bool {
+        let holes = applied_holes(body);
+        let streams = |hole: &&Instr| match hole {
+            Instr::ApplyTemplates { mode, sort, .. } if sort.is_empty() => self.streamable_mode(match mode {
+                super::instructions::ModeRef::Current => ctx.mode,
+                super::instructions::ModeRef::Mode(m) => *m,
+            }),
+            Instr::CopyOf { children: true, .. } => true,
+            _ => false,
+        };
+        !holes.is_empty() && holes.iter().all(streams)
+    }
+
+    fn projection_streams(&self, projection: &Projection) -> bool {
+        !projection.applies || (0..self.stylesheet.modes.len()).all(|m| self.streamable_mode(m))
+    }
+
+    /// plan run on the stream of its document, whose start has been read, in the first shape plan_streams finds.
+    /// Output is written as the stream is read, so an error late in the document comes after output for what is
+    /// before it.
+    pub(super) fn run_plan(&self, plan: &StreamPlan, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        if let Some(burst) = &plan.burst {
+            let Instr::ForEach { select, body, .. } = &plan.body[burst.for_each] else {
+                return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
+            };
+            #[cfg(test)]
+            BURSTS.with(|n| n.set(n.get() + 1));
+            return self.bursting(cursor, burst, select, body, ctx, out, unreadable);
+        }
+        if let Some(apply) = &plan.stream_apply
+            && self.applies_streamable(&plan.body, ctx)
+        {
+            #[cfg(test)]
+            STREAM_APPLIES.with(|n| n.set(n.get() + 1));
+            return self.stream_document(cursor, &plan.body, apply.applied, ctx, out, unreadable);
+        }
+        if let Some(each) = &plan.each
+            && self.each_streams(each)
+            && let Some(hole) = hole_where(&plan.body, true, is_for_each)
+        {
+            #[cfg(test)]
+            EACHES.with(|n| n.set(n.get() + 1));
+            return self.stream_each(cursor, &plan.body, hole, each, ctx, out, unreadable);
+        }
+        if let Some(fork) = &plan.fork
+            && self.fork_streams(fork)
+            && let Some(hole) = hole_where(&plan.body, true, is_fork)
+        {
+            #[cfg(test)]
+            FORKS.with(|n| n.set(n.get() + 1));
+            return self.stream_fork(cursor, &plan.body, hole, fork, ctx, out, unreadable);
+        }
+        if let Some(fold) = &plan.fold {
+            #[cfg(test)]
+            FOLDS.with(|n| n.set(n.get() + 1));
+            let (doc, values) = self.fold_stream(cursor, fold, ctx, unreadable)?;
+            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
+            let before = ctx.state.set_folds(values);
+            let result = self.body(&plan.body, ctx, out);
+            ctx.state.set_folds(before);
+            return result;
+        }
+        match &plan.projection {
+            Some(projection) if self.projection_streams(projection) => {
+                #[cfg(test)]
+                PROJECTIONS.with(|n| n.set(n.get() + 1));
+                let doc = self.project(cursor, projection, ctx, unreadable)?;
+                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
+                self.body(&plan.body, ctx, out)
+            }
+            _ => Err(XPathError::new("XPST0003", "a streamed document's content has no shape it can be streamed in")),
+        }
+    }
+
+    /// The document at absolute (as referred to from base_uri) read as a stream by work, with no focus and no current
+    /// template rule; an error reading it is FODC0002.
+    fn read_stream(&self, base_uri: &str, absolute: &str, ctx: &mut Ctx<'_>, work: impl FnOnce(&Self, &mut StreamCursor<'_>, &mut Ctx<'_>, Unreadable<'_>) -> Result<(), XPathError>) -> Result<(), XPathError> {
         ctx.dc.check_readable(absolute)?;
         let unreadable = |why: String| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"));
-        let resources = ctx.dc.resources.clone();
-        let Some(resolver) = resources.resolver.clone() else {
+        let Some(resolver) = ctx.dc.resources.resolver.clone() else {
             return Err(unreadable("no resolver".to_owned()));
         };
-        let bytes = match resolver.fetch(absolute, &sd.base_uri) {
-            crate::xml::Fetched::Read { bytes, .. } => bytes,
-            crate::xml::Fetched::Refused(why) | crate::xml::Fetched::Failed(why) => return Err(unreadable(why)),
+        let reader = match resolver.open(absolute, base_uri) {
+            Opened::Read { reader, .. } => reader,
+            Opened::Refused(why) | Opened::Failed(why) => return Err(unreadable(why)),
         };
-        let options = ParseOptions { base_uri: absolute.to_owned(), decoder: resources.decoder.clone(), resolver: Some(resolver), stop: ctx.dc.stop_hook(), ..ParseOptions::default() };
-        let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), &options).map_err(|e| unreadable(e.describe()))?;
+        self.stream_from(reader, absolute, ctx, &unreadable, work)
+    }
+
+    /// The document reader gives, whose URI is absolute, read as a stream by work as read_stream does.
+    fn stream_from(&self, reader: Box<dyn Read + Send>, absolute: &str, ctx: &mut Ctx<'_>, unreadable: Unreadable<'_>, work: impl FnOnce(&Self, &mut StreamCursor<'_>, &mut Ctx<'_>, Unreadable<'_>) -> Result<(), XPathError>) -> Result<(), XPathError> {
+        let resources = ctx.dc.resources.clone();
+        let options = ParseOptions { base_uri: absolute.to_owned(), decoder: resources.decoder.clone(), resolver: resources.resolver.clone(), stop: ctx.dc.stop_hook(), ..ParseOptions::default() };
+        let pull = XmlPull::from_reader(reader, &options).map_err(|e| unreadable(e.describe()))?;
         let mut cursor = StreamCursor::new(pull);
         cursor.set_document_uri(absolute);
         if self.stylesheet.looks_ahead {
@@ -419,9 +411,30 @@ impl Transformer {
             cursor.strip_with(ctx.dc.document_filter());
         }
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
-        let result = work(self, &mut cursor, ctx, &unreadable);
+        let result = work(self, &mut cursor, ctx, unreadable);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
         result
+    }
+
+    /// The initial match selection read as a stream (Transformer::stream_source): templates applied to its document
+    /// node in mode as it is read, with the initial parameters.
+    pub(super) fn stream_initial(&self, source: &StreamedSource, mode: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        let absolute = source.uri.as_str();
+        ctx.dc.check_readable(absolute)?;
+        let unreadable = |why: String| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"));
+        let reader = (source.open)().map_err(&unreadable)?;
+        let normal = Arc::new(self.initial_params.clone());
+        let tunnel = Arc::new(self.initial_tunnel_params.clone());
+        self.stream_from(reader, absolute, ctx, &unreadable, |s, cursor, ctx, unreadable| {
+            match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+                Some(StreamStep::StartDocument) => {}
+                _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+            }
+            let saved = (std::mem::replace(&mut ctx.passing, normal), std::mem::replace(&mut ctx.tunnel, tunnel), std::mem::replace(&mut ctx.mode, mode));
+            let result = s.stream_node(cursor, mode, 1, ctx, out, unreadable);
+            (ctx.passing, ctx.tunnel, ctx.mode) = saved;
+            result
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

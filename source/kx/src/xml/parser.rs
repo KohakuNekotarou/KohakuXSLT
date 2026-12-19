@@ -6,7 +6,8 @@
 //! in the document or in the external entity it is in (for an error inside an internal entity's replacement text:
 //! the reference that brought it in); the line and column are worked out only when an error is made.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::rc::Rc;
 
@@ -17,6 +18,9 @@ use super::receiver::{ATTR_IS_ID, ATTR_IS_IDREFS, Name, NamespaceDecl, Receiver}
 use super::{Fetched, ParseOptions, XML_NAMESPACE, XMLNS_NAMESPACE};
 use crate::core::error::XmlError;
 use crate::core::xmlchars;
+
+/// A start tag with more attributes than this finds one named twice by a table of hashes, not by comparing every pair.
+const MANY_ATTRIBUTES: usize = 16;
 
 const WF: &str = "XML-WF";
 const NS: &str = "XML-NS";
@@ -364,7 +368,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Counts steps of reading - an element is one - and, every STOP_STEPS of them, asks ParseOptions::stop
+    /// Counts steps of reading - an element is one, and so is an attribute - and, every STOP_STEPS of them, asks ParseOptions::stop
     /// whether to go on: KXLM0002 when not.
     fn step(&mut self, steps: u32) -> R<()> {
         self.steps += steps;
@@ -1724,6 +1728,9 @@ impl<'a> Parser<'a> {
         let qname = self.read_name()?;
         self.attributes.clear();
         let mut empty = false;
+        // Hashes of the names of a start tag with many attributes: only a name whose hash was seen is compared.
+        let hashes = RandomState::new();
+        let mut names = HashSet::new();
         loop {
             let space = self.skip_whitespace();
             if self.at_end() {
@@ -1741,13 +1748,18 @@ impl<'a> Parser<'a> {
             if !space {
                 return Err(self.fail(self.pos, WF, "white space must separate attributes"));
             }
+            self.step(1)?;
             let at = self.pos;
             let name = self.read_name()?;
             self.skip_whitespace();
             self.expect(b'=', "'=' after the attribute name")?;
             self.skip_whitespace();
             let value = self.read_attribute_value()?;
-            if self.attributes.iter().any(|a| a.qname == name) {
+            if self.attributes.len() >= MANY_ATTRIBUTES && names.is_empty() {
+                names.extend(self.attributes.iter().map(|a| hashes.hash_one(&a.qname)));
+            }
+            let seen = self.attributes.len() < MANY_ATTRIBUTES || !names.insert(hashes.hash_one(&name));
+            if seen && self.attributes.iter().any(|a| a.qname == name) {
                 return Err(self.fail(at, WF, format!("the attribute {name} appears twice")));
             }
             self.attributes.push(PendingAttribute { qname: name, value, at, flags: 0, declaration: false, uri: String::new() });
@@ -1756,6 +1768,8 @@ impl<'a> Parser<'a> {
         let scope_start = self.bindings.len();
         let declared = self.take_namespace_declarations()?;
         let element_uri = self.resolve(&qname, element_at, true)?;
+        let many = self.attributes.len() > MANY_ATTRIBUTES;
+        let mut expanded = HashSet::new();
         for i in 0..self.attributes.len() {
             if self.attributes[i].declaration {
                 continue;
@@ -1763,11 +1777,10 @@ impl<'a> Parser<'a> {
             let uri = self.resolve(&self.attributes[i].qname, self.attributes[i].at, false)?;
             self.attributes[i].uri = uri;
             let local_i = local_part(&self.attributes[i].qname);
-            for j in 0..i {
+            let seen = !many || !expanded.insert(hashes.hash_one((self.attributes[i].uri.as_str(), local_i)));
+            if let Some(j) = (0..i).filter(|_| seen).find(|&j| !self.attributes[j].declaration && self.attributes[j].uri == self.attributes[i].uri && local_part(&self.attributes[j].qname) == local_i) {
                 let (a, b) = (&self.attributes[j], &self.attributes[i]);
-                if !a.declaration && a.uri == b.uri && local_part(&a.qname) == local_i {
-                    return Err(self.fail(b.at, NS, format!("the attributes {} and {} have the same expanded name", a.qname, b.qname)));
-                }
+                return Err(self.fail(b.at, NS, format!("the attributes {} and {} have the same expanded name", a.qname, b.qname)));
             }
         }
         let (prefix, local) = split_qname(&qname);

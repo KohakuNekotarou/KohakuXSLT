@@ -508,6 +508,22 @@ impl Compiler {
         self.node_within_calling(c, reach, false)
     }
 
+    /// Whether something under e uses the current template rule (xsl:next-match, xsl:apply-imports).
+    pub(super) fn reaches_rule(&self, e: u32) -> bool {
+        let mut stack = vec![e];
+        while let Some(n) = stack.pop() {
+            for c in self.children(n) {
+                if self.doc.kind_of(c) == NodeKind::Element {
+                    if matches!(self.name(c), (XSLT_NAMESPACE, "next-match" | "apply-imports")) {
+                        return true;
+                    }
+                    stack.push(c);
+                }
+            }
+        }
+        false
+    }
+
     /// The modes the xsl:apply-templates under e name, as their places in the tables (ModeRef::Mode), or None when
     /// one cannot be told. #current is the mode the template is applied in, so it names none.
     pub(super) fn applied_modes(&mut self, e: u32) -> Option<Vec<usize>> {
@@ -1066,7 +1082,7 @@ fn pass_over(cursor: &mut StreamCursor<'_>, unreadable: Unreadable<'_>) -> R {
 }
 
 /// The stream read on, as StreamCursor reports what it cannot read.
-type Unreadable<'a> = &'a dyn Fn(String) -> XPathError;
+pub(super) type Unreadable<'a> = &'a dyn Fn(String) -> XPathError;
 
 impl Transformer {
     /// Whether templates applied in mode can be applied as the stream is read: every pattern of the mode, and of the
@@ -1086,7 +1102,7 @@ impl Transformer {
             for &r in &m.rules {
                 let rule = &s.rules[r];
                 let template = &s.templates[rule.template];
-                if !rule.motionless || !template.snapshot_safe {
+                if !rule.motionless || !(template.snapshot_safe || template.document_only) {
                     return false;
                 }
                 for &a in &template.applies {
@@ -1129,6 +1145,19 @@ impl Transformer {
             Some((place, r)) => {
                 let template = &s.templates[s.rules[r].template];
                 let document = spine.kind() == NodeKind::Document;
+                if document && let Some(plan) = template.document_plan.as_deref() {
+                    let saved = (ctx.mode, ctx.rule);
+                    (ctx.mode, ctx.rule) = (mode, Some((mode, place)));
+                    if self.plan_streams(plan, ctx) {
+                        // The rule has no parameters: what is passed to the node is set aside.
+                        let passing = std::mem::take(&mut ctx.passing);
+                        let result = self.run_rule_plan(template, plan, tunnel, cursor, ctx, out, unreadable);
+                        ctx.passing = passing;
+                        (ctx.mode, ctx.rule) = saved;
+                        return result;
+                    }
+                    (ctx.mode, ctx.rule) = saved;
+                }
                 let hole = template.shell.filter(|_| template.as_type.is_none()).and_then(|shell| {
                     let hole = if shell.copy { hole_where(&template.body, document, |i| matches!(i, Instr::CopyOf { children: true, .. })) } else { hole_of(&template.body, document) };
                     hole.map(|h| (shell, h))
@@ -1195,6 +1224,22 @@ impl Transformer {
                 result
             }
         }
+    }
+
+    /// The template rule for a streamed document node run as its plan says, as the stream is read: as invoke runs a
+    /// template, with no focus (the plan gives its own, as a streamable xsl:source-document's content has).
+    #[allow(clippy::too_many_arguments)]
+    fn run_rule_plan(&self, template: &super::instructions::Template, plan: &super::source_document::StreamPlan, tunnel: Arc<Params>, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
+        ctx.dc.enter_call()?;
+        let frame = std::mem::replace(&mut ctx.frame, vec![Sequence::new(); template.frame_size]);
+        let tunnel = std::mem::replace(&mut ctx.tunnel, tunnel);
+        let focus = (ctx.item.take(), ctx.position, ctx.size);
+        let result = ctx.dc.tick().and_then(|()| self.invoking(ctx, |s, ctx| s.run_plan(plan, cursor, ctx, out, unreadable)));
+        (ctx.item, ctx.position, ctx.size) = focus;
+        ctx.frame = frame;
+        ctx.tunnel = tunnel;
+        ctx.dc.leave_call();
+        result
     }
 
     /// A streamed xsl:source-document's content (body, a document shell around hole) run as the stream is read,

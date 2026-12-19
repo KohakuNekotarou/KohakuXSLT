@@ -126,6 +126,17 @@ pub struct Transformer {
     pub allow_transform: bool,
     /// Where results go as they are made (ResultSink); None: they are kept in Results.
     pub sink: Option<Arc<dyn super::flow::ResultSink>>,
+    /// The initial match selection read as a stream, not built as a tree: its nodes are given to the initial mode's
+    /// template rules as it is read (sections 2.3.4, 6.7.4). Set it only when can_stream_source; there is no global
+    /// context item then.
+    pub stream_source: Option<StreamedSource>,
+}
+
+/// A document read as a stream: its URI (its base URI and document URI), and how its bytes are read from the start.
+#[derive(Clone)]
+pub struct StreamedSource {
+    pub uri: String,
+    pub open: Arc<dyn Fn() -> Result<Box<dyn std::io::Read + Send>, String> + Send + Sync>,
 }
 
 /// The state of the instruction being evaluated: its focus and the frame of its template's local variables.
@@ -165,7 +176,7 @@ pub(super) fn located(e: XPathError, at: Place<'_>) -> XPathError {
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
         let (build_tree, allow_transform) = (stylesheet.build_tree, stylesheet.allow_transform);
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new(), secondary_build_tree: None, messages: true, allow_transform, sink: None }
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new(), secondary_build_tree: None, messages: true, allow_transform, sink: None, stream_source: None }
     }
 
     /// Runs the transformation in dc.
@@ -666,6 +677,8 @@ impl Transformer {
                 content(self, ctx, out)?;
                 out.end_element()
             }
+            // At the top of a final result tree the copy would only add its children: they are written as they come.
+            NodeKind::Document if out.takes_document_content() => content(self, ctx, out),
             NodeKind::Document => {
                 // Its content is in the caller's output state (section 25.2).
                 let mut tree = TreeOut::document_copy(&node.doc, &ctx.dc.meter()).marking(out.keeps_marks());

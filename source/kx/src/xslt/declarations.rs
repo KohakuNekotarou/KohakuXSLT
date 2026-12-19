@@ -18,6 +18,8 @@ use crate::tree::{Document, NodeKind};
 use crate::xdm::item::QNameValue;
 use crate::xml::XML_NAMESPACE;
 use crate::xpath::StaticContext;
+use crate::xpath::focus::reads_focus;
+use crate::xpath::parser::parse_xpath;
 use crate::xpath::functions::FunctionDef;
 use crate::xpath::sequence_types::{SeqTypeC, parse_resolved_sequence_type};
 
@@ -646,7 +648,7 @@ impl Compiler {
         }
         if let Some(fixed) = self.static_values.get(&(self.module, e)).cloned() {
             let value = Value { select: None, body: Vec::new(), as_type: None, base_uri: String::new() };
-            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true, library: self.instance != 0, at: self.place_of(e) });
+            return Ok(Global { name, value, param: None, frame_size: 0, fixed: Some(fixed), visible: true, library: self.instance != 0, focused: false, at: self.place_of(e) });
         }
         self.scope.clear();
         self.frame_size = 0;
@@ -665,7 +667,8 @@ impl Compiler {
         if required == Some(true) && (value.select.is_some() || !value.body.is_empty()) {
             return Err(static_error("XTSE0010", "a required parameter has no default value"));
         }
-        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true, library: self.instance != 0, at: self.place_of(e) })
+        let focused = !value.body.is_empty() || self.owned(e, "select").is_some_and(|text| parse_xpath(&text).map_or(true, |ast| reads_focus(&ast)));
+        Ok(Global { name, value, param: required, frame_size: self.frame_size, fixed: None, visible: true, library: self.instance != 0, focused, at: self.place_of(e) })
     }
 
     /// An xsl:function (section 10.3): its parameters (no default value, XTSE0760; a name twice, XTSE0580), the
@@ -850,11 +853,18 @@ impl Compiler {
             self.learn_stream_calls();
             snapshot_safe = self.snapshot_safe(e, true);
         }
+        // A rule for the document node alone: a document node streamed has nothing beside it or above it, so its
+        // body may look anywhere (Template::document_only), and one with no parameters may be run as a streamable
+        // xsl:source-document's content is (StreamPlan).
+        let root = self.attribute(e, "match").is_some_and(|m| m.trim_matches(xmlchars::is_whitespace) == "/");
         // A mode it applies that cannot be told: taken as not safe.
-        let applies = if snapshot_safe { self.applied_modes(e) } else { None };
+        let applies = if snapshot_safe || root { self.applied_modes(e) } else { None };
+        let document_only = root && applies.is_some();
         let snapshot_safe = snapshot_safe && applies.is_some();
         let shell = if snapshot_safe { self.shell(e) } else { None };
-        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell, applies: applies.unwrap_or_default() })
+        let plain = rest == 0 && as_type.is_none() && self.instance == 0 && !self.reaches_rule(e);
+        let document_plan = if document_only && shell.is_none() && plain { self.stream_plan(e).ok().map(Box::new) } else { None };
+        Ok(Template { params, body, as_type, context_use, context_as, frame_size: self.frame_size, snapshot_safe, shell, applies: applies.unwrap_or_default(), document_only, document_plan })
     }
 
     /// xsl:context-item (section 10.1.4): use (required, optional, absent; a template rule's only required, XTSE0020)

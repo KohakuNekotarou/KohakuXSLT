@@ -51,6 +51,24 @@ typedef struct kx_param {
     const char* value;
 } kx_param;
 
+/* Where the results of a transformation go as they are made, in place of kx_job_result and kx_job_secondary (which
+ * are empty then). Its functions are called on the job's thread while it runs, with the request's output_context;
+ * they, and what the context points to, must stay valid until the job has ended, and must not let a C++ exception
+ * out. */
+typedef struct kx_output_sink {
+    size_t size;                    /* sizeof(kx_output_sink) */
+    /* A result begins: uri its absolute URI (the principal result's is base_output_uri, "" when that is NULL),
+     * encoding its encoding's name in upper case. What it returns is given to write and close for this result;
+     * NULL: the result is not taken, and the job ends with KXIO0004. */
+    void* (*open)(void* context, const char* uri, const char* encoding);
+    /* length bytes more of the result, in its encoding. 0: they are not taken, and the job ends with KXIO0004. */
+    int (*write)(void* context, void* result, const char* bytes, size_t length);
+    /* The result ends, once for each open that returned one: complete is 1 when all of it was written, 0 when the
+     * job ended first (failed, or was stopped). A complete result can still belong to a job that fails after:
+     * keep the results only once the job has succeeded. NULL: not called. */
+    void (*close)(void* context, void* result, int complete);
+} kx_output_sink;
+
 typedef struct kx_transform_request {
     size_t size;                    /* sizeof(kx_transform_request) */
     const char* stylesheet_path;    /* NULL: the stylesheet the source names for itself (xml-stylesheet) */
@@ -69,6 +87,11 @@ typedef struct kx_transform_request {
     int forbid_evaluate;            /* not 0: xsl:evaluate is not there */
     int forbid_transform;           /* not 0: fn:transform is not there */
     const char* base_output_uri;    /* the principal result's URI, which xsl:result-document resolves against */
+    int stream_source;              /* not 0: the source is read as a stream, when the stylesheet's initial mode is
+                                       streamable and nothing else needs the whole tree (kx_job_streamed says
+                                       whether it was); then a source of any size is held in a little memory */
+    const kx_output_sink* output_sink; /* NULL: the results are kept, for kx_job_result and kx_job_secondary */
+    void* output_context;           /* given to output_sink's functions */
 } kx_transform_request;
 
 typedef struct kx_xpath_request {
@@ -130,7 +153,8 @@ const char* kx_job_error(const kx_job* job);
 
 /* The error's name: "XTSE0010", "FOAR0001", "XML-WF" ...; of this library's own, "KXLM0001" to "KXLM0007" for a
  * limit passed (KXLM0002: the time, or stopped; KXLM0003: the bytes), "KXIO0001" for a file that cannot be read,
- * "KXIO0002" for a request refused, "KXIE0001" for an error inside the library. */
+ * "KXIO0002" for a request refused, "KXIO0004" for a result the output sink did not take, "KXIE0001" for an error
+ * inside the library. */
 const char* kx_job_error_code(const kx_job* job);
 
 /* Where the error is, when that is known: the URI of the stylesheet module, or of the document that is not
@@ -143,6 +167,10 @@ unsigned int kx_job_error_line(const kx_job* job);
 const char* kx_job_result(const kx_job* job, size_t* length);
 /* The encoding's name in upper case: "UTF-8", "UTF-16" ... */
 const char* kx_job_result_encoding(const kx_job* job);
+
+/* 1: the transformation succeeded and read its source as a stream (kx_transform_request's stream_source); 0
+ * otherwise. */
+int kx_job_streamed(const kx_job* job);
 
 /* What the principal result (an XPath job's value) holds at its top, comments, processing instructions and white
  * space aside: 1 one element; 0 nothing; 2 text; 3 two elements or more; 4 an item that is no node of a tree (an

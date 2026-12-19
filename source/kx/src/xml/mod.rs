@@ -47,6 +47,23 @@ pub enum Fetched {
 /// refused (as without a resolver); every other refusal and every failure is an error (XML-IO).
 pub trait EntityResolver: Send + Sync {
     fn fetch(&self, system_id: &str, base_uri: &str) -> Fetched;
+
+    /// A document read as a stream: what fetch gives, as a reader; a resolver that can reads it as it is taken, so
+    /// that it is not held whole.
+    fn open(&self, system_id: &str, base_uri: &str) -> Opened {
+        match self.fetch(system_id, base_uri) {
+            Fetched::Read { bytes, resolved_uri } => Opened::Read { reader: Box::new(std::io::Cursor::new(bytes)), resolved_uri },
+            Fetched::Refused(why) => Opened::Refused(why),
+            Fetched::Failed(why) => Opened::Failed(why),
+        }
+    }
+}
+
+/// What EntityResolver::open did with a system identifier: as Fetched, with a reader for the bytes.
+pub enum Opened {
+    Read { reader: Box<dyn std::io::Read + Send>, resolved_uri: String },
+    Refused(String),
+    Failed(String),
 }
 
 /// ParseOptions::stop.

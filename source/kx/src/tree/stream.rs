@@ -25,7 +25,7 @@ use super::builder::{Leftovers, NameMemo, SpineSpare, TreeBuilder};
 use super::document::{Document, NameTable, NodeRef, StreamIdentity, new_document_number};
 use crate::core::error::XmlError;
 use crate::core::uri::resolve_reference;
-use crate::xml::{DtdInfo, NamespaceDecl, OwnedName, Receiver, XML_NAMESPACE, XmlEvent, XmlPull};
+use crate::xml::{DtdInfo, NamespaceDecl, UnparsedEntity, OwnedName, Receiver, XML_NAMESPACE, XmlEvent, XmlPull};
 use crate::xpath::context::DocumentFilter;
 
 /// One step of a stream.
@@ -126,6 +126,9 @@ pub struct StreamCursor<'a> {
     /// The starts of the spines made, one for each depth, the shallowest first: each copied for the next spine with
     /// the same ancestors, or made longer for a deeper one.
     prefixes: Vec<SpinePrefix>,
+    /// The unparsed entities the document type declaration declared, once read: every tree made from the stream has
+    /// them.
+    entities: Option<Arc<Vec<UnparsedEntity>>>,
     /// What the last cut's builder left for the next cut's (TreeBuilder::reuse), and how many serials it had.
     cut_leftovers: Leftovers,
     cut_serials: usize,
@@ -186,6 +189,7 @@ impl<'a> StreamCursor<'a> {
             names: Arc::new(NameTable::default()),
             memo: NameMemo::default(),
             prefixes: Vec::new(),
+            entities: None,
             cut_leftovers: Leftovers::default(),
             cut_serials: 0,
             spare_attributes: Vec::new(),
@@ -207,7 +211,8 @@ impl<'a> StreamCursor<'a> {
     /// The tree a keeping_builder made, its names kept for the next trees while they are few enough (with the
     /// names looked up, whose codes hold in them).
     fn done(&mut self, b: TreeBuilder) -> Document {
-        let (doc, memo) = b.into_parts();
+        let (mut doc, memo) = b.into_parts();
+        doc.unparsed_entities = self.entities();
         if doc.names.bytes() <= NAMES_KEPT {
             self.names = doc.names.clone();
             self.memo = memo;
@@ -220,6 +225,14 @@ impl<'a> StreamCursor<'a> {
     /// The stream's number: the order number (Document::order_number) of every spine made from it.
     pub fn stream_number(&self) -> u64 {
         self.stream
+    }
+
+    /// The unparsed entities the document type declaration declared (none before the document element's start).
+    fn entities(&mut self) -> Option<Arc<Vec<UnparsedEntity>>> {
+        if self.entities.is_none() && !self.pull.dtd_info().unparsed_entities.is_empty() {
+            self.entities = Some(Arc::new(self.pull.dtd_info().unparsed_entities.clone()));
+        }
+        self.entities.clone()
     }
 
     /// What the document type declaration said (once the document element's start has been read).
@@ -866,10 +879,11 @@ impl Projector {
         }
     }
 
-    /// The tree, once the document's end has been read.
-    pub fn finish(mut self) -> Document {
+    /// The tree, once the document's end has been read from cursor.
+    pub fn finish(mut self, cursor: &mut StreamCursor<'_>) -> Document {
         self.b.flush();
         let mut doc = self.b.into_document();
+        doc.unparsed_entities = cursor.entities();
         doc.streamed = Some(Box::new(StreamIdentity { stream: self.stream, serials: self.serials, last_children: None, cut: true }));
         doc
     }

@@ -594,7 +594,7 @@ fn a_projection_s_nodes_stand_in_for_the_streamed_nodes() {
             projector.ended(&cursor);
         }
     }
-    let projection = Arc::new(projector.finish());
+    let projection = Arc::new(projector.finish(&mut cursor));
     let serials = projection.streamed.as_ref().unwrap().serials.clone();
     assert_eq!(serials.len(), projection.node_count());
     for (i, s) in serials.iter().enumerate() {

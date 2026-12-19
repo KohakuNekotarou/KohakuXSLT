@@ -42,7 +42,7 @@ const MAX_STREAMED: usize = 64;
 /// stream. source: its merge source.
 pub(crate) enum Fed {
     Whole { source: usize, items: Sequence },
-    Stream { source: usize, absolute: String, bytes: Vec<u8> },
+    Stream { source: usize, absolute: String, reader: Box<dyn std::io::Read + Send> },
 }
 
 /// An input sequence being merged: what is left of it (read whole, or the stream and the items of the last cut not
@@ -58,7 +58,7 @@ struct Feed<'a> {
 
 impl Transformer {
     /// The input sequences of m's merge sources, in order: each document of a source that may be read as a stream
-    /// fetched (when no document of that URI has been read, a resolver reads it, and fewer than MAX_STREAMED are
+    /// opened (when no document of that URI has been read, a resolver reads it, and fewer than MAX_STREAMED are
     /// streamed), the others read whole as merge_inputs reads them.
     pub(super) fn merge_feeds(&self, m: &Merge, ctx: &mut Ctx<'_>) -> Result<Vec<Fed>, XPathError> {
         let mut fed = Vec::new();
@@ -82,12 +82,12 @@ impl Transformer {
                     && let Some(resolver) = resolver
                 {
                     ctx.dc.check_readable(&absolute)?;
-                    let bytes = match resolver.fetch(&absolute, &source.base_uri) {
-                        crate::xml::Fetched::Read { bytes, .. } => bytes,
-                        crate::xml::Fetched::Refused(why) | crate::xml::Fetched::Failed(why) => return Err(XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"))),
+                    let reader = match resolver.open(&absolute, &source.base_uri) {
+                        crate::xml::Opened::Read { reader, .. } => reader,
+                        crate::xml::Opened::Refused(why) | crate::xml::Opened::Failed(why) => return Err(XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"))),
                     };
                     streamed += 1;
-                    fed.push(Fed::Stream { source: k, absolute, bytes });
+                    fed.push(Fed::Stream { source: k, absolute, reader });
                     continue;
                 }
                 let doc = self.read_source(ctx, &absolute, &source.base_uri, &source.accumulators, source.streamable, source.instance)?;
@@ -124,8 +124,8 @@ impl Transformer {
                     Feed { source, whole: items.into_iter(), stream: None, pending: VecDeque::new(), head: None, previous: None }
                 }
                 Fed::Whole { source, items } => Feed { source, whole: items.into_iter(), stream: None, pending: VecDeque::new(), head: None, previous: None },
-                Fed::Stream { source, absolute, bytes } => {
-                    let pull = XmlPull::from_reader(std::io::Cursor::new(bytes), options).map_err(|e| XPathError::new("FODC0002", format!("cannot read {absolute}: {}", e.describe())))?;
+                Fed::Stream { source, absolute, reader } => {
+                    let pull = XmlPull::from_reader(reader, options).map_err(|e| XPathError::new("FODC0002", format!("cannot read {absolute}: {}", e.describe())))?;
                     let mut cursor = StreamCursor::new(pull);
                     if self.stylesheet.looks_ahead {
                         cursor.look_ahead();
