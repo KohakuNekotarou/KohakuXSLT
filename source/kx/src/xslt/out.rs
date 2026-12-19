@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::flow::Flow;
 use super::instructions::OutName;
 use crate::core::error::XPathError;
 use crate::serialize::emit_subtree;
@@ -109,6 +110,8 @@ struct Pending {
 
 pub(crate) struct TreeOut {
     builder: TreeBuilder,
+    /// Where the events go instead of the builder: a final result written to the host as it is made.
+    flow: Option<Box<Flow>>,
     pending: Option<Pending>,
     /// The namespace bindings the open elements made, outermost first, in one list (a lookup goes through the
     /// bindings, not the elements: a deep tree with few bindings stays linear), and where each element's begin.
@@ -168,11 +171,34 @@ impl TreeOut {
         Self { final_result: true, marks: true, ..Self::document(base_uri, meter) }
     }
 
+    /// A final result whose events go to flow, which writes it to the host as they come.
+    pub(crate) fn flowing(flow: Flow, meter: &Meter) -> Self {
+        Self { flow: Some(Box::new(flow)), ..Self::final_result("", meter) }
+    }
+
+    /// The final result flowing has written, closed.
+    pub(crate) fn finish_flow(mut self) -> R {
+        self.flush()?;
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        self.flow.take().map_or(Ok(()), |f| f.finish())
+    }
+
+    /// Where the tree's events go: the builder, or the flow.
+    fn sink(&mut self) -> &mut dyn Receiver {
+        match &mut self.flow {
+            Some(f) => &mut **f,
+            None => &mut self.builder,
+        }
+    }
+
     /// A tree whose root is the first node written (an element, a text node ...), without a parent. What it takes
     /// is counted on meter as it is written.
     pub(crate) fn parentless(meter: &Meter) -> Self {
         Self {
             builder: TreeBuilder::default(),
+            flow: None,
             pending: None,
             bindings: Vec::new(),
             bound_at: HashMap::new(),
@@ -197,6 +223,9 @@ impl TreeOut {
 
     /// Counts what the tree has come to take since it was last counted: KXLM0003 past the limit.
     fn count(&mut self) -> R {
+        if let Some(f) = &self.flow {
+            return f.failed();
+        }
         if !self.meter.counts() {
             return Ok(());
         }
@@ -343,14 +372,14 @@ impl TreeOut {
             attributes.push((an, v));
         }
         let declared: Vec<NamespaceDecl> = making.iter().map(|(p, u)| NamespaceDecl { prefix: p.clone(), uri: u.clone() }).collect();
-        self.builder.start_element(name_of(&name), &declared);
+        self.sink().start_element(name_of(&name), &declared);
         if let Some(uri) = &p.entity_base {
-            self.builder.entity_base(uri);
+            self.sink().entity_base(uri);
         }
         for (an, v) in &attributes {
-            self.builder.attribute(name_of(an), v, if is_xml_id(an) { ATTR_IS_ID } else { 0 });
+            self.sink().attribute(name_of(an), v, if is_xml_id(an) { ATTR_IS_ID } else { 0 });
         }
-        self.builder.end_start_tag();
+        self.sink().end_start_tag();
         self.scopes.push(self.bindings.len());
         self.inherits.push(p.inherit);
         for (prefix, uri) in making.list.into_iter().flatten() {
@@ -519,7 +548,7 @@ impl Out for TreeOut {
 
     fn end_element(&mut self) -> R {
         self.flush()?;
-        self.builder.end_element();
+        self.sink().end_element();
         if let Some(begin) = self.scopes.pop() {
             for (prefix, _) in self.bindings.drain(begin..) {
                 if let Some(at) = self.bound_at.get_mut(&prefix) {
@@ -540,7 +569,7 @@ impl Out for TreeOut {
             return Ok(());
         }
         self.flush()?;
-        self.builder.characters(text);
+        self.sink().characters(text);
         Ok(())
     }
 
@@ -553,7 +582,7 @@ impl Out for TreeOut {
             return Ok(());
         }
         self.flush()?;
-        self.builder.characters_unescaped(text);
+        self.sink().characters_unescaped(text);
         Ok(())
     }
 
@@ -563,14 +592,14 @@ impl Out for TreeOut {
 
     fn comment(&mut self, text: &str) -> R {
         self.flush()?;
-        self.builder.comment(text);
+        self.sink().comment(text);
         self.last_atomic = false;
         Ok(())
     }
 
     fn processing_instruction(&mut self, target: &str, data: &str) -> R {
         self.flush()?;
-        self.builder.processing_instruction(target, data);
+        self.sink().processing_instruction(target, data);
         self.last_atomic = false;
         Ok(())
     }
@@ -619,9 +648,9 @@ impl Out for TreeOut {
             Item::Atomic(a) => {
                 self.flush()?;
                 if self.last_atomic {
-                    self.builder.characters(" ");
+                    self.sink().characters(" ");
                 }
-                self.builder.characters(&a.canonical());
+                self.sink().characters(&a.canonical());
                 self.last_atomic = true;
                 Ok(())
             }

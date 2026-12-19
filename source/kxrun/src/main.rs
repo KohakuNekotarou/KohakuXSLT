@@ -24,7 +24,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kx::api::Host;
 use kx::job::{QuerySource, SourceInput, StylesheetSource, TransformRequest, XQueryRequest};
@@ -221,10 +221,10 @@ fn xslt(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static
 /// time limit and one count of bytes for all of it); with assertions, xsl:assert is evaluated. Without out, prints
 /// the principal result serialized, and on the standard error the URIs of the secondary results, which are not
 /// written; with out, writes the principal result to it and each secondary result to the file
-/// kx::host::secondary_result_path gives, and prints the paths - every result serialized and placed before any is
-/// written, so that one that cannot be leaves nothing written.
+/// kx::host::secondary_result_path gives as they are made (Files), and prints the paths - each written to a part
+/// file first, put in place only when the whole of it has succeeded, so that a run that fails leaves nothing written.
 fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, static_params: Params, options: &XsltOptions) -> ExitCode {
-    let encode = |name: &str, text: &str| kx::serialize::encoding::encode(name, text).map_err(|e| e.describe());
+    let files = options.out.as_ref().map(|out| Arc::new(Files { out: out.clone(), made: Mutex::default() }));
     let result = (|| -> Result<Vec<String>, String> {
         let mut request = TransformRequest::new(stylesheet.map_or(StylesheetSource::Associated, |path| StylesheetSource::File(path.to_owned())));
         request.source = xml_path.map(|path| SourceInput::File(path.to_owned()));
@@ -239,31 +239,21 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         request.host = host();
         request.implicit_timezone = kx_win::local_timezone_minutes();
         request.collations = collations();
+        request.sink = files.clone().map(|f| f as Arc<dyn kx::xslt::ResultSink>);
         let outcome = kx::job::transform(&request).map_err(|e| e.text)?;
-        let Some(out) = &options.out else {
+        let Some(files) = &files else {
             for s in &outcome.secondary {
                 note(&format!("not written (no --out): {}", s.uri));
             }
             return Ok(vec![outcome.principal_text.text]);
         };
-        let out_path = kx::host::lexically_normal(&std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?);
-        let mut files = vec![(out_path, encode(&outcome.principal_text.encoding, &outcome.principal_text.text)?)];
-        for s in &outcome.secondary {
-            files.push((kx::host::secondary_result_path(out, &s.uri)?, encode(&s.encoding, &s.text)?));
-        }
-        // Two URIs can name one file: Windows does not tell case apart.
-        let mut seen = std::collections::HashSet::new();
-        if let Some((path, _)) = files.iter().find(|(path, _)| !seen.insert(path.to_string_lossy().to_lowercase())) {
-            return Err(format!("two results would be written to {}", path.display()));
-        }
-        for (path, bytes) in &files {
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder).map_err(|e| format!("cannot make the folder {}: {e}", folder.display()))?;
-            }
-            kx::host::write_file(&path.to_string_lossy(), bytes)?;
-        }
-        Ok(files.iter().map(|(path, _)| path.display().to_string()).collect())
+        files.put_in_place()
     })();
+    if result.is_err()
+        && let Some(files) = &files
+    {
+        files.remove_parts();
+    }
     match result {
         Ok(lines) => {
             for line in &lines {
@@ -274,6 +264,78 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         Err(e) => {
             print(&e);
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// The results of kxrun xslt --out, written as they are made: each to a part file beside its own, (part, file).
+struct Files {
+    out: PathBuf,
+    made: Mutex<Vec<(PathBuf, PathBuf)>>,
+}
+
+/// A result being written: its part file, and the encoding its text is written in.
+struct Part {
+    file: std::io::BufWriter<std::fs::File>,
+    encoding: String,
+}
+
+/// A result that cannot be written (kxrun's own code).
+fn not_written(message: String) -> kx::core::error::XPathError {
+    kx::core::error::XPathError::new("KXIO0004", message)
+}
+
+impl kx::xslt::ResultSink for Files {
+    fn open(&self, uri: &str, params: &kx::serialize::SerializationParams) -> Result<Box<dyn kx::xslt::ResultWriter>, kx::core::error::XPathError> {
+        let path = if uri == file_uri(&self.out) {
+            kx::host::lexically_normal(&std::path::absolute(&self.out).map_err(|e| not_written(format!("{}: {e}", self.out.display())))?)
+        } else {
+            kx::host::secondary_result_path(&self.out, uri).map_err(not_written)?
+        };
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        // Two URIs can name one file: Windows does not tell case apart.
+        let key = path.to_string_lossy().to_lowercase();
+        if made.iter().any(|(_, p)| p.to_string_lossy().to_lowercase() == key) {
+            return Err(not_written(format!("two results would be written to {}", path.display())));
+        }
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| not_written(format!("cannot make the folder {}: {e}", folder.display())))?;
+        }
+        let mut part = path.clone().into_os_string();
+        part.push(".kxpart");
+        let part = PathBuf::from(part);
+        let file = std::fs::File::create(&part).map_err(|e| not_written(format!("cannot write {}: {e}", part.display())))?;
+        made.push((part, path));
+        Ok(Box::new(Part { file: std::io::BufWriter::new(file), encoding: params.encoding.clone() }))
+    }
+}
+
+impl kx::xslt::ResultWriter for Part {
+    fn write(&mut self, text: &str) -> Result<(), kx::core::error::XPathError> {
+        let bytes = kx::serialize::encoding::encoded(&self.encoding, text)?;
+        self.file.write_all(&bytes).map_err(|e| not_written(format!("cannot write a result: {e}")))
+    }
+
+    fn close(mut self: Box<Self>) -> Result<(), kx::core::error::XPathError> {
+        self.file.flush().map_err(|e| not_written(format!("cannot write a result: {e}")))
+    }
+}
+
+impl Files {
+    /// Each part file put in place of its own; the paths.
+    fn put_in_place(&self) -> Result<Vec<String>, String> {
+        let made = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut paths = Vec::with_capacity(made.len());
+        for (part, path) in &made {
+            std::fs::rename(part, path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            paths.push(path.display().to_string());
+        }
+        Ok(paths)
+    }
+
+    fn remove_parts(&self) {
+        for (part, _) in self.made.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let _ = std::fs::remove_file(part);
         }
     }
 }

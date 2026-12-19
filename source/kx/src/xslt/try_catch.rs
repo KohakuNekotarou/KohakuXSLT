@@ -183,7 +183,10 @@ impl Transformer {
             },
             None => {
                 let mut recorded = RecordingOut::building(out.keeps_marks(), &ctx.dc.meter());
-                match self.body(&t.body, ctx, &mut recorded) {
+                ctx.state.trying(true);
+                let done = self.body(&t.body, ctx, &mut recorded);
+                ctx.state.trying(false);
+                match done {
                     Ok(()) => return recorded.replay(out),
                     Err(e) => e,
                 }

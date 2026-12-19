@@ -88,6 +88,9 @@ pub struct Results {
     /// The warnings a mode was asked to give (section 6.6.1, warning-on-no-match and warning-on-multiple-match):
     /// one line each, in English.
     pub warnings: Vec<String>,
+    /// The URIs of the results written to the Transformer's sink as they were made, which are not among the others
+    /// (the principal result's among them when it was: principal is empty then).
+    pub written: Vec<String>,
 }
 
 /// One transformation of a compiled stylesheet: what it starts with and how.
@@ -121,6 +124,8 @@ pub struct Transformer {
     /// changes it): when it may and the dynamic context has no TransformHost, one with no packages runs the
     /// transformations; when it may not, the function is disabled while the transformation runs (FOXT0004).
     pub allow_transform: bool,
+    /// Where results go as they are made (ResultSink); None: they are kept in Results.
+    pub sink: Option<Arc<dyn super::flow::ResultSink>>,
 }
 
 /// The state of the instruction being evaluated: its focus and the frame of its template's local variables.
@@ -160,7 +165,7 @@ pub(super) fn located(e: XPathError, at: Place<'_>) -> XPathError {
 impl Transformer {
     pub fn new(stylesheet: Arc<Stylesheet>) -> Self {
         let (build_tree, allow_transform) = (stylesheet.build_tree, stylesheet.allow_transform);
-        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new(), secondary_build_tree: None, messages: true, allow_transform }
+        Self { stylesheet, global_context_item: None, params: Vec::new(), initial: Initial::Default, initial_params: Vec::new(), initial_tunnel_params: Vec::new(), build_tree, assertions: false, base_output_uri: String::new(), secondary_build_tree: None, messages: true, allow_transform, sink: None }
     }
 
     /// Runs the transformation in dc.
@@ -214,10 +219,12 @@ impl Transformer {
         dc.end_outer();
         let outputs = state.take_outputs();
         let messages = state.take_messages();
-        match result.and_then(|principal| Self::results(principal, outputs)) {
+        let streamed = state.take_written();
+        match result.and_then(|principal| Self::results(principal, outputs, &streamed, &self.base_output_uri)) {
             Ok(mut results) => {
                 results.messages = messages;
                 results.warnings = state.take_warnings();
+                results.written = streamed;
                 Ok((results, home))
             }
             Err(e) => {
@@ -232,7 +239,7 @@ impl Transformer {
     /// The results: the secondary results, and the principal result - the result document for the base output URI
     /// when there is one and the raw principal result is empty (XTDE1490 when it is not: an initial final result tree
     /// was made implicitly, section 25.2). Its messages and warnings are the caller's to put in.
-    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>) -> Result<Results, XPathError> {
+    fn results(principal: Sequence, outputs: Vec<(SecondaryResult, bool)>, written: &[String], base: &str) -> Result<Results, XPathError> {
         let (messages, warnings) = (Vec::new(), Vec::new());
         let mut secondary = Vec::new();
         let mut instead = None;
@@ -244,9 +251,12 @@ impl Transformer {
             }
         }
         let empty = principal.iter().all(|i| matches!(i, Item::Node(n) if n.kind() == NodeKind::Document && n.doc.first_child_of(n.index) == Document::NONE));
+        if !empty && written.iter().any(|w| w == base) {
+            return Err(XPathError::new("XTDE1490", format!("the principal result and a result document are both written to {base}")));
+        }
         match instead {
-            None => Ok(Results { principal, principal_format: None, secondary, messages, warnings }),
-            Some(r) if empty => Ok(Results { principal: r.items, principal_format: Some(r.format), secondary, messages, warnings }),
+            None => Ok(Results { principal, principal_format: None, secondary, messages, warnings, written: Vec::new() }),
+            Some(r) if empty => Ok(Results { principal: r.items, principal_format: Some(r.format), secondary, messages, warnings, written: Vec::new() }),
             Some(r) => Err(XPathError::new("XTDE1490", format!("the principal result and a result document are both written to {}", r.uri))),
         }
     }
@@ -369,7 +379,21 @@ impl Transformer {
         }
         // The principal result's tree has the base output URI as its base URI (section 2.3.6.1).
         let base = if self.base_output_uri.is_empty() { s.base_uri.as_str() } else { self.base_output_uri.as_str() };
-        self.final_result(base, self.build_tree, s.output.item_separator.as_deref(), &mut ctx, |t, ctx, out| t.initial_in_output_state(ctx, out))
+        let flow = self.flow(&self.base_output_uri, &s.unnamed_format(), false, &ctx)?;
+        self.final_result(base, self.build_tree, s.output.item_separator.as_deref(), flow, &mut ctx, |t, ctx, out| t.initial_in_output_state(ctx, out))
+    }
+
+    /// Where a final result goes when the host takes it as it is made (sink): a tree is not built for it, nor kept.
+    /// Not for a raw result, one with an item separator, the json and adaptive methods (which need the items), or one
+    /// made in an xsl:try body (which may be discarded). explicit: an xsl:result-document makes it (serialize_items).
+    pub(super) fn flow(&self, uri: &str, format: &OutputFormat, explicit: bool, ctx: &Ctx<'_>) -> Result<Option<super::flow::Flow>, XPathError> {
+        let Some(sink) = &self.sink else { return Ok(None) };
+        let params = &format.params;
+        if !format.build_tree || params.item_separator.is_some() || matches!(params.method, Method::Json | Method::Adaptive) || ctx.state.in_try() {
+            return Ok(None);
+        }
+        let detect = (!format.method_given).then_some(explicit || self.stylesheet.xhtml_by_default);
+        super::flow::Flow::new(uri, sink.clone(), ctx.state.clone(), params.clone(), detect, !explicit).map(Some)
     }
 
     /// The value of expr in ctx: its external variables given the values of the XSLT variables they are.

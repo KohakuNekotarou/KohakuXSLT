@@ -147,9 +147,16 @@ impl Transformer {
         base_uri: &str,
         build_tree: bool,
         separator: Option<&str>,
+        flow: Option<super::flow::Flow>,
         ctx: &mut Ctx<'_>,
         write: impl FnOnce(&Self, &mut Ctx<'_>, &mut dyn Out) -> Result<(), XPathError>,
     ) -> Result<Sequence, XPathError> {
+        if let Some(flow) = flow {
+            let mut tree = TreeOut::flowing(flow, &ctx.dc.meter());
+            write(self, ctx, &mut tree)?;
+            tree.finish_flow()?;
+            return Ok(Vec::new());
+        }
         if build_tree && let Some(separator) = separator {
             let mut items = SequenceOut::marking(true, &ctx.dc.meter());
             write(self, ctx, &mut items)?;
@@ -198,11 +205,15 @@ impl Transformer {
             format.build_tree = build_tree;
         }
         let output = (!uri.is_empty()).then(|| Arc::<str>::from(uri.as_str()));
+        let flow = self.flow(&uri, &format, true, ctx)?;
+        let flowing = flow.is_some();
         let items = self.with_dynamic(Dynamic { final_output: true, output, ..d }, ctx, |s, ctx| {
-            s.final_result(&uri, format.build_tree, format.params.item_separator.as_deref(), ctx, |s, ctx, out| s.body(&rd.body, ctx, out))
+            s.final_result(&uri, format.build_tree, format.params.item_separator.as_deref(), flow, ctx, |s, ctx, out| s.body(&rd.body, ctx, out))
         })?;
-        let principal = uri == *base;
-        ctx.state.add_output(SecondaryResult { uri: uri.clone(), items, format }, principal)?;
+        if !flowing {
+            let principal = uri == *base;
+            ctx.state.add_output(SecondaryResult { uri: uri.clone(), items, format }, principal)?;
+        }
         let message = format!("{uri} is read after it was written");
         ctx.dc.forbid_reading(uri, "XTDE1500", message);
         Ok(())

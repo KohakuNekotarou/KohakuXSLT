@@ -90,6 +90,7 @@ impl Work<'_> {
         transformer.initial = request.initial.clone();
         transformer.assertions = request.assertions;
         transformer.base_output_uri = request.base_output_uri.clone();
+        transformer.sink = request.sink.clone();
         if let Some(input) = &request.source {
             let document = match source {
                 Some(read) => read,
@@ -104,11 +105,26 @@ impl Work<'_> {
         self.messages = told(ran.as_ref().map_or(&written, |results| &results.messages));
         let results = ran?;
         let format = results.principal_format.clone().unwrap_or_else(|| transformer.output_format());
-        let principal_text = Serialized { uri: request.base_output_uri.clone(), encoding: format.params.encoding, text: transformer.serialize(&results, self.dc)? };
+        let mut principal_text = Serialized { uri: request.base_output_uri.clone(), encoding: format.params.encoding.clone(), text: String::new() };
+        if !results.written.contains(&request.base_output_uri) {
+            principal_text.text = transformer.serialize(&results, self.dc)?;
+        }
         let mut secondary = Vec::with_capacity(results.secondary.len());
         for s in &results.secondary {
             secondary.push(Serialized { uri: s.uri.clone(), encoding: s.format.params.encoding.clone(), text: transformer.serialize_secondary(s, self.dc)? });
         }
-        Ok(TransformOutcome { principal: results.principal, principal_text, secondary, messages: Vec::new(), warnings: results.warnings, bytes_made: self.dc.bytes_made() })
+        let mut written = results.written;
+        // The results kept (made in an xsl:try, or by a method that needs the items) go to the sink too.
+        if let Some(sink) = &request.sink {
+            let kept = (!written.contains(&principal_text.uri)).then_some((principal_text, &format.params)).into_iter();
+            for (text, params) in kept.chain(secondary.drain(..).zip(results.secondary.iter().map(|s| &s.format.params))) {
+                let mut to = sink.open(&text.uri, params)?;
+                to.write(&text.text)?;
+                to.close()?;
+                written.push(text.uri);
+            }
+            principal_text = Serialized { uri: request.base_output_uri.clone(), encoding: format.params.encoding.clone(), text: String::new() };
+        }
+        Ok(TransformOutcome { principal: results.principal, principal_text, secondary, written, messages: Vec::new(), warnings: results.warnings, bytes_made: self.dc.bytes_made() })
     }
 }

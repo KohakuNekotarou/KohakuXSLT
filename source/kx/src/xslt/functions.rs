@@ -75,8 +75,13 @@ pub(crate) type Folded = (usize, Result<Sequence, XPathError>);
 struct Outputs {
     /// In the order they were made, each with whether it is the principal result.
     list: Vec<(super::eval::SecondaryResult, bool)>,
-    /// Their URIs (XTDE1490).
+    /// Their URIs (XTDE1490), with those of the results written to the host's ResultSink.
     uris: HashSet<String>,
+    /// The URIs of the results written to the host's ResultSink, in the order they were begun.
+    written: Vec<String>,
+    /// How many xsl:try bodies are being evaluated: a result made in one may be discarded, so it is not written to the
+    /// host as it is made.
+    trying: usize,
 }
 
 /// A node's identity (expr_path::node_key).
@@ -286,6 +291,37 @@ impl XsltState {
         }
         made.list.push((result, principal));
         Ok(())
+    }
+
+    /// A result is written to the host's ResultSink at uri: XTDE1490 for a URI written before.
+    pub(crate) fn claim_output(&self, uri: &str) -> Result<(), XPathError> {
+        let mut made = lock(&self.outputs);
+        if !made.uris.insert(uri.to_owned()) {
+            return Err(XPathError::new("XTDE1490", format!("two final result trees are written to {uri}")));
+        }
+        made.written.push(uri.to_owned());
+        Ok(())
+    }
+
+    /// Whether a result is written at uri already.
+    pub(crate) fn output_claimed(&self, uri: &str) -> bool {
+        lock(&self.outputs).uris.contains(uri)
+    }
+
+    /// The URIs of the results written to the host's ResultSink.
+    pub(crate) fn take_written(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.outputs).written)
+    }
+
+    /// An xsl:try body begins (true) or ends (false) being evaluated.
+    pub(crate) fn trying(&self, begins: bool) {
+        let mut made = lock(&self.outputs);
+        if begins { made.trying += 1 } else { made.trying -= 1 }
+    }
+
+    /// Whether an xsl:try body is being evaluated.
+    pub(crate) fn in_try(&self) -> bool {
+        lock(&self.outputs).trying > 0
     }
 
     /// The final result trees made, in the order they were made.

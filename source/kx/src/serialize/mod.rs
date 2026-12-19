@@ -79,8 +79,8 @@ pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Meth
         }
     }
     let encoding = Encoding::from_name(&params.encoding)?;
-    let mut out = if method == Method::Html { String::new() } else { xml_declaration(params) };
-    let mut writer = MarkupWriter::new(&mut out, params, encoding, method).metered(meter);
+    let out = if method == Method::Html { String::new() } else { xml_declaration(params) };
+    let mut writer = MarkupWriter::new(out, params, encoding, method).metered(meter);
     writer.start_document("");
     for item in items {
         tick()?;
@@ -99,8 +99,7 @@ pub fn write_markup(items: &[Normal], params: &SerializationParams, method: Meth
         }
     }
     writer.end_document();
-    writer.finish()?;
-    Ok(out)
+    writer.finish()
 }
 
 /// items serialized as params ask (Serialization 3.1): the string the serializer writes before the encoding

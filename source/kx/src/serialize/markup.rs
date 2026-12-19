@@ -72,8 +72,8 @@ struct Pending {
     attributes: Vec<(String, String, String, String)>,
 }
 
-pub struct MarkupWriter<'a> {
-    out: &'a mut String,
+pub struct MarkupWriter {
+    out: String,
     method: Method,
     /// The requested HTML version (html), or html-version (xhtml), is 5.0 or more.
     version5: bool,
@@ -135,8 +135,9 @@ fn qname(prefix: &str, local: &str) -> String {
     if prefix.is_empty() { local.to_owned() } else { format!("{prefix}:{local}") }
 }
 
-impl<'a> MarkupWriter<'a> {
-    pub fn new(out: &'a mut String, params: &SerializationParams, encoding: Encoding, method: Method) -> Self {
+impl MarkupWriter {
+    /// A writer that writes after out (an XML declaration, say).
+    pub fn new(out: String, params: &SerializationParams, encoding: Encoding, method: Method) -> Self {
         let html_version = params.requested_html_version();
         let version5 = match method {
             Method::Html => html_version >= 5.0,
@@ -191,7 +192,7 @@ impl<'a> MarkupWriter<'a> {
     /// then, and nothing more is written.
     fn going(&mut self) -> bool {
         if self.error.is_none()
-            && let Err(e) = self.written.count(self.out)
+            && let Err(e) = self.written.count(&self.out)
         {
             self.error = Some(e);
         }
@@ -199,12 +200,34 @@ impl<'a> MarkupWriter<'a> {
     }
 
     /// The first error met while writing.
-    pub fn finish(mut self) -> Result<(), XPathError> {
+    pub fn finish(mut self) -> Result<String, XPathError> {
         self.going();
         match self.error {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Ok(self.out),
         }
+    }
+
+    /// What has been written, whether or not writing has failed.
+    pub(crate) fn into_text(self) -> String {
+        self.out
+    }
+
+    /// The error writing has failed with, should it have.
+    pub(crate) fn failed(&self) -> Result<(), XPathError> {
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
+    /// How much has been written since the last take.
+    pub(crate) fn written_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// What has been written since the last take, taken out (for a writer that is not metered); the error once
+    /// writing has failed.
+    pub(crate) fn take_written(&mut self) -> Result<String, XPathError> {
+        self.failed()?;
+        Ok(std::mem::take(&mut self.out))
     }
 
     fn fail(&mut self, e: XPathError) {
@@ -396,13 +419,13 @@ impl<'a> MarkupWriter<'a> {
         };
         for c in text.chars() {
             if outside(c) {
-                flush(self.out, &mut run);
+                flush(&mut self.out, &mut run);
                 self.push_reference(c);
             } else {
                 run.push(c);
             }
         }
-        flush(self.out, &mut run);
+        flush(&mut self.out, &mut run);
     }
 
     fn bound_to(&self, prefix: &str, uri: &str) -> bool {
@@ -597,7 +620,7 @@ impl<'a> MarkupWriter<'a> {
     }
 }
 
-impl Receiver for MarkupWriter<'_> {
+impl Receiver for MarkupWriter {
     fn start_document(&mut self, _base_uri: &str) {}
 
     fn end_document(&mut self) {

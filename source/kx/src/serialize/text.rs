@@ -15,7 +15,7 @@ use crate::core::meter::Meter;
 use crate::tree::NodeKind;
 use crate::unicode::Form;
 
-fn push(out: &mut String, text: &str, maps: &HashMap<char, String>, form: Option<Form>, encoding: Encoding, written: &mut Written) -> Result<(), XPathError> {
+pub(crate) fn push(out: &mut String, text: &str, maps: &HashMap<char, String>, form: Option<Form>, encoding: Encoding, written: &mut Written) -> Result<(), XPathError> {
     for piece in expand(text, maps, true, form) {
         written.count(out)?;
         match piece {

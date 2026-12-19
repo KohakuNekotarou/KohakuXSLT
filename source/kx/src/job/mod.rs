@@ -73,6 +73,9 @@ pub struct TransformRequest {
     pub host: Host,
     pub collations: Arc<Collations>,
     pub implicit_timezone: i16,
+    /// Where the results are written as they are made (crate::xslt::ResultSink); every result goes there then, and
+    /// none is kept in the outcome. None: they are kept.
+    pub sink: Option<Arc<dyn crate::xslt::ResultSink>>,
 }
 
 impl TransformRequest {
@@ -93,6 +96,7 @@ impl TransformRequest {
             host: Host::default(),
             collations: Arc::default(),
             implicit_timezone: 0,
+            sink: None,
         }
     }
 }
@@ -112,6 +116,9 @@ pub struct TransformOutcome {
     pub principal_text: Serialized,
     /// The secondary results, in the order they were made.
     pub secondary: Vec<Serialized>,
+    /// With TransformRequest::sink, the URIs of the results written to it, in the order they were begun (principal_text
+    /// and secondary are empty then).
+    pub written: Vec<String>,
     /// The messages xsl:message wrote, each as its string value, and whether it was a terminating one.
     pub messages: Vec<(String, bool)>,
     pub warnings: Vec<String>,

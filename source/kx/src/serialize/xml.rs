@@ -79,8 +79,7 @@ pub(crate) fn emit_text(doc: &Document, i: u32, out: &mut dyn Receiver) {
 /// node: its value).
 pub fn serialize_node(node: &NodeRef, options: &SerializeOptions) -> String {
     let params = SerializationParams { omit_xml_declaration: options.omit_xml_declaration, ..SerializationParams::default() };
-    let mut out = super::xml_declaration(&params);
-    let mut writer = MarkupWriter::new(&mut out, &params, Encoding::Unicode, Method::Xml);
+    let mut writer = MarkupWriter::new(super::xml_declaration(&params), &params, Encoding::Unicode, Method::Xml);
     let doc = &node.doc;
     match node.kind() {
         NodeKind::Document => emit_subtree(doc, 0, &mut writer),
@@ -93,6 +92,5 @@ pub fn serialize_node(node: &NodeRef, options: &SerializeOptions) -> String {
     writer.end_document();
     // With UTF-8 and no character maps the one thing that can fail is a character XML 1.0 has not (from an XML 1.1
     // document); it is written as a character reference all the same.
-    let _ = writer.finish();
-    out
+    writer.into_text()
 }

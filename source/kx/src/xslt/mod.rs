@@ -14,6 +14,7 @@ mod declarations;
 mod embedded;
 pub(crate) mod eval;
 mod evaluate;
+mod flow;
 mod functions;
 mod globals;
 mod group;
@@ -99,6 +100,8 @@ mod tests_regex_iterate;
 #[cfg(test)]
 mod tests_result_document;
 #[cfg(test)]
+mod tests_flow;
+#[cfg(test)]
 mod tests_source_document;
 #[cfg(test)]
 mod tests_burst;
@@ -139,6 +142,7 @@ pub(crate) use compile::compile_within;
 pub use embedded::{embedded_module, stylesheet_module_at};
 pub use packages::{MAX_INSTANCES, MAX_USE_DEPTH, PackageSource};
 pub use eval::{Initial, Message, OutputFormat, Results, SecondaryResult, Transformer};
+pub use flow::{ResultSink, ResultWriter};
 pub use instructions::Stylesheet;
 pub use transform_fn::TransformFn;
 
