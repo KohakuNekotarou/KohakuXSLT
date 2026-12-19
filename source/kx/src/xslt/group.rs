@@ -281,12 +281,10 @@ impl Compiler {
         let mut shallow = false;
         if streamable {
             let text = self.attribute(s, "select").unwrap_or_default().to_owned();
-            let none = matches!(&accumulators, super::accumulators::Applicable::Only(list) if list.is_empty());
             let ast = crate::xpath::parser::parse_xpath(&text).ok().filter(|a| super::source_document::downward_path(a));
             if let Some(ast) = ast
                 && matches!(anchors, Anchors::Sources(_))
                 && self.instance == 0
-                && none
                 && !sort_before_merge
             {
                 shallow = match ast.kind {

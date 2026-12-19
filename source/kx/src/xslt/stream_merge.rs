@@ -1,5 +1,5 @@
 //! xsl:merge with merge sources read as a stream (XSLT 3.0 section 15.4). A merge source with streamable="yes",
-//! for-each-source, no accumulators, no sort-before-merge and a select that is a plain path down from the document
+//! for-each-source, only streamable accumulators, no sort-before-merge and a select that is a plain path down from the document
 //! node (source_document::downward_path) reads each of its documents a step at a time: each element the path
 //! selects is cut from the stream with its ancestors when its start has been read, and the select (inside
 //! fn:snapshot, as section 15.4 has it) evaluated on that cut gives its items. The inputs are then merged a group at
@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::accumulators::{end_stream, stream_applicable};
 use super::eval::{Ctx, Transformer};
 use super::group::{Anchors, Dynamic, Merge, MergeFrame, MergeSource, compare_keys, incomparable};
 use super::out::Out;
@@ -43,7 +44,7 @@ const MAX_STREAMED: usize = 1000;
 /// stream. source: its merge source.
 pub(crate) enum Fed {
     Whole { source: usize, items: Sequence },
-    Stream { source: usize, absolute: String, reader: Box<dyn std::io::Read + Send> },
+    Stream { source: usize, absolute: String, reader: Box<dyn std::io::Read + Send>, accumulators: Vec<usize> },
 }
 
 /// An input sequence being merged: what is left of it (read whole, or the stream and the items of the last cut not
@@ -77,7 +78,10 @@ impl Transformer {
                 let text = string_value(uri)?;
                 let absolute = if crate::core::uri::is_absolute(&text) || source.base_uri.is_empty() { text.clone() } else { crate::core::uri::resolve_reference(&text, &source.base_uri).unwrap_or(text) };
                 let resolver = ctx.dc.resources.resolver.clone();
-                if streamed < MAX_STREAMED
+                // The accumulators applicable to it streamed (section 18.2.2): each declared streamable, or it is read whole.
+                let accumulators = (self.stylesheet.accumulators.is_empty() || self.all_streamable(&source.accumulators)).then(|| self.streamed_list(&source.accumulators));
+                if let Some(accumulators) = accumulators
+                    && streamed < MAX_STREAMED
                     && !absolute.contains('#')
                     && !ctx.dc.resources.documents.contains_key(&absolute)
                     && let Some(resolver) = resolver
@@ -88,7 +92,7 @@ impl Transformer {
                         crate::xml::Opened::Refused(why) | crate::xml::Opened::Failed(why) => return Err(XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"))),
                     };
                     streamed += 1;
-                    fed.push(Fed::Stream { source: k, absolute, reader });
+                    fed.push(Fed::Stream { source: k, absolute, reader, accumulators });
                     continue;
                 }
                 let doc = self.read_source(ctx, &absolute, &source.base_uri, &source.accumulators, source.streamable, source.instance)?;
@@ -118,6 +122,7 @@ impl Transformer {
             })
             .collect();
         let mut feeds = Vec::with_capacity(fed.len());
+        let mut accumulated = Vec::new();
         for (f, options) in fed.into_iter().zip(&options) {
             feeds.push(match f {
                 Fed::Whole { source, items } if m.sources[source].sort_before_merge => {
@@ -125,12 +130,16 @@ impl Transformer {
                     Feed { source, whole: items.into_iter(), stream: None, pending: VecDeque::new(), head: None, previous: None }
                 }
                 Fed::Whole { source, items } => Feed { source, whole: items.into_iter(), stream: None, pending: VecDeque::new(), head: None, previous: None },
-                Fed::Stream { source, absolute, reader } => {
+                Fed::Stream { source, absolute, reader, accumulators } => {
                     let pull = XmlPull::from_reader(reader, options).map_err(|e| XPathError::new("FODC0002", format!("cannot read {absolute}: {}", e.describe())))?;
                     let mut cursor = StreamCursor::new(pull);
                     if self.stylesheet.looks_ahead {
                         cursor.look_ahead();
                         cursor.strip_with(ctx.dc.document_filter());
+                    }
+                    if !accumulators.is_empty() {
+                        stream_applicable(&ctx.state, cursor.stream_number(), &accumulators);
+                        accumulated.push(cursor.stream_number());
                     }
                     Feed { source, whole: Vec::new().into_iter(), stream: Some((cursor, absolute)), pending: VecDeque::new(), head: None, previous: None }
                 }
@@ -139,6 +148,9 @@ impl Transformer {
         let saved = (ctx.item.take(), ctx.position, ctx.size);
         let result = self.merging(m, orders, &mut feeds, ctx, out);
         (ctx.item, ctx.position, ctx.size) = saved;
+        for stream in accumulated {
+            end_stream(&ctx.state, stream);
+        }
         if result.is_err() {
             // A reading the scope stopped (KXLM0002, KXLM0003) is not a document that cannot be read.
             ctx.dc.check_stopped()?;
@@ -259,7 +271,7 @@ impl Transformer {
                 return Ok(feed.whole.next());
             };
             let unreadable = |why: String| XPathError::new("FODC0002", format!("cannot read {absolute}: {why}"));
-            match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+            match self.stream_step(cursor, ctx, &unreadable)? {
                 None => {
                     feed.stream = None;
                     continue;
@@ -275,8 +287,7 @@ impl Transformer {
             if self.eval(path, ctx)?.is_empty() {
                 continue;
             }
-            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
-            let window = ctx.dc.filtered(cut.doc);
+            let (window, _) = self.stream_cut_of(cursor, true, ctx, &unreadable)?;
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
             let items = self.eval(if source.shallow { path } else { &source.select }, ctx)?;
             feed.pending.extend(items);

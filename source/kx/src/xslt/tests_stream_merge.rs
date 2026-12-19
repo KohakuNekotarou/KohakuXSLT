@@ -30,8 +30,13 @@ const LOG_C: &str = "<events><e t='0' v='c0'/><e t='3' v='c3'/></events>";
 
 /// The initial template's output with the three logs served, and how many merges read an input as a stream.
 fn run(body: &str, resolver: bool) -> (String, usize) {
+    run_with("", body, resolver)
+}
+
+/// As run, the stylesheet's other children declarations.
+fn run_with(declarations: &str, body: &str, resolver: bool) -> (String, usize) {
     let xsl = format!(
-        "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:err='http://www.w3.org/2005/xqt-errors' exclude-result-prefixes='err'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"
+        "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:err='http://www.w3.org/2005/xqt-errors' exclude-result-prefixes='err'>{declarations}<xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"
     );
     let before = MERGES.with(|n| n.get());
     let out = run_stream_dc(&xsl, None, |dc| {
@@ -141,4 +146,25 @@ fn shapes_read_whole() {
     assert_eq!(run(&merge(&a("sort-before-merge='yes'"), "<xsl:value-of select='@t'/>;"), true), ("1;3;7;".to_owned(), 0));
     // No resolver: read whole (and fn:doc cannot read it either).
     assert_eq!(run(&format!("<xsl:try>{}<xsl:catch select='local-name-from-QName($err:code)'/></xsl:try>", merge(&a(""), "x")), false), ("FODC0002".to_owned(), 0));
+}
+
+#[test]
+fn streamed_inputs_give_the_accumulators_their_values() {
+    let accumulators = "<xsl:accumulator name='n' initial-value='0' streamable='yes'><xsl:accumulator-rule match='e' select='$value + 1'/></xsl:accumulator>
+        <xsl:accumulator name='d' initial-value='()' streamable='yes'><xsl:accumulator-rule match='day' select='string(@n)'/></xsl:accumulator>";
+    let a = format!("<xsl:merge-source name='a' for-each-source=\"'{A}'\" select='/log/day/e' streamable='yes' use-accumulators='n d'>{KEY}</xsl:merge-source>");
+    let b = format!("<xsl:merge-source name='b' for-each-source=\"'{B}'\" select='events/e' streamable='yes' use-accumulators='n'>{KEY}</xsl:merge-source>");
+    let action = "<xsl:value-of select=\"current-merge-key(), current-merge-group('a') ! (accumulator-before('n'), accumulator-before('d')), '|', current-merge-group('b') ! accumulator-after('n')\"/>;";
+    let body = merge(&format!("{a}{b}"), action);
+    let both = |body: &str| {
+        let (streamed, merges) = run_with(accumulators, body, true);
+        let (whole, _) = run_with(accumulators, &body.replace("streamable='yes'", "streamable='no'"), true);
+        assert_eq!(streamed, whole, "streamed and whole differ for {body}");
+        (streamed, merges == 1)
+    };
+    let expected = "1 1 1 |;2 | 1;3 2 1 3 2 | 2;7 4 2 |;9 | 3;";
+    assert_eq!(both(&body), (expected.to_owned(), true));
+    // An accumulator that does not stream is not applicable to a source read as a stream (as before): it is read whole.
+    let unstreamed = accumulators.replace("name='d' initial-value='()' streamable='yes'", "name='d' initial-value='()'");
+    assert_eq!(run_with(&unstreamed, &body, true).0, "XTDE3362");
 }
