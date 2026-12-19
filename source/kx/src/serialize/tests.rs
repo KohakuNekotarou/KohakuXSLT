@@ -13,7 +13,7 @@ fn serialized(xml: &str, omit_declaration: bool) -> String {
 fn serialize_escapes_text_and_attributes() {
     assert_eq!(
         serialized("<a x=\"&lt;&amp;&quot;&#x9;&#xA;&#xD;'>\">&lt;&amp;&gt;\"'</a>", true),
-        "<a x=\"&lt;&amp;&quot;&#x9;&#xA;&#xD;'>\">&lt;&amp;&gt;\"'</a>"
+        "<a x=\"&lt;&amp;&#34;&#x9;&#xA;&#xD;'&gt;\">&lt;&amp;&gt;\"'</a>"
     );
     assert_eq!(serialized("<a>x&#xD;y</a>", true), "<a>x&#xD;y</a>");
 }

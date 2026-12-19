@@ -368,8 +368,8 @@ impl MarkupWriter {
                 '&' => self.out.push_str("&amp;"),
                 '<' if html && attribute => self.out.push('<'),
                 '<' => self.out.push_str("&lt;"),
-                '>' if !attribute => self.out.push_str("&gt;"),
-                '"' if attribute => self.out.push_str("&quot;"),
+                '>' => self.out.push_str("&gt;"),
+                '"' if attribute => self.out.push_str("&#34;"),
                 '\t' | '\n' if attribute => self.push_reference(c),
                 '\r' | '\u{85}' | '\u{2028}' => self.push_reference(c),
                 c if is_control(c) || !self.encoding.represents(c) => self.push_reference(c),
@@ -477,8 +477,8 @@ impl MarkupWriter {
         }
     }
 
-    /// Whether name is in a list of suppress-indentation's kind; for html and xhtml without regard to case in no
-    /// namespace, and (HTML5) no namespace and XHTML's taken as one.
+    /// Whether name is in suppress-indentation: for html without regard to case (Serialization-html-57), for xhtml so
+    /// in no namespace, and (HTML5) no namespace and XHTML's taken as one.
     fn in_list(&self, list: &[ExpandedName], uri: &str, local: &str) -> bool {
         list.iter().any(|n| {
             if n.uri == uri && n.local == local {
@@ -487,7 +487,7 @@ impl MarkupWriter {
             if !self.html_like() || !n.local.eq_ignore_ascii_case(local) {
                 return false;
             }
-            (n.uri.is_empty() && uri.is_empty()) || (self.version5 && ((n.uri.is_empty() && uri == XHTML_NAMESPACE) || (uri.is_empty() && n.uri == XHTML_NAMESPACE)))
+            (n.uri == uri && (uri.is_empty() || self.method == Method::Html)) || (self.version5 && ((n.uri.is_empty() && uri == XHTML_NAMESPACE) || (uri.is_empty() && n.uri == XHTML_NAMESPACE)))
         })
     }
 
@@ -560,6 +560,15 @@ impl MarkupWriter {
                 // URI escaping: NFC, then fn:escape-html-uri, then the method's escaping (section 4, rule a).
                 let escaped = escape_html_uri(&normalize(value, Form::Nfc));
                 self.write_escaped(&escaped, true, false);
+            } else if parent_raw {
+                // Inside html's script or style an attribute is not escaped either (Serialization-html-9), but for
+                // the quote that would end it.
+                for (i, part) in value.split('"').enumerate() {
+                    if i > 0 {
+                        self.out.push_str("&#34;");
+                    }
+                    self.write_raw(part);
+                }
             } else {
                 self.write_escaped(value, true, true);
             }
@@ -573,7 +582,8 @@ impl MarkupWriter {
             bindings: mark,
             preserve,
             suppressed: parent_suppressed || self.in_list(&self.suppress, &tag.uri, &tag.local) || formatted || inline,
-            cdata: !(self.method == Method::Html && html_element) && self.in_list(&self.cdata, &tag.uri, &tag.local),
+            // cdata-section-elements by exact name: no case or namespace taken as another (Serialization-xhtml-19c).
+            cdata: !(self.method == Method::Html && html_element) && self.cdata.iter().any(|n| n.uri == tag.uri && n.local == tag.local),
             element_children: false,
             html_element,
             inline,
@@ -693,8 +703,9 @@ impl Receiver for MarkupWriter {
             self.tag_unclosed = false;
             match (self.method, element.html_element) {
                 (Method::Html, true) => self.out.push_str(&format!("></{}>", element.qname)),
-                (Method::Xhtml, true) if element.void => self.out.push_str(" />"),
-                (Method::Xhtml, true) => self.out.push_str(&format!("></{}>", element.qname)),
+                // xhtml minimizes the void elements only, in any namespace (Serialization-xhtml-23, -51).
+                (Method::Xhtml, _) if element.void => self.out.push_str(" />"),
+                (Method::Xhtml, _) => self.out.push_str(&format!("></{}>", element.qname)),
                 _ => self.out.push_str("/>"),
             }
         } else {

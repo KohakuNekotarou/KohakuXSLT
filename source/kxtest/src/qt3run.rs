@@ -772,8 +772,13 @@ impl Judge<'_> {
     }
 
     /// The result serialized with the query's serialization parameters.
+    /// A case of XML 1.1 writes XML 1.1 where the version is the default 1.0 (K2-Serialization-7, -8).
     fn serialized(&self) -> Result<String, XPathError> {
-        serialize(&self.outcome.value, &self.outcome.output.clone().unwrap_or_default(), &mut || Ok(()))
+        let mut params = self.outcome.output.clone().unwrap_or_default();
+        if self.mode.xml11 && params.version == "1.0" {
+            params.version = "1.1".into();
+        }
+        serialize(&self.outcome.value, &params, &mut || Ok(()))
     }
 
     /// A boolean expression with $result bound; false (noted) when it cannot be evaluated.

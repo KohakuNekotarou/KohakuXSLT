@@ -56,7 +56,7 @@ fn html_elements_and_attributes() {
         (&s("html", "<select><option selected=\"SELECTED\"/></select>", ""), &string("<select><option selected></option></select>")),
         (&s("html", "<OPTION SELECTED=\"selected\">x</OPTION>", ""), &string("<OPTION SELECTED>x</OPTION>")),
         (&s("html", "<input disabled=\"no\"/>", ""), &string("<input disabled=\"no\">")),
-        (&s("html", "<a title=\"&lt;x &amp; y &quot;\"/>", ""), &string("<a title=\"<x &amp; y &quot;\"></a>")),
+        (&s("html", "<a title=\"&lt;x &amp; y &quot;\"/>", ""), &string("<a title=\"<x &amp; y &#34;\"></a>")),
         (&s("html", "<body bgcolor=\"&amp;{x};\"/>", ""), &string("<body bgcolor=\"&{x};\"></body>")),
         (&s("html", "<p><?pi a?></p>", ""), &string("<p><?pi a></p>")),
         (&s("html", "<p><?pi a>b?></p>", ""), "SERE0015"),
@@ -95,7 +95,7 @@ fn xhtml() {
     check(&[
         (&s("xhtml", &page, ""), &string(&written)),
         (&s("xhtml", &page, "'omit-xml-declaration': false()"), &string(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{written}"))),
-        (&s("xhtml", "<div><br/><foo/></div>", ""), &string("<div><br /><foo/></div>")),
+        (&s("xhtml", "<div><br/><foo/></div>", ""), &string("<div><br /><foo></foo></div>")),
         (
             &s("xhtml", &format!("<h:html xmlns:h=\"{XHTML}\"><h:body/></h:html>"), ""),
             &string(&format!("<!DOCTYPE html><html xmlns=\"{XHTML}\"><body></body></html>")),

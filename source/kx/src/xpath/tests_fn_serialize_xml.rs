@@ -50,7 +50,7 @@ fn xml_normalization_form() {
 fn xml_escapes() {
     check(&[
         ("serialize(codepoints-to-string((97, 13, 98, 133, 8232, 127, 9, 10)))", &string("a&#xD;b&#x85;&#x2028;&#x7F;\t\n")),
-        (&s("<a x=\"&#9;&#10;&#13;&#x85;&#x2028;&#x80;&gt;\"/>", "()"), &string("<a x=\"&#x9;&#xA;&#xD;&#x85;&#x2028;&#x80;>\"/>")),
+        (&s("<a x=\"&#9;&#10;&#13;&#x85;&#x2028;&#x80;&gt;\"/>", "()"), &string("<a x=\"&#x9;&#xA;&#xD;&#x85;&#x2028;&#x80;&gt;\"/>")),
         (&s("<a>&gt;&lt;&amp;\"</a>", "()"), &string("<a>&gt;&lt;&amp;\"</a>")),
     ]);
 }

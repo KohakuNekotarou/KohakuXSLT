@@ -58,6 +58,7 @@ fn escape_attribute(value: &str) -> String {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\t' => out.push_str("&#x9;"),
             '\n' => out.push_str("&#xA;"),
@@ -127,6 +128,14 @@ impl Writer<'_> {
                     let name = if prefix.is_empty() { "xmlns".to_owned() } else { format!("xmlns:{prefix}") };
                     let value = escape_attribute(&n.string_value());
                     self.text(&format!("{name}=\"{value}\""))?;
+                }
+                // A comment or processing instruction on its own: what the encoding lacks becomes a character
+                // reference, not SERE0008 (xslt30-test output-0707, result-document-1407: no errors).
+                NodeKind::Comment => self.text(&format!("<!--{}-->", n.string_value()))?,
+                NodeKind::ProcessingInstruction => {
+                    let data = n.string_value();
+                    let gap = if data.is_empty() { "" } else { " " };
+                    self.text(&format!("<?{}{gap}{data}?>", n.local_name()))?;
                 }
                 _ => {
                     let params = SerializationParams { method: Method::Xml, item_separator: None, byte_order_mark: false, ..self.params.clone() };
