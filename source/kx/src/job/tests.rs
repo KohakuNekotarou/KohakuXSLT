@@ -653,3 +653,31 @@ fn an_unstreamable_construct_runs_whole_only_when_allowed() {
     allowed.allow_unstreamable = true;
     assert_eq!(text(transform(&allowed)), "22");
 }
+
+#[test]
+fn a_streamed_source_has_its_accumulators() {
+    // twice asks for n's value: n's events come first. text() sees no white space stripped; the skipped element's
+    // nodes are counted all the same, and a cut (f, g) has the values after its nodes.
+    let xsl = r##"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:output omit-xml-declaration="yes"/>
+<xsl:strip-space elements="*"/>
+<xsl:mode streamable="yes" use-accumulators="#all" on-no-match="deep-skip"/>
+<xsl:accumulator name="twice" initial-value="0" streamable="yes"><xsl:accumulator-rule match="e" phase="end" select="accumulator-after('n') * 2"/></xsl:accumulator>
+<xsl:accumulator name="n" initial-value="0" streamable="yes"><xsl:accumulator-rule match="e" select="$value + 1"/></xsl:accumulator>
+<xsl:accumulator name="texts" initial-value="0" streamable="yes"><xsl:accumulator-rule match="text()" select="$value + 1"/></xsl:accumulator>
+<xsl:template match="/"><r><xsl:apply-templates/></r></xsl:template>
+<xsl:template match="d"><xsl:apply-templates/></xsl:template>
+<xsl:template match="e"><e n="{accumulator-before('n')}" t="{accumulator-before('texts')}"/></xsl:template>
+<xsl:template match="f"><f after="{accumulator-after('texts')}"/></xsl:template>
+<xsl:template match="g"><g twice="{accumulator-after('twice')}"/></xsl:template>
+</xsl:stylesheet>"##;
+    let xml = b"<d> <e>a</e> <skip><e>b</e></skip> <f><e>c</e></f> <g><e/></g> <e/> </d>";
+    let dir = folder("streamed accumulators", &[("a.xsl", xsl.as_bytes()), ("a.xml", xml)]);
+    let expected = r#"<r><e n="1" t="0"/><f after="3"/><g twice="8"/><e n="5" t="3"/></r>"#;
+    for stream in [false, true] {
+        let mut request = request(&dir, true);
+        request.stream_source = stream;
+        let outcome = transform(&request).unwrap_or_else(|e| panic!("{}", e.text));
+        assert_eq!((outcome.principal_text.text.as_str(), outcome.streamed), (expected, stream));
+    }
+}

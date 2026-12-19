@@ -168,6 +168,11 @@ pub(super) fn within_calling(ast: &Ast, reach: Reach, bare_up: bool, calls: &dyn
             }
             let local = ast.name.local.as_str();
             let fn_namespace = matches!(ast.name.prefix.as_str(), "" | "fn");
+            // The value an accumulator has before the context node is known from its start, the one after it once all
+            // under it is read, in a snapshot (Transformer::stream_step, stream_cut_of), when its name is given.
+            if fn_namespace && (local == "accumulator-before" || (local == "accumulator-after" && reach == Reach::Snapshot)) {
+                return matches!(&ast.children[..], [name] if name.kind == AstKind::String);
+            }
             if fn_namespace && OUTSIDE.contains(&local) {
                 return false;
             }
@@ -1069,22 +1074,22 @@ fn attributes(node: &NodeRef) -> Sequence {
     iterate_axis(node, Axis::Attribute).map(Item::Node).collect()
 }
 
-/// The element whose start the cursor's last step read passed over: the cursor is left at its end.
-fn pass_over(cursor: &mut StreamCursor<'_>, unreadable: Unreadable<'_>) -> R {
-    let depth = cursor.depth();
-    loop {
-        match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-            None => return Err(unreadable("the document ends inside an element".to_owned())),
-            Some(StreamStep::EndElement) if cursor.depth() < depth => return Ok(()),
-            Some(_) => {}
-        }
-    }
-}
-
 /// The stream read on, as StreamCursor reports what it cannot read.
 pub(super) type Unreadable<'a> = &'a dyn Fn(String) -> XPathError;
 
 impl Transformer {
+    /// The element whose start the cursor's last step read passed over: the cursor is left at its end.
+    fn pass_over(&self, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, unreadable: Unreadable<'_>) -> R {
+        let depth = cursor.depth();
+        loop {
+            match self.stream_step(cursor, ctx, unreadable)? {
+                None => return Err(unreadable("the document ends inside an element".to_owned())),
+                Some(StreamStep::EndElement) if cursor.depth() < depth => return Ok(()),
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Whether templates applied in mode can be applied as the stream is read: every pattern of the mode, and of the
     /// modes its rules apply in turn (Template::applies, again and again), is motionless and every such rule's
     /// template snapshot_safe (a rule applied to a cut, in this mode or another, sees the cut alone), and none of
@@ -1145,7 +1150,11 @@ impl Transformer {
             Some((place, r)) => {
                 let template = &s.templates[s.rules[r].template];
                 let document = spine.kind() == NodeKind::Document;
-                if document && let Some(plan) = template.document_plan.as_deref() {
+                // A plan reads the document as it needs it, not each node as the accumulators' traversal needs.
+                if document
+                    && let Some(plan) = template.document_plan.as_deref()
+                    && self.streamed_accumulators(cursor.stream_number(), ctx).is_none()
+                {
                     let saved = (ctx.mode, ctx.rule);
                     (ctx.mode, ctx.rule) = (mode, Some((mode, place)));
                     if self.plan_streams(plan, ctx) {
@@ -1209,7 +1218,7 @@ impl Transformer {
                     // start again.
                     OnNoMatch::ShallowSkip => self.apply_attributes(&spine, mode, &tunnel, ctx, out).and_then(|_| self.stream_children(cursor, mode, 0, ctx, out, unreadable)),
                     OnNoMatch::DeepSkip if document => self.stream_children(cursor, mode, 0, ctx, out, unreadable),
-                    OnNoMatch::DeepSkip => cursor.cut(true).map(|_| ()).map_err(|e| unreadable(e.describe())),
+                    OnNoMatch::DeepSkip => self.stream_cut_of(cursor, true, ctx, unreadable).map(|_| ()),
                     OnNoMatch::ShallowCopy => self.copy_item(&item, true, &self.stylesheet.base_uri, ctx, out, |s, ctx, out| {
                         s.apply_attributes(&spine, mode, &tunnel, ctx, out)?;
                         s.stream_children(cursor, mode, 0, ctx, out, unreadable)
@@ -1353,7 +1362,7 @@ impl Transformer {
         loop {
             // The last node's spine is let go before the step, so that the cursor can reuse it.
             ctx.item = None;
-            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+            let Some(step) = self.stream_step(cursor, ctx, unreadable)? else {
                 break;
             };
             ctx.dc.tick()?;
@@ -1363,7 +1372,7 @@ impl Transformer {
             let root = NodeRef::root(&cursor.spine().map_err(|e| unreadable(e.describe()))?.doc);
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(root)), 1, 1);
             if self.eval(select, ctx)?.is_empty() {
-                pass_over(cursor, unreadable)?;
+                self.pass_over(cursor, ctx, unreadable)?;
                 continue;
             }
             position += 1;
@@ -1410,7 +1419,7 @@ impl Transformer {
             depth = 1;
         }
         loop {
-            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+            let Some(step) = self.stream_step(cursor, ctx, unreadable)? else {
                 return Err(unreadable("the document ends inside an element".to_owned()));
             };
             ctx.dc.tick()?;
@@ -1453,8 +1462,7 @@ impl Transformer {
     fn stream_cut(&self, cursor: &mut StreamCursor<'_>, mode: usize, position: usize, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         #[cfg(test)]
         super::source_document::CUTS.with(|n| n.set(n.get() + 1));
-        let (cut, at) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
-        let doc = ctx.dc.filtered(cut.doc);
+        let (doc, at) = self.stream_cut_of(cursor, true, ctx, unreadable)?;
         let (tunnel, passing) = (ctx.tunnel.clone(), ctx.passing.clone());
         (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::node(&doc, at))), position, 0);
         self.apply_one(mode, Candidates::From(0), &passing, &tunnel, ctx, out)
@@ -1476,7 +1484,7 @@ impl Transformer {
         loop {
             // The last child's spine is let go before the step, so that the cursor can reuse it.
             ctx.item = None;
-            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+            let Some(step) = self.stream_step(cursor, ctx, unreadable)? else {
                 return Err(unreadable("the document ends inside an element".to_owned()));
             };
             ctx.dc.tick()?;

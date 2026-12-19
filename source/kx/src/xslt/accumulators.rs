@@ -17,7 +17,7 @@ use super::out::SequenceOut;
 use super::patterns::Pattern;
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
-use crate::tree::stream::{Cut, StreamStep};
+use crate::tree::stream::{StreamCursor, StreamStep};
 use crate::tree::{Document, NodeKind, NodeRef};
 use crate::xdm::item::{Item, QNameValue, Sequence};
 use crate::xpath::DynamicContext;
@@ -38,6 +38,9 @@ pub(crate) struct Accumulator {
     pub rules: Vec<AccumulatorRule>,
     /// streamable="yes": applicable to a streamed document (section 18.2.2).
     pub streamable: bool,
+    /// The local names of the accumulators its initial value and rules ask the value of by a literal name: on a stream
+    /// their events come first (Transformer::streamed_list).
+    pub refers: Vec<String>,
 }
 
 /// An xsl:accumulator-rule: its match pattern and phase, and select or its content, which see $value in slot 0 of a
@@ -88,8 +91,8 @@ impl Applicable {
 
 impl Compiler {
     /// An xsl:accumulator declaration (section 18.2.1): its name, initial-value (XTSE0010 without), as, streamable
-    /// (yes or no: whether it is applicable to a document read for streaming, which this processor reads whole), and one or more xsl:accumulator-rule children (XTSE0010 for
-    /// none; check_content has made sure there is nothing else).
+    /// (yes or no: whether it is applicable to a document read for streaming), and one or more xsl:accumulator-rule
+    /// children (XTSE0010 for none; check_content has made sure there is nothing else).
     pub(super) fn accumulator_declaration(&mut self, e: u32) -> Result<Accumulator, XPathError> {
         let name = self.required_name(e)?;
         let streamable = self.yes_no(e, "streamable", false)?;
@@ -110,7 +113,32 @@ impl Compiler {
         if rules.is_empty() {
             return Err(static_error("XTSE0010", format!("xsl:accumulator {} has no xsl:accumulator-rule", name.local)));
         }
-        Ok(Accumulator { instance: self.instance, name, initial, initial_frame, as_type, rules, streamable })
+        Ok(Accumulator { instance: self.instance, name, initial, initial_frame, as_type, rules, streamable, refers: self.accumulators_referred(e) })
+    }
+
+    /// The local names in the accumulator-before and accumulator-after calls with a literal name in the attributes
+    /// of e and the elements under it.
+    fn accumulators_referred(&self, e: u32) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut stack = vec![e];
+        while let Some(n) = stack.pop() {
+            let first = self.doc.first_attribute_of(n);
+            for a in first..first + self.doc.attribute_count_of(n) {
+                let text = self.doc.attribute_value(a);
+                for call in ["accumulator-before(", "accumulator-after("] {
+                    for (at, _) in text.match_indices(call) {
+                        let rest = text[at + call.len()..].trim_start_matches(xmlchars::is_whitespace);
+                        let Some(quote) = rest.chars().next().filter(|q| matches!(q, '\'' | '"')) else { continue };
+                        if let Some(end) = rest[1..].find(quote) {
+                            let name = rest[1..1 + end].trim_matches(xmlchars::is_whitespace);
+                            names.push(name.rsplit([':', '}']).next().unwrap_or(name).to_owned());
+                        }
+                    }
+                }
+            }
+            stack.extend(self.children(n).into_iter().filter(|&c| self.doc.kind_of(c) == NodeKind::Element));
+        }
+        names
     }
 
     /// An xsl:accumulator-rule: match (XTSE0010 without; $value is not in scope there), phase start or end
@@ -141,8 +169,8 @@ impl Compiler {
 
     /// use-accumulators at e (section 18.2.2): #all, or the names of declared accumulators, each once; XTSE3300 for a
     /// token that is no EQName, #all with another token, a name twice, a name no accumulator has. A name need not be
-    /// of an accumulator declared streamable="yes": this processor streams no document (xslt30-test's
-    /// accumulator-001 names one with streamable="no"). The value, as the attributes of xsl:mode compare it
+    /// of an accumulator declared streamable="yes" (xslt30-test's accumulator-001 names one with streamable="no"): a
+    /// streamed document has only those (Transformer::streamed_list). The value, as the attributes of xsl:mode compare it
     /// (XTSE0545): "#all", or the accumulators' places in Stylesheet::accumulators ascending, between spaces.
     pub(super) fn use_accumulators(&self, e: u32, list: &str) -> Result<String, XPathError> {
         let bad = |why: String| static_error("XTSE3300", format!("use-accumulators=\"{list}\" {why}"));
@@ -198,8 +226,6 @@ pub(crate) struct AccumulatorState {
 /// One accumulator's values on a stream, as far as it has been read (section 18.2.4's traversal, one event at a time
 /// as the stream's steps come): the pre-descent value of each node started and not ended, by its serial number,
 /// innermost last; the accumulator variable; and the values of the node whose end event was the last.
-// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 struct StreamValues {
     open: Vec<(u64, Arc<Value>)>,
@@ -302,11 +328,10 @@ impl Transformer {
         if declared.is_empty() {
             return Ok(doc);
         }
-        let keep = |a: &usize| !streamed || declared.get(*a).is_some_and(|d| d.streamable);
         let wanted = match applicable {
             Applicable::All if !streamed => Applicable::All,
-            Applicable::All => Applicable::Only((0..declared.len()).filter(keep).collect()),
-            Applicable::Only(list) => Applicable::Only(list.iter().copied().filter(keep).collect()),
+            _ if streamed => Applicable::Only(self.streamed_list(applicable)),
+            a => a.clone(),
         };
         let wanted = match wanted {
             Applicable::Only(list) if list.len() == declared.len() => Applicable::All,
@@ -324,6 +349,26 @@ impl Transformer {
         known.applicable.insert(tree.document_number(), key.1.clone());
         known.read.insert(key, tree.clone());
         Ok(tree)
+    }
+
+    /// Whether every accumulator of applicable is declared streamable: a streamed document has them all.
+    pub(super) fn all_streamable(&self, applicable: &Applicable) -> bool {
+        self.stylesheet.accumulators.iter().enumerate().all(|(a, d)| d.streamable || !applicable.includes(a))
+    }
+
+    /// The accumulators of applicable that a streamed document has: those declared streamable (section 18.2.2). One
+    /// that another asks the value of comes before it, so that at each event of the stream its value is there to
+    /// be asked for (but in a cycle).
+    pub(super) fn streamed_list(&self, applicable: &Applicable) -> Vec<usize> {
+        let declared = &self.stylesheet.accumulators;
+        let mut left: Vec<usize> = (0..declared.len()).filter(|&a| declared[a].streamable && applicable.includes(a)).collect();
+        let mut list = Vec::with_capacity(left.len());
+        while !left.is_empty() {
+            let waits = |a: usize| declared[a].refers.iter().any(|r| left.iter().any(|&b| b != a && declared[b].name.local == *r && declared[b].instance == declared[a].instance));
+            let next = left.iter().position(|&a| !waits(a)).unwrap_or(0);
+            list.push(left.remove(next));
+        }
+        list
     }
 }
 
@@ -380,7 +425,9 @@ pub(super) fn accumulator_function(call: &mut CallContext<'_>, args: &mut [Seque
             index = s + (index - c);
             doc = copied.source.clone();
         }
-        let applicable = known.applicable.get(&doc.values_number()).is_none_or(|ap| ap.includes(a));
+        // A copy of part of a stream that no one gave accumulators has none (xsl:source-document without
+        // use-accumulators): its values are not the stream's.
+        let applicable = known.applicable.get(&doc.values_number()).map_or(doc.stream_serial(0).is_none(), |ap| ap.includes(a));
         (doc, index, applicable)
     };
     if !applicable {
@@ -551,24 +598,60 @@ fn streamed_value(state: &XsltState, a: usize, acc: &Accumulator, stream: u64, s
 
 /// Notes that the accumulators applicable to the document read as stream number stream are those of these indexes
 /// (streamable ones: section 18.2.2).
-// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn stream_applicable(state: &XsltState, stream: u64, applicable: &[usize]) {
     state.accumulators().applicable.insert(stream, Applicable::Only(applicable.to_vec()));
 }
 
 /// Forgets a stream's values, when it has been read.
-// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn end_stream(state: &XsltState, stream: u64) {
     let mut known = state.accumulators();
     known.streams.retain(|(_, s), _| *s != stream);
     known.applicable.remove(&stream);
 }
 
-// Until the streamed evaluation (M5 step H5) reads documents as streams, only the tests use these.
-#[cfg_attr(not(test), allow(dead_code))]
 impl Transformer {
+    /// The accumulators applicable to the document read as stream number stream (stream_applicable), none or some.
+    pub(super) fn streamed_accumulators(&self, stream: u64, ctx: &Ctx<'_>) -> Option<Vec<usize>> {
+        if self.stylesheet.accumulators.is_empty() {
+            return None;
+        }
+        match ctx.state.accumulators().applicable.get(&stream) {
+            Some(Applicable::Only(list)) if !list.is_empty() => Some(list.clone()),
+            _ => None,
+        }
+    }
+
+    /// The cursor's next step, the accumulators applicable to its stream advanced by it (section 18.2.4); a text
+    /// node white space stripping removes is no event.
+    pub(super) fn stream_step(&self, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<Option<StreamStep>, XPathError> {
+        let step = cursor.next_step().map_err(|e| unreadable(e.describe()))?;
+        if let Some(step) = &step
+            && let Some(list) = self.streamed_accumulators(cursor.stream_number(), ctx)
+        {
+            let node = cursor.spine().map_err(|e| unreadable(e.describe()))?;
+            let stripped = *step == StreamStep::Text && cursor.leaf_text().is_some_and(|t| t.chars().all(xmlchars::is_whitespace)) && ctx.dc.filtered(node.doc.clone()).node_count() < node.doc.node_count();
+            if !stripped {
+                self.stream_accumulators(ctx, cursor.stream_number(), step, cursor.current_serial().unwrap_or(0), &node, &list)?;
+            }
+        }
+        Ok(step)
+    }
+
+    /// The node the cursor's last step started cut from the stream (StreamCursor::cut) and stripped of white space,
+    /// its nodes given the values of the accumulators applicable to the stream (stream_cut_accumulators); the node's
+    /// index in it.
+    pub(super) fn stream_cut_of(&self, cursor: &mut StreamCursor<'_>, snapshot: bool, ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(Arc<Document>, u32), XPathError> {
+        let step = cursor.last_step().cloned();
+        let (cut, at) = cursor.cut(snapshot).map_err(|e| unreadable(e.describe()))?;
+        let doc = ctx.dc.filtered(cut.doc);
+        if let Some(step) = step
+            && let Some(list) = self.streamed_accumulators(cursor.stream_number(), ctx)
+        {
+            self.stream_cut_accumulators(ctx, cursor.stream_number(), &step, &doc, at, &list)?;
+        }
+        Ok((doc, at))
+    }
+
     /// Advances the accumulators of these indexes on stream number stream by the step just read (section 18.2.4): a
     /// start event for a node started, an end event for an element or the document ended, both for a text, comment or
     /// processing instruction. node is the step's node in a copy of the open part of the stream (StreamCursor::spine),
@@ -633,14 +716,14 @@ impl Transformer {
         Ok(Some(current))
     }
 
-    /// Gives the nodes of a cut of stream number stream (StreamCursor::cut, at its node at) the values of the nodes they
-    /// are copies of (section 18.2.10), for the accumulators of these indexes, which become the ones applicable to it.
-    /// The cut read the node's descendants from the stream: their events, and the end event of the node, are applied
+    /// Gives the nodes of doc, a cut of stream number stream (StreamCursor::cut, stripped of white space or not; its
+    /// node at), the values of the nodes they are copies of (section 18.2.10), for the accumulators of these indexes,
+    /// which become the ones applicable to it. The cut read the node's descendants from the stream: their events, and the end event of the node, are applied
     /// to the stream here, with the cut's nodes as the focus. The node's start event was applied with the step that
     /// started it; for a node whose end was read already (a leaf, or a cut made at an end) everything was. The
     /// ancestors a snapshot holds have their pre-descent values only.
-    pub(super) fn stream_cut_accumulators(&self, ctx: &mut Ctx<'_>, stream: u64, step: &StreamStep, cut: &Cut, at: u32, applicable: &[usize]) -> Result<(), XPathError> {
-        let doc = &cut.doc;
+    pub(super) fn stream_cut_accumulators(&self, ctx: &mut Ctx<'_>, stream: u64, step: &StreamStep, doc: &Arc<Document>, at: u32, applicable: &[usize]) -> Result<(), XPathError> {
+        let serial = |i: u32| doc.stream_serial(i).unwrap_or(0);
         let count = doc.node_count() as u32;
         let depth = doc.depth_of(at);
         let below = (at + 1..count).find(|&i| doc.depth_of(i) <= depth).unwrap_or(count);
@@ -662,7 +745,7 @@ impl Transformer {
                 if let Some(v) = known.streams.get(&(a, stream)) {
                     table.failed = v.failed.clone();
                     for i in (0..at).chain([at]) {
-                        let serial = cut.serials()[i as usize];
+                        let serial = serial(i);
                         match &v.ended {
                             Some((s, before, after)) if *s == serial && !read_here => {
                                 put(&mut table, i, false, Some(before.clone()));
@@ -680,20 +763,20 @@ impl Transformer {
                         && doc.depth_of(top) >= doc.depth_of(i)
                     {
                         open.pop();
-                        let value = self.stream_event(a, stream, cut.serials()[top as usize], doc, top, true, ctx)?;
+                        let value = self.stream_event(a, stream, serial(top), doc, top, true, ctx)?;
                         put(&mut table, top, true, value);
                     }
-                    let value = self.stream_event(a, stream, cut.serials()[i as usize], doc, i, false, ctx)?;
+                    let value = self.stream_event(a, stream, serial(i), doc, i, false, ctx)?;
                     put(&mut table, i, false, value);
                     if doc.kind_of(i) == NodeKind::Element {
                         open.push(i);
                     } else {
-                        let value = self.stream_event(a, stream, cut.serials()[i as usize], doc, i, true, ctx)?;
+                        let value = self.stream_event(a, stream, serial(i), doc, i, true, ctx)?;
                         put(&mut table, i, true, value);
                     }
                 }
                 for top in open.into_iter().rev().chain([at]) {
-                    let value = self.stream_event(a, stream, cut.serials()[top as usize], doc, top, true, ctx)?;
+                    let value = self.stream_event(a, stream, serial(top), doc, top, true, ctx)?;
                     put(&mut table, top, true, value);
                 }
             }

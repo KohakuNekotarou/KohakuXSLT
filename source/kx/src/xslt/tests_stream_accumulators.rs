@@ -153,7 +153,7 @@ fn a_cut_keeps_the_values_of_the_nodes_it_copies() {
                     continue;
                 }
                 let (cut, at) = cursor.cut(snapshot).expect("cuts");
-                t.stream_cut_accumulators(ctx, stream, &step, &cut, at, &both).expect("cut values");
+                t.stream_cut_accumulators(ctx, stream, &step, &cut.doc, at, &both).expect("cut values");
                 cuts += 1;
                 let value = |ctx: &mut Ctx<'_>, a: usize, i: u32, after: bool| shown(t.accumulator_value(a, &cut.doc, i, after, ctx));
                 let doc = &cut.doc;
@@ -198,7 +198,7 @@ fn a_leaf_cut_has_both_values() {
             t.stream_accumulators(ctx, stream, &step, cursor.current_serial().unwrap(), &node, &both).expect("advances");
             if step == StreamStep::Text {
                 let (cut, at) = cursor.cut(false).expect("cuts");
-                t.stream_cut_accumulators(ctx, stream, &step, &cut, at, &both).expect("cut values");
+                t.stream_cut_accumulators(ctx, stream, &step, &cut.doc, at, &both).expect("cut values");
                 assert_eq!(shown(t.accumulator_value(both[1], &cut.doc, at, false, ctx)), "13");
                 assert_eq!(shown(t.accumulator_value(both[1], &cut.doc, at, true, ctx)), "13");
                 return;

@@ -52,9 +52,9 @@ impl Transformer {
     }
 
     /// Whether the source may be read as a stream (stream_source) and give what the tree would: templates are applied
-    /// to it in an initial mode this processor streams (streamable_mode) with no accumulators, and nothing else looks
-    /// at it - no initial template, no initial match selection given, no global variable that may read the global
-    /// context item, none required.
+    /// to it in an initial mode this processor streams (streamable_mode) whose accumulators are all streamable, and
+    /// nothing else looks at it - no initial template, no initial match selection given, no global variable that may
+    /// read the global context item, none required.
     pub fn can_stream_source(&self) -> bool {
         let s = &self.stylesheet;
         let applies = match &self.initial {
@@ -65,8 +65,8 @@ impl Transformer {
         let Ok(mode) = self.initial_mode() else { return false };
         applies
             && s.global_context.0 != ContextUse::Required
-            && s.accumulators.is_empty()
             && !s.globals.iter().any(|g| g.focused && !g.library)
+            && self.all_streamable(&s.modes[mode].accumulators)
             && self.streamable_mode(mode)
     }
 

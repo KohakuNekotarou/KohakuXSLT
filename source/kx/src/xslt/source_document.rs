@@ -15,7 +15,7 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use super::accumulators::Applicable;
+use super::accumulators::{Applicable, end_stream, stream_applicable};
 use super::compile::Compiler;
 use super::eval::{Ctx, StreamedSource, Transformer};
 use super::instructions::{Avt, Body, Instr};
@@ -429,14 +429,24 @@ impl Transformer {
         let reader = (source.open)().map_err(&unreadable)?;
         let normal = Arc::new(self.initial_params.clone());
         let tunnel = Arc::new(self.initial_tunnel_params.clone());
+        // The initial mode's accumulators are applicable to it (section 18.2.2), those declared streamable.
+        let accumulators = (!self.stylesheet.accumulators.is_empty()).then(|| self.streamed_list(&self.stylesheet.modes[mode].accumulators));
         self.stream_from(reader, absolute, ctx, &unreadable, |s, cursor, ctx, unreadable| {
-            match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                Some(StreamStep::StartDocument) => {}
-                _ => return Err(unreadable("the stream does not start with a document".to_owned())),
+            let stream = cursor.stream_number();
+            if let Some(list) = &accumulators {
+                stream_applicable(&ctx.state, stream, list);
             }
-            let saved = (std::mem::replace(&mut ctx.passing, normal), std::mem::replace(&mut ctx.tunnel, tunnel), std::mem::replace(&mut ctx.mode, mode));
-            let result = s.stream_node(cursor, mode, 1, ctx, out, unreadable);
-            (ctx.passing, ctx.tunnel, ctx.mode) = saved;
+            let result = match s.stream_step(cursor, ctx, unreadable) {
+                Ok(Some(StreamStep::StartDocument)) => {
+                    let saved = (std::mem::replace(&mut ctx.passing, normal), std::mem::replace(&mut ctx.tunnel, tunnel), std::mem::replace(&mut ctx.mode, mode));
+                    let result = s.stream_node(cursor, mode, 1, ctx, out, unreadable);
+                    (ctx.passing, ctx.tunnel, ctx.mode) = saved;
+                    result
+                }
+                Ok(_) => Err(unreadable("the stream does not start with a document".to_owned())),
+                Err(e) => Err(e),
+            };
+            end_stream(&ctx.state, stream);
             result
         })
     }

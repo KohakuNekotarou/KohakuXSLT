@@ -707,6 +707,12 @@ fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcom
             open: Arc::new(move || std::fs::File::open(&path).map(|f| Box::new(f) as Box<dyn std::io::Read + Send>).map_err(|e| e.to_string())),
         });
         STREAMED.fetch_add(1, Ordering::Relaxed);
+    } else if CLAIM_STREAMING.load(Ordering::Relaxed)
+        && env.streamed.is_some()
+        && let Initial::Mode { select: select @ None, .. } = &mut transformer.initial
+    {
+        // Read whole in its place, the source a streamed one stands for is still no global context item.
+        *select = transformer.global_context_item.take().map(|item| vec![item]);
     }
     let new_dc = || {
         let mut dc = DynamicContext::default();
