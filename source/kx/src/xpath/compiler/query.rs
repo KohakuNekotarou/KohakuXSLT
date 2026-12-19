@@ -119,7 +119,10 @@ impl Compiler<'_> {
                         content.push(Content::Expr(self.compile(e)?));
                     }
                 }
-                _ => content.push(Content::Node(self.compile(part)?)),
+                _ => {
+                    self.nested_direct = part.kind == AstKind::DirElement;
+                    content.push(Content::Node(self.compile(part)?));
+                }
             }
         }
         Ok(content)
@@ -137,6 +140,7 @@ impl Compiler<'_> {
     /// statically known namespaces for its name, its attributes and its content (xmlns:p="" undeclares p, as XML
     /// Names 1.1 lets it).
     fn direct_element(&mut self, ast: &Ast) -> C {
+        let nested = std::mem::take(&mut self.nested_direct);
         let mut declared = HashSet::new();
         for d in ast.children.iter().filter(|c| c.kind == AstKind::DirNamespace) {
             let (prefix, uri) = (d.name.local.as_str(), d.text.as_str());
@@ -179,6 +183,7 @@ impl Compiler<'_> {
             base: self.sc.base_uri.clone(),
             rules: self.rules(),
             inherit: self.copy_namespaces.1,
+            nested,
         };
         Ok(placed(place_of(ast), element))
     }
@@ -217,7 +222,7 @@ impl Compiler<'_> {
         let mut content = self.enclosed(ast.children.get(first).map(|c| &**c))?;
         let expr = match (ast.kind, name) {
             (AstKind::CompElement, Some(name)) => {
-                let element = ElementConstructor { name, computed: true, namespaces: self.enclosing(), content, base: self.sc.base_uri.clone(), rules: self.rules(), inherit: self.copy_namespaces.1 };
+                let element = ElementConstructor { name, computed: true, namespaces: self.enclosing(), content, base: self.sc.base_uri.clone(), rules: self.rules(), inherit: self.copy_namespaces.1, nested: false };
                 placed(at, element)
             }
             (AstKind::CompAttribute, Some(name)) => placed(at, AttributeConstructor { name, value: content }),

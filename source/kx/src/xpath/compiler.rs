@@ -142,6 +142,9 @@ struct Compiler<'a> {
     /// Those namespaces, a prefix declared again taking its latest URI, as the element constructors share them;
     /// made again when they change.
     enclosing_shared: Option<Arc<[crate::xml::NamespaceDecl]>>,
+    /// Set just before a direct element constructor that is content of another is compiled: built in place, it
+    /// takes none of the bindings namespace fixup made for its parent's names (section 3.9.4).
+    nested_direct: bool,
     /// An XQuery prolog's global variables in scope, by expanded name, and the prolog they are in; hidden: the one
     /// whose initializer is compiled, which does not see itself.
     globals: Arc<Globals>,
@@ -185,6 +188,7 @@ impl<'a> Compiler<'a> {
             copy_namespaces: (true, true),
             enclosing_namespaces: Vec::new(),
             enclosing_shared: None,
+            nested_direct: false,
             globals: Arc::default(),
             hidden: None,
             xquery: false,

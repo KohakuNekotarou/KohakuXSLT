@@ -70,6 +70,9 @@ pub(crate) trait Out {
     fn namespace(&mut self, prefix: &str, uri: &str) -> R;
     /// The element being built does not pass its namespace nodes to its children (inherit-namespaces="no").
     fn no_inherit(&mut self);
+    /// The element being built takes only the namespace bindings declared on the elements around it, not those
+    /// namespace fixup made for their names (XQuery 3.1 section 3.9.4: a direct constructor in another's content).
+    fn declared_only(&mut self) {}
     /// An item: an atomic value, or a node as it is (xsl:sequence).
     fn item(&mut self, item: &Item) -> R;
     /// A copy of a node (xsl:copy-of): a new node, its namespaces copied unless copy_namespaces is false (then only
@@ -107,6 +110,7 @@ struct Pending {
     /// Where each attribute is in attributes, by namespace URI and local name.
     places: HashMap<(String, String), usize>,
     inherit: bool,
+    declared_only: bool,
     /// Receiver::entity_base, for an element copied from a tree that has it.
     entity_base: Option<String>,
     /// The bytes the attributes and namespace nodes held take, roughly.
@@ -126,6 +130,8 @@ pub(crate) struct TreeOut {
     scopes: Vec<usize>,
     /// For each open element, whether its children have its namespace nodes.
     inherits: Vec<bool>,
+    /// Where in bindings namespace fixup made one for a name (XQuery's rules only), in order.
+    fixups: Vec<usize>,
     last_atomic: bool,
     error: Option<XPathError>,
     /// A final result tree (section 2.3.6): made by sequence normalization, where a function item at the top is
@@ -209,6 +215,7 @@ impl TreeOut {
             bound_at: HashMap::new(),
             scopes: Vec::new(),
             inherits: Vec::new(),
+            fixups: Vec::new(),
             last_atomic: false,
             error: None,
             final_result: false,
@@ -340,6 +347,22 @@ impl TreeOut {
                 }
             }
         }
+        // A direct constructor in another's content: each binding fixup made for the names around it, still in
+        // effect, is undone - the binding declared before it restored, or none.
+        if p.declared_only {
+            for &i in &self.fixups {
+                let prefix = &self.bindings[i].0;
+                let at = &self.bound_at[prefix];
+                if at.last() == Some(&i) {
+                    let before = at.iter().rev().find(|&&j| j < i && self.fixups.binary_search(&j).is_err());
+                    making.set(prefix, before.map_or("", |&j| self.bindings[j].1.as_str()));
+                    restored.insert(prefix.clone());
+                }
+            }
+        }
+        // The prefixes bound below for names (namespace fixup), kept by XQuery's rules for declared_only.
+        let mut fixed: HashSet<String> = HashSet::new();
+        let track = self.rules != Rules::Xslt;
         let make = |making: &mut Making, restored: &mut HashSet<String>, prefix: &str, uri: &str| {
             restored.remove(prefix);
             making.set(prefix, uri);
@@ -350,6 +373,12 @@ impl TreeOut {
             }
             make(&mut making, &mut restored, &d.prefix, &d.uri);
         }
+        let mut fix = |making: &mut Making, restored: &mut HashSet<String>, prefix: &str, uri: &str| {
+            if track {
+                fixed.insert(prefix.to_owned());
+            }
+            make(making, restored, prefix, uri);
+        };
         let mut name = p.name.clone();
         let element_bound = self.bound(&name.prefix, &making).unwrap_or("").to_owned();
         if element_bound != name.uri {
@@ -358,7 +387,7 @@ impl TreeOut {
                 name.prefix = self.free_prefix(&name.prefix, 0, &name.uri, &making);
             }
             if self.bound(&name.prefix, &making) != Some(name.uri.as_str()) {
-                make(&mut making, &mut restored, &name.prefix, &name.uri);
+                fix(&mut making, &mut restored, &name.prefix, &name.uri);
             }
         }
         let mut attributes = Vec::with_capacity(p.attributes.len());
@@ -369,10 +398,10 @@ impl TreeOut {
             } else if an.prefix.is_empty() || self.bound(&an.prefix, &making).is_some_and(|u| u != an.uri) {
                 an.prefix = self.free_prefix(&an.prefix, place + 1, &an.uri, &making);
                 if self.bound(&an.prefix, &making).is_none() {
-                    make(&mut making, &mut restored, &an.prefix, &an.uri);
+                    fix(&mut making, &mut restored, &an.prefix, &an.uri);
                 }
             } else if self.bound(&an.prefix, &making).is_none() {
-                make(&mut making, &mut restored, &an.prefix, &an.uri);
+                fix(&mut making, &mut restored, &an.prefix, &an.uri);
             }
             attributes.push((an, v));
         }
@@ -388,6 +417,9 @@ impl TreeOut {
         self.scopes.push(self.bindings.len());
         self.inherits.push(p.inherit);
         for (prefix, uri) in making.list.into_iter().flatten() {
+            if fixed.contains(&prefix) {
+                self.fixups.push(self.bindings.len());
+            }
             self.bound_at.entry(prefix.clone()).or_default().push(self.bindings.len());
             self.bindings.push((prefix, uri));
         }
@@ -528,7 +560,7 @@ impl Out for TreeOut {
     fn start_shared(&mut self, name: &OutName, namespaces: &Arc<[NamespaceDecl]>) -> R {
         self.flush()?;
         self.last_atomic = false;
-        let pending = Pending { name: name.clone(), namespaces: namespaces.clone(), added: Vec::new(), by_prefix: None, attributes: Vec::new(), places: HashMap::new(), inherit: true, entity_base: None, bytes: 0 };
+        let pending = Pending { name: name.clone(), namespaces: namespaces.clone(), added: Vec::new(), by_prefix: None, attributes: Vec::new(), places: HashMap::new(), inherit: true, declared_only: false, entity_base: None, bytes: 0 };
         self.pending = Some(pending);
         Ok(())
     }
@@ -555,6 +587,9 @@ impl Out for TreeOut {
         self.flush()?;
         self.sink().end_element();
         if let Some(begin) = self.scopes.pop() {
+            while self.fixups.last().is_some_and(|&i| i >= begin) {
+                self.fixups.pop();
+            }
             for (prefix, _) in self.bindings.drain(begin..) {
                 if let Some(at) = self.bound_at.get_mut(&prefix) {
                     at.pop();
@@ -641,6 +676,12 @@ impl Out for TreeOut {
     fn no_inherit(&mut self) {
         if let Some(p) = self.pending.as_mut() {
             p.inherit = false;
+        }
+    }
+
+    fn declared_only(&mut self) {
+        if let Some(p) = self.pending.as_mut() {
+            p.declared_only = true;
         }
     }
 
@@ -828,6 +869,12 @@ impl Out for SequenceOut {
     fn no_inherit(&mut self) {
         if let Some(t) = self.tree.as_mut() {
             t.no_inherit();
+        }
+    }
+
+    fn declared_only(&mut self) {
+        if let Some(t) = self.tree.as_mut() {
+            t.declared_only();
         }
     }
 

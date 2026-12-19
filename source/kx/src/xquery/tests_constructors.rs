@@ -55,3 +55,16 @@ fn copy_namespaces_modes() {
     assert_eq!(q(&format!("declare copy-namespaces no-preserve, inherit; {copy}")), r#"string "<a><t/></a>""#);
     assert_eq!(q(copy), r#"string "<a><t xmlns:p="u"/></a>""#);
 }
+
+#[test]
+fn nested_direct_constructors_take_declared_namespaces_only() {
+    // Section 3.9.4: the prefixes fixup bound for the parent's names are not the nested element's.
+    let prefixes = |e: &str| q(&format!("declare namespace a = 'u1'; declare namespace b = 'u2'; string-join(sort(in-scope-prefixes({e})), ' ')"));
+    assert_eq!(prefixes("<e a:n1='1' b:n1='2'><a:n1/></e>/a:n1"), r#"string "a xml""#);
+    assert_eq!(prefixes("<e a:n1='1' b:n1='2'><a:n1/></e>"), r#"string "a b xml""#);
+    // Declared on the parent: inherited.
+    assert_eq!(prefixes("<e xmlns:b='u2' b:x='1'><c/></e>/c"), r#"string "b xml""#);
+    // A copy of an enclosed expression's node inherits them (section 3.9.1.3).
+    assert_eq!(prefixes("<e b:x='1'>{<c/>}</e>/c"), r#"string "b xml""#);
+    assert_eq!(ser("<e xmlns:b='u2' b:x='1'><c/></e>"), r#"<e xmlns:b="u2" b:x="1"><c/></e>"#);
+}

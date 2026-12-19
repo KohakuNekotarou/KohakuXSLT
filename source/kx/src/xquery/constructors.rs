@@ -170,6 +170,8 @@ pub(crate) struct ElementConstructor {
     pub base: String,
     pub rules: Rules,
     pub inherit: bool,
+    /// A direct constructor in another's content (section 3.9.4): the parent's namespace fixup is not its.
+    pub nested: bool,
 }
 
 impl Expr for ElementConstructor {
@@ -190,6 +192,9 @@ impl Expr for ElementConstructor {
         out.start_shared(&name, &self.namespaces)?;
         if !self.inherit {
             out.no_inherit();
+        }
+        if self.nested {
+            out.declared_only();
         }
         write_content(&self.content, copies(self.rules, self.inherit), dc, focus, out)?;
         out.end_element()
