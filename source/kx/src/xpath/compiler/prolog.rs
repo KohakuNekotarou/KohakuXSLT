@@ -3,10 +3,10 @@
 //! every module is named before anything is compiled, so that any of them may call any other; a module sees its own
 //! global variables and functions and the public ones of the modules it imports; the query body comes last.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use super::{CompiledXPath, Compiler, place_of, static_error};
+use super::{CompiledXPath, Compiler, Globals, global_key, place_of, static_error};
 use crate::core::error::{Place, XPathError};
 use crate::core::uri::resolve_reference;
 use crate::format::number::DecimalFormat;
@@ -67,8 +67,6 @@ struct Settings {
     copy_namespaces: (bool, bool),
 }
 
-/// A global variable's name, and its index in the prolog.
-type GlobalName = (String, String, u32);
 
 /// Whether a declaration's annotations make it %private (XQST0045 for one in a reserved namespace that XQuery does
 /// not define; twice is the code for %public or %private given twice or together).
@@ -125,11 +123,13 @@ fn decimal_formats(prolog: &[Decl], sc: &StaticContext) -> Result<Option<Arc<Dec
 }
 
 impl<'a> Compiler<'a> {
-    fn for_query(sc: &'a StaticContext, settings: &Settings, globals: &[GlobalName], prolog: &Weak<Prolog>) -> Self {
+    /// hidden: the global variable whose initializer is compiled.
+    fn for_query(sc: &'a StaticContext, settings: &Settings, globals: &Arc<Globals>, hidden: Option<u32>, prolog: &Weak<Prolog>) -> Self {
         let mut compiler = Compiler::new(sc);
         compiler.empty_greatest = settings.empty_greatest;
         compiler.copy_namespaces = settings.copy_namespaces;
-        compiler.globals = globals.to_vec();
+        compiler.globals = globals.clone();
+        compiler.hidden = hidden;
         compiler.prolog = prolog.clone();
         compiler
     }
@@ -181,7 +181,7 @@ pub(crate) enum Externals<'v> {
 /// module's context item declaration (its value and whether it is external) and the types every module gives it.
 pub(crate) struct Built {
     pub(crate) prolog: Arc<Prolog>,
-    globals: Vec<Vec<GlobalName>>,
+    globals: Vec<Arc<Globals>>,
     used_externals: BTreeSet<usize>,
     context_item: Option<(Option<ExprPtr>, bool)>,
     pub(crate) context_types: Vec<SeqTypeC>,
@@ -254,7 +254,7 @@ impl<'r> Query<'r> {
         // The settings declared so far (each may be declared once, section 4), the prefixes (with the namespace of
         // a module declaration or import, which another import of the namespace may bind again), the imports.
         let mut declared: Vec<&str> = Vec::new();
-        let mut prefixes: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut prefixes: HashMap<&str, Option<&str>> = HashMap::new();
         let mut outputs: Vec<(String, String)> = Vec::new();
         let mut imports: Vec<(String, &[String], Place)> = Vec::new();
         let start = Place { line: 1, column: 1 };
@@ -265,7 +265,7 @@ impl<'r> Query<'r> {
             if matches!(prefix.as_str(), "xml" | "xmlns") {
                 return Err(XPathError::at("XQST0070", format!("the prefix {prefix} may not be bound to {target}"), start));
             }
-            prefixes.push((prefix, Some(target)));
+            prefixes.insert(prefix, Some(target));
             sc.namespaces.insert(prefix.clone(), target.clone());
         }
         for decl in &module.prolog {
@@ -294,10 +294,9 @@ impl<'r> Query<'r> {
                     if matches!(prefix.as_str(), "xml" | "xmlns") || uri == XML_NAMESPACE || uri == XMLNS_NAMESPACE {
                         return Err(XPathError::at("XQST0070", format!("the prefix {prefix} may not be bound to {uri}"), place));
                     }
-                    if prefixes.iter().any(|(p, _)| p == prefix) {
+                    if prefixes.insert(prefix, None).is_some() {
                         return Err(XPathError::at("XQST0033", format!("the prefix {prefix} is declared twice"), place));
                     }
-                    prefixes.push((prefix, None));
                     sc.namespaces.insert(prefix.clone(), uri.clone());
                 }
                 DeclKind::DefaultNamespace { uri, .. } if uri == XML_NAMESPACE || uri == XMLNS_NAMESPACE => {
@@ -318,10 +317,9 @@ impl<'r> Query<'r> {
                         if matches!(prefix.as_str(), "xml" | "xmlns") {
                             return Err(XPathError::at("XQST0070", format!("the prefix {prefix} may not be bound to {uri}"), place));
                         }
-                        if prefixes.iter().any(|(p, u)| p == prefix && *u != Some(uri.as_str())) {
+                        if prefixes.insert(prefix, Some(uri)).is_some_and(|u| u != Some(uri.as_str())) {
                             return Err(XPathError::at("XQST0033", format!("the prefix {prefix} is declared twice"), place));
                         }
-                        prefixes.push((prefix, Some(uri)));
                         sc.namespaces.insert(prefix.clone(), uri.clone());
                     }
                     if imports.iter().any(|(u, ..)| u == uri) {
@@ -388,6 +386,8 @@ impl<'r> Query<'r> {
             let sc = &unit.sc;
             let mut functions = Vec::new();
             let mut variables = Vec::new();
+            let mut function_names = HashSet::new();
+            let mut variable_names = HashSet::new();
             for (d, decl) in unit.module.prolog.iter().enumerate() {
                 let place = at(decl);
                 match &decl.kind {
@@ -420,7 +420,7 @@ impl<'r> Query<'r> {
                                 None => super::any_sequence(),
                             });
                         }
-                        if functions.iter().any(|&f: &usize| self.functions[f].def.uri == uri && self.functions[f].def.local == name.local && self.functions[f].def.params.len() == params.len()) {
+                        if !function_names.insert((uri.clone(), name.local.clone(), params.len())) {
                             return Err(XPathError::at("XQST0034", format!("the function {name}#{} is declared twice", params.len()), place));
                         }
                         let result = match &function.seq_type {
@@ -441,7 +441,7 @@ impl<'r> Query<'r> {
                         if unit.target.as_ref().is_some_and(|t| *t != uri) {
                             return Err(XPathError::at("XQST0048", format!("the variable ${name} is not in the module's namespace"), place));
                         }
-                        if variables.iter().any(|&v: &usize| self.variables[v].uri == uri && self.variables[v].local == name.local) {
+                        if !variable_names.insert(global_key(&uri, &name.local)) {
                             return Err(XPathError::at("XQST0049", format!("the variable ${name} is declared twice"), place));
                         }
                         let ty = seq_type.as_ref().map(|t| resolve_sequence_type(t, sc, place)).transpose()?;
@@ -460,7 +460,7 @@ impl<'r> Query<'r> {
     /// Gives each module the functions it sees in its static context, and returns the global variables it sees:
     /// its own, and the public ones of every module whose namespace it imports (XQST0034, XQST0049 for two of one
     /// name).
-    fn link(&mut self) -> Result<Vec<Vec<GlobalName>>, XPathError> {
+    fn link(&mut self) -> Result<Vec<Arc<Globals>>, XPathError> {
         let mut all = Vec::with_capacity(self.units.len());
         for u in 0..self.units.len() {
             let unit = &self.units[u];
@@ -476,23 +476,23 @@ impl<'r> Query<'r> {
             }
             let start = Place { line: 1, column: 1 };
             let mut library = unit.sc.functions.as_deref().unwrap_or_else(|| core_functions()).clone();
-            for (i, &f) in functions.iter().enumerate() {
+            let mut seen = HashSet::new();
+            for &f in &functions {
                 let def = &self.functions[f].def;
-                if functions[..i].iter().map(|&g| &self.functions[g].def).any(|o| o.uri == def.uri && o.local == def.local && o.params.len() == def.params.len()) {
+                if !seen.insert((&def.uri, &def.local, def.params.len())) {
                     return Err(XPathError::at("XQST0034", format!("two functions Q{{{}}}{}#{} are declared or imported", def.uri, def.local, def.params.len()), start));
                 }
                 library.add_shared(def.clone());
             }
-            let mut globals: Vec<GlobalName> = Vec::with_capacity(variables.len());
+            let mut globals = Globals::with_capacity(variables.len());
             for &x in &variables {
                 let var = &self.variables[x];
-                if globals.iter().any(|(u, l, _)| *u == var.uri && *l == var.local) {
+                if globals.insert(global_key(&var.uri, &var.local), x as u32).is_some() {
                     return Err(XPathError::at("XQST0049", format!("two variables $Q{{{}}}{} are declared or imported", var.uri, var.local), start));
                 }
-                globals.push((var.uri.clone(), var.local.clone(), x as u32));
             }
             self.units[u].sc.functions = Some(Arc::new(library));
-            all.push(globals);
+            all.push(Arc::new(globals));
         }
         Ok(all)
     }
@@ -507,8 +507,7 @@ impl<'r> Query<'r> {
                 continue;
             };
             let place = at(decl);
-            let others: Vec<GlobalName> = built.globals[var.unit].iter().filter(|g| g.2 as usize != index).cloned().collect();
-            let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &others, weak);
+            let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[var.unit], Some(index as u32), weak);
             let given: Option<ExprPtr> = match externals {
                 _ if !*external => None,
                 Externals::Host => self.host.variables.iter().position(|v| v.local == var.local && v.uri == var.uri).map(|i| {
@@ -536,7 +535,7 @@ impl<'r> Query<'r> {
                     built.context_types.push(resolve_sequence_type(t, &unit.sc, place)?);
                 }
                 if u == 0 && unit.target.is_none() {
-                    let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[u], weak);
+                    let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[u], None, weak);
                     let value = value.as_ref().map(|v| compiler.compile(v)).transpose()?;
                     built.used_externals.extend(std::mem::take(&mut compiler.used_externals));
                     built.context_item = Some((value, *external));
@@ -554,7 +553,7 @@ impl<'r> Query<'r> {
                 continue;
             };
             let arity = f.def.params.len();
-            let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[f.unit], weak);
+            let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[f.unit], None, weak);
             for p in &function.children[..arity] {
                 let uri = resolve_uri(&p.name, &unit.sc, "", place_of(p))?;
                 compiler.bind(uri, p.name.local.clone());
@@ -597,7 +596,7 @@ pub fn compile_xquery(text: &str, sc: &StaticContext, resources: &Resources) -> 
         return Err(XPathError::at("XPST0003", "a main module needs a query body", start));
     };
     let weak = Arc::downgrade(&built.prolog);
-    let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[0], &weak);
+    let mut compiler = Compiler::for_query(&unit.sc, &unit.settings, &built.globals[0], None, &weak);
     let root = compiler.compile(body)?;
     built.used_externals.extend(std::mem::take(&mut compiler.used_externals));
     let slot_count = compiler.frames[0].slot_count;

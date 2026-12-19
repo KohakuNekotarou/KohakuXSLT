@@ -1,5 +1,8 @@
 //! Compiling the expressions XQuery 3.1 adds to XPath's - into the same expression tree, by the same compiler.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use super::{C, Compiler, ExprPtr, not_yet, place_of, static_error, static_namespaces};
 use crate::core::error::XPathError;
 use crate::core::uri::resolve_reference;
@@ -61,7 +64,10 @@ impl Compiler<'_> {
                 let saved = declares.then(|| (self.sc.clone(), self.namespaces.clone()));
                 let depth = self.enclosing_namespaces.len();
                 let element = self.direct_element(ast);
-                self.enclosing_namespaces.truncate(depth);
+                if self.enclosing_namespaces.len() != depth {
+                    self.enclosing_namespaces.truncate(depth);
+                    self.enclosing_shared = None;
+                }
                 if let Some((sc, namespaces)) = saved {
                     (self.sc, self.namespaces) = (sc, namespaces);
                 }
@@ -86,13 +92,14 @@ impl Compiler<'_> {
     }
 
     /// The namespaces the direct element constructors around declare, a prefix declared again taking its latest URI.
-    fn enclosing(&self) -> Vec<NamespaceDecl> {
-        let mut namespaces: Vec<NamespaceDecl> = Vec::new();
-        for d in &self.enclosing_namespaces {
-            namespaces.retain(|n| n.prefix != d.prefix);
-            namespaces.push(d.clone());
-        }
-        namespaces
+    fn enclosing(&mut self) -> Arc<[NamespaceDecl]> {
+        let all = &self.enclosing_namespaces;
+        self.enclosing_shared
+            .get_or_insert_with(|| {
+                let latest: HashMap<&str, usize> = all.iter().enumerate().map(|(i, d)| (d.prefix.as_str(), i)).collect();
+                all.iter().enumerate().filter(|(i, d)| latest[d.prefix.as_str()] == *i).map(|(_, d)| d.clone()).collect()
+            })
+            .clone()
     }
 
     /// A name written in a constructor (an unprefixed one in unprefixed_uri).
@@ -130,13 +137,12 @@ impl Compiler<'_> {
     /// statically known namespaces for its name, its attributes and its content (xmlns:p="" undeclares p, as XML
     /// Names 1.1 lets it).
     fn direct_element(&mut self, ast: &Ast) -> C {
-        let mut declared: Vec<&str> = Vec::new();
+        let mut declared = HashSet::new();
         for d in ast.children.iter().filter(|c| c.kind == AstKind::DirNamespace) {
             let (prefix, uri) = (d.name.local.as_str(), d.text.as_str());
-            if declared.contains(&prefix) {
+            if !declared.insert(prefix) {
                 return Err(static_error("XQST0071", format!("the namespace prefix \"{prefix}\" is declared twice"), d));
             }
-            declared.push(prefix);
             if prefix == "xmlns" || uri == XMLNS_NAMESPACE || ((prefix == "xml") != (uri == XML_NAMESPACE)) {
                 return Err(static_error("XQST0070", format!("the prefix \"{prefix}\" may not be bound to \"{uri}\""), d));
             }
@@ -147,6 +153,7 @@ impl Compiler<'_> {
                 sc.namespaces.insert(prefix.to_owned(), uri.to_owned());
             }
             self.enclosing_namespaces.push(NamespaceDecl { prefix: prefix.to_owned(), uri: uri.to_owned() });
+            self.enclosing_shared = None;
         }
         if !declared.is_empty() {
             self.namespaces = static_namespaces(&self.sc);
@@ -154,13 +161,12 @@ impl Compiler<'_> {
         let default_namespace = self.sc.default_element_namespace.clone();
         let name = self.written_name(ast, &default_namespace)?;
         let mut content = Vec::new();
-        let mut names: Vec<(String, String)> = Vec::new();
+        let mut names = HashSet::new();
         for a in ast.children.iter().filter(|c| c.kind == AstKind::DirAttribute) {
             let name = self.written_name(a, "")?;
-            if names.contains(&(name.uri.clone(), name.local.clone())) {
+            if !names.insert((name.uri.clone(), name.local.clone())) {
                 return Err(static_error("XQST0040", format!("the element has two attributes named {}", a.name), a));
             }
-            names.push((name.uri.clone(), name.local.clone()));
             let value = self.content(&a.children)?;
             content.push(Content::Node(placed(place_of(a), AttributeConstructor { name: NameSpec::Fixed(name), value })));
         }

@@ -4,6 +4,8 @@
 
 use crate::core::error::XPathError;
 use crate::core::xmlchars::{is_ncname, is_whitespace};
+use std::sync::Arc;
+
 use crate::tree::NodeRef;
 use crate::xdm::item::{Atomic, Item, Sequence};
 use crate::xdm::types::Type;
@@ -155,12 +157,15 @@ fn alone(write: impl FnOnce(&mut SequenceOut) -> R, dc: &DynamicContext) -> Resu
     Ok(out.items)
 }
 
+/// The namespaces in scope at which building an element looks at the clock.
+const NAMESPACES_PER_CHECK: usize = 256;
+
 /// An element constructor: its name, the namespaces it declares and those of the direct constructors around it, its
 /// attributes and content, the static base URI.
 pub(crate) struct ElementConstructor {
     pub name: NameSpec,
     pub computed: bool,
-    pub namespaces: Vec<NamespaceDecl>,
+    pub namespaces: Arc<[NamespaceDecl]>,
     pub content: Vec<Content>,
     pub base: String,
     pub rules: Rules,
@@ -176,11 +181,13 @@ impl Expr for ElementConstructor {
 
     #[allow(private_interfaces)]
     fn write(&self, dc: &mut DynamicContext, focus: Focus<'_>, out: &mut dyn Out) -> R {
+        // An element is a step of work; one with many namespaces in scope, many (namespace fixup looks at each).
+        if self.namespaces.len() < NAMESPACES_PER_CHECK { dc.tick()? } else { dc.check_time()? }
         let name = self.name.name(true, dc, focus)?;
         if self.computed {
             check_element_name(&name)?;
         }
-        out.start_element(&name, &self.namespaces)?;
+        out.start_shared(&name, &self.namespaces)?;
         if !self.inherit {
             out.no_inherit();
         }

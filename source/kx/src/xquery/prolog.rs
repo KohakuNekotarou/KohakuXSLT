@@ -97,7 +97,12 @@ impl Expr for GlobalVariable {
             None => dc.initial_item().cloned(),
         };
         let focus = initial.as_ref().map_or(Focus::ABSENT, |item| Focus::of(item, 1, 1));
-        let value = global.value.evaluate(dc, focus);
+        // An initializer that needs another's value is a level of nesting, as a call is (KXLM0004).
+        let value = dc.enter_call().and_then(|()| {
+            let value = global.value.evaluate(dc, focus);
+            dc.leave_call();
+            value
+        });
         dc.swap_slots(saved);
         // Its type is matched, not converted to (section 4.16); an error is not the try/catch's around a reference
         // to it (section 3.15).

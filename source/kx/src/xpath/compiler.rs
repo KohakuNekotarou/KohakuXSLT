@@ -139,12 +139,25 @@ struct Compiler<'a> {
     /// The namespace declaration attributes of the direct element constructors around what is compiled, outermost
     /// first: the namespaces of an element built inside them (XQuery 3.1 section 3.9.4).
     enclosing_namespaces: Vec<crate::xml::NamespaceDecl>,
-    /// An XQuery prolog's global variables in scope (namespace URI, local name, index), and the prolog they are in.
-    globals: Vec<(String, String, u32)>,
+    /// Those namespaces, a prefix declared again taking its latest URI, as the element constructors share them;
+    /// made again when they change.
+    enclosing_shared: Option<Arc<[crate::xml::NamespaceDecl]>>,
+    /// An XQuery prolog's global variables in scope, by expanded name, and the prolog they are in; hidden: the one
+    /// whose initializer is compiled, which does not see itself.
+    globals: Arc<Globals>,
+    hidden: Option<u32>,
     prolog: std::sync::Weak<crate::xquery::prolog::Prolog>,
 }
 
 type C = Result<ExprPtr, XPathError>;
+
+/// The global variables an XQuery module sees: their indices in the prolog, by global_key.
+pub(crate) type Globals = std::collections::HashMap<String, u32>;
+
+/// An expanded name as one key: Q{uri}local.
+pub(crate) fn global_key(uri: &str, local: &str) -> String {
+    format!("Q{{{uri}}}{local}")
+}
 
 fn any_sequence() -> SeqTypeC {
     super::function_item::any_sequence()
@@ -169,7 +182,9 @@ impl<'a> Compiler<'a> {
             empty_greatest: false,
             copy_namespaces: (true, true),
             enclosing_namespaces: Vec::new(),
-            globals: Vec::new(),
+            enclosing_shared: None,
+            globals: Arc::default(),
+            hidden: None,
             prolog: std::sync::Weak::new(),
         }
     }
@@ -376,7 +391,7 @@ impl<'a> Compiler<'a> {
                 return Ok(make_local_variable(slot, place_of(ast)));
             }
         }
-        if let Some(&(_, _, index)) = self.globals.iter().find(|(u, l, _)| *l == local && *u == uri) {
+        if let Some(&index) = self.globals.get(&global_key(&uri, local)).filter(|&&i| Some(i) != self.hidden) {
             return Ok(crate::xquery::prolog::make_global_variable(self.prolog.clone(), index, place_of(ast)));
         }
         if let Some(i) = self.sc.variables.iter().position(|v| v.local == local && v.uri == uri) {

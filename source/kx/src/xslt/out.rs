@@ -4,6 +4,7 @@
 //! fixes up namespaces (each name's prefix declared, a clash given another prefix). SequenceOut keeps the items: a
 //! node built at its top level is a node without a parent.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::instructions::OutName;
@@ -46,6 +47,10 @@ fn misplaced(rules: Rules, top: bool, what: &str) -> XPathError {
 
 pub(crate) trait Out {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R;
+    /// start_element with namespaces that are shared, which an output that keeps them need not copy.
+    fn start_shared(&mut self, name: &OutName, namespaces: &Arc<[NamespaceDecl]>) -> R {
+        self.start_element(name, namespaces)
+    }
     fn attribute(&mut self, name: &OutName, value: &str) -> R;
     fn end_element(&mut self) -> R;
     fn text(&mut self, text: &str) -> R;
@@ -86,8 +91,15 @@ pub(crate) type CopyBases = (String, String);
 
 struct Pending {
     name: OutName,
-    namespaces: Vec<NamespaceDecl>,
-    attributes: Vec<(OutName, String)>,
+    /// The namespaces given with the start tag, shared, and those the content's namespace nodes add; by prefix,
+    /// made at the first namespace node.
+    namespaces: Arc<[NamespaceDecl]>,
+    added: Vec<NamespaceDecl>,
+    by_prefix: Option<HashMap<String, String>>,
+    /// The attributes in the order written; one written again is taken out here (None) and put at the end.
+    attributes: Vec<Option<(OutName, String)>>,
+    /// Where each attribute is in attributes, by namespace URI and local name.
+    places: HashMap<(String, String), usize>,
     inherit: bool,
     /// Receiver::entity_base, for an element copied from a tree that has it.
     entity_base: Option<String>,
@@ -101,6 +113,8 @@ pub(crate) struct TreeOut {
     /// The namespace bindings the open elements made, outermost first, in one list (a lookup goes through the
     /// bindings, not the elements: a deep tree with few bindings stays linear), and where each element's begin.
     bindings: Vec<(String, String)>,
+    /// Where each prefix is bound in bindings, innermost last.
+    bound_at: HashMap<String, Vec<usize>>,
     scopes: Vec<usize>,
     /// For each open element, whether its children have its namespace nodes.
     inherits: Vec<bool>,
@@ -161,6 +175,7 @@ impl TreeOut {
             builder: TreeBuilder::default(),
             pending: None,
             bindings: Vec::new(),
+            bound_at: HashMap::new(),
             scopes: Vec::new(),
             inherits: Vec::new(),
             last_atomic: false,
@@ -244,17 +259,23 @@ impl TreeOut {
 
     /// The URI prefix is bound to in the output so far, with the bindings about to be made (None for a prefix
     /// undeclared; the default namespace undeclared is "").
-    fn bound<'a>(&'a self, prefix: &str, making: &'a [(String, String)]) -> Option<&'a str> {
+    fn bound<'a>(&'a self, prefix: &str, making: &'a Making) -> Option<&'a str> {
         if prefix == "xml" {
             return Some(XML_NAMESPACE);
         }
-        making.iter().rev().chain(self.bindings.iter().rev()).find(|(p, _)| p == prefix).map(|(_, u)| u.as_str()).filter(|u| prefix.is_empty() || !u.is_empty())
+        making.get(prefix).or_else(|| self.bound_before(prefix, self.bindings.len())).filter(|u| prefix.is_empty() || !u.is_empty())
+    }
+
+    /// The URI prefix is bound to by the first end of bindings.
+    fn bound_before(&self, prefix: &str, end: usize) -> Option<&str> {
+        let at = self.bound_at.get(prefix)?.iter().rev().find(|&&i| i < end)?;
+        Some(&self.bindings[*at].1)
     }
 
     /// A prefix for uri that is not bound to another URI: one bound to it already, or a new one - wanted (the
     /// prefix written, bound to another URI) with a number after it, from the number first on (0 for an element,
     /// an attribute's place among the attributes); ns and a number when no prefix was written.
-    fn free_prefix(&self, wanted: &str, first: usize, uri: &str, making: &[(String, String)]) -> String {
+    fn free_prefix(&self, wanted: &str, first: usize, uri: &str, making: &Making) -> String {
         if let Some((p, _)) = making.iter().chain(self.bindings.iter()).find(|(p, u)| u == uri && !p.is_empty() && self.bound(p, making) == Some(uri)) {
             return p.clone();
         }
@@ -267,32 +288,29 @@ impl TreeOut {
     fn flush(&mut self) -> R {
         self.count()?;
         let Some(p) = self.pending.take() else { return Ok(()) };
-        let mut making: Vec<(String, String)> = Vec::new();
+        let mut making = Making::default();
         // The child of an element that does not pass on its namespace nodes (inherit-namespaces="no", sections
         // 11.1.2, 11.2.3, 11.9.1) has none of them: it has what the nearest enclosing element that passes its own on
         // has (an element that does not passes on nothing it was given either). Each binding that element made is
         // undone - undeclared, or that nearer element's restored; the elements between made theirs undone the same
         // way, so their own are the only ones to undo. This element's own come over them.
-        let mut restored: Vec<String> = Vec::new();
+        let mut restored: HashSet<String> = HashSet::new();
         if self.inherits.last() == Some(&false)
             && let Some(&begin) = self.scopes.last()
         {
             let passing = self.inherits.iter().rposition(|&i| i).map_or(0, |j| self.scopes.get(j + 1).copied().unwrap_or(begin));
-            let passed = &self.bindings[..passing];
             for (prefix, uri) in &self.bindings[begin..] {
                 if !uri.is_empty() {
-                    let passed_uri = passed.iter().rev().find(|(q, _)| q == prefix).map_or("", |(_, u)| u.as_str());
-                    making.push((prefix.clone(), passed_uri.to_owned()));
-                    restored.push(prefix.clone());
+                    making.set(prefix, self.bound_before(prefix, passing).unwrap_or(""));
+                    restored.insert(prefix.clone());
                 }
             }
         }
-        let make = |making: &mut Vec<(String, String)>, restored: &mut Vec<String>, prefix: &str, uri: &str| {
-            making.retain(|(q, _)| q != prefix);
-            restored.retain(|q| q != prefix);
-            making.push((prefix.to_owned(), uri.to_owned()));
+        let make = |making: &mut Making, restored: &mut HashSet<String>, prefix: &str, uri: &str| {
+            restored.remove(prefix);
+            making.set(prefix, uri);
         };
-        for d in &p.namespaces {
+        for d in p.namespaces.iter().chain(&p.added) {
             if d.prefix == "xml" || self.bound(&d.prefix, &making) == Some(d.uri.as_str()) || (d.prefix.is_empty() && d.uri.is_empty() && self.bound("", &making).is_none()) {
                 continue;
             }
@@ -301,7 +319,7 @@ impl TreeOut {
         let mut name = p.name.clone();
         let element_bound = self.bound(&name.prefix, &making).unwrap_or("").to_owned();
         if element_bound != name.uri {
-            let declared_here = making.iter().any(|(q, u)| *q == name.prefix && !u.is_empty() && !restored.contains(q));
+            let declared_here = making.get(&name.prefix).is_some_and(|u| !u.is_empty()) && !restored.contains(&name.prefix);
             if declared_here {
                 name.prefix = self.free_prefix(&name.prefix, 0, &name.uri, &making);
             }
@@ -310,7 +328,7 @@ impl TreeOut {
             }
         }
         let mut attributes = Vec::with_capacity(p.attributes.len());
-        for (place, (an, v)) in p.attributes.into_iter().enumerate() {
+        for (place, (an, v)) in p.attributes.into_iter().flatten().enumerate() {
             let mut an = an;
             if an.uri.is_empty() {
                 an.prefix.clear();
@@ -335,7 +353,10 @@ impl TreeOut {
         self.builder.end_start_tag();
         self.scopes.push(self.bindings.len());
         self.inherits.push(p.inherit);
-        self.bindings.extend(making);
+        for (prefix, uri) in making.list.into_iter().flatten() {
+            self.bound_at.entry(prefix.clone()).or_default().push(self.bindings.len());
+            self.bindings.push((prefix, uri));
+        }
         Ok(())
     }
 
@@ -369,6 +390,30 @@ impl Copier<'_> {
         {
             self.error = Some(e);
         }
+    }
+}
+
+/// The namespace bindings a start tag makes, in order: a prefix bound again moves to the end.
+#[derive(Default)]
+struct Making {
+    list: Vec<Option<(String, String)>>,
+    at: HashMap<String, usize>,
+}
+
+impl Making {
+    fn get(&self, prefix: &str) -> Option<&str> {
+        self.at.get(prefix).and_then(|&i| self.list[i].as_ref()).map(|(_, u)| u.as_str())
+    }
+
+    fn set(&mut self, prefix: &str, uri: &str) {
+        if let Some(i) = self.at.insert(prefix.to_owned(), self.list.len()) {
+            self.list[i] = None;
+        }
+        self.list.push(Some((prefix.to_owned(), uri.to_owned())));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(String, String)> {
+        self.list.iter().flatten()
     }
 }
 
@@ -443,9 +488,14 @@ impl Receiver for Copier<'_> {
 
 impl Out for TreeOut {
     fn start_element(&mut self, name: &OutName, namespaces: &[NamespaceDecl]) -> R {
+        self.start_shared(name, &Arc::from(namespaces))
+    }
+
+    fn start_shared(&mut self, name: &OutName, namespaces: &Arc<[NamespaceDecl]>) -> R {
         self.flush()?;
         self.last_atomic = false;
-        self.pending = Some(Pending { name: name.clone(), namespaces: namespaces.to_vec(), attributes: Vec::new(), inherit: true, entity_base: None, bytes: 0 });
+        let pending = Pending { name: name.clone(), namespaces: namespaces.clone(), added: Vec::new(), by_prefix: None, attributes: Vec::new(), places: HashMap::new(), inherit: true, entity_base: None, bytes: 0 };
+        self.pending = Some(pending);
         Ok(())
     }
 
@@ -454,14 +504,16 @@ impl Out for TreeOut {
         let Some(p) = self.pending.as_mut() else {
             return Err(misplaced(self.rules, top, &format!("the attribute {}", name.local)));
         };
-        if self.rules != Rules::Xslt && p.attributes.iter().any(|(n, _)| n.uri == name.uri && n.local == name.local) {
-            return Err(XPathError::new("XQDY0025", format!("the element has two attributes named {}", name.local)));
+        if let Some(earlier) = p.places.insert((name.uri.clone(), name.local.clone()), p.attributes.len()) {
+            if self.rules != Rules::Xslt {
+                return Err(XPathError::new("XQDY0025", format!("the element has two attributes named {}", name.local)));
+            }
+            p.attributes[earlier] = None;
         }
-        p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
         // An xml:id attribute is space-normalized (sections 11.1.2, 11.3); it is an ID (flush).
         let value = if is_xml_id(name) { id_value(value) } else { value.to_owned() };
         p.bytes += (HELD_BYTES + name.uri.len() + name.local.len() + value.len()) as u64;
-        p.attributes.push((name.clone(), value));
+        p.attributes.push(Some((name.clone(), value)));
         self.count()
     }
 
@@ -469,7 +521,11 @@ impl Out for TreeOut {
         self.flush()?;
         self.builder.end_element();
         if let Some(begin) = self.scopes.pop() {
-            self.bindings.truncate(begin);
+            for (prefix, _) in self.bindings.drain(begin..) {
+                if let Some(at) = self.bound_at.get_mut(&prefix) {
+                    at.pop();
+                }
+            }
         }
         self.inherits.pop();
         self.last_atomic = false;
@@ -531,12 +587,15 @@ impl Out for TreeOut {
         }
         // The prefix of the element's name is not a namespace node of the content: namespace fixup gives the element
         // another prefix when this one takes it (section 5.7.3).
-        if p.namespaces.iter().any(|d| d.prefix == prefix && d.uri != uri) {
-            return Err(XPathError::new(code("XTDE0430"), format!("two namespace nodes bind the prefix {prefix}")));
-        }
-        if !p.namespaces.iter().any(|d| d.prefix == prefix) {
-            p.bytes += (HELD_BYTES + prefix.len() + uri.len()) as u64;
-            p.namespaces.push(NamespaceDecl { prefix: prefix.to_owned(), uri: uri.to_owned() });
+        let by_prefix = p.by_prefix.get_or_insert_with(|| p.namespaces.iter().rev().map(|d| (d.prefix.clone(), d.uri.clone())).collect());
+        match by_prefix.get(prefix) {
+            Some(u) if u != uri => return Err(XPathError::new(code("XTDE0430"), format!("two namespace nodes bind the prefix {prefix}"))),
+            Some(_) => {}
+            None => {
+                by_prefix.insert(prefix.to_owned(), uri.to_owned());
+                p.bytes += (HELD_BYTES + prefix.len() + uri.len()) as u64;
+                p.added.push(NamespaceDecl { prefix: prefix.to_owned(), uri: uri.to_owned() });
+            }
         }
         self.count()
     }
@@ -646,6 +705,14 @@ impl Out for SequenceOut {
         }
         self.depth += 1;
         self.tree.as_mut().map_or(Ok(()), |t| t.start_element(name, namespaces))
+    }
+
+    fn start_shared(&mut self, name: &OutName, namespaces: &Arc<[NamespaceDecl]>) -> R {
+        if self.depth == 0 {
+            self.tree = Some(TreeOut { marks: self.marks, copy_bases: self.bases.take(), ..TreeOut::parentless(&self.meter) });
+        }
+        self.depth += 1;
+        self.tree.as_mut().map_or(Ok(()), |t| t.start_shared(name, namespaces))
     }
 
     fn attribute(&mut self, name: &OutName, value: &str) -> R {

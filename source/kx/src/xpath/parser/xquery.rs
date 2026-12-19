@@ -481,7 +481,16 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn flwor(&mut self) -> R<Box<Ast>> {
         let mut flwor = self.make(AstKind::Flwor, self.pos);
+        // Each clause nests the rest inside it, as XPath's bindings do: one level each.
+        let depth = self.depth;
+        let flwor = self.clauses(&mut flwor).map(|()| flwor);
+        self.depth = depth;
+        flwor
+    }
+
+    fn clauses(&mut self, flwor: &mut Ast) -> R<()> {
         loop {
+            self.enter(self.pos)?;
             let t = self.peek(0);
             let word = if t.kind == TokenKind::Name && t.prefix.is_empty() { t.text.as_str() } else { "" };
             let clause = match word {
@@ -497,7 +506,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.fail_expected(self.pos, "return", true)),
             };
             match clause {
-                0 | 2 => self.bindings_clause(&mut flwor, clause == 0)?,
+                0 | 2 => self.bindings_clause(flwor, clause == 0)?,
                 1 => {
                     let window = self.window()?;
                     flwor.children.push(window);
@@ -526,7 +535,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     self.take();
                     flwor.children.push(self.expr_single()?);
-                    return Ok(flwor);
+                    return Ok(());
                 }
             }
         }
@@ -567,6 +576,7 @@ impl<'a> Parser<'a> {
             if !self.at_symbol(",", 0) {
                 return Ok(());
             }
+            self.enter(self.pos)?;
             self.take();
         }
     }

@@ -622,6 +622,12 @@ fn xquery_over_a_document() {
     let mut spinning = query(ENDLESS, None);
     spinning.limits = Limits { time_limit_ms: 200, ..Limits::default() };
     assert_eq!(ended(&mut Job::start_xquery(spinning)), "KXLM0002");
+    let mut job = Job::start_xquery(query(ENDLESS, None));
+    assert!(job.wait(Duration::from_millis(300)).is_none());
+    let asked = Instant::now();
+    job.cancel();
+    assert_eq!(ended(&mut job), "KXLM0002");
+    assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
 }
 
 #[test]

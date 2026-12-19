@@ -81,3 +81,5 @@ mod tests_prolog;
 mod tests_modules;
 #[cfg(test)]
 mod tests_output;
+#[cfg(test)]
+mod tests_limits;
