@@ -7,6 +7,7 @@
 //! its replacement, nothing (deleted) or itself, then the into insertions - after the children, which section 3.1.1
 //! leaves to the implementation - and the as-last ones. An error leaves the half-built tree behind and nothing else.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -38,18 +39,25 @@ struct Edits<'a> {
     content: Option<&'a str>,
 }
 
-/// The edits on one document, by node (its index and slot), and the tree nodes whose subtree holds one (they are
-/// built again; any other is copied as it is).
+/// The edits on one document, by node (its index and slot); the tree nodes whose subtree holds one (they are built
+/// again; any other is copied as it is); the nodes fn:put puts, whose index in the tree built again is wanted.
 struct Plan<'a> {
     edits: HashMap<(u32, i32), Edits<'a>>,
     dirty: HashSet<u32>,
+    wanted: HashSet<u32>,
 }
 
 impl<'a> Plan<'a> {
     fn of(doc: &Document, updates: &[&'a Primitive]) -> Self {
-        let mut plan = Plan { edits: HashMap::new(), dirty: HashSet::new() };
+        let mut plan = Plan { edits: HashMap::new(), dirty: HashSet::new(), wanted: HashSet::new() };
         for p in updates {
-            let Some(target) = p.target() else { continue };
+            let Some(target) = p.target() else {
+                if let Primitive::Put { node, .. } = p {
+                    plan.wanted.insert(node.index);
+                    plan.mark(doc, node.index);
+                }
+                continue;
+            };
             let e = plan.edits.entry((target.index, target.slot)).or_default();
             // An insertion beside a node, its replacement or deletion, is made by its parent.
             let mut inside = target.index;
@@ -77,12 +85,16 @@ impl<'a> Plan<'a> {
                 Primitive::Rename { name, .. } => e.rename = Some(name),
                 Primitive::Put { .. } => {}
             }
-            let mut x = inside;
-            while x != Document::NONE && plan.dirty.insert(x) {
-                x = doc.parent_of(x);
-            }
+            plan.mark(doc, inside);
         }
         plan
+    }
+
+    /// Node x and its ancestors are built again.
+    fn mark(&mut self, doc: &Document, mut x: u32) {
+        while x != Document::NONE && self.dirty.insert(x) {
+            x = doc.parent_of(x);
+        }
     }
 
     fn get(&self, index: u32, slot: i32) -> Option<&Edits<'a>> {
@@ -90,10 +102,22 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// A tree the updates change: before, and built again with them applied.
-type Rebuilt = (Arc<Document>, Arc<Document>);
+/// A tree the updates change: before, and built again with them applied; where the nodes fn:put puts are in it.
+pub(crate) struct Rebuilt {
+    pub before: Arc<Document>,
+    pub after: Arc<Document>,
+    moved: HashMap<u32, u32>,
+}
 
-/// The trees the updates change, in the order first changed. fn:put's primitives are left alone.
+impl Rebuilt {
+    /// node, a node of before, in after.
+    pub(crate) fn moved(&self, node: &NodeRef) -> NodeRef {
+        NodeRef { doc: self.after.clone(), index: self.moved.get(&node.index).copied().unwrap_or(node.index), slot: node.slot }
+    }
+}
+
+/// The trees the updates change, in the order first changed. fn:put's primitives change nothing; the nodes they put
+/// are found in the trees built again.
 pub(crate) fn apply(updates: &[Primitive], dc: &mut DynamicContext) -> Result<Vec<Rebuilt>, XPathError> {
     let mut docs: Vec<(Arc<Document>, Vec<&Primitive>)> = Vec::new();
     for p in updates {
@@ -103,28 +127,20 @@ pub(crate) fn apply(updates: &[Primitive], dc: &mut DynamicContext) -> Result<Ve
             None => docs.push((target.doc.clone(), vec![p])),
         }
     }
-    docs.into_iter().map(|(doc, list)| Ok((doc.clone(), rebuild(&doc, &Plan::of(&doc, &list), dc)?))).collect()
-}
-
-/// doc built again by plan.
-fn rebuild(doc: &Arc<Document>, plan: &Plan<'_>, dc: &mut DynamicContext) -> Result<Arc<Document>, XPathError> {
-    let meter = dc.meter();
-    if doc.node_count() == 0 {
-        // An attribute without a parent: renamed, or its value replaced.
-        let node = NodeRef::attribute(doc, 0);
-        let e = plan.get(node.index, 0);
-        let name = e.and_then(|e| e.rename).cloned().unwrap_or_else(|| name_of(&node));
-        let value = e.and_then(|e| e.value).map_or_else(|| node.string_value(), str::to_owned);
-        return Ok(TreeOut::parentless_attribute(&name, &value, &meter)?.doc);
+    for p in updates {
+        if let Primitive::Put { node, .. } = p
+            && let Some((_, list)) = docs.iter_mut().find(|(d, _)| Arc::ptr_eq(d, &node.doc))
+        {
+            list.push(p);
+        }
     }
-    let rules = Rules::XQuery { preserve: true };
-    let mut out = if doc.kind_of(0) == NodeKind::Document {
-        TreeOut::document_copy(doc, &meter).with_rules(rules)
-    } else {
-        TreeOut::parentless_with_base(doc.base_uri(), &meter).with_rules(rules)
-    };
-    Builder { doc, plan }.node(dc, &mut out, 0, true)?;
-    out.finish()
+    docs.into_iter()
+        .map(|(doc, list)| {
+            let builder = Builder { doc: &doc, plan: &Plan::of(&doc, &list), moved: RefCell::default() };
+            let after = builder.rebuild(dc)?;
+            Ok(Rebuilt { before: doc.clone(), after, moved: builder.moved.into_inner() })
+        })
+        .collect()
 }
 
 fn name_of(n: &NodeRef) -> OutName {
@@ -134,15 +150,41 @@ fn name_of(n: &NodeRef) -> OutName {
 struct Builder<'a> {
     doc: &'a Arc<Document>,
     plan: &'a Plan<'a>,
+    moved: RefCell<HashMap<u32, u32>>,
 }
 
 impl Builder<'_> {
+    /// doc built again by plan.
+    fn rebuild(&self, dc: &mut DynamicContext) -> Result<Arc<Document>, XPathError> {
+        let (doc, plan) = (self.doc, self.plan);
+        let meter = dc.meter();
+        if doc.node_count() == 0 {
+            // An attribute without a parent: renamed, or its value replaced.
+            let node = NodeRef::attribute(doc, 0);
+            let e = plan.get(node.index, 0);
+            let name = e.and_then(|e| e.rename).cloned().unwrap_or_else(|| name_of(&node));
+            let value = e.and_then(|e| e.value).map_or_else(|| node.string_value(), str::to_owned);
+            return Ok(TreeOut::parentless_attribute(&name, &value, &meter)?.doc);
+        }
+        let rules = Rules::XQuery { preserve: true };
+        let mut out = if doc.kind_of(0) == NodeKind::Document {
+            TreeOut::document_copy(doc, &meter).with_rules(rules)
+        } else {
+            TreeOut::parentless_with_base(doc.base_uri(), &meter).with_rules(rules)
+        };
+        self.node(dc, &mut out, 0, true)?;
+        out.finish()
+    }
+
     /// Tree node j, its edits applied, and its subtree.
     fn node(&self, dc: &mut DynamicContext, out: &mut TreeOut, j: u32, root: bool) -> R {
         let doc = self.doc;
         let none = Edits::default();
         let e = self.plan.get(j, -1).unwrap_or(&none);
         let name = |j: u32| name_of(&NodeRef::node(doc, j));
+        if self.plan.wanted.contains(&j) {
+            self.moved.borrow_mut().insert(j, if j == 0 { 0 } else { out.next_index()? });
+        }
         match doc.kind_of(j) {
             NodeKind::Document => self.children(dc, out, j, e),
             NodeKind::Element => {
@@ -275,9 +317,9 @@ fn modified(dc: &mut DynamicContext, copies: &mut [NodeRef], modify: impl FnOnce
         }
     }
     check_compatible(&updates)?;
-    for (before, after) in apply(&updates, dc)? {
-        for c in copies.iter_mut().filter(|c| Arc::ptr_eq(&c.doc, &before)) {
-            c.doc = after.clone();
+    for rebuilt in apply(&updates, dc)? {
+        for c in copies.iter_mut().filter(|c| Arc::ptr_eq(&c.doc, &rebuilt.before)) {
+            c.doc = rebuilt.after.clone();
         }
     }
     Ok(())

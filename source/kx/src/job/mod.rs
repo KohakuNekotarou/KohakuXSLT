@@ -15,7 +15,7 @@ pub use running::{Finished, JOB_STACK, Job};
 pub use transform::transform;
 pub use version::stylesheet_version;
 pub use xpath::{XPathOutcome, XPathRequest, xpath};
-pub use xquery::{QuerySource, XQueryOutcome, XQueryRequest, xquery};
+pub use xquery::{QuerySource, Updated, XQueryOutcome, XQueryRequest, xquery};
 
 use std::sync::Arc;
 

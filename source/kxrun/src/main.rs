@@ -19,10 +19,13 @@
 //!                                 reading, compiling, running and serializing together; --allow-unstreamable
 //!                                 runs a construct declared streamable that is not (XSLT 3.0 chapter 19) with
 //!                                 its document read whole, where without it the stylesheet is refused (XTSE3430)
-//!   kxrun xquery [--limit-mb <n>] [--limit-seconds <n>] <xq> [<xml>] [-p name=value]...
+//!   kxrun xquery [--limit-mb <n>] [--limit-seconds <n>] [--updates-to <folder>] <xq> [<xml>] [-p name=value]...
 //!                                 runs an XQuery main module (the document its context item, each value an
 //!                                 xs:untypedAtomic external variable, the limits as xslt's) and prints its value
-//!                                 serialized as its output declarations say
+//!                                 serialized as its output declarations say; the documents its updates change
+//!                                 and what fn:put puts are not written (a line on the standard error says how
+//!                                 many) unless --updates-to names a folder: each is written into it under the
+//!                                 name its URI ends with, and the paths printed, nothing written if one cannot be
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -53,7 +56,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--stream] [--allow-unstreamable] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] <query> [<xml file>] [-p name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--stream] [--allow-unstreamable] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] [--updates-to <folder>] <query> [<xml file>] [-p name=value]...");
     ExitCode::from(2)
 }
 
@@ -156,6 +159,8 @@ struct XsltOptions {
     limit_mb: Option<u64>,
     /// --limit-seconds: how long the run may take (KXLM0002 after it); without it, 60.
     limit_seconds: Option<u32>,
+    /// --updates-to (xquery): the folder the documents the query's updates change are written to.
+    updates_to: Option<PathBuf>,
 }
 
 /// kxrun xslt's options before the stylesheet, and the arguments after them; None when a limit is not a number.
@@ -168,6 +173,7 @@ fn xslt_options<'a, 'b>(mut rest: &'a [&'b str]) -> Option<(XsltOptions, &'a [&'
             ["--allow-unstreamable", more @ ..] => (options.allow_unstreamable, rest) = (true, more),
             ["--associated", more @ ..] => (options.associated, rest) = (true, more),
             ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
+            ["--updates-to", folder, more @ ..] => (options.updates_to, rest) = (Some(PathBuf::from(*folder)), more),
             ["--package", file, more @ ..] => {
                 options.packages.push(PathBuf::from(*file));
                 rest = more;
@@ -206,11 +212,49 @@ fn xquery(query_path: &str, xml_path: Option<&str>, params: Params, options: &Xs
     match kx::host::run_with_stack(EVALUATION_STACK, move || kx::job::xquery(&request).map_err(|e| e.text)).and_then(|r| r) {
         Ok(outcome) => {
             print(&outcome.text.text);
-            ExitCode::SUCCESS
+            match (&options.updates_to, outcome.updated.len()) {
+                (_, 0) => ExitCode::SUCCESS,
+                (None, n) => {
+                    note(&format!("{n} documents changed or put, not written (no --updates-to)"));
+                    ExitCode::SUCCESS
+                }
+                (Some(folder), _) => match write_updated(folder, &outcome.updated) {
+                    Ok(paths) => {
+                        paths.iter().for_each(|path| print(path));
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        print(&e);
+                        ExitCode::FAILURE
+                    }
+                },
+            }
         }
         Err(e) => {
             print(&e);
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Each of the documents a query's updates changed, or fn:put put, written into folder under the name its URI ends
+/// with (as kxrun xslt --out writes a secondary result: kx::host::secondary_result_path says where); the paths. A
+/// part file first, all put in place only when every one is written.
+fn write_updated(folder: &Path, updated: &[kx::job::Updated]) -> Result<Vec<String>, String> {
+    use kx::xslt::ResultSink;
+    let files = Files { out: folder.join("updated"), made: Mutex::default() };
+    let written = updated.iter().try_for_each(|u| {
+        let name = kx::host::file_uri_path(&u.text.uri).ok().and_then(|path| path.file_name().map(|name| folder.join(name)));
+        let name = name.ok_or_else(|| format!("{:?} is not written: its URI names no file", u.text.uri))?;
+        let params = kx::serialize::SerializationParams { encoding: u.text.encoding.clone(), ..Default::default() };
+        let mut writer = files.open(&file_uri(&name), &params).map_err(|e| e.message)?;
+        writer.write(&u.text.text).and_then(|()| writer.close()).map_err(|e| e.message)
+    });
+    match written.and_then(|()| files.put_in_place()) {
+        Ok(paths) => Ok(paths),
+        Err(e) => {
+            files.remove_parts();
+            Err(e)
         }
     }
 }
@@ -390,7 +434,7 @@ fn main() -> ExitCode {
         ["xpath", expression] => xpath(None, expression),
         ["xpath", xml, expression] => xpath(Some(xml), expression),
         ["xslt", rest @ ..] => {
-            let Some((options, rest)) = xslt_options(rest) else {
+            let Some((options, rest)) = xslt_options(rest).filter(|(options, _)| options.updates_to.is_none()) else {
                 return usage();
             };
             match rest {
@@ -425,6 +469,8 @@ mod tests {
         assert_eq!((options.limit_mb, options.limit_seconds, options.assertions, options.allow_unstreamable, rest.len()), (None, None, true, false, 2));
         let (options, rest) = xslt_options(&["--allow-unstreamable", "--assertions", "a.xsl"]).unwrap();
         assert_eq!((options.allow_unstreamable, options.assertions, rest.len()), (true, true, 1));
+        let (options, rest) = xslt_options(&["--updates-to", "out", "q.xq"]).unwrap();
+        assert_eq!((options.updates_to, rest.len()), (Some(PathBuf::from("out")), 1));
         assert!(xslt_options(&["--limit-mb", "many", "a.xsl"]).is_none());
         assert!(xslt_options(&["--limit-seconds", "-1", "a.xsl"]).is_none());
     }

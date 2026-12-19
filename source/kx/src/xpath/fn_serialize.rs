@@ -195,7 +195,7 @@ pub(crate) fn parameters_over(map: &MapItem, base: &SerializationParams) -> Resu
 
 /// The parameters $params gives: () the defaults, an output:serialization-parameters element, or a map;
 /// XPTY0004 for anything else.
-fn parameters(arg: Option<&Sequence>) -> Result<SerializationParams, XPathError> {
+pub(crate) fn parameters(arg: Option<&Sequence>) -> Result<SerializationParams, XPathError> {
     match arg.and_then(|a| a.first()) {
         None => Ok(SerializationParams::default()),
         Some(Item::Map(map)) => from_map(map),

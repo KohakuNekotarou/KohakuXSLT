@@ -10,7 +10,7 @@ fn q(query: &str) -> String {
 /// The pending update list query ends with, or the code of the error it raises.
 fn pending(query: &str) -> String {
     let out = run_or_message(query, &EvalSetup { xquery: true, ..EvalSetup::default() });
-    match out.strip_prefix("KXNI0001: applying updates is not implemented yet: ") {
+    match out.strip_prefix("KXNI0001: updates are not applied here: ") {
         Some(list) => list.to_owned(),
         None => out.split(':').next().unwrap_or_default().to_owned(),
     }

@@ -284,6 +284,13 @@ impl TreeOut {
         Ok(NodeRef { doc, index: Document::NONE, slot: -2 - code as i32 })
     }
 
+    /// The index the next node written gets in the tree: what is held written first.
+    pub(crate) fn next_index(&mut self) -> Result<u32, XPathError> {
+        self.flush()?;
+        self.builder.flush();
+        Ok(self.builder.next_index())
+    }
+
     /// The tree built.
     pub(crate) fn finish(mut self) -> Result<Arc<Document>, XPathError> {
         self.flush()?;

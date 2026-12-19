@@ -198,7 +198,9 @@ impl Expr for QueryBody {
         };
         if !dc.updates.is_empty() {
             check_compatible(&dc.updates)?;
-            return Err(XPathError::new("KXNI0001", format!("applying updates is not implemented yet: {}", summary(&dc.updates))));
+            if !dc.applies_updates {
+                return Err(XPathError::new("KXNI0001", format!("updates are not applied here: {}", summary(&dc.updates))));
+            }
         }
         Ok(value)
     }

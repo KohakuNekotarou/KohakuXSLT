@@ -263,6 +263,8 @@ pub struct DynamicContext {
     pub(crate) invoke_updating: bool,
     /// The pending update list (XQuery Update Facility 3.0 section 3.1), in the order its primitives were made.
     pub(crate) updates: Vec<crate::xquery::update::Primitive>,
+    /// Whether whoever runs the query applies the updates it ends with (job::xquery); else they are an error.
+    pub(crate) applies_updates: bool,
     /// The seed fn:random-number-generator takes when it is given none, chosen once an evaluation.
     implicit_seed: Option<u64>,
     /// The current dateTime, read from the clock once an evaluation.
@@ -404,6 +406,17 @@ impl DynamicContext {
         if let Some(uri) = doc.document_uri() {
             self.filtered_documents.entry(self.document_filter_id).or_default().entry(uri.to_owned()).or_insert_with(|| doc.clone());
         }
+    }
+
+    /// Whether doc is a document read: one fn:doc or fn:collection gave, or the host handed over (XQuery Update
+    /// applies its updates to such a document and hands it back; a tree the query made it drops).
+    pub(crate) fn read_document(&self, doc: &Arc<Document>) -> bool {
+        let read = |d: &Arc<Document>| Arc::ptr_eq(d, doc);
+        let in_items = |items: &Sequence| items.iter().any(|i| matches!(i, Item::Node(n) if read(&n.doc)));
+        self.loaded_documents.values().flatten().any(read)
+            || self.filtered_documents.values().flat_map(HashMap::values).any(read)
+            || self.filtered_collections.values().flat_map(HashMap::values).any(in_items)
+            || self.resources.collections.values().any(in_items)
     }
 
     /// The items the host made the collection uri (None: there is none), its document nodes as document_filter

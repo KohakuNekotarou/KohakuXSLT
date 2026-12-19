@@ -681,3 +681,34 @@ fn a_streamed_source_has_its_accumulators() {
         assert_eq!((outcome.principal_text.text.as_str(), outcome.streamed), (expected, stream));
     }
 }
+
+/// What the updating query gave: its updated documents as (URI, text, put), or its error's code.
+fn updated(request: XQueryRequest) -> Result<Vec<(String, String, bool)>, String> {
+    let mut job = Job::start_xquery(request);
+    match job.wait(Duration::from_secs(10)) {
+        Some(Finished::XQuery(Ok(outcome))) => Ok(outcome.updated.iter().map(|u| (u.text.uri.clone(), u.text.text.clone(), u.put)).collect()),
+        Some(Finished::XQuery(Err(e))) => Err(e.code.clone()),
+        _ => panic!("{}", ended(&mut job)),
+    }
+}
+
+#[test]
+fn xquery_updates_the_documents_it_read_and_puts() {
+    let source: &[u8] = b"<d><e>1</e></d>";
+    let changed = updated(query("replace value of node /d/e with 'x', insert node <f/> into /d", Some(source))).expect("it updates");
+    assert_eq!(changed, [("file:///in.xml".to_owned(), "<d><e>x</e><f/></d>".to_owned(), false)]);
+    // What fn:put puts of a tree the updates change is that node as changed; the documents read come first.
+    let put = updated(query("put(/d, 'file:///p.xml'), delete node /d/e, put(<a/>, 'file:///a.xml')", Some(source))).expect("it puts");
+    let texts: Vec<(&str, bool)> = put.iter().map(|(uri, _, put)| (uri.as_str(), *put)).collect();
+    assert_eq!(texts, [("file:///in.xml", false), ("file:///p.xml", true), ("file:///a.xml", true)]);
+    assert!(put[1].1.ends_with("<d/>") && put[2].1.ends_with("<a/>"), "{put:?}");
+    // A tree the query made is changed for its errors only.
+    assert_eq!(updated(query("delete node <r><a/></r>/a", None)), Ok(Vec::new()));
+    assert_eq!(updated(query("let $r := <r/> return (insert node attribute a {1} into $r, insert node attribute a {2} into $r)", None)), Err("XUDY0021".to_owned()));
+    // The documents read in the order of their URIs, those not changed left out.
+    let dir = folder("updated documents", &[("a.xml", b"<d><e/></d>"), ("b.xml", b"<d><e/></d>"), ("c.xml", b"<d/>")]);
+    let mut request = XQueryRequest::new(QuerySource::Text { text: "count(doc('c.xml')/d), delete node doc('b.xml')/d/e, delete node doc('a.xml')/d/e".to_owned(), base_uri: uri(&dir, "q.xq") });
+    request.limits = Limits::default();
+    let read: Vec<(String, String)> = updated(request).expect("it updates").into_iter().map(|(uri, text, _)| (uri, text)).collect();
+    assert_eq!(read, [(uri(&dir, "a.xml"), "<d/>".to_owned()), (uri(&dir, "b.xml"), "<d/>".to_owned())]);
+}

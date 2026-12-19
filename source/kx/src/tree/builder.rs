@@ -166,6 +166,11 @@ impl TreeBuilder {
         self.flush_text();
     }
 
+    /// The index the next node added gets (call after flush).
+    pub(crate) fn next_index(&self) -> u32 {
+        self.doc.nodes.len() as u32
+    }
+
     /// The document built so far, as it is (no limit checked): for a tree of part of a stream (tree::stream).
     pub(crate) fn into_document(self) -> Document {
         self.doc
