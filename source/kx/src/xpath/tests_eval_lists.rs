@@ -60,9 +60,9 @@ fn list_types_are_held_to_the_sequence_limit() {
 #[test]
 fn load_xquery_module() {
     check(&[
-        ("load-xquery-module('')", "FOQM0006"),
-        ("load-xquery-module('urn:x', map{})", "FOQM0006"),
+        ("load-xquery-module('')", "FOQM0001"),
+        ("load-xquery-module('urn:x', map{})", "FOQM0002"),
         ("exists(load-xquery-module#1)", "boolean true"),
-        ("function-lookup(xs:QName('fn:load-xquery-module'), 2)('urn:x', map{})", "FOQM0006"),
+        ("function-lookup(xs:QName('fn:load-xquery-module'), 2)('urn:x', map{})", "FOQM0002"),
     ]);
 }

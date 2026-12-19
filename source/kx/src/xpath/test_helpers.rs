@@ -59,8 +59,11 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
         sc.default_collation.clone_from(&setup.default_collation);
     }
     sc.compatibility = setup.compatibility;
-    let compiled = if setup.xquery { compile_xquery(expression, &sc)? } else { compile_xpath(expression, &sc)? };
     let mut dc = DynamicContext::default();
+    if let Some(resources) = &setup.resources {
+        dc.resources = resources.clone();
+    }
+    let compiled = if setup.xquery { compile_xquery(expression, &sc, &dc.resources)? } else { compile_xpath(expression, &sc)? };
     if !setup.xml.is_empty() {
         let doc = parse_document(setup.xml.as_bytes(), &ParseOptions::default()).unwrap_or_else(|e| panic!("{}", e.describe()));
         dc.set_context_item(Item::Node(NodeRef::root(&doc)));
@@ -68,9 +71,6 @@ fn described(expression: &str, setup: &EvalSetup) -> Result<String, XPathError> 
     dc.limits = setup.limits.clone();
     dc.implicit_timezone = setup.implicit_timezone;
     dc.xml_version = setup.xml_version;
-    if let Some(resources) = &setup.resources {
-        dc.resources = resources.clone();
-    }
     if let Some(collations) = &setup.collations {
         dc.collations = collations.clone();
     }

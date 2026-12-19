@@ -1,10 +1,11 @@
-//! A main module's prolog as evaluation sees it (XQuery 3.1 section 4): its global variables, each computed when it
-//! is first used and kept for the rest of the evaluation (section 4.16), the bodies of the functions it declares
-//! (section 4.18), and the initial context item it declares (section 4.17).
+//! The prologs of a query's modules as evaluation sees them (XQuery 3.1 section 4): their global variables, each
+//! computed when it is first used and kept for the rest of the evaluation (section 4.16), the bodies of the functions
+//! they declare (section 4.18), and the initial context item the main module declares (section 4.17).
 //!
 //! The functions and the variables may use one another in any order, so what refers to them holds the prolog weakly
 //! and the compiled query holds it: no cycle of references keeps a query alive.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::core::error::{Place, XPathError};
@@ -13,7 +14,7 @@ use crate::xml::XML_NAMESPACE;
 use crate::xpath::ast::QName;
 use crate::xpath::context::{ARRAY_NAMESPACE, FN_NAMESPACE, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext, XSI_NAMESPACE};
 use crate::xpath::node_test::resolve_uri;
-use crate::xdm::item::Sequence;
+use crate::xdm::item::{Item, Sequence};
 use crate::xpath::context::{DynamicContext, Focus};
 use crate::xpath::expr::{Expr, ExprPtr, placed};
 use crate::xpath::function_item::InlineBody;
@@ -39,11 +40,26 @@ pub(crate) fn is_visibility(name: &QName, sc: &StaticContext, at: Place) -> Resu
     Ok(false)
 }
 
-#[derive(Default)]
+/// The variables and functions of every module of a query, each set once it is compiled.
 pub(crate) struct Prolog {
-    /// Set once each is compiled, in the order declared.
+    /// Names it among the prologs one evaluation sees (fn:load-xquery-module makes one at each call).
+    id: u64,
+    /// The initial context item of a module fn:load-xquery-module loads; None: the evaluation's.
+    context: Option<Option<Item>>,
     pub(crate) variables: Vec<OnceLock<Global>>,
     pub(crate) functions: Vec<OnceLock<InlineBody>>,
+}
+
+impl Prolog {
+    pub(crate) fn new(variables: usize, functions: usize, context: Option<Option<Item>>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            context,
+            variables: (0..variables).map(|_| OnceLock::new()).collect(),
+            functions: (0..functions).map(|_| OnceLock::new()).collect(),
+        }
+    }
 }
 
 /// A global variable: its value as its initializer computes it in a frame of its own, with the initial context item
@@ -66,17 +82,20 @@ struct GlobalVariable {
 
 impl Expr for GlobalVariable {
     fn evaluate(&self, dc: &mut DynamicContext, _: Focus<'_>) -> Result<Sequence, XPathError> {
-        let key = (self.prolog.as_ptr() as usize, self.index);
+        let prolog = self.prolog.upgrade().ok_or_else(gone)?;
+        let key = (prolog.id, self.index);
         match dc.query_globals.get(&key) {
             Some(Some(value)) => return Ok(value.clone()),
             Some(None) => return Err(XPathError::new("XQDY0054", "a global variable's value depends on itself")),
             None => {}
         }
-        let prolog = self.prolog.upgrade().ok_or_else(gone)?;
         let global = prolog.variables[self.index as usize].get().ok_or_else(gone)?;
         dc.query_globals.insert(key, None);
         let saved = dc.swap_slots(vec![Sequence::new(); global.slot_count as usize]);
-        let initial = dc.initial_item().cloned();
+        let initial = match &prolog.context {
+            Some(item) => item.clone(),
+            None => dc.initial_item().cloned(),
+        };
         let focus = initial.as_ref().map_or(Focus::ABSENT, |item| Focus::of(item, 1, 1));
         let value = global.value.evaluate(dc, focus);
         dc.swap_slots(saved);
@@ -105,30 +124,36 @@ pub(crate) fn make_global_variable(prolog: Weak<Prolog>, index: u32, at: Place) 
 /// converted to the parameters' types) in its first slots, with no focus; the value converted to the result type.
 /// Each call is a level of nesting (KXLM0004 past the limit).
 pub(crate) fn declared_function(prolog: Weak<Prolog>, index: usize, result: SeqTypeC) -> impl Fn(&mut CallContext<'_>, &mut [Sequence]) -> Result<Sequence, XPathError> + Send + Sync + 'static {
-    move |call, args| {
-        let prolog = prolog.upgrade().ok_or_else(gone)?;
-        let body = prolog.functions[index].get().ok_or_else(gone)?;
-        let dc = &mut *call.dynamic;
-        dc.enter_call()?;
-        let mut frame = vec![Sequence::new(); body.slot_count as usize];
-        for (slot, arg) in frame.iter_mut().zip(args.iter_mut()) {
-            *slot = std::mem::take(arg);
-        }
-        let saved = dc.swap_slots(frame);
-        let value = body.expr.evaluate(dc, Focus::ABSENT);
-        dc.swap_slots(saved);
-        dc.leave_call();
-        coerce_argument(value?, &result)
-    }
+    move |call, args| call_declared(&*prolog.upgrade().ok_or_else(gone)?, index, &result, call.dynamic, args)
 }
 
-/// The query body, under the context item its prolog declares (none declared: external, default and ty None): the
+/// declared_function holding the prolog, for a function item fn:load-xquery-module gives (nothing the prolog holds
+/// refers to it).
+pub(crate) fn loaded_function(prolog: Arc<Prolog>, index: usize, result: SeqTypeC) -> impl Fn(&mut CallContext<'_>, &mut [Sequence]) -> Result<Sequence, XPathError> + Send + Sync + 'static {
+    move |call, args| call_declared(&prolog, index, &result, call.dynamic, args)
+}
+
+fn call_declared(prolog: &Prolog, index: usize, result: &SeqTypeC, dc: &mut DynamicContext, args: &mut [Sequence]) -> Result<Sequence, XPathError> {
+    let body = prolog.functions[index].get().ok_or_else(gone)?;
+    dc.enter_call()?;
+    let mut frame = vec![Sequence::new(); body.slot_count as usize];
+    for (slot, arg) in frame.iter_mut().zip(args.iter_mut()) {
+        *slot = std::mem::take(arg);
+    }
+    let saved = dc.swap_slots(frame);
+    let value = body.expr.evaluate(dc, Focus::ABSENT);
+    dc.swap_slots(saved);
+    dc.leave_call();
+    coerce_argument(value?, result)
+}
+
+/// The query body, under the context item its prolog declares (none declared: external, default None, no type): the
 /// host's item, or else the declared default (not external: the declared value whatever the host gives), checked
-/// against the declared type (XPTY0004). It holds the prolog for as
+/// against the types the main module and the library modules declare for it (XPTY0004). It holds the prolog for as
 /// long as the query is.
 struct QueryBody {
     default: Option<ExprPtr>,
-    ty: Option<SeqTypeC>,
+    types: Vec<SeqTypeC>,
     external: bool,
     body: ExprPtr,
     _prolog: Arc<Prolog>,
@@ -148,7 +173,9 @@ impl Expr for QueryBody {
             _ => None,
         };
         if let Some(item) = given.as_ref().or(default.as_ref()) {
-            check_type(std::slice::from_ref(item), self.ty.as_ref(), "the context item")?;
+            for ty in &self.types {
+                check_type(std::slice::from_ref(item), Some(ty), "the context item")?;
+            }
         }
         let Some(item) = default else {
             return self.body.evaluate(dc, focus);
@@ -160,6 +187,6 @@ impl Expr for QueryBody {
     }
 }
 
-pub(crate) fn make_query_body(default: Option<ExprPtr>, ty: Option<SeqTypeC>, external: bool, body: ExprPtr, prolog: Arc<Prolog>, at: Place) -> ExprPtr {
-    placed(at, QueryBody { default, ty, external, body, _prolog: prolog })
+pub(crate) fn make_query_body(default: Option<ExprPtr>, types: Vec<SeqTypeC>, external: bool, body: ExprPtr, prolog: Arc<Prolog>, at: Place) -> ExprPtr {
+    placed(at, QueryBody { default, types, external, body, _prolog: prolog })
 }

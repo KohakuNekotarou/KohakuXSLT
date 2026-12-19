@@ -33,6 +33,7 @@ use crate::xml::XML_NAMESPACE;
 mod prolog;
 mod query;
 pub use prolog::{LOCAL_NAMESPACE, compile_xquery};
+pub(crate) use prolog::{Externals, Query};
 
 /// An expression compiled against a static context: immutable, so one may be evaluated any number of times, and in
 /// several dynamic contexts at once (it is Send and Sync).

@@ -265,7 +265,7 @@ pub struct DynamicContext {
     reaches: HashMap<u64, Reach>,
     /// The values of an XQuery prolog's global variables computed so far, by prolog and variable (None while one is
     /// being computed): one evaluation's.
-    pub(crate) query_globals: HashMap<(usize, u32), Option<Sequence>>,
+    pub(crate) query_globals: HashMap<(u64, u32), Option<Sequence>>,
     /// What fn:doc and the other functions that read may read (files only, unless the host says otherwise).
     pub resources: Arc<Resources>,
     /// What fn:doc has read (or failed to), by absolute URI: the same URI is the same answer from then on.

@@ -101,6 +101,11 @@ impl FunctionLibrary {
         self.by_name.entry(def.uri.clone()).or_default().entry(def.local.clone()).or_default().push(Arc::new(def));
     }
 
+    /// A function another library has too.
+    pub(crate) fn add_shared(&mut self, def: Arc<FunctionDef>) {
+        self.by_name.entry(def.uri.clone()).or_default().entry(def.local.clone()).or_default().push(def);
+    }
+
     /// Each function of that name replaced by what wrap makes of it.
     pub fn rewrap(&mut self, uri: &str, local: &str, wrap: impl Fn(&Arc<FunctionDef>) -> FunctionDef) {
         if let Some(defs) = self.by_name.get_mut(uri).and_then(|names| names.get_mut(local)) {

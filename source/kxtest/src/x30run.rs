@@ -396,7 +396,13 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                 };
                 let given = |name: &str| has_attribute(&child, name).then(|| trim(&attribute(&child, name)).to_owned());
                 let resource = TextResource { bytes, encoding: given("encoding"), media_type: given("media-type") };
-                Arc::make_mut(&mut env.resources).texts.insert(absolute(trim(&attribute(&child, "uri")), folder), resource);
+                // A query module: known by its target namespace, the URI it is given under.
+                let (uri, resources) = (attribute(&child, "uri"), Arc::make_mut(&mut env.resources));
+                let uri = trim(&uri);
+                if resource.media_type.as_deref() == Some("application/xquery") {
+                    resources.modules.entry(uri.to_owned()).or_default().push(absolute(uri, folder));
+                }
+                resources.texts.insert(absolute(uri, folder), resource);
             }
             "collection" => {
                 let (mut items, mut uris) = (Vec::new(), Vec::new());

@@ -106,9 +106,9 @@ fn has(kind: &str, value: &str, xquery: bool) -> bool {
     match kind {
         "feature" => {
             // xpath-1.0-compatibility: a case that depends on it is evaluated in that mode (compatibility_wanted).
-            matches!(value, "fn-transform-XSLT" | "fn-transform-XSLT30" | "fn-format-integer-CLDR" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation")
+            matches!(value, "fn-transform-XSLT" | "fn-load-xquery-module" | "fn-transform-XSLT30" | "fn-format-integer-CLDR" | "namespace-axis" | "higherOrderFunctions" | "infoset-dtd" | "arbitraryPrecisionDecimal" | "non_empty_sequence_collection" | "non_unicode_codepoint_collation")
                 || (matches!(value, "simple-uca-fallback" | "advanced-uca-fallback") && collations().uca.is_some())
-                || if xquery { matches!(value, "moduleImport" | "serialization" | "fn-load-xquery-module") } else { value == "xpath-1.0-compatibility" }
+                || if xquery { matches!(value, "moduleImport" | "serialization") } else { value == "xpath-1.0-compatibility" }
         }
         "xsd-version" => value == "1.1",
         // A case for XML 1.0's characters or for XML 1.1's is evaluated with them (xml11_wanted); the editions of XML
@@ -166,7 +166,7 @@ fn unsatisfied(dependency: &NodeRef, xquery: bool) -> Option<String> {
 
 // --- Environments ---
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Environment {
     /// Why this processor does not provide it ("" when it does): the case is n/a.
     unusable: String,
@@ -294,7 +294,7 @@ fn evaluate_in_mode(env: &Environment, text: &str, options: &Qt3RunOptions, resu
     dc.limits.time_limit_ms = options.time_limit_ms;
     dc.limits.max_sequence_length = options.max_sequence_length;
     dc.limits.max_bytes = options.max_bytes;
-    let compiled = if mode.xquery { compile_xquery(text, &sc)? } else { compile_xpath(text, &sc)? };
+    let compiled = if mode.xquery { compile_xquery(text, &sc, &dc.resources)? } else { compile_xpath(text, &sc)? };
     evaluate(&compiled, &mut dc)
 }
 
@@ -1022,10 +1022,12 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
             let mut spec = set_spec.clone();
             let mut dependencies = set_dependencies.clone();
             let (mut test, mut result, mut environment) = (None, None, None);
+            let mut modules = Vec::new();
             for child in child_elements(test_case) {
                 match local_name(&child) {
                     "dependency" if attribute(&child, "type") == "spec" => spec = attribute(&child, "value"),
                     "dependency" => dependencies.push(child),
+                    "module" => modules.push((attribute(&child, "uri"), file_uri(&set_folder.join(attribute(&child, "file"))))),
                     "test" => test = Some(child),
                     "result" => result = Some(child),
                     "environment" => environment = Some(child),
@@ -1071,6 +1073,16 @@ pub fn run_qt3(root: &str, out_tsv: &str, options: &Qt3RunOptions) -> u8 {
                         }
                     }
                 };
+                // The library modules the case names are known by their namespaces.
+                if let Some(e) = env.as_mut().filter(|_| !modules.is_empty()) {
+                    let mut with_modules = Environment::clone(e);
+                    let mut resources = Resources::clone(&with_modules.resources);
+                    for (uri, location) in &modules {
+                        resources.modules.entry(uri.clone()).or_default().push(location.clone());
+                    }
+                    with_modules.resources = Arc::new(resources);
+                    *e = Arc::new(with_modules);
+                }
                 if let Some(e) = &env {
                     if !e.unusable.is_empty() {
                         verdict = Some(Verdict::new("n/a", e.unusable.clone()));

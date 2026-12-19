@@ -34,6 +34,9 @@ pub struct Resources {
     pub collections: HashMap<String, Sequence>,
     /// The URIs fn:uri-collection gives, by absolute URI; the default under "".
     pub uri_collections: HashMap<String, Vec<String>>,
+    /// The XQuery library modules the host knows of, by target namespace: the absolute URIs they are read at
+    /// (as text resources). A module import of a namespace not here reads its location hints.
+    pub modules: HashMap<String, Vec<String>>,
     /// Environment variables: (name, value). None by default.
     pub environment: Vec<(String, String)>,
     /// For the encodings other than UTF-8, UTF-16, ISO-8859-1 and US-ASCII (Shift_JIS ...).
@@ -54,6 +57,7 @@ impl Resources {
             texts: HashMap::new(),
             collections: HashMap::new(),
             uri_collections: HashMap::new(),
+            modules: HashMap::new(),
             environment: Vec::new(),
             decoder: None,
         }

@@ -486,6 +486,11 @@ pub fn make_literal(value: Atomic, at: Place) -> ExprPtr {
     placed(at, Literal(vec![Item::Atomic(value)]))
 }
 
+/// A value given before the expression is compiled (an external variable's).
+pub(crate) fn make_value(value: Sequence, at: Place) -> ExprPtr {
+    placed(at, Literal(value))
+}
+
 pub fn make_empty(at: Place) -> ExprPtr {
     placed(at, Empty)
 }
