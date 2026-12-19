@@ -53,3 +53,33 @@ fn the_message_says_why_and_names_the_switch() {
     assert!(text.contains("not guaranteed streamable"), "{text}");
     assert!(text.contains("allow_unstreamable"), "{text}");
 }
+
+/// A stylesheet with the function f:f declared with category and body (its parameter $n as type), never called.
+fn function(category: &str, ty: &str, body: &str) -> String {
+    format!(
+        "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:f='f'><xsl:function name='f:f' streamability='{category}'><xsl:param name='n' as='{ty}'/>{body}</xsl:function><xsl:template name='xsl:initial-template'><xsl:sequence select='1'/></xsl:template></xsl:stylesheet>"
+    )
+}
+
+#[test]
+fn function_bodies_keep_to_their_category() {
+    // absorbing: the streaming parameter read once (su-absorbing-205 reads it twice, through head and tail).
+    assert_eq!(run_xsl(&function("absorbing", "element()*", "<xsl:sequence select='count($n)'/>"), None), "1");
+    assert_eq!(run_xsl(&function("absorbing", "element()*", "<xsl:copy select='head($n)'><xsl:sequence select='count(tail($n))'/></xsl:copy>"), None), "XTSE3430");
+    // shallow-descent: striding, so not grounded.
+    assert_eq!(run_xsl(&function("shallow-descent", "node()", "<xsl:sequence select='$n/*'/>"), None), "1");
+    assert_eq!(run_xsl(&function("shallow-descent", "node()", "<xsl:sequence select='sum($n)'/>"), None), "XTSE3430");
+}
+
+#[test]
+fn an_ascent_call_may_return_streamed_ancestors() {
+    let xsl = format!(
+        "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:f='f'><xsl:mode streamable='yes'/><xsl:function name='f:up' streamability='ascent'><xsl:param name='n' as='node()'/><xsl:sequence select='$n/..'/></xsl:function><xsl:template match='item'><xsl:copy-of select='f:up(.)'/></xsl:template></xsl:stylesheet>"
+    );
+    assert_eq!(run_xsl(&xsl, Some(SOURCE)), "XTSE3430");
+}
+
+#[test]
+fn an_instruction_with_xslt_1_0_behavior_is_not_streamable() {
+    assert_eq!(run_xsl(&streamable("<xsl:value-of select='count(item)' version='1.0'/>"), Some(SOURCE)), "XTSE3430");
+}

@@ -653,16 +653,22 @@ impl An<'_> {
         }
         let _ = pt;
         let cx = Cx { in_sc: true, ..Cx::new(Grounded, 0) };
+        let refs = self.stream_refs;
         let body = self.sequence_constructor(e, &cx);
         self.vars.truncate(mark);
+        // Each reference to a consuming streaming parameter reads the input, so there can be one only (xslt30-test
+        // su-absorbing-205: the specification misses this rule, qtspecs issue 15).
+        if many && self.stream_refs - refs > 1 {
+            return Err(self.refuse(e, what, &Ps::roaming(format!("{}: its streaming parameter is referred to more than once", self.here))));
+        }
         let ps = self.type_adjusted(body, result);
         self.at(e);
         let ok = match category {
             Category::Absorbing => ps.p == Grounded && ps.s != FreeRanging,
             Category::Inspection => ps.p == Grounded && ps.s == Motionless,
-            Category::Filter => matches!(ps.p, Striding | Grounded) && ps.s == Motionless,
-            Category::ShallowDescent => matches!(ps.p, Striding | Grounded) && ps.s != FreeRanging,
-            Category::DeepDescent => matches!(ps.p, Striding | Crawling | Grounded) && ps.s != FreeRanging,
+            Category::Filter => ps.p == Striding && ps.s == Motionless,
+            Category::ShallowDescent => ps.p == Striding && ps.s != FreeRanging,
+            Category::DeepDescent => ps.p == Crawling && ps.s != FreeRanging,
             Category::Ascent => matches!(ps.p, Climbing | Grounded) && ps.s == Motionless,
             Category::Unclassified => true,
         };
@@ -684,7 +690,8 @@ impl An<'_> {
         let what = "an accumulator";
         self.at(e);
         if let Some(text) = self.c.owned(e, "initial-value") {
-            let ps = self.xpath(&text, &Cx::new(Grounded, ANY));
+            // Its focus is the streamed document's root, so a path from it reads the input (accumulator-019s).
+            let ps = self.xpath(&text, &Cx::new(Striding, DOC));
             if ps.p != Grounded || ps.s != Motionless {
                 return Err(self.refuse(e, what, &self.or_reason(ps, "its initial value reads the streamed input")));
             }
@@ -966,6 +973,10 @@ impl An<'_> {
 
     /// An instruction, a literal result element or an extension instruction.
     fn instruction(&mut self, e: u32, cx: &Cx) -> Ps {
+        if self.c.version_1_0(e) {
+            self.at(e);
+            return self.roam("an instruction processed with XSLT 1.0 behavior (section 3.9.1)");
+        }
         let (uri, local) = self.c.name(e);
         if uri != XSLT_NAMESPACE {
             return self.literal_element(e, cx);
@@ -2250,7 +2261,9 @@ impl An<'_> {
                 if ps.s != Motionless {
                     return self.roam("an ascent function's arguments read the streamed input");
                 }
-                if ps.p == Grounded { Ps::grounded(result) } else { Ps::new(Climbing, Motionless, result) }
+                // The general rules make the call grounded, yet the body may return the ancestors it climbs to: the
+                // call is climbing when it is given streamed nodes and may return nodes (xslt30-test su-ascent-903).
+                if ps.p == Grounded && (first.p == Grounded || result & NODE == 0) { Ps::grounded(result) } else { Ps::new(Climbing, Motionless, result) }
             }
         }
     }
