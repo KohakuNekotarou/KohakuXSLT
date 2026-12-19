@@ -12,6 +12,7 @@ use crate::xpath::node_test::{NameMatcher, NameMode};
 use crate::xpath::sequence_types::{SeqTypeC, matches_sequence};
 
 use super::flwor::check_type;
+use super::update::check_compatible;
 
 /// The value of an operand of switch atomized: an atomic value or none (XPTY0004 for more).
 fn switch_value(e: &dyn Expr, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
@@ -99,10 +100,14 @@ struct TryCatch {
 
 impl Expr for TryCatch {
     fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
-        let error = match self.body.evaluate(dc, focus) {
+        // The updates the body adds are kept only if it raises no error and they are compatible with each other
+        // (XQuery Update Facility 3.0 section 7.5); otherwise they are dropped and the error caught.
+        let mark = dc.updates.len();
+        let error = match self.body.evaluate(dc, focus).and_then(|value| check_compatible(&dc.updates[mark..]).map(|()| value)) {
             Ok(value) => return Ok(value),
             Err(e) => e,
         };
+        dc.updates.truncate(mark);
         // Limits, what this processor does not have, and what computing a global variable raised are not caught.
         if error.code.starts_with("KX") || error.from_global {
             return Err(error);

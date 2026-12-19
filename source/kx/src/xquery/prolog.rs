@@ -21,6 +21,7 @@ use crate::xpath::function_item::InlineBody;
 use crate::xpath::functions::CallContext;
 use crate::xpath::sequence_types::{SeqTypeC, coerce_argument};
 use crate::xquery::flwor::check_type;
+use crate::xquery::update::{check_compatible, summary};
 
 /// The namespace of the annotations XQuery itself defines; an unprefixed annotation name is in it (section 4.15).
 pub(crate) const XQUERY_NAMESPACE: &str = "http://www.w3.org/2012/xquery";
@@ -186,13 +187,20 @@ impl Expr for QueryBody {
                 check_type(std::slice::from_ref(item), Some(ty), "the context item")?;
             }
         }
-        let Some(item) = default else {
-            return self.body.evaluate(dc, focus);
+        let value = match default {
+            None => self.body.evaluate(dc, focus)?,
+            Some(item) => {
+                let saved = dc.replace_initial(Some(item.clone()));
+                let value = self.body.evaluate(dc, Focus::of(&item, 1, 1));
+                dc.replace_initial(saved);
+                value?
+            }
         };
-        let saved = dc.replace_initial(Some(item.clone()));
-        let value = self.body.evaluate(dc, Focus::of(&item, 1, 1));
-        dc.replace_initial(saved);
-        value
+        if !dc.updates.is_empty() {
+            check_compatible(&dc.updates)?;
+            return Err(XPathError::new("KXNI0001", format!("applying updates is not implemented yet: {}", summary(&dc.updates))));
+        }
+        Ok(value)
     }
 }
 

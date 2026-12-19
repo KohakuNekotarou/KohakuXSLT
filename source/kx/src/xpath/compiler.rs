@@ -705,7 +705,8 @@ impl<'a> Compiler<'a> {
         let local = named.name.local.as_str();
         let library = self.sc.functions.as_deref().unwrap_or_else(|| core_functions());
         let name = function_item_name(&uri, local, &named.name.prefix);
-        let Some((def, own_name)) = library.find_static(&uri, local, arity) else {
+        // An updating function of the library (fn:put) is XQuery's alone.
+        let Some((def, own_name)) = library.find_static(&uri, local, arity).filter(|(def, _)| self.xquery || !def.updating) else {
             if is_not_built_yet(&uri, local, arity) {
                 return Err(not_yet(&format!("{}:{local}#{arity} is", name.prefix), named));
             }

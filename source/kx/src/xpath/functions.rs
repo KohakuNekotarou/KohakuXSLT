@@ -262,6 +262,7 @@ pub fn core_functions() -> &'static FunctionLibrary {
         super::fn_parse_xml::register_parse_xml_functions(&mut library);
         super::fn_serialize::register_serialize_functions(&mut library);
         super::fn_transform::register_transform_functions(&mut library);
+        crate::xquery::update::register_put(&mut library);
         library
     });
     &LIBRARY

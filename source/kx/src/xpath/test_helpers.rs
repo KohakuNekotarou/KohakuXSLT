@@ -102,6 +102,11 @@ pub(crate) fn run_with(expression: &str, setup: &EvalSetup) -> String {
     described(expression, setup).unwrap_or_else(|e| e.code)
 }
 
+/// The value, or "<code>: <message>" of the error.
+pub(crate) fn run_or_message(expression: &str, setup: &EvalSetup) -> String {
+    described(expression, setup).unwrap_or_else(|e| format!("{}: {}", e.code, e.message))
+}
+
 /// "<code> at <line>:<column>" of the error expression raises, or "no error".
 pub(crate) fn error_at(expression: &str) -> String {
     match described(expression, &EvalSetup::default()) {

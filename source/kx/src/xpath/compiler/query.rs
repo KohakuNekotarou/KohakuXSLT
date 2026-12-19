@@ -13,7 +13,7 @@ use crate::xpath::expr_functions::make_raise;
 use crate::xpath::node_test::resolve_node_test;
 use crate::xpath::sequence_types::{SeqTypeC, resolve_sequence_type};
 use crate::xquery::expressions::{Catch, ERROR_VARIABLES, Part, TypeCase, make_each_typed, make_string_constructor, make_switch, make_try_catch, make_typeswitch};
-use crate::xquery::update::make_invoke_updating;
+use crate::xquery::update::{Where, make_delete, make_insert, make_invoke_updating, make_rename, make_replace};
 use crate::xquery::flwor::{Clause, Flwor, GroupingSpec, OrderSpec, Window, WindowCondition, WindowVars, make_flwor};
 use crate::xml::{NamespaceDecl, XML_NAMESPACE, XMLNS_NAMESPACE};
 use crate::xpath::expr::placed;
@@ -484,17 +484,31 @@ impl Compiler<'_> {
                 return Ok(make_invoke_updating(function, args, at));
             }
             _ => {
+                let mut operands = Vec::with_capacity(2);
                 for operand in &ast.children {
-                    self.compile(operand)?;
+                    operands.push(self.compile(operand)?);
                 }
                 self.updating.get_or_insert(at);
+                let second = (operands.len() > 1).then(|| operands.pop()).flatten();
+                let (first, modes) = (operands.pop().expect("an update expression has an operand"), self.copy_namespaces);
+                return Ok(match (ast.kind, second) {
+                    (AstKind::Insert, Some(target)) => {
+                        let place = match ast.text.as_str() {
+                            "first" => Where::First,
+                            "last" => Where::Last,
+                            "before" => Where::Before,
+                            "after" => Where::After,
+                            _ => Where::Into,
+                        };
+                        make_insert(place, first, target, modes, at)
+                    }
+                    (AstKind::Replace, Some(source)) => make_replace(!ast.text.is_empty(), first, source, modes, at),
+                    (AstKind::Rename, Some(name)) => make_rename(first, NameSpec::Computed(name, self.namespaces.clone()), at),
+                    _ => make_delete(first, at),
+                });
             }
         }
-        let what = match ast.kind {
-            AstKind::CopyModify => "copy ... modify is",
-            AstKind::TransformWith => "transform with is",
-            _ => "an update is",
-        };
+        let what = if ast.kind == AstKind::CopyModify { "copy ... modify is" } else { "transform with is" };
         Ok(make_raise(XPathError::new("KXNI0001", format!("{what} not implemented yet")), at))
     }
 }

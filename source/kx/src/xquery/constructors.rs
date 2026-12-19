@@ -69,7 +69,7 @@ fn single(expr: &dyn Expr, dc: &mut DynamicContext, focus: Focus<'_>, what: &str
 impl NameSpec {
     /// The name: a computed one from a QName, or a lexical QName resolved (unprefixed: in the default element
     /// namespace for an element, no namespace for an attribute) - XQDY0074 when it cannot be.
-    fn name(&self, element: bool, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<OutName, XPathError> {
+    pub(crate) fn name(&self, element: bool, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<OutName, XPathError> {
         let (expr, namespaces) = match self {
             NameSpec::Fixed(name) => return Ok(name.clone()),
             NameSpec::Computed(expr, namespaces) => (expr, namespaces),
@@ -107,7 +107,7 @@ fn lexical_name(text: &str, element: bool, namespaces: &NamespacesPtr) -> Result
 }
 
 /// An element's name: XQDY0096 for one the xmlns or xml prefix or namespace may not be in (section 3.9.3.1).
-fn check_element_name(n: &OutName) -> R {
+pub(crate) fn check_element_name(n: &OutName) -> R {
     if n.prefix == "xmlns" || n.uri == XMLNS_NAMESPACE || ((n.prefix == "xml") != (n.uri == XML_NAMESPACE)) {
         return Err(XPathError::new("XQDY0096", format!("an element cannot be named {}:{} in {}", n.prefix, n.local, n.uri)));
     }
@@ -115,7 +115,7 @@ fn check_element_name(n: &OutName) -> R {
 }
 
 /// An attribute's name: XQDY0044 for xmlns, or one the xml prefix or namespace may not be in (section 3.9.3.2).
-fn check_attribute_name(n: &OutName) -> R {
+pub(crate) fn check_attribute_name(n: &OutName) -> R {
     let xmlns = n.prefix == "xmlns" || n.uri == XMLNS_NAMESPACE || (n.uri.is_empty() && n.local == "xmlns");
     if xmlns || ((n.prefix == "xml") != (n.uri == XML_NAMESPACE)) {
         return Err(XPathError::new("XQDY0044", format!("an attribute cannot be named {}:{} in {}", n.prefix, n.local, n.uri)));
@@ -270,27 +270,8 @@ impl LeafConstructor {
         }
     }
 
-    /// A processing instruction's target: an NCName other than xml (XQDY0041, XQDY0064).
     fn target(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<String, XPathError> {
-        let target = match &self.target {
-            Some(NameSpec::Fixed(name)) => name.local.clone(),
-            Some(NameSpec::Computed(expr, _)) => {
-                let a = single(expr.as_ref(), dc, focus, "the target")?;
-                if !stringish(&a) {
-                    return Err(XPathError::new("XPTY0004", format!("a target is an NCName or a string, not xs:{}", a.ty().local_name())));
-                }
-                let t = a.canonical().trim_matches(is_whitespace).to_owned();
-                if !is_ncname(&t) {
-                    return Err(XPathError::new("XQDY0041", format!("\"{t}\" is not an NCName")));
-                }
-                t
-            }
-            None => String::new(),
-        };
-        if target.eq_ignore_ascii_case("xml") {
-            return Err(XPathError::new("XQDY0064", "a processing instruction's target cannot be xml"));
-        }
-        Ok(target)
+        pi_target(self.target.as_ref(), dc, focus)
     }
 
     fn put(&self, out: &mut dyn Out, (target, text): (String, String)) -> R {
@@ -381,4 +362,27 @@ impl Expr for DocumentConstructor {
         write_content(&self.content, copies(self.rules, self.inherit), dc, focus, &mut tree)?;
         Ok(vec![Item::Node(NodeRef::root(&tree.finish()?))])
     }
+}
+
+/// A processing instruction's target: an NCName other than xml (XQDY0041, XQDY0064).
+pub(crate) fn pi_target(spec: Option<&NameSpec>, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<String, XPathError> {
+    let target = match spec {
+        Some(NameSpec::Fixed(name)) => name.local.clone(),
+        Some(NameSpec::Computed(expr, _)) => {
+            let a = single(expr.as_ref(), dc, focus, "the target")?;
+            if !stringish(&a) {
+                return Err(XPathError::new("XPTY0004", format!("a target is an NCName or a string, not xs:{}", a.ty().local_name())));
+            }
+            let t = a.canonical().trim_matches(is_whitespace).to_owned();
+            if !is_ncname(&t) {
+                return Err(XPathError::new("XQDY0041", format!("\"{t}\" is not an NCName")));
+            }
+            t
+        }
+        None => String::new(),
+    };
+    if target.eq_ignore_ascii_case("xml") {
+        return Err(XPathError::new("XQDY0064", "a processing instruction's target cannot be xml"));
+    }
+    Ok(target)
 }

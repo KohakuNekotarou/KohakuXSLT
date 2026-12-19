@@ -261,6 +261,8 @@ pub struct DynamicContext {
     /// Whether the call about to be made is invoke updating's (XQuery Update Facility 3.0 section 5.5): only that
     /// one may call an updating function item (XUDY0038); call_function takes it.
     pub(crate) invoke_updating: bool,
+    /// The pending update list (XQuery Update Facility 3.0 section 3.1), in the order its primitives were made.
+    pub(crate) updates: Vec<crate::xquery::update::Primitive>,
     /// The seed fn:random-number-generator takes when it is given none, chosen once an evaluation.
     implicit_seed: Option<u64>,
     /// The current dateTime, read from the clock once an evaluation.
@@ -867,6 +869,8 @@ impl DynamicContext {
             self.over = None;
             self.call_depth = 0;
             self.item_calls = 0;
+            self.invoke_updating = false;
+            self.updates.clear();
             self.transform_depth = 0;
             self.query_globals.clear();
             self.implicit_seed = None;
