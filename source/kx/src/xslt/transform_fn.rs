@@ -96,11 +96,14 @@ pub struct TransformFn {
     pub packages: Vec<PackageSource>,
     /// Whether the stylesheets the function loads have xsl:evaluate (CompileOptions::dynamic_evaluation).
     pub dynamic_evaluation: bool,
+    /// Whether the stylesheets the function loads run constructs declared streamable that are not guaranteed
+    /// streamable without streaming (CompileOptions::allow_unstreamable).
+    pub allow_unstreamable: bool,
 }
 
 impl Default for TransformFn {
     fn default() -> Self {
-        Self { packages: Vec::new(), dynamic_evaluation: true }
+        Self { packages: Vec::new(), dynamic_evaluation: true, allow_unstreamable: false }
     }
 }
 
@@ -359,7 +362,7 @@ impl TransformHost for TransformFn {
             Initial::Mode { unnamed, name, select } => Initial::Mode { unnamed, name, select: select.map(|s| homed(s, &caller)).transpose()? },
             other => other,
         };
-        let options_of_it = CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?)?, packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true, limits: dc.limits.clone() };
+        let options_of_it = CompileOptions { base_uri, resources: dc.resources.clone(), static_params: given(named(options, "static-params")?)?, packages: self.packages.clone(), dynamic_evaluation: self.dynamic_evaluation, allow_transform: true, limits: dc.limits.clone(), allow_unstreamable: self.allow_unstreamable };
         let compiled = compile_within(&doc, &options_of_it, Some(&*dc)).map_err(unnamed_place)?;
         let stylesheet_base = compiled.base_uri.clone();
         let mut transformer = Transformer::new(compiled);

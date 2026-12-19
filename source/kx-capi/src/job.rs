@@ -61,6 +61,7 @@ pub struct KxTransformRequest {
     stream_source: c_int,
     output_sink: *const KxOutputSink,
     output_context: *mut c_void,
+    allow_unstreamable: c_int,
 }
 
 /// kx_xpath_request.
@@ -337,6 +338,7 @@ unsafe fn transform_request(r: &KxTransformRequest) -> Result<TransformRequest, 
         }
         request.sink = Some(Arc::new(Sink { table, context: r.output_context }));
     }
+    request.allow_unstreamable = r.allow_unstreamable != 0;
     request.host = host();
     request.collations = collations();
     request.implicit_timezone = kx_win::local_timezone_minutes();

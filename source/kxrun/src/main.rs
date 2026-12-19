@@ -4,7 +4,7 @@
 //!   kxrun wf <file-or-folder>     checks well-formedness (a folder: every .xml .xsl .xslt .xsd under it)
 //!   kxrun xpath [<xml>] <expr>    evaluates an XPath expression (the document its context item, the machine's
 //!                                 timezone its implicit timezone) and prints its value
-//!   kxrun xslt [--assertions] [--stream] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
+//!   kxrun xslt [--assertions] [--stream] [--allow-unstreamable] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<xsl> [<xml>] | --associated <xml>) [-p name=value | -s name=value]...
 //!                                 runs a stylesheet (the document its global context item; each value an
 //!                                 xs:untypedAtomic stylesheet parameter, -s a static one, name a QName as
 //!                                 Q{uri}local or local) and prints the result; with --out, writes the principal
@@ -16,7 +16,9 @@
 //!                                 lets it give the same result (its tree is built otherwise);
 //!                                 --limit-mb stops a run that makes more megabytes than n (without it nothing is
 //!                                 counted), --limit-seconds one that takes longer than n seconds (60 without it):
-//!                                 reading, compiling, running and serializing together
+//!                                 reading, compiling, running and serializing together; --allow-unstreamable
+//!                                 runs a construct declared streamable that is not (XSLT 3.0 chapter 19) with
+//!                                 its document read whole, where without it the stylesheet is refused (XTSE3430)
 //!   kxrun xquery [--limit-mb <n>] [--limit-seconds <n>] <xq> [<xml>] [-p name=value]...
 //!                                 runs an XQuery main module (the document its context item, each value an
 //!                                 xs:untypedAtomic external variable, the limits as xslt's) and prints its value
@@ -51,7 +53,7 @@ fn host() -> Host {
 }
 
 fn usage() -> ExitCode {
-    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--stream] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] <query> [<xml file>] [-p name=value]...");
+    print("usage: kxrun version | copy <in> <out> | wf <file-or-folder> | xpath [<xml file>] <expression> | xslt [--assertions] [--stream] [--allow-unstreamable] [--out <file>] [--package <file>]... [--limit-mb <n>] [--limit-seconds <n>] (<stylesheet> [<xml file>] | --associated <xml file>) [-p name=value | -s name=value]... | xquery [--limit-mb <n>] [--limit-seconds <n>] <query> [<xml file>] [-p name=value]...");
     ExitCode::from(2)
 }
 
@@ -141,6 +143,8 @@ struct XsltOptions {
     assertions: bool,
     /// --stream: the source is read as a stream when the stylesheet lets it.
     stream: bool,
+    /// --allow-unstreamable: a construct declared streamable that is not runs on its document read whole.
+    allow_unstreamable: bool,
     /// --out: the file the principal result is written to, its folder the one secondary results are written under.
     out: Option<PathBuf>,
     /// --package, each: the file of a package xsl:use-package can name.
@@ -161,6 +165,7 @@ fn xslt_options<'a, 'b>(mut rest: &'a [&'b str]) -> Option<(XsltOptions, &'a [&'
         match rest {
             ["--assertions", more @ ..] => (options.assertions, rest) = (true, more),
             ["--stream", more @ ..] => (options.stream, rest) = (true, more),
+            ["--allow-unstreamable", more @ ..] => (options.allow_unstreamable, rest) = (true, more),
             ["--associated", more @ ..] => (options.associated, rest) = (true, more),
             ["--out", file, more @ ..] => (options.out, rest) = (Some(PathBuf::from(*file)), more),
             ["--package", file, more @ ..] => {
@@ -238,6 +243,7 @@ fn transform(stylesheet: Option<&str>, xml_path: Option<&str>, params: Params, s
         request.packages = options.packages.iter().map(|path| path.to_string_lossy().into_owned()).collect();
         request.assertions = options.assertions;
         request.stream_source = options.stream;
+        request.allow_unstreamable = options.allow_unstreamable;
         if let Some(out) = &options.out {
             request.base_output_uri = file_uri(out);
         }
@@ -416,7 +422,9 @@ mod tests {
         let (options, rest) = xslt_options(&["--limit-mb", "256", "--limit-seconds", "10", "a.xsl"]).unwrap();
         assert_eq!((options.limit_mb, options.limit_seconds, rest), (Some(256), Some(10), &["a.xsl"][..]));
         let (options, rest) = xslt_options(&["--assertions", "a.xsl", "b.xml"]).unwrap();
-        assert_eq!((options.limit_mb, options.limit_seconds, options.assertions, rest.len()), (None, None, true, 2));
+        assert_eq!((options.limit_mb, options.limit_seconds, options.assertions, options.allow_unstreamable, rest.len()), (None, None, true, false, 2));
+        let (options, rest) = xslt_options(&["--allow-unstreamable", "--assertions", "a.xsl"]).unwrap();
+        assert_eq!((options.allow_unstreamable, options.assertions, rest.len()), (true, true, 1));
         assert!(xslt_options(&["--limit-mb", "many", "a.xsl"]).is_none());
         assert!(xslt_options(&["--limit-seconds", "-1", "a.xsl"]).is_none());
     }

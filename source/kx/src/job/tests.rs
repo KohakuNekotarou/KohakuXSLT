@@ -641,3 +641,15 @@ fn xquery_from_a_file_imports_beside_it() {
     assert_eq!(ended(&mut Job::start_xquery(request)), r#"<?xml version="1.0" encoding="UTF-8"?>42"#);
     assert_eq!(ended(&mut Job::start_xquery(XQueryRequest::new(QuerySource::File(path(&dir, "none.xq"))))), "KXIO0001");
 }
+
+#[test]
+fn an_unstreamable_construct_runs_whole_only_when_allowed() {
+    // A streamable mode whose rule asks for last() is not streamable (XSLT 3.0 chapter 19): refused (XTSE3430)
+    // unless the request allows running it with the document read whole.
+    let declarations = r#"<xsl:mode streamable="yes"/><xsl:template match="e"><xsl:value-of select="last()"/></xsl:template>"#;
+    let dir = folder("unstreamable", &[("a.xsl", stylesheet(declarations, "<xsl:apply-templates select='d/e'/>").as_bytes()), ("a.xml", b"<d><e/><e/></d>")]);
+    assert_eq!(text(transform(&request(&dir, true))), "XTSE3430");
+    let mut allowed = request(&dir, true);
+    allowed.allow_unstreamable = true;
+    assert_eq!(text(transform(&allowed)), "22");
+}

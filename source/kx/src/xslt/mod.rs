@@ -39,6 +39,8 @@ mod source_document;
 mod stream_merge;
 mod stream_modes;
 mod stream_project;
+mod streamability;
+mod streamability_table;
 mod sort;
 mod static_eval;
 mod strip;
@@ -111,6 +113,8 @@ mod tests_stream_merge;
 mod tests_stream_modes;
 #[cfg(test)]
 mod tests_stream_project;
+#[cfg(test)]
+mod tests_streamability;
 #[cfg(test)]
 mod tests_try_conditional;
 #[cfg(test)]

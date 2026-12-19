@@ -92,6 +92,9 @@ typedef struct kx_transform_request {
                                        whether it was); then a source of any size is held in a little memory */
     const kx_output_sink* output_sink; /* NULL: the results are kept, for kx_job_result and kx_job_secondary */
     void* output_context;           /* given to output_sink's functions */
+    int allow_unstreamable;         /* not 0: a mode, function, accumulator, xsl:source-document and the like
+                                       declared streamable that is not (XSLT 3.0 chapter 19) runs with its
+                                       document read whole; 0: it is refused (XTSE3430) */
 } kx_transform_request;
 
 typedef struct kx_xpath_request {

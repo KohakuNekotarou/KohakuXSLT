@@ -221,7 +221,7 @@ impl Transformer {
         if !self.allow_transform {
             dc.transform_host = None;
         } else if saved_host.is_none() {
-            dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: Vec::new(), dynamic_evaluation: primed.stylesheet.dynamic_evaluation }));
+            dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: Vec::new(), dynamic_evaluation: primed.stylesheet.dynamic_evaluation, allow_unstreamable: false }));
         }
         let result = primed.start(dc, state.clone()).and_then(|principal| dc.late().map(|()| principal));
         dc.transform_host = saved_host;

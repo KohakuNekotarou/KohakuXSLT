@@ -47,11 +47,15 @@ pub struct CompileOptions {
     /// The limits of the compilation, which is one execution scope: its static expressions, its xsl:use-when and
     /// the modules it reads share one deadline and one count of bytes made (the default: Limits::default()).
     pub limits: crate::xpath::Limits,
+    /// Whether a construct the stylesheet declares streamable that is not guaranteed streamable (section 19.10) is
+    /// run without streaming. When it is not (the default) such a construct is XTSE3430, whose message says why it
+    /// cannot stream and names this switch.
+    pub allow_unstreamable: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true, allow_transform: true, limits: crate::xpath::Limits::default() }
+        Self { base_uri: String::new(), resources: Arc::default(), static_params: Vec::new(), packages: Vec::new(), dynamic_evaluation: true, allow_transform: true, limits: crate::xpath::Limits::default(), allow_unstreamable: false }
     }
 }
 
@@ -191,6 +195,9 @@ pub(super) struct Compiler {
     pub(super) static_functions: Arc<FunctionLibrary>,
     /// Whether xsl:evaluate is there (CompileOptions::dynamic_evaluation).
     pub(super) dynamic_evaluation: bool,
+    /// Whether constructs declared streamable that are not guaranteed streamable run without streaming
+    /// (CompileOptions::allow_unstreamable).
+    pub(super) allow_unstreamable: bool,
     /// The sequence constructors being compiled, one inside another (MAX_NESTING).
     pub(super) depth: usize,
     /// By module: the elements [xsl:]use-when leaves out (section 3.13.1), with their content.
@@ -359,6 +366,7 @@ impl Compiler {
             evaluate_library: Arc::default(),
             static_functions: super::functions::static_library(),
             dynamic_evaluation: true,
+            allow_unstreamable: false,
             depth: 0,
             excluded: vec![HashSet::new()],
             module_name: Arc::from(base_uri.as_str()),
@@ -430,8 +438,9 @@ pub(crate) fn compile_within(doc: &Arc<Document>, options: &CompileOptions, oute
     if !options.dynamic_evaluation {
         c.disable_evaluate();
     }
+    c.allow_unstreamable = options.allow_unstreamable;
     if options.allow_transform {
-        c.static_dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: options.packages.clone(), dynamic_evaluation: options.dynamic_evaluation }));
+        c.static_dc.transform_host = Some(Arc::new(super::transform_fn::TransformFn { packages: options.packages.clone(), dynamic_evaluation: options.dynamic_evaluation, allow_unstreamable: options.allow_unstreamable }));
     }
     let Some(root) = child_nodes(doc, 0).into_iter().find(|&n| doc.kind_of(n) == NodeKind::Element) else {
         return Err(static_error("XTSE0010", "the stylesheet document has no element"));
@@ -841,6 +850,10 @@ impl Compiler {
         let is_initial = |n: &QNameValue| n.uri == XSLT_NAMESPACE && n.local == "initial-template";
         let private_initial_template = self.template_names.iter().any(|(n, _)| is_initial(n)) && !template_names.iter().any(|(n, _)| is_initial(n));
         self.modes(default_mode)?;
+        if !self.allow_unstreamable {
+            super::streamability::check(self, decls)?;
+            self.enter(0);
+        }
         if self.instance == 0 {
             for c in self.components.iter().filter(|c| c.accepted && c.visibility.exported()) {
                 match c.kind {

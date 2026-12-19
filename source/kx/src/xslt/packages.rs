@@ -401,6 +401,7 @@ impl Compiler {
         if !self.dynamic_evaluation {
             used.disable_evaluate();
         }
+        used.allow_unstreamable = self.allow_unstreamable;
         used.static_dc.transform_host = self.static_dc.transform_host.clone();
         used.static_dc.within(&self.static_dc);
         used.explicit = true;

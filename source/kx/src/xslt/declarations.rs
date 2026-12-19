@@ -66,7 +66,7 @@ const MODE_PROPERTIES: &[&str] =
 
 /// Of the xsl:mode declarations of mode, the value of attribute attr with the highest import precedence (section
 /// 6.6.1): XTSE0545 for two values there.
-fn effective<'d>(decls: &'d [ModeDecl], mode: usize, attr: &str) -> Result<Option<&'d str>, XPathError> {
+pub(super) fn effective<'d>(decls: &'d [ModeDecl], mode: usize, attr: &str) -> Result<Option<&'d str>, XPathError> {
     let mut best: Option<(u32, &str)> = None;
     let mut conflict = false;
     for d in decls.iter().filter(|d| d.mode == mode) {
