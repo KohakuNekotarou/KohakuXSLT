@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use kxtest::qt3run::{Qt3RunOptions, compare_qt3, run_qt3};
 
-const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv> [--lang xquery]\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] [--claim streaming] | x30compare <before.tsv> <after.tsv>";
+const USAGE: &str = "usage: kxtest census <suite root> | qt3parse <qt3tests root> <out.tsv> [--lang xquery]\n       | qt3run <qt3tests root> <out.tsv> [--prefix p] [--set s] [--case c] [--lang xquery] | qt3compare <before.tsv> <after.tsv>\n       | normtest <TestNorm.pl> | x30run <xslt30-test root> <out.tsv> [--set s] [--case c] [--claim none] | x30compare <before.tsv> <after.tsv>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -35,12 +35,12 @@ fn main() -> ExitCode {
         [_, "qt3compare", before, after] => ExitCode::from(compare_qt3(before, after)),
         [_, "normtest", path] => ExitCode::from(kxtest::normtest::run_normtest(path)),
         [_, "x30run", root, out, rest @ ..] => {
-            let mut options = kxtest::x30run::X30RunOptions::default();
+            let mut options = kxtest::x30run::X30RunOptions { claim_streaming: true, ..Default::default() };
             for pair in rest.chunks(2) {
                 match pair {
                     ["--set", s] => options.set = (*s).to_owned(),
                     ["--case", c] => options.test_case = (*c).to_owned(),
-                    ["--claim", "streaming"] => options.claim_streaming = true,
+                    ["--claim", claim] => options.claim_streaming = *claim != "none",
                     _ => {}
                 }
             }

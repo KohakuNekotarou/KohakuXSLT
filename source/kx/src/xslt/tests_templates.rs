@@ -31,6 +31,12 @@ fn patterns_match() {
     assert_eq!(t("p:*"), "<out>[p:q]</out>");
     assert_eq!(t(".[. instance of element(chapter)]"), "<out>[chapter]</out>");
     assert_eq!(run("<xsl:template match='/'><out><xsl:apply-templates select='//@x'/></out></xsl:template><xsl:template match='@x'>@<xsl:value-of select='.'/></xsl:template>"), "<out>@1</out>");
+    // A predicate on an attribute step that does not read the position: the attribute is the context of its test.
+    let a = |pattern: &str| run(&format!("<xsl:template match='/'><out><xsl:apply-templates select='//@x'/></out></xsl:template><xsl:template match=\"{pattern}\">@<xsl:value-of select='.'/></xsl:template><xsl:template match='@*' priority='-9'/>"));
+    assert_eq!(a("@*[true()]"), "<out>@1</out>");
+    assert_eq!(a("@x[. = 1]"), "<out>@1</out>");
+    assert_eq!(a("para/@*[starts-with(name(), 'x')][namespace-uri() = '']"), "<out>@1</out>");
+    assert_eq!(a("@x[. = 2]"), "<out/>");
     assert_eq!(run("<xsl:template match='/'>root</xsl:template>"), "root");
     assert_eq!(run("<xsl:template match='para['>x</xsl:template>"), "XTSE0340");
 }

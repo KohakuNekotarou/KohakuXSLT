@@ -511,7 +511,7 @@ pub(super) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("supports-serialization", "yes"),
     ("supports-backwards-compatibility", "yes"),
     ("supports-namespace-axis", "yes"),
-    ("supports-streaming", "no"),
+    ("supports-streaming", "yes"),
     ("supports-dynamic-evaluation", "yes"),
     ("supports-higher-order-functions", "yes"),
     ("xpath-version", "3.1"),

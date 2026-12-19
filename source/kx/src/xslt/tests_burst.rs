@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::source_document::BURSTS;
-use super::test_helpers::{XSL, run_xsl_dc};
+use super::test_helpers::{XSL, run_stream_dc};
 use crate::xml::{EntityResolver, Fetched};
 
 /// Documents by URI, read through a resolver (as files are).
@@ -28,7 +28,7 @@ fn run(declarations: &str, body: &str, doc: &str) -> (String, usize) {
         "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:err='http://www.w3.org/2005/xqt-errors' xmlns:p='urn:p' exclude-result-prefixes='err p'>{declarations}<xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"
     );
     let before = BURSTS.with(|n| n.get());
-    let out = run_xsl_dc(&xsl, None, |dc| {
+    let out = run_stream_dc(&xsl, None, |dc| {
         let mut resources = crate::xpath::resources::Resources::none();
         resources.resolver = Some(Arc::new(Served(HashMap::from([(D.to_owned(), doc.to_owned())]))));
         dc.resources = Arc::new(resources);

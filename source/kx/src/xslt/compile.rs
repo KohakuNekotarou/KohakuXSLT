@@ -893,6 +893,7 @@ impl Compiler {
             }
             self.build.sets[self.set_places[set]] = Some(attribute_set);
         }
+        self.set_cycle()?;
         let keys = self.keys()?;
         self.build.keys.extend(keys);
         self.build.accumulators.extend(self.accumulator_names.iter().filter_map(|&(_, i)| accumulators.get_mut(i).and_then(Option::take)));

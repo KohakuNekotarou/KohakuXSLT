@@ -202,7 +202,7 @@ fn a_later_version_or_another_processor_is_foxt0001() {
     let xsl_ = "QName('http://www.w3.org/1999/XSL/Transform', ";
     assert_eq!(with(&format!(", 'requested-properties': map{{{xsl_}'is-schema-aware'): true()}}")), "FOXT0001");
     assert_eq!(with(&format!(", 'requested-properties': map{{{xsl_}'is-schema-aware'): false(), {xsl_}'xpath-version'): '3.1', {xsl_}'vendor'): 'Kohaku', {xsl_}'version'): '9'}}")), "<out>2</out>");
-    assert_eq!(with(&format!(", 'requested-properties': map{{{xsl_}'supports-streaming'): 'yes'}}")), "FOXT0001");
+    assert_eq!(with(&format!(", 'requested-properties': map{{{xsl_}'supports-streaming'): 'yes'}}")), "<out>2</out>");
     assert_eq!(with(&format!(", 'requested-properties': map{{{xsl_}'product-name'): 'Another'}}")), "FOXT0001");
     assert_eq!(with(", 'requested-properties': map{'vendor': 'Kohaku'}"), "FOXT0002");
     // The version the stylesheet declares is the one requested when xslt-version is not there.

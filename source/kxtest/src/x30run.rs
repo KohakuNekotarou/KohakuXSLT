@@ -66,13 +66,16 @@ pub struct X30RunOptions {
     pub set: String,
     /// Only the test case of this name ("" for all).
     pub test_case: String,
-    /// Claim the streaming feature (--claim streaming): the cases that depend on it run (their streamed inputs
-    /// read whole until the processor streams), and the ones that want a processor without it do not.
+    /// Claim the streaming feature (kxtest claims it unless given --claim none): the cases that depend on it run,
+    /// their sources streamed when the stylesheet lets it and constructs declared streamable that are not refused
+    /// (XTSE3430), and the ones that want a processor without it do not.
     pub claim_streaming: bool,
 }
 
 /// What X30RunOptions::claim_streaming says, for has().
 static CLAIM_STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many cases read their source as a stream.
+static STREAMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // --- Dependencies ---
 
@@ -181,6 +184,8 @@ struct Environment {
     failed: String,
     /// The source with role ".": the global context item.
     context: Option<Item>,
+    /// Its file, when the source is to be streamed (streaming="true"): read as a stream when the stylesheet lets it.
+    streamed: Option<PathBuf>,
     /// Sources with role "$name" and params: stylesheet parameters.
     params: Vec<(QNameValue, Sequence)>,
     /// Params with static="yes": the static parameters, given when the stylesheet is compiled.
@@ -313,6 +318,9 @@ fn build_environment(element: &NodeRef, folder: &Path, last: &mut LastDocument) 
                 }
                 let doc = if has_attribute(&child, "file") {
                     let path = folder.join(attribute(&child, "file"));
+                    if role == "." && trim(&attribute(&child, "streaming")) == "true" && !has_attribute(&child, "select") {
+                        env.streamed = Some(path.clone());
+                    }
                     match last {
                         Some((p, d)) if *p == path => Ok(d.clone()),
                         _ => load_source(&path.to_string_lossy()).inspect(|d| *last = Some((path.clone(), d.clone()))),
@@ -688,23 +696,90 @@ fn run_case(env: &Environment, test: &Test, stylesheet: Option<&Path>) -> Outcom
             Err(e) => return fail(e),
         }
     }
-    let mut dc = DynamicContext::default();
-    if test.xml11 {
-        dc.xml_version = kx::core::xmlchars::XmlVersion::V1_1;
+    if CLAIM_STREAMING.load(Ordering::Relaxed)
+        && let Some(path) = &env.streamed
+        && transformer.can_stream_source()
+    {
+        let path = path.clone();
+        transformer.global_context_item = None;
+        transformer.stream_source = Some(kx::xslt::StreamedSource {
+            uri: file_uri(&path),
+            open: Arc::new(move || std::fs::File::open(&path).map(|f| Box::new(f) as Box<dyn std::io::Read + Send>).map_err(|e| e.to_string())),
+        });
+        STREAMED.fetch_add(1, Ordering::Relaxed);
     }
-    dc.resources = env.resources.clone();
-    // fn:transform may name the packages the case has (package-name).
-    dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_unstreamable: !CLAIM_STREAMING.load(Ordering::Relaxed) }));
-    dc.collations = collations();
-    dc.limits.time_limit_ms = test.time_limit_ms;
-    dc.limits.max_bytes = CASE_MAX_BYTES;
-    match transformer.run(&mut dc) {
+    let new_dc = || {
+        let mut dc = DynamicContext::default();
+        if test.xml11 {
+            dc.xml_version = kx::core::xmlchars::XmlVersion::V1_1;
+        }
+        dc.resources = env.resources.clone();
+        // fn:transform may name the packages the case has (package-name).
+        dc.transform_host = Some(Arc::new(kx::xslt::TransformFn { packages: env.packages.iter().chain(&test.packages).cloned().collect(), dynamic_evaluation: test.dynamic_evaluation, allow_unstreamable: !CLAIM_STREAMING.load(Ordering::Relaxed) }));
+        dc.collations = collations();
+        dc.limits.time_limit_ms = test.time_limit_ms;
+        dc.limits.max_bytes = CASE_MAX_BYTES;
+        dc
+    };
+    let mut dc = new_dc();
+    let outcome = match transformer.run(&mut dc) {
         Ok(results) => {
             let serialized = Some(transformer.serialize(&results, &mut dc));
             let secondary = results.secondary.iter().map(|s| Secondary { uri: s.uri.clone(), items: s.items.clone(), serialized: transformer.serialize_secondary(s, &mut dc) }).collect();
             Outcome { error: None, principal: results.principal, serialized, messages: results.messages, warnings: results.warnings, result_var: test.result_var.clone(), base_output_uri: test.base_output_uri.clone(), secondary }
         }
         Err(e) => fail(e),
+    };
+    if std::env::var_os("KX_FLOW_CHECK").is_some() {
+        flow_check(&transformer, &new_dc);
+    }
+    outcome
+}
+
+/// Local check (KX_FLOW_CHECK): the results written as they are made (ResultSink) are the results kept and
+/// serialized, by URI; differences on the standard error. A case whose kept results differ between two runs is not
+/// compared.
+fn flow_check(transformer: &Transformer, new_dc: &dyn Fn() -> DynamicContext) {
+    type Texts = std::collections::BTreeMap<String, String>;
+    struct Sink(Arc<Mutex<Texts>>);
+    struct Writer(Arc<Mutex<Texts>>, String);
+    impl kx::xslt::ResultSink for Sink {
+        fn open(&self, uri: &str, _: &kx::serialize::SerializationParams) -> Result<Box<dyn kx::xslt::ResultWriter>, XPathError> {
+            self.0.lock().unwrap().insert(uri.to_owned(), String::new());
+            Ok(Box::new(Writer(self.0.clone(), uri.to_owned())))
+        }
+    }
+    impl kx::xslt::ResultWriter for Writer {
+        fn write(&mut self, text: &str) -> Result<(), XPathError> {
+            self.0.lock().unwrap().get_mut(&self.1).unwrap().push_str(text);
+            Ok(())
+        }
+    }
+    let kept = |t: &Transformer| -> Result<Texts, String> {
+        let mut dc = new_dc();
+        let r = t.run(&mut dc).map_err(|e| e.code)?;
+        let mut texts = Texts::new();
+        if !r.written.contains(&t.base_output_uri) {
+            texts.insert(t.base_output_uri.clone(), t.serialize(&r, &mut dc).map_err(|e| e.code)?);
+        }
+        for s in &r.secondary {
+            texts.insert(s.uri.clone(), t.serialize_secondary(s, &mut dc).map_err(|e| e.code)?);
+        }
+        Ok(texts)
+    };
+    let (first, second) = (kept(transformer), kept(transformer));
+    if first != second {
+        return;
+    }
+    let texts = Arc::new(Mutex::new(Texts::new()));
+    let mut flowing = transformer.clone();
+    flowing.sink = Some(Arc::new(Sink(texts.clone())));
+    let flowed = kept(&flowing).map(|mut k| {
+        k.extend(texts.lock().unwrap().clone());
+        k
+    });
+    if flowed != first {
+        eprintln!("FLOWDIFF\t{}\tkept {:?}\tflowed {:?}", transformer.base_output_uri, first, flowed);
     }
 }
 
@@ -728,10 +803,11 @@ struct Judge<'a> {
 }
 
 impl Judge<'_> {
-    /// The raw result as the variable output/@result-var names, if it names one.
+    /// The raw result as the variable output/@result-var names, or as $result.
     fn result_variable(&self) -> Vec<(&str, Sequence)> {
+        // $result without a declared name (on-empty-115b), as in the assertions of QT3.
         let name = trim(&self.outcome.result_var);
-        if name.is_empty() { Vec::new() } else { vec![(name, self.outcome.principal.clone())] }
+        vec![(if name.is_empty() { "result" } else { name }, self.outcome.principal.clone())]
     }
 
     fn note(&mut self, expected: &str) -> Tri {
@@ -1170,6 +1246,7 @@ pub fn run_x30(root: &str, out_tsv: &str, options: &X30RunOptions) -> u8 {
     for (ms, case) in slowest.iter().take(SLOWEST_SHOWN) {
         print(&format!("  {ms} ms\t{case}"));
     }
+    print(&format!("streamed sources\t{}", STREAMED.load(Ordering::Relaxed)));
     print(&format!("time\t{:.1} s", started.elapsed().as_secs_f64()));
     0
 }

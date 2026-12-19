@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::stream_merge::MERGES;
-use super::test_helpers::{XSL, run_xsl_dc};
+use super::test_helpers::{XSL, run_stream_dc};
 use crate::xml::{EntityResolver, Fetched};
 
 /// Documents by URI, read through a resolver (as files are).
@@ -34,7 +34,7 @@ fn run(body: &str, resolver: bool) -> (String, usize) {
         "<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:err='http://www.w3.org/2005/xqt-errors' exclude-result-prefixes='err'><xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>"
     );
     let before = MERGES.with(|n| n.get());
-    let out = run_xsl_dc(&xsl, None, |dc| {
+    let out = run_stream_dc(&xsl, None, |dc| {
         if resolver {
             let mut resources = crate::xpath::resources::Resources::none();
             resources.resolver = Some(Arc::new(Served(HashMap::from([(A.to_owned(), LOG_A.to_owned()), (B.to_owned(), LOG_B.to_owned()), (C.to_owned(), LOG_C.to_owned())]))));
@@ -110,7 +110,7 @@ fn nested_selections_come_in_document_order() {
         merge(&format!("<xsl:merge-source for-each-source=\"'{doc_a}'\" select='//x' streamable='yes'>{KEY}</xsl:merge-source>"), "<xsl:value-of select='@t, count(.//x), count(../*)'/>;")
     );
     let before = MERGES.with(|n| n.get());
-    let out = run_xsl_dc(&xsl, None, |dc| {
+    let out = run_stream_dc(&xsl, None, |dc| {
         let mut resources = crate::xpath::resources::Resources::none();
         resources.resolver = Some(Arc::new(Served(HashMap::from([(doc_a.to_owned(), doc.to_owned())]))));
         dc.resources = Arc::new(resources);

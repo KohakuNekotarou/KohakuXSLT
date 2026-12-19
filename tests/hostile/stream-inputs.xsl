@@ -57,7 +57,7 @@
     <xsl:result-document href="stream-fork-many.xsl" method="text">
       <xsl:text>&lt;xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">&lt;xsl:mode streamable="yes"/>&lt;xsl:template match="/">&lt;r>&lt;xsl:fork></xsl:text>
       <xsl:for-each select="0 to 999">
-        <xsl:value-of select="'&lt;xsl:sequence select=&quot;count(doc/item[v = ' || . || '])&quot;/>'"/>
+        <xsl:value-of select="'&lt;xsl:sequence select=&quot;count(doc/item[@k = ' || . || '])&quot;/>'"/>
       </xsl:for-each>
       <xsl:text>&lt;/xsl:fork>&lt;/r>&lt;/xsl:template>&lt;/xsl:stylesheet></xsl:text>
     </xsl:result-document>

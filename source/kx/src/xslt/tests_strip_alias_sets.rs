@@ -166,10 +166,11 @@ fn attribute_sets() {
     assert_eq!(attributes_of(s, "<xsl:element name='e' use-attribute-sets='s 1x'/>", None), "XTSE0710");
     assert_eq!(attributes_of("<xsl:attribute-set name='s' use-attribute-sets='t'/>", "<e/>", None), "XTSE0710");
     assert_eq!(attributes_of("<xsl:attribute-set name='s'><xsl:text>x</xsl:text></xsl:attribute-set>", "<e/>", None), "XTSE0010");
-    // Section 9.11: a set evaluated in the course of its own evaluation is XTDE0640 - when it is used.
+    // Section 10.2.3: a set dependent on itself through use-attribute-sets is XTSE0720, used or not.
     let cycle = "<xsl:attribute-set name='s' use-attribute-sets='t'/><xsl:attribute-set name='t' use-attribute-sets='s'/>";
-    assert_eq!(attributes_of(cycle, "<e/>", None), "");
-    assert_eq!(attributes_of(cycle, "<e xsl:use-attribute-sets='s'/>", None), "XTDE0640");
+    assert_eq!(attributes_of(cycle, "<e/>", None), "XTSE0720");
+    assert_eq!(attributes_of("<xsl:attribute-set name='s' use-attribute-sets='s'/>", "<e/>", None), "XTSE0720");
+    // Section 9.11: a set evaluated in the course of its own evaluation in another way is XTDE0640 - when it is used.
     let through_a_template = "<xsl:attribute-set name='s'><xsl:attribute name='a'><xsl:call-template name='t'/></xsl:attribute></xsl:attribute-set><xsl:template name='t'><e xsl:use-attribute-sets='s'/></xsl:template>";
     assert_eq!(attributes_of(through_a_template, "<e xsl:use-attribute-sets='s'/>", None), "XTDE0640");
 }

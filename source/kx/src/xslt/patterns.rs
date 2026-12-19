@@ -460,9 +460,14 @@ fn path(parts: Vec<&mut Ast>, text: &str, sc: &StaticContext, vars: &[VarRef]) -
                 let on_self = has_predicates && (tests || document_self);
                 let filter = if has_predicates && !on_self { Some(expr(part, sc, vars)?) } else { None };
                 let self_filter = if on_self || (has_predicates && first) {
+                    // On the self axis a name test selects elements only, so an attribute or namespace step's
+                    // filter tests node() there: the step's test is matched before the filter.
                     let axis = std::mem::replace(&mut part.axis, Axis::SelfAxis);
+                    let kept = (principal != NodeKind::Element)
+                        .then(|| part.test.replace(Box::new(NodeTest { kind: NodeTestKind::AnyKind, ..Default::default() })));
                     let f = expr(part, sc, vars);
                     part.axis = axis;
+                    if let Some(test) = kept { part.test = test; }
                     Some(f?)
                 } else {
                     None

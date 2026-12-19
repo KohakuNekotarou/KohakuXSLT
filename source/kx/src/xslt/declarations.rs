@@ -297,6 +297,29 @@ impl Compiler {
         Ok(sets)
     }
 
+    /// XTSE0720 when an attribute set of this package is dependent on itself through use-attribute-sets (section
+    /// 10.2.3): an error even if the set is never used or an override breaks the cycle, so every declaration counts.
+    /// The package's own sets only: a cycle an xsl:override makes through a used package's sets is found when it
+    /// runs (XTDE0640, xslt30-test override-as-003).
+    pub(super) fn set_cycle(&self) -> Result<(), XPathError> {
+        let sets = &self.build.sets;
+        let uses = |s: usize| {
+            sets[s].iter().flat_map(|set| &set.parts).flat_map(|part| part.uses.iter().copied()).filter(|u| self.set_places.contains(u))
+        };
+        for (set, &start) in self.set_places.iter().enumerate() {
+            let (mut seen, mut todo) = (vec![false; sets.len()], uses(start).collect::<Vec<_>>());
+            while let Some(s) = todo.pop() {
+                if s == start {
+                    return Err(static_error("XTSE0720", format!("the attribute set {} is dependent on itself", self.set_names[set].local)));
+                }
+                if !std::mem::replace(&mut seen[s], true) {
+                    todo.extend(uses(s));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The attribute sets, each one's declarations the lower import precedence first, then in declaration order.
     pub(super) fn attribute_sets(&mut self) -> Vec<AttributeSet> {
         std::mem::take(&mut self.set_parts)

@@ -554,6 +554,12 @@ impl An<'_> {
         }
     }
 
+    /// A static error of section 19's own (not XTSE3430) at element e.
+    fn static_error(&self, e: u32, code: &str, text: &str) -> XPathError {
+        let (module, line) = self.c.place_of(e);
+        static_error(code, text).in_module(&module, line)
+    }
+
     fn refuse(&self, e: u32, what: &str, ps: &Ps) -> XPathError {
         let why = ps.why.as_deref().map_or_else(|| format!("it is {} and {}", posture_name(ps.p), sweep_name(ps.s)), str::to_owned);
         let (module, line) = self.c.place_of(e);
@@ -626,7 +632,7 @@ impl An<'_> {
         self.at(e);
         let what = "a stylesheet function with a streamability category";
         let Some(&first) = params.first() else {
-            return Err(self.refuse(e, what, &Ps::roaming(format!("{}: a function with a streamability category needs a parameter", self.here))));
+            return Err(self.static_error(e, "XTSE3155", &format!("{}: a function with no parameter has no streamability category", self.here)));
         };
         let (pt, many) = types[0];
         let single = !many;
@@ -722,7 +728,7 @@ impl An<'_> {
         self.at(e);
         let what = "an attribute set";
         if let Err(why) = self.sets_streamable(e, "use-attribute-sets") {
-            return Err(self.refuse(e, what, &Ps::roaming(why)));
+            return Err(self.static_error(e, "XTSE0730", &format!("a streamable attribute set uses one that is not: {why}")));
         }
         for a in self.xsl_children(e, "attribute") {
             let cx = Cx { in_sc: true, ..Cx::new(Striding, ELEM) };
@@ -851,6 +857,17 @@ impl An<'_> {
                 }
                 K::Postfix if b.children.first().is_some_and(|c| c.kind == K::ContextItem) => {
                     t |= ANY;
+                    for pred in b.children.iter().skip(1) {
+                        if let Err(why) = self.pattern_predicate(pred, ANY)
+                            && result.is_ok()
+                        {
+                            result = Err(why);
+                        }
+                    }
+                }
+                // A parenthesized pattern with predicates, as (* except xsl:*)[@xsl:use-when].
+                K::Postfix if b.children.first().is_some_and(|c| matches!(c.kind, K::Union | K::IntersectExcept | K::Path | K::Step)) => {
+                    branches.push(&b.children[0]);
                     for pred in b.children.iter().skip(1) {
                         if let Err(why) = self.pattern_predicate(pred, ANY)
                             && result.is_ok()

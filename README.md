@@ -7,10 +7,13 @@ plug-ins that use it are C++, as the InDesign SDK requires; they call the proces
 interface.
 
 Targets: XSLT 3.0, XPath 3.1, XDM 3.1, Functions and Operators 3.1, Serialization 3.1 - the basic
-XSLT processor with the serialization, XPath 3.1 and higher-order functions features - and XQuery 3.1:
-minimal conformance with the module, serialization and higher-order function features, on the same
-XPath engine (`kxrun xquery`, `kx::job::xquery`, `kx_xquery_start`). Planned later: streaming, schema
-awareness and the XQuery Update Facility. Not planned: XQuery Full Text and static typing.
+XSLT processor with the serialization, XPath 3.1, higher-order functions and streaming features - and
+XQuery 3.1: minimal conformance with the module, serialization and higher-order function features, on the
+same XPath engine (`kxrun xquery`, `kx::job::xquery`, `kx_xquery_start`). A streamable construct reads its
+source as it goes (`kxrun xslt --stream`, the C interface's stream source); one the rules of section 19
+find not streamable is a static error, unless the caller allows it to run on the whole tree
+(`--allow-unstreamable`). Planned later: schema awareness and the XQuery Update Facility. Not planned:
+XQuery Full Text and static typing.
 
 ## Layout
 

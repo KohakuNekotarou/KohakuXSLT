@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::source_document::{EACHES, FOLDS, FORKS, PROJECTIONS};
-use super::test_helpers::{XSL, run_xsl_dc};
+use super::test_helpers::{XSL, run_stream_dc};
 use crate::xml::{EntityResolver, Fetched};
 
 /// Documents by URI, read through a resolver (as files are).
@@ -40,7 +40,7 @@ enum Read {
 fn run(declarations: &str, body: &str, doc: &str) -> (String, usize, usize, usize) {
     let xsl = format!("<xsl:stylesheet version='3.0' xmlns:xsl='{XSL}' xmlns:p='urn:p' exclude-result-prefixes='p'>{declarations}<xsl:template name='xsl:initial-template'>{body}</xsl:template></xsl:stylesheet>");
     let before = (PROJECTIONS.with(|n| n.get()), FOLDS.with(|n| n.get()), EACHES.with(|n| n.get()) + 100 * FORKS.with(|n| n.get()));
-    let out = run_xsl_dc(&xsl, None, |dc| {
+    let out = run_stream_dc(&xsl, None, |dc| {
         let mut resources = crate::xpath::resources::Resources::none();
         resources.resolver = Some(Arc::new(Served(HashMap::from([(D.to_owned(), doc.to_owned())]))));
         dc.resources = Arc::new(resources);

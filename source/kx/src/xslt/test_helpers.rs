@@ -110,6 +110,12 @@ pub(crate) fn run_xsl_dc(xsl: &str, source: Option<&str>, setup: impl FnOnce(&mu
     run_full_in(xsl, source, &CompileOptions::default(), |_| {}, |_| {}, false, setup)
 }
 
+/// run_xsl_dc for the tests of how a stream is read: what section 19 does not find streamable runs too
+/// (CompileOptions::allow_unstreamable), read whole or as a stream as the processor can.
+pub(crate) fn run_stream_dc(xsl: &str, source: Option<&str>, setup: impl FnOnce(&mut DynamicContext)) -> String {
+    run_full_in(xsl, source, &CompileOptions { allow_unstreamable: true, ..CompileOptions::default() }, |_| {}, |_| {}, false, setup)
+}
+
 fn run_full(xsl: &str, source: Option<&str>, options: &CompileOptions, configure: impl FnOnce(&mut Transformer), seen: impl FnOnce(&super::Results), serialized: bool) -> String {
     run_full_in(xsl, source, options, configure, seen, serialized, |_| {})
 }
