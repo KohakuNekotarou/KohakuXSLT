@@ -98,8 +98,8 @@ fn other_shapes_are_read_whole() {
     }
     assert!(!both("", "", "<xsl:for-each select='copy-of(//item)'><xsl:sort select='@id' order='descending'/><xsl:value-of select='@id'/></xsl:for-each>", DOC).1);
     assert!(!both("", "", &format!("{}<x/>", each("copy-of(//item)")), DOC).1);
-    // Accumulators applicable.
-    let accumulator = "<xsl:accumulator name='c' initial-value='0' streamable='yes'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator>";
+    // An accumulator that does not stream applicable.
+    let accumulator = "<xsl:accumulator name='c' initial-value='0'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator>";
     assert!(!both(accumulator, "use-accumulators='c'", &each("copy-of(//item)"), DOC).1);
 }
 
@@ -121,4 +121,11 @@ fn a_bad_document_is_fodc0002() {
     assert_eq!(run("", &caught, "<doc><item id='a'/><item id='b'></doc>"), ("FODC0002".to_owned(), 1));
     let missing = caught.replace(D, "http://example.com/none.xml");
     assert_eq!(run("", &missing, DOC).0, "FODC0002");
+}
+
+#[test]
+fn bursts_give_the_accumulators_their_values() {
+    let accumulators = "<xsl:accumulator name='n' initial-value='0' streamable='yes'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator>";
+    let body = "<xsl:for-each select='copy-of(//sec)'><xsl:value-of select='accumulator-before(\"n\"), accumulator-after(\"n\"), item ! accumulator-before(\"n\")'/>;</xsl:for-each>";
+    assert_eq!(both(accumulators, "use-accumulators='n'", body, DOC), ("0 2 1 2;2 3 3;".to_owned(), true));
 }

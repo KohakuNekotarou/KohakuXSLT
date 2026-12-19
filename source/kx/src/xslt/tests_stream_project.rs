@@ -51,8 +51,13 @@ fn run(declarations: &str, body: &str, doc: &str) -> (String, usize, usize, usiz
 /// content inside xsl:source-document href=D, streamed and not: the output, which must be the same both ways, and
 /// how the streamed one read the document.
 fn read_with(declarations: &str, content: &str, doc: &str) -> (String, Read) {
-    let (streamed, projections, folds, eaches) = run(declarations, &format!("<xsl:source-document href='{D}' streamable='yes'>{content}</xsl:source-document>"), doc);
-    let (whole, none, nothing, nil) = run(declarations, &format!("<xsl:source-document href='{D}'>{content}</xsl:source-document>"), doc);
+    read_using(declarations, "", content, doc)
+}
+
+/// As read_with, the xsl:source-document given attributes too.
+fn read_using(declarations: &str, attributes: &str, content: &str, doc: &str) -> (String, Read) {
+    let (streamed, projections, folds, eaches) = run(declarations, &format!("<xsl:source-document href='{D}' streamable='yes' {attributes}>{content}</xsl:source-document>"), doc);
+    let (whole, none, nothing, nil) = run(declarations, &format!("<xsl:source-document href='{D}' {attributes}>{content}</xsl:source-document>"), doc);
     assert_eq!((none, nothing, nil), (0, 0, 0));
     assert_eq!(streamed, whole, "streamed and whole differ for {content}");
     let read = match (projections, folds, eaches) {
@@ -1266,4 +1271,25 @@ fn ancestors_that_pass_through_head_and_the_like_and_are_only_named_are_read_fro
     }
     // Ancestors whose strings are read after head().
     assert!(!both("<xsl:value-of select='head(//b/ancestor::sec) ! string()'/>").1);
+}
+
+#[test]
+fn shapes_give_the_accumulators_their_values() {
+    let accumulators = "<xsl:accumulator name='n' initial-value='0' streamable='yes'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator>
+        <xsl:accumulator name='d' initial-value='0' streamable='yes'><xsl:accumulator-rule match='*' select='$value + 1'/><xsl:accumulator-rule match='*' phase='end' select='$value - 1'/></xsl:accumulator>";
+    let using = "use-accumulators='n d'";
+    for (content, expected, read) in [
+        ("<xsl:for-each select='//item'><i n='{accumulator-before(\"n\")}' d='{accumulator-before(\"d\")}' e='{accumulator-after(\"d\")}'/></xsl:for-each>", "<i n=\"1\" d=\"3\" e=\"2\"/><i n=\"2\" d=\"3\" e=\"2\"/><i n=\"3\" d=\"3\" e=\"2\"/><i n=\"4\" d=\"4\" e=\"3\"/>", Read::Each),
+        ("<xsl:for-each select='//item'><xsl:value-of select='@id, accumulator-before(\"n\"), accumulator-before(\"d\")'/>;</xsl:for-each>", "i1 1 3;i2 2 3;i3 3 3;i4 4 4;", Read::Each),
+        ("<xsl:for-each select='//text()'><xsl:value-of select='., accumulator-before(\"n\")'/>;</xsl:for-each>", "\n  0;one 1;two 2;\n  2;\n  2;four 4;\n 4;", Read::Each),
+        // The items under a cut advance the accumulators too: a later cut has the values after them.
+        ("<xsl:for-each select='doc/sec'><s n='{accumulator-before(\"n\")}' a='{accumulator-after(\"n\")}'/></xsl:for-each>", "<s n=\"0\" a=\"2\"/><s n=\"2\" a=\"4\"/>", Read::Each),
+        ("<xsl:fork><xsl:sequence><xsl:for-each select='//item'><xsl:value-of select='accumulator-before(\"n\")'/></xsl:for-each></xsl:sequence><xsl:sequence select='count(//item)'/></xsl:fork>", "12344", Read::Fork),
+        ("<xsl:value-of select='count(//item)'/>", "4", Read::Folded),
+        // A projection reads the elements it keeps past the accumulators: the document is read whole.
+        ("<xsl:value-of select='//item ! accumulator-before(\"n\")'/>", "1 2 3 4", Read::Whole),
+        ("<xsl:fork><xsl:for-each-group select='//item' group-by='exists(node())'><xsl:sort select='current-grouping-key()'/><g k='{current-grouping-key()}'><xsl:value-of select='current-group() ! accumulator-before(\"n\")'/></g></xsl:for-each-group></xsl:fork>", "<g k=\"false\">3</g><g k=\"true\">1 2 4</g>", Read::Whole),
+    ] {
+        assert_eq!(read_using(accumulators, using, content, DOC), (expected.to_owned(), read), "{content}");
+    }
 }

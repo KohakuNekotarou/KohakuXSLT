@@ -988,7 +988,7 @@ impl Transformer {
             let values = self.fold_values(fold, folding, ctx)?;
             return Ok((Arc::new(empty.finish(cursor)), values));
         }
-        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+        while let Some(step) = self.stream_step(cursor, ctx, unreadable)? {
             ctx.dc.tick()?;
             if step != StreamStep::StartElement {
                 continue;
@@ -1001,8 +1001,7 @@ impl Transformer {
             if !fold.matches(self, cursor, ctx, unreadable)? {
                 continue;
             }
-            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
-            let window = ctx.dc.filtered(cut.doc);
+            let (window, _) = self.stream_cut_of(cursor, true, ctx, unreadable)?;
             self.fold_window(fold, &mut folding, &window, None, ctx)?;
             if fold.settled(&folding) {
                 break;
@@ -1018,7 +1017,7 @@ impl Transformer {
         loop {
             // The last leaf's spine is let go before the step, so that the cursor can reuse it.
             ctx.item = None;
-            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+            let Some(step) = self.stream_step(cursor, ctx, unreadable)? else {
                 return Ok(());
             };
             ctx.dc.tick()?;
@@ -2382,7 +2381,7 @@ impl Transformer {
         if let Some(spines) = each.spines {
             return self.streamed_spines(cursor, select, each, spines, ctx, unreadable, work);
         }
-        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+        while let Some(step) = self.stream_step(cursor, ctx, unreadable)? {
             if step != StreamStep::StartElement {
                 continue;
             }
@@ -2402,8 +2401,7 @@ impl Transformer {
             if !self.selects(&each.matcher, cursor, ctx, unreadable)? {
                 continue;
             }
-            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
-            let window = ctx.dc.filtered(cut.doc);
+            let (window, _) = self.stream_cut_of(cursor, true, ctx, unreadable)?;
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
             if let Some(depth) = each.per_parent {
                 let of = started[at - 1];
@@ -2448,7 +2446,7 @@ impl Transformer {
         loop {
             // The last element's spine is let go before the step, so that the cursor can reuse it.
             ctx.item = None;
-            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+            let Some(step) = self.stream_step(cursor, ctx, unreadable)? else {
                 return Ok(());
             };
             let leaf = matches!(step, StreamStep::Text | StreamStep::Comment | StreamStep::ProcessingInstruction);
@@ -2501,7 +2499,7 @@ impl Transformer {
         loop {
             // The last leaf's spine is let go before the step, so that the cursor can reuse it.
             ctx.item = None;
-            let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? else {
+            let Some(step) = self.stream_step(cursor, ctx, unreadable)? else {
                 return Ok(());
             };
             if step != *leaf {
@@ -2692,6 +2690,15 @@ fn run_hole(branch: &Instr) -> Option<&Instr> {
     }
 }
 
+/// Whether a run branch of the xsl:fork hole holds its population (Running::Held): its elements are then kept in a
+/// projection, which takes no accumulator values.
+pub(super) fn fork_holds(hole: &Instr, fork: &StreamFork) -> bool {
+    let Instr::Fork(branches) = hole else {
+        return false;
+    };
+    branches.iter().filter(|i| !matches!(i, Instr::At(..))).zip(&fork.runs).any(|(branch, run)| *run && matches!(run_hole(branch), Some(Instr::ForEachGroup(g)) if g.needs_population()))
+}
+
 impl Transformer {
     /// Whether a StreamFork may be run as the document is read (as each_streams).
     pub(super) fn fork_streams(&self, fork: &StreamFork) -> bool {
@@ -2808,7 +2815,7 @@ impl Transformer {
     /// folded calls their items.
     #[allow(clippy::too_many_arguments)]
     fn fork_read(&self, cursor: &mut StreamCursor<'_>, fork: &StreamFork, running: &mut [(usize, Running<'_>)], folding: &mut Option<Vec<Folding>>, projector: &mut Option<Projector>, direct: bool, out: &mut dyn Out, held: &mut [Split<'static>], ctx: &mut Ctx<'_>, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
-        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+        while let Some(step) = self.stream_step(cursor, ctx, unreadable)? {
             ctx.dc.tick()?;
             if step == StreamStep::EndElement
                 && let Some(p) = projector.as_mut()
@@ -2843,12 +2850,11 @@ impl Transformer {
             if !matched {
                 continue;
             }
-            let (cut, _) = match projector.as_mut() {
-                Some(p) => cursor.cut_kept(p),
-                None => cursor.cut(true),
-            }
-            .map_err(|e| unreadable(e.describe()))?;
-            let window = ctx.dc.filtered(cut.doc);
+            // A projector is only made where no accumulators apply (Transformer::plan_streams).
+            let window = match projector.as_mut() {
+                Some(p) => ctx.dc.filtered(cursor.cut_kept(p).map_err(|e| unreadable(e.describe()))?.0.doc),
+                None => self.stream_cut_of(cursor, true, ctx, unreadable)?.0,
+            };
             for (k, run) in running.iter_mut() {
                 if run.done() || matches!(run, Running::Held { .. }) {
                     continue;

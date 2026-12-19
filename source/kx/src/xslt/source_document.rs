@@ -21,7 +21,7 @@ use super::eval::{Ctx, StreamedSource, Transformer};
 use super::instructions::{Avt, Body, Instr};
 use super::out::Out;
 use super::stream_modes::{Applied, Unreadable, applied_holes, hole_where};
-use super::stream_project::{BranchPlan, Fold, FoldSite, Projection, StreamEach, StreamFork};
+use super::stream_project::{BranchPlan, Fold, FoldSite, Projection, StreamEach, StreamFork, fork_holds};
 use crate::core::error::XPathError;
 use crate::core::xmlchars;
 use crate::tree::NodeRef;
@@ -100,6 +100,16 @@ pub(crate) struct StreamPlan {
     fork: Option<StreamFork>,
     /// Some when the document may be read as a stream into a projection the content is evaluated on.
     projection: Option<Projection>,
+}
+
+/// The shape a StreamPlan is run in (Transformer::plan_shape).
+enum Shape<'p> {
+    Burst(&'p Burst),
+    Apply(&'p StreamApply),
+    Each(&'p StreamEach, &'p Instr),
+    Fork(&'p StreamFork, &'p Instr),
+    Fold(&'p Fold),
+    Projection(&'p Projection),
 }
 
 impl Compiler {
@@ -315,19 +325,43 @@ impl Transformer {
 }
 
 impl Transformer {
-    /// Whether plan is run on its document read as a stream (run_plan), here: a shape it has that may be streamed
-    /// in the modes it applies (known when it runs, as a mode may be #current). With accumulated (accumulators are
-    /// applicable to the stream), only the shapes that give the accumulators every event.
+    /// Whether plan is run on its document read as a stream (run_plan): it has a shape plan_shape finds.
     pub(super) fn plan_streams(&self, plan: &StreamPlan, ctx: &Ctx<'_>, accumulated: bool) -> bool {
-        if accumulated {
-            return plan.stream_apply.is_some() && self.applies_streamable(&plan.body, ctx);
+        self.plan_shape(plan, ctx, accumulated).is_some()
+    }
+
+    /// The first shape of plan that may be streamed in the modes it applies (known when it runs, as a mode may be
+    /// #current). With accumulated (accumulators are applicable to the stream), not the shapes that keep elements in
+    /// a projection, which reads them past the accumulators.
+    fn plan_shape<'p>(&self, plan: &'p StreamPlan, ctx: &Ctx<'_>, accumulated: bool) -> Option<Shape<'p>> {
+        if let Some(burst) = &plan.burst {
+            return Some(Shape::Burst(burst));
         }
-        plan.burst.is_some()
-            || (plan.stream_apply.is_some() && self.applies_streamable(&plan.body, ctx))
-            || plan.each.as_ref().is_some_and(|each| self.each_streams(each) && hole_where(&plan.body, true, is_for_each).is_some())
-            || plan.fork.as_ref().is_some_and(|fork| self.fork_streams(fork) && hole_where(&plan.body, true, is_fork).is_some())
-            || plan.fold.is_some()
-            || plan.projection.as_ref().is_some_and(|projection| self.projection_streams(projection))
+        if let Some(apply) = &plan.stream_apply
+            && self.applies_streamable(&plan.body, ctx)
+        {
+            return Some(Shape::Apply(apply));
+        }
+        if let Some(each) = &plan.each
+            && self.each_streams(each)
+            && let Some(hole) = hole_where(&plan.body, true, is_for_each)
+        {
+            return Some(Shape::Each(each, hole));
+        }
+        if let Some(fork) = &plan.fork
+            && self.fork_streams(fork)
+            && let Some(hole) = hole_where(&plan.body, true, is_fork)
+            && !(accumulated && fork_holds(hole, fork))
+        {
+            return Some(Shape::Fork(fork, hole));
+        }
+        if let Some(fold) = &plan.fold {
+            return Some(Shape::Fold(fold));
+        }
+        match &plan.projection {
+            Some(projection) if !accumulated && self.projection_streams(projection) => Some(Shape::Projection(projection)),
+            _ => None,
+        }
     }
 
     /// Whether every xsl:apply-templates body may reach, whichever branch of an xsl:choose is taken, applies a
@@ -354,56 +388,48 @@ impl Transformer {
     /// before it.
     pub(super) fn run_plan(&self, plan: &StreamPlan, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
         let accumulated = self.streamed_accumulators(cursor.stream_number(), ctx).is_some();
-        if let Some(burst) = plan.burst.as_ref().filter(|_| !accumulated) {
-            let Instr::ForEach { select, body, .. } = &plan.body[burst.for_each] else {
-                return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
-            };
-            #[cfg(test)]
-            BURSTS.with(|n| n.set(n.get() + 1));
-            return self.bursting(cursor, burst, select, body, ctx, out, unreadable);
-        }
-        if let Some(apply) = &plan.stream_apply
-            && self.applies_streamable(&plan.body, ctx)
-        {
-            #[cfg(test)]
-            STREAM_APPLIES.with(|n| n.set(n.get() + 1));
-            return self.stream_document(cursor, &plan.body, apply.applied, ctx, out, unreadable);
-        }
-        if let Some(each) = &plan.each
-            && self.each_streams(each)
-            && let Some(hole) = hole_where(&plan.body, true, is_for_each)
-        {
-            #[cfg(test)]
-            EACHES.with(|n| n.set(n.get() + 1));
-            return self.stream_each(cursor, &plan.body, hole, each, ctx, out, unreadable);
-        }
-        if let Some(fork) = &plan.fork
-            && self.fork_streams(fork)
-            && let Some(hole) = hole_where(&plan.body, true, is_fork)
-        {
-            #[cfg(test)]
-            FORKS.with(|n| n.set(n.get() + 1));
-            return self.stream_fork(cursor, &plan.body, hole, fork, ctx, out, unreadable);
-        }
-        if let Some(fold) = &plan.fold {
-            #[cfg(test)]
-            FOLDS.with(|n| n.set(n.get() + 1));
-            let (doc, values) = self.fold_stream(cursor, fold, ctx, unreadable)?;
-            (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
-            let before = ctx.state.set_folds(values);
-            let result = self.body(&plan.body, ctx, out);
-            ctx.state.set_folds(before);
-            return result;
-        }
-        match &plan.projection {
-            Some(projection) if self.projection_streams(projection) => {
+        match self.plan_shape(plan, ctx, accumulated) {
+            Some(Shape::Burst(burst)) => {
+                let Instr::ForEach { select, body, .. } = &plan.body[burst.for_each] else {
+                    return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
+                };
+                #[cfg(test)]
+                BURSTS.with(|n| n.set(n.get() + 1));
+                self.bursting(cursor, burst, select, body, ctx, out, unreadable)
+            }
+            Some(Shape::Apply(apply)) => {
+                #[cfg(test)]
+                STREAM_APPLIES.with(|n| n.set(n.get() + 1));
+                self.stream_document(cursor, &plan.body, apply.applied, ctx, out, unreadable)
+            }
+            Some(Shape::Each(each, hole)) => {
+                #[cfg(test)]
+                EACHES.with(|n| n.set(n.get() + 1));
+                self.stream_each(cursor, &plan.body, hole, each, ctx, out, unreadable)
+            }
+            Some(Shape::Fork(fork, hole)) => {
+                #[cfg(test)]
+                FORKS.with(|n| n.set(n.get() + 1));
+                self.stream_fork(cursor, &plan.body, hole, fork, ctx, out, unreadable)
+            }
+            Some(Shape::Fold(fold)) => {
+                #[cfg(test)]
+                FOLDS.with(|n| n.set(n.get() + 1));
+                let (doc, values) = self.fold_stream(cursor, fold, ctx, unreadable)?;
+                (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
+                let before = ctx.state.set_folds(values);
+                let result = self.body(&plan.body, ctx, out);
+                ctx.state.set_folds(before);
+                result
+            }
+            Some(Shape::Projection(projection)) => {
                 #[cfg(test)]
                 PROJECTIONS.with(|n| n.set(n.get() + 1));
                 let doc = self.project(cursor, projection, ctx, unreadable)?;
                 (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&doc))), 1, 1);
                 self.body(&plan.body, ctx, out)
             }
-            _ => Err(XPathError::new("XPST0003", "a streamed document's content has no shape it can be streamed in")),
+            None => Err(XPathError::new("XPST0003", "a streamed document's content has no shape it can be streamed in")),
         }
     }
 
@@ -477,7 +503,7 @@ impl Transformer {
     #[allow(clippy::too_many_arguments)]
     fn bursting(&self, cursor: &mut StreamCursor<'_>, burst: &Burst, select: &Expr, body: &Body, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: &dyn Fn(String) -> XPathError) -> Result<(), XPathError> {
         let mut position = 0;
-        while let Some(step) = cursor.next_step().map_err(|e| unreadable(e.describe()))? {
+        while let Some(step) = self.stream_step(cursor, ctx, unreadable)? {
             if step != StreamStep::StartElement {
                 continue;
             }
@@ -486,10 +512,9 @@ impl Transformer {
             if self.eval(&burst.path, ctx)?.is_empty() {
                 continue;
             }
-            let (cut, _) = cursor.cut(true).map_err(|e| unreadable(e.describe()))?;
             // Whitespace stripping (section 4.4) is decided by the element and its ancestors' xml:space, which the
             // cut holds: the cut stripped is what the whole document stripped holds there.
-            let window = ctx.dc.filtered(cut.doc);
+            let (window, _) = self.stream_cut_of(cursor, true, ctx, unreadable)?;
             (ctx.item, ctx.position, ctx.size) = (Some(Item::Node(NodeRef::root(&window))), 1, 1);
             let items = self.eval(select, ctx)?;
             for item in items {
