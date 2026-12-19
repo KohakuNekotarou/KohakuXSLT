@@ -33,3 +33,21 @@ memo-number	KXLM0003|KXLM0002	10	256	-
 memo-pattern	KXLM0003|KXLM0002	10	256	-
 param-copies	KXLM0003	10	16	-
 value-of-nested	KXLM0003	10	16	-
+# Streamed cases: a source made/<file> is made in <OutDir>\made by stream-inputs.xsl; a name's stylesheet is the part
+# before its first dot (looked for here, then in made); two more columns: kxrun options ({out}: <OutDir>\<name>.xml)
+# and the peak MB the process may reach (- for three times the limit and 100). Limits of 4096 MB leave the run alone
+# and the peak column holds it: the inputs are some tens of times that peak.
+stream-burst.big	OK	120	4096	made/big.xml	--stream --out {out}	64
+stream-aggregate.big	OK	120	4096	made/big.xml	--stream	64
+stream-grouping.big	OK	120	4096	made/big.xml	--stream	64
+stream-fork.big	OK	120	4096	made/big.xml	--stream	64
+stream-result-docs.big	OK	120	4096	made/big.xml	--stream --out {out}	64
+stream-merge.two	OK	120	4096	made/two.xml	-	64
+stream-merge.many	OK	30	256	made/many.xml	-	-
+stream-fork-many.big	OK|KXLM0002	20	256	made/big.xml	--stream	-
+stream-copy.deep	KXLM0004	30	256	made/deep.xml	--stream	-
+stream-count.deep	OK	30	256	made/deep.xml	--stream	-
+stream-rule.deep	KXLM0004	30	256	made/deep.xml	--stream	-
+stream-copy.text-huge	KXLM0003	30	100	made/text-huge.xml	--stream	-
+stream-copy.attributes-huge	KXLM0003	30	64	made/attributes-huge.xml	--stream	-
+stream-burst.broken	FODC0002	30	256	made/broken.xml	--stream --out {out}	-

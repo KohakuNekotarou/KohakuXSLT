@@ -1,0 +1,1 @@
+<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:mode streamable="yes"/><xsl:template match="/"><r><xsl:fork><xsl:sequence select="count(doc/item)"/><xsl:sequence select="sum(doc/item/v)"/></xsl:fork></r></xsl:template></xsl:stylesheet>

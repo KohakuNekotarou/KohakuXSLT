@@ -35,8 +35,9 @@ thread_local! {
     pub(super) static MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The most documents one xsl:merge reads as a stream at once; those after are read whole.
-const MAX_STREAMED: usize = 64;
+/// The most documents one xsl:merge reads as a stream at once; those after are read whole. A stream holds little
+/// (its reader's buffer), but an open file: this stays under the 1,024 a Linux process may have open by default.
+const MAX_STREAMED: usize = 1000;
 
 /// An input sequence of an xsl:merge, before it is merged: read whole, or the octets of a document to be read as a
 /// stream. source: its merge source.
@@ -138,6 +139,10 @@ impl Transformer {
         let saved = (ctx.item.take(), ctx.position, ctx.size);
         let result = self.merging(m, orders, &mut feeds, ctx, out);
         (ctx.item, ctx.position, ctx.size) = saved;
+        if result.is_err() {
+            // A reading the scope stopped (KXLM0002, KXLM0003) is not a document that cannot be read.
+            ctx.dc.check_stopped()?;
+        }
         result
     }
 
@@ -163,26 +168,26 @@ impl Transformer {
         for feed in feeds.iter_mut() {
             self.advance(m, orders, feed, &mut firsts, ctx)?;
         }
+        // The inputs with an item ready, the least key at the end and, among equal keys, the first input nearest it.
+        let mut ready = Vec::with_capacity(feeds.len());
+        for i in 0..feeds.len() {
+            place(&mut ready, feeds, i, order, tz)?;
+        }
         let mut position = 0;
-        loop {
-            // The input whose ready item has the smallest key; the first such input on a tie.
-            let mut least: Option<usize> = None;
-            for (i, feed) in feeds.iter().enumerate() {
-                let Some((_, v)) = &feed.head else {
-                    continue;
-                };
-                match least {
-                    Some(j) if compare_keys(v, &feeds[j].head.as_ref().expect("ready").1, order, tz)? != Ordering::Less => {}
-                    _ => least = Some(i),
-                }
-            }
-            let Some(least) = least else {
-                return Ok(());
-            };
+        while let Some(&least) = ready.last() {
             let key = feeds[least].head.as_ref().expect("ready").1.clone();
+            // The inputs whose ready item has the key, in input order.
+            let mut taking = Vec::new();
+            while let Some(&i) = ready.last()
+                && compare_keys(&feeds[i].head.as_ref().expect("ready").1, &key, order, tz)? == Ordering::Equal
+            {
+                taking.push(i);
+                ready.pop();
+            }
             let mut items = vec![Sequence::new(); m.sources.len()];
             let mut first = None;
-            for feed in feeds.iter_mut() {
+            for i in taking {
+                let feed = &mut feeds[i];
                 while let Some((_, v)) = &feed.head
                     && compare_keys(v, &key, order, tz)? == Ordering::Equal
                 {
@@ -193,6 +198,7 @@ impl Transformer {
                     items[feed.source].push(item);
                     self.advance(m, orders, feed, &mut firsts, ctx)?;
                 }
+                place(&mut ready, feeds, i, order, tz)?;
             }
             let (item, key) = first.expect("the least input's item is in its group");
             position += 1;
@@ -202,6 +208,7 @@ impl Transformer {
             let d = Dynamic { merge: Some(frame), ..ctx.state.dynamic() };
             self.with_dynamic(d, ctx, |s, ctx| s.body(&m.action, ctx, out))?;
         }
+        Ok(())
     }
 
     /// feed's next item made ready with its merge key values (none at its end): each value comparable with the
@@ -275,4 +282,24 @@ impl Transformer {
             feed.pending.extend(items);
         }
     }
+}
+
+/// Input i put in ready by the key of its ready item (none: left out), ready kept as merging keeps it - the least key
+/// at the end and, among equal keys, the first input nearest it - found by halving, as a merge may have many inputs.
+fn place(ready: &mut Vec<usize>, feeds: &[Feed<'_>], i: usize, order: &[KeyOrder], tz: i16) -> Result<(), XPathError> {
+    let Some((_, v)) = &feeds[i].head else {
+        return Ok(());
+    };
+    let (mut low, mut high) = (0, ready.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        let j = ready[middle];
+        let before = match compare_keys(&feeds[j].head.as_ref().expect("ready").1, v, order, tz)? {
+            Ordering::Equal => j > i,
+            o => o == Ordering::Greater,
+        };
+        if before { low = middle + 1 } else { high = middle }
+    }
+    ready.insert(low, i);
+    Ok(())
 }

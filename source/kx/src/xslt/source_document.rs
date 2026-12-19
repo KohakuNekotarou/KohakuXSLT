@@ -413,6 +413,10 @@ impl Transformer {
         let saved = (ctx.item.take(), ctx.position, ctx.size, ctx.rule.take());
         let result = work(self, &mut cursor, ctx, unreadable);
         (ctx.item, ctx.position, ctx.size, ctx.rule) = saved;
+        if result.is_err() {
+            // A reading the scope stopped (KXLM0002, KXLM0003) is not a document that cannot be read.
+            ctx.dc.check_stopped()?;
+        }
         result
     }
 

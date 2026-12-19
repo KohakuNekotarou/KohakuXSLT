@@ -1,0 +1,1 @@
+<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:mode streamable="yes" on-no-match="shallow-copy"/><xsl:template match="item"><xsl:copy-of select="copy-of(.)[v &lt; 50]"/></xsl:template></xsl:stylesheet>

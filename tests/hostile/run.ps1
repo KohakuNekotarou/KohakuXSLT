@@ -1,7 +1,7 @@
 # Runs each hostile stylesheet of cases.tsv through kxrun under its limits, watching the process from outside:
 # a case passes when kxrun ends by itself within its seconds (and 5 more) with one of the expected error codes, its
 # peak working set never past three times its megabytes and 100 more. A process past either is killed, and the case
-# fails. The peak is the process's own (GetProcessMemoryInfo on its handle once it has ended), so a case that ends
+# fails (a streamed case's own peak column, when it has one, takes the place of that bound). The peak is the process's own (GetProcessMemoryInfo on its handle once it has ended), so a case that ends
 # between two looks of the watch is measured too; the watch, every 100 ms, is only what kills a process that runs on.
 # One line a case goes to the console and to <OutDir>\summary.txt:  name|verdict|seconds|peak MB|peak / limit
 # Exit code 1 when a case failed.
@@ -38,14 +38,27 @@ public static class KxHostilePeak {
 "@
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$made = Join-Path $OutDir "made"
 $lines = @()
 $failed = 0
 foreach ($row in Get-Content -LiteralPath (Join-Path $here "cases.tsv") -Encoding UTF8) {
     if ($row.StartsWith("#") -or $row.Trim() -eq "") { continue }
-    $name, $expected, $seconds, $mb, $source = $row.Split([char]9)
+    $name, $expected, $seconds, $mb, $source, $options, $peakmb = $row.Split([char]9)
     if ($Only -ne "" -and $name -ne $Only) { continue }
-    $arguments = @("xslt", "--limit-mb", $mb, "--limit-seconds", $seconds, ('"' + (Join-Path $here "$name.xsl") + '"'))
-    if ($source -ne "-") { $arguments += ('"' + (Join-Path $here $source) + '"') }
+    if ($source.StartsWith("made/") -and -not (Test-Path -LiteralPath (Join-Path $made "index.txt"))) {
+        # The streamed inputs, some hundreds of MB, are made once, by a stylesheet, rather than kept in the repository.
+        & $Exe xslt --out ('"' + (Join-Path $made "index.txt") + '"') ('"' + (Join-Path $here "stream-inputs.xsl") + '"') | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "stream-inputs.xsl could not make the streamed inputs in $made" }
+    }
+    $sheet = Join-Path $here ($name.Split(".")[0] + ".xsl")
+    if (-not (Test-Path -LiteralPath $sheet)) { $sheet = Join-Path $made ($name.Split(".")[0] + ".xsl") }
+    $arguments = @("xslt", "--limit-mb", $mb, "--limit-seconds", $seconds)
+    if ($options -and $options -ne "-") {
+        foreach ($o in $options.Split(" ")) { $arguments += $o.Replace("{out}", ('"' + (Join-Path $OutDir "$name.xml") + '"')) }
+    }
+    $arguments += ('"' + $sheet + '"')
+    if ($source.StartsWith("made/")) { $arguments += ('"' + (Join-Path $made $source.Substring(5)) + '"') }
+    elseif ($source -ne "-") { $arguments += ('"' + (Join-Path $here $source) + '"') }
     $log = Join-Path $OutDir "$name.out"
     $err = Join-Path $OutDir "$name.err"
     $p = Start-Process -FilePath $Exe -ArgumentList $arguments -RedirectStandardOutput $log -RedirectStandardError $err -PassThru -WindowStyle Hidden
@@ -55,6 +68,7 @@ foreach ($row in Get-Content -LiteralPath (Join-Path $here "cases.tsv") -Encodin
     $peak = 0L
     $killed = ""
     $most = ([long]$mb * 3 + 100) * 1MB
+    if ($peakmb -and $peakmb -ne "-") { $most = [long]$peakmb * 1MB }
     while (-not $p.HasExited) {
         Start-Sleep -Milliseconds 100
         try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 } } catch {}
@@ -72,7 +86,7 @@ foreach ($row in Get-Content -LiteralPath (Join-Path $here "cases.tsv") -Encodin
     $codes = $expected.Split("|")
     $found = $codes | Where-Object { $_ -ne "OK" -and $text.Contains($_) } | Select-Object -First 1
     if ($killed -ne "") { $verdict = "FAIL killed:$killed" }
-    elseif ($peak -gt $most) { $verdict = "FAIL peak past three times the limit and 100 MB" }
+    elseif ($peak -gt $most) { $verdict = "FAIL peak past " + ($most / 1MB) + " MB" }
     elseif ($code -eq 0) { if ($codes -contains "OK") { $verdict = "pass OK" } else { $verdict = "FAIL ended without an error" } }
     elseif ($code -ne 1) { $verdict = "FAIL crashed with exit code $code" }
     elseif ($found) { $verdict = "pass $found" }
