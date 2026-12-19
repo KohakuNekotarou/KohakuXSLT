@@ -11,6 +11,7 @@ use crate::collation::Collation;
 use crate::core::error::{Place, XPathError};
 use crate::core::integer::Integer;
 use crate::tree::Axis;
+use crate::xslt::Out;
 use crate::xdm::item::{Atomic, Item, Sequence, atomize, effective_boolean_value};
 use crate::xdm::operators::{CompareOp, value_compare};
 
@@ -52,6 +53,13 @@ pub trait Expr: Send + Sync {
     fn exists_down(&self, _rest: &[ExprPtr], _dc: &mut DynamicContext, _focus: Focus<'_>) -> Option<Result<bool, XPathError>> {
         None
     }
+
+    /// Writes the value as the content of a node being built (XQuery's constructors): by default each item. A
+    /// constructor writes into out itself, so that a node built inside another is not built apart and then copied.
+    #[allow(private_interfaces)]
+    fn write(&self, dc: &mut DynamicContext, focus: Focus<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        self.evaluate(dc, focus)?.iter().try_for_each(|item| out.item(item))
+    }
 }
 
 pub type ExprPtr = Box<dyn Expr>;
@@ -89,6 +97,11 @@ impl<E: Expr> Expr for Placed<E> {
 
     fn exists_down(&self, rest: &[ExprPtr], dc: &mut DynamicContext, focus: Focus<'_>) -> Option<Result<bool, XPathError>> {
         self.expr.exists_down(rest, dc, focus).map(|answer| answer.map_err(|e| e.placed(self.at)))
+    }
+
+    #[allow(private_interfaces)]
+    fn write(&self, dc: &mut DynamicContext, focus: Focus<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        self.expr.write(dc, focus, out).map_err(|e| e.placed(self.at))
     }
 }
 

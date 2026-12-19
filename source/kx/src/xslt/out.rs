@@ -23,10 +23,21 @@ pub(crate) const TREE_BYTES: u64 = 1500;
 /// What an attribute or a namespace node held for a start tag takes beside its characters, roughly.
 const HELD_BYTES: usize = 64;
 
+/// The rules a tree is built by: XSLT's, or XQuery's (3.1 section 3.9.1.3), which raise other errors and copy a node's
+/// namespaces only when preserve (copy-namespaces).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Rules {
+    Xslt,
+    XQuery { preserve: bool },
+}
+
 /// An attribute or namespace node with no element to go on (section 5.7.1): in a document node's content (top: no
-/// element is open) XTDE0420, else after an element's children XTDE0410.
-fn misplaced(top: bool, what: &str) -> XPathError {
-    if top {
+/// element is open) XTDE0420, else after an element's children XTDE0410; XQuery's XPTY0004 and XQTY0024.
+fn misplaced(rules: Rules, top: bool, what: &str) -> XPathError {
+    if rules != Rules::Xslt {
+        let code = if top { "XPTY0004" } else { "XQTY0024" };
+        XPathError::new(code, format!("{what} cannot be in the content here"))
+    } else if top {
         XPathError::new("XTDE0420", format!("{what} is in the content of a document node"))
     } else {
         XPathError::new("XTDE0410", format!("{what} comes after the element's children"))
@@ -106,6 +117,7 @@ pub(crate) struct TreeOut {
     /// Where the bytes the tree takes are counted (KXLM0003), and how many of them have been.
     meter: Meter,
     counted: u64,
+    rules: Rules,
 }
 
 fn is_xml_id(n: &OutName) -> bool {
@@ -158,7 +170,14 @@ impl TreeOut {
             copy_bases: None,
             meter: meter.clone(),
             counted: 0,
+            rules: Rules::Xslt,
         }
+    }
+
+    /// The same tree, built by rules.
+    pub(crate) fn with_rules(mut self, rules: Rules) -> Self {
+        self.rules = rules;
+        self
     }
 
     /// Counts what the tree has come to take since it was last counted: KXLM0003 past the limit.
@@ -433,8 +452,11 @@ impl Out for TreeOut {
     fn attribute(&mut self, name: &OutName, value: &str) -> R {
         let top = self.scopes.is_empty();
         let Some(p) = self.pending.as_mut() else {
-            return Err(misplaced(top, &format!("the attribute {}", name.local)));
+            return Err(misplaced(self.rules, top, &format!("the attribute {}", name.local)));
         };
+        if self.rules != Rules::Xslt && p.attributes.iter().any(|(n, _)| n.uri == name.uri && n.local == name.local) {
+            return Err(XPathError::new("XQDY0025", format!("the element has two attributes named {}", name.local)));
+        }
         p.attributes.retain(|(n, _)| !(n.uri == name.uri && n.local == name.local));
         // An xml:id attribute is space-normalized (sections 11.1.2, 11.3); it is an ID (flush).
         let value = if is_xml_id(name) { id_value(value) } else { value.to_owned() };
@@ -500,16 +522,17 @@ impl Out for TreeOut {
     fn namespace(&mut self, prefix: &str, uri: &str) -> R {
         let top = self.scopes.is_empty();
         let Some(p) = self.pending.as_mut() else {
-            return Err(misplaced(top, &format!("the namespace node {prefix}")));
+            return Err(misplaced(self.rules, top, &format!("the namespace node {prefix}")));
         };
+        let code = |xslt| if self.rules == Rules::Xslt { xslt } else { "XQDY0102" };
         // A default namespace for an element in no namespace (section 5.7.1).
         if prefix.is_empty() && p.name.uri.is_empty() {
-            return Err(XPathError::new("XTDE0440", "an element in no namespace cannot have a default namespace"));
+            return Err(XPathError::new(code("XTDE0440"), "an element in no namespace cannot have a default namespace"));
         }
         // The prefix of the element's name is not a namespace node of the content: namespace fixup gives the element
         // another prefix when this one takes it (section 5.7.3).
         if p.namespaces.iter().any(|d| d.prefix == prefix && d.uri != uri) {
-            return Err(XPathError::new("XTDE0430", format!("two namespace nodes bind the prefix {prefix}")));
+            return Err(XPathError::new(code("XTDE0430"), format!("two namespace nodes bind the prefix {prefix}")));
         }
         if !p.namespaces.iter().any(|d| d.prefix == prefix) {
             p.bytes += (HELD_BYTES + prefix.len() + uri.len()) as u64;
@@ -548,7 +571,7 @@ impl Out for TreeOut {
                 match n.kind() {
                     NodeKind::Attribute => self.attribute(&OutName { prefix: n.prefix().to_owned(), uri: n.namespace_uri().to_owned(), local: n.local_name().to_owned() }, &n.string_value()),
                     NodeKind::Namespace => self.namespace(n.local_name(), &n.string_value()),
-                    _ => self.copy_into(n, true),
+                    _ => self.copy_into(n, !matches!(self.rules, Rules::XQuery { preserve: false })),
                 }
             }
             // An array stands for its members, flattened (section 5.7.1): taken apart from a list of our own, so
@@ -566,7 +589,7 @@ impl Out for TreeOut {
             Item::Map(_) | Item::Function(_) if self.final_result && self.scopes.is_empty() && self.pending.is_none() => {
                 Err(XPathError::new("SENR0001", "a function item cannot be serialized: it is in the principal result"))
             }
-            Item::Map(_) | Item::Function(_) => Err(XPathError::new("XTDE0450", "a function item cannot be part of a tree")),
+            Item::Map(_) | Item::Function(_) => Err(XPathError::new(if self.rules == Rules::Xslt { "XTDE0450" } else { "XQTY0105" }, "a function item cannot be part of a tree")),
         }
     }
 }

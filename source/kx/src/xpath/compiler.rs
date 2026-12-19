@@ -114,7 +114,8 @@ struct Frame {
 const EXTERNAL_IDS: u32 = u32::MAX / 2;
 
 struct Compiler<'a> {
-    sc: &'a StaticContext,
+    /// Owned once a direct element constructor's namespace declarations change it, for what is inside it.
+    sc: std::borrow::Cow<'a, StaticContext>,
     namespaces: NamespacesPtr,
     /// The expression's frame, then the frame of each inline function being compiled inside it, innermost last.
     frames: Vec<Frame>,
@@ -123,6 +124,11 @@ struct Compiler<'a> {
     used_externals: std::collections::BTreeSet<usize>,
     /// XQuery's default order for empty keys ("declare default order empty greatest").
     empty_greatest: bool,
+    /// XQuery's copy-namespaces modes (preserve, inherit).
+    copy_namespaces: (bool, bool),
+    /// The namespace declaration attributes of the direct element constructors around what is compiled, outermost
+    /// first: the namespaces of an element built inside them (XQuery 3.1 section 3.9.4).
+    enclosing_namespaces: Vec<crate::xml::NamespaceDecl>,
 }
 
 type C = Result<ExprPtr, XPathError>;
@@ -131,12 +137,26 @@ fn any_sequence() -> SeqTypeC {
     super::function_item::any_sequence()
 }
 
+/// The statically known namespaces of sc, as evaluation keeps them.
+fn static_namespaces(sc: &StaticContext) -> NamespacesPtr {
+    let mut bindings = sc.namespaces.clone();
+    bindings.insert("xml".to_owned(), XML_NAMESPACE.to_owned());
+    Arc::new(StaticNamespaces { bindings, default_element_namespace: sc.default_element_namespace.clone() })
+}
+
 impl<'a> Compiler<'a> {
     fn new(sc: &'a StaticContext) -> Self {
-        let mut bindings = sc.namespaces.clone();
-        bindings.insert("xml".to_owned(), XML_NAMESPACE.to_owned());
-        let namespaces = Arc::new(StaticNamespaces { bindings, default_element_namespace: sc.default_element_namespace.clone() });
-        Self { sc, namespaces, frames: vec![Frame::default()], next_id: 0, used_externals: std::collections::BTreeSet::new(), empty_greatest: false }
+        let namespaces = static_namespaces(sc);
+        Self {
+            sc: std::borrow::Cow::Borrowed(sc),
+            namespaces,
+            frames: vec![Frame::default()],
+            next_id: 0,
+            used_externals: std::collections::BTreeSet::new(),
+            empty_greatest: false,
+            copy_namespaces: (true, true),
+            enclosing_namespaces: Vec::new(),
+        }
     }
 
     fn frame(&mut self) -> &mut Frame {
@@ -220,7 +240,17 @@ impl<'a> Compiler<'a> {
             | AstKind::StringConstructor
             | AstKind::Ordered
             | AstKind::Extension
-            | AstKind::Validate => self.xquery_expression(ast),
+            | AstKind::Validate
+            | AstKind::DirElement
+            | AstKind::DirComment
+            | AstKind::DirPi
+            | AstKind::CompDocument
+            | AstKind::CompElement
+            | AstKind::CompAttribute
+            | AstKind::CompNamespace
+            | AstKind::CompText
+            | AstKind::CompComment
+            | AstKind::CompPi => self.xquery_expression(ast),
             _ => Err(Self::not_yet_kind(ast)),
         }
     }
@@ -264,7 +294,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn uri_of(&self, name: &super::ast::QName, unprefixed_uri: &str, at: &Ast) -> Result<String, XPathError> {
-        resolve_uri(name, self.sc, unprefixed_uri, place_of(at))
+        resolve_uri(name, &self.sc, unprefixed_uri, place_of(at))
     }
 
     /// The target type of cast as / castable as: a generalized atomic type (XPath 3.1 section 3.14.2).
@@ -495,8 +525,8 @@ impl<'a> Compiler<'a> {
         };
         let at = place_of(ast);
         Ok(match ast.kind {
-            AstKind::InstanceOf => make_instance_of(operand, resolve_sequence_type(ty, self.sc, at)?, at),
-            AstKind::TreatAs => make_treat_as(operand, resolve_sequence_type(ty, self.sc, at)?, at),
+            AstKind::InstanceOf => make_instance_of(operand, resolve_sequence_type(ty, &self.sc, at)?, at),
+            AstKind::TreatAs => make_treat_as(operand, resolve_sequence_type(ty, &self.sc, at)?, at),
             _ => make_cast(operand, self.cast_target_of(ty, ast)?, self.namespaces.clone(), ast.kind == AstKind::CastableAs, at),
         })
     }
@@ -614,12 +644,12 @@ impl<'a> Compiler<'a> {
             }
             names.push((uri, p.name.local.clone()));
             params.push(match &p.seq_type {
-                Some(t) => resolve_sequence_type(t, self.sc, place_of(p))?,
+                Some(t) => resolve_sequence_type(t, &self.sc, place_of(p))?,
                 None => any_sequence(),
             });
         }
         let result = match &ast.seq_type {
-            Some(t) => resolve_sequence_type(t, self.sc, at)?,
+            Some(t) => resolve_sequence_type(t, &self.sc, at)?,
             None => any_sequence(),
         };
         self.frames.push(Frame::default());
@@ -641,7 +671,7 @@ impl<'a> Compiler<'a> {
         let at = place_of(ast);
         let principal_is_element = !matches!(axis, Axis::Attribute | Axis::Namespace);
         let test = match &ast.test {
-            Some(t) => resolve_node_test(t, self.sc, principal_is_element, at)?,
+            Some(t) => resolve_node_test(t, &self.sc, principal_is_element, at)?,
             None => NodeTestC::default(),
         };
         // A FIRST PREDICATE THAT IS A WHOLE NUMBER WRITTEN OUT ("following-sibling::p[1]") is the step's own: it takes

@@ -24,6 +24,8 @@ mod maps;
 mod modules;
 mod number;
 mod out;
+pub(crate) use instructions::OutName;
+pub(crate) use out::{Out, Rules, SequenceOut, TreeOut};
 mod output;
 mod build;
 mod package_version;

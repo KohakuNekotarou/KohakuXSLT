@@ -20,6 +20,7 @@ use crate::xpath::expr::{Expr, ExprPtr, append_to, atomize_optional, placed};
 use crate::xpath::fn_core::{DistinctKey, distinct_key};
 use crate::xpath::fn_hof::stable_order;
 use crate::xpath::sequence_types::{SeqTypeC, describe_type, matches_sequence};
+use crate::xslt::Out;
 
 /// XPTY0004 unless value matches ty (SequenceType matching: no conversion).
 pub(crate) fn check_type(value: &[Item], ty: Option<&SeqTypeC>, what: &str) -> Result<(), XPathError> {
@@ -112,39 +113,44 @@ struct Tuple {
     keys: Vec<Option<Atomic>>,
 }
 
-/// Where the tuples that reach the end of a run go.
+/// Where the tuples that reach the end of a run go: their return values into a sequence or a node being built, or
+/// themselves held for a blocking clause.
 enum Sink<'s> {
     Return(&'s mut Sequence),
+    Write(&'s mut dyn Out),
     Hold(&'s mut Vec<Tuple>),
 }
+
+/// The tuples the last blocking clause made, and the slots they bind; None: one tuple, binding nothing.
+type Tuples = Option<(Vec<Tuple>, Vec<u32>)>;
 
 impl Expr for Flwor {
     fn evaluate(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<Sequence, XPathError> {
         let mut out = Sequence::new();
+        self.drive(&mut Sink::Return(&mut out), dc, focus)?;
+        Ok(out)
+    }
+
+    #[allow(private_interfaces)]
+    fn write(&self, dc: &mut DynamicContext, focus: Focus<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        self.drive(&mut Sink::Write(out), dc, focus)
+    }
+}
+
+impl Flwor {
+    /// The clauses in segments, each ending at a blocking clause, which takes the tuples held and makes those the
+    /// next segment runs for; the last segment's tuples go to last.
+    fn drive(&self, last: &mut Sink<'_>, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<(), XPathError> {
         let mut counters = vec![0i64; self.clauses.len()];
-        // The tuples the last blocking clause made, and the slots they bind; None: one tuple, binding nothing.
-        let mut tuples: Option<(Vec<Tuple>, Vec<u32>)> = None;
+        let mut tuples: Tuples = None;
         let mut start = 0;
         loop {
             let end = (start..self.clauses.len()).find(|&i| matches!(self.clauses[i], Clause::GroupBy { .. } | Clause::OrderBy { .. })).unwrap_or(self.clauses.len());
-            let mut held = Vec::new();
-            {
-                let mut sink = if end == self.clauses.len() { Sink::Return(&mut out) } else { Sink::Hold(&mut held) };
-                match &tuples {
-                    None => self.run(start, end, &mut counters, &mut sink, dc, focus)?,
-                    Some((list, slots)) => {
-                        for t in list {
-                            for (slot, value) in slots.iter().zip(&t.values) {
-                                *dc.slot(*slot) = value.clone();
-                            }
-                            self.run(start, end, &mut counters, &mut sink, dc, focus)?;
-                        }
-                    }
-                }
-            }
             if end == self.clauses.len() {
-                return Ok(out);
+                return self.segment(&tuples, start, end, &mut counters, last, dc, focus);
             }
+            let mut held = Vec::new();
+            self.segment(&tuples, start, end, &mut counters, &mut Sink::Hold(&mut held), dc, focus)?;
             tuples = Some(match &self.clauses[end] {
                 Clause::GroupBy { specs, live } => self.group(held, specs, live, dc)?,
                 Clause::OrderBy { specs, live } => (self.order(held, specs, dc)?, live.clone()),
@@ -153,9 +159,22 @@ impl Expr for Flwor {
             start = end + 1;
         }
     }
-}
 
-impl Flwor {
+    /// Clauses start..end, once for each of tuples (their slots restored first).
+    #[allow(clippy::too_many_arguments)]
+    fn segment(&self, tuples: &Tuples, start: usize, end: usize, counters: &mut [i64], sink: &mut Sink<'_>, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<(), XPathError> {
+        let Some((list, slots)) = tuples else {
+            return self.run(start, end, counters, sink, dc, focus);
+        };
+        for t in list {
+            for (slot, value) in slots.iter().zip(&t.values) {
+                *dc.slot(*slot) = value.clone();
+            }
+            self.run(start, end, counters, sink, dc, focus)?;
+        }
+        Ok(())
+    }
+
     /// Clauses i..end for the tuple the slots hold now.
     fn run(&self, i: usize, end: usize, counters: &mut [i64], sink: &mut Sink<'_>, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<(), XPathError> {
         if i == end {
@@ -164,6 +183,7 @@ impl Flwor {
                     let more = self.ret.evaluate(dc, focus)?;
                     append_to(out, more, dc)
                 }
+                Sink::Write(out) => self.ret.write(dc, focus, *out),
                 Sink::Hold(held) => {
                     let tuple = self.hold(&self.clauses[end], dc, focus)?;
                     for value in &tuple.values {

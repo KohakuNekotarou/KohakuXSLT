@@ -5,6 +5,7 @@
 use std::sync::{Arc, LazyLock};
 
 use super::context::{DynamicContext, Focus, VariableValue};
+use crate::xslt::Out;
 use super::expr::{Expr, ExprPtr, NamespacesPtr, append_to, atomize_into, atomize_optional, placed};
 use super::sequence_types::{SeqTypeC, coerce_argument};
 use crate::collation::Collation;
@@ -84,6 +85,11 @@ impl Expr for SequenceExpr {
         }
         Ok(out)
     }
+
+    #[allow(private_interfaces)]
+    fn write(&self, dc: &mut DynamicContext, focus: Focus<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        self.0.iter().try_for_each(|item| item.write(dc, focus, out))
+    }
 }
 
 // --- Conditionals and logic ---
@@ -100,6 +106,11 @@ impl Expr for If {
     }
     fn truth(&self, dc: &mut DynamicContext, focus: Focus<'_>) -> Result<bool, XPathError> {
         if self.condition.truth(dc, focus)? { self.then.truth(dc, focus) } else { self.otherwise.truth(dc, focus) }
+    }
+
+    #[allow(private_interfaces)]
+    fn write(&self, dc: &mut DynamicContext, focus: Focus<'_>, out: &mut dyn Out) -> Result<(), XPathError> {
+        if self.condition.truth(dc, focus)? { self.then.write(dc, focus, out) } else { self.otherwise.write(dc, focus, out) }
     }
 }
 

@@ -75,7 +75,7 @@ const XQUERY_SYMBOLS: &[&str] = &["``[", "(#", ";", "%"];
 
 /// The value of a BracedURILiteral as xs:anyURI takes it: leading and trailing white space dropped, every run inside
 /// made one space.
-fn collapse_whitespace(s: &str) -> String {
+pub(crate) fn collapse_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pending = false;
     for c in s.chars() {
@@ -313,7 +313,8 @@ impl<'a> Lexer<'a> {
     /// Q{uri}local or Q{uri}*.
     fn take_braced(&mut self, t: &mut Token) -> Result<(), XPathError> {
         self.skip(2); // "Q{"
-        let start = self.pos;
+        // XQuery expands references in it (XQuery 3.1 A.2.1).
+        let mut uri = String::new();
         loop {
             if self.at_end() {
                 return Err(Self::fail(t.line, t.column, "the braced URI literal is not closed"));
@@ -321,10 +322,15 @@ impl<'a> Lexer<'a> {
             match self.b[self.pos] {
                 b'}' => break,
                 b'{' => return Err(Self::fail(self.line, self.column, "'{' is not allowed in a braced URI literal")),
-                _ => self.take_char(),
+                b'&' if self.xquery => uri.push(self.take_reference()?),
+                _ => {
+                    let before = self.pos;
+                    self.take_char();
+                    uri.push_str(&self.s[before..self.pos]);
+                }
             }
         }
-        t.uri = collapse_whitespace(&self.s[start..self.pos]);
+        t.uri = collapse_whitespace(&uri);
         self.skip(1); // '}'
         if self.byte(self.pos) == Some(b'*') {
             self.skip(1);
