@@ -110,7 +110,8 @@ impl Compiler {
         let href = self.required_avt(e, "href")?;
         let streamable = self.yes_no(e, "streamable", false)?;
         let accumulators = self.applicable(e)?;
-        let candidate = streamable && self.instance == 0 && matches!(&accumulators, Applicable::Only(list) if list.is_empty());
+        // Whether the accumulators it makes applicable can be streamed is known when it runs (Transformer::all_streamable).
+        let candidate = streamable && self.instance == 0;
         let plan = if candidate { self.stream_plan(e)? } else { StreamPlan { body: self.body(e)?, burst: None, stream_apply: None, each: None, fold: None, fork: None, projection: None } };
         Ok(Instr::SourceDocument(Box::new(SourceDocumentC { instance: self.instance, href, streamable, accumulators, base_uri: self.element_base_uri(e), plan })))
     }
@@ -272,12 +273,29 @@ impl Transformer {
         } else {
             crate::core::uri::resolve_reference(&reference, &sd.base_uri).unwrap_or(reference)
         };
-        if fragment.is_none() && !ctx.dc.resources.documents.contains_key(&absolute) && ctx.dc.resources.resolver.is_some() && self.plan_streams(&sd.plan, ctx) {
+        // The accumulators applicable to it streamed (section 18.2.2): each declared streamable, or it is read whole.
+        let accumulators = if self.stylesheet.accumulators.is_empty() || !self.all_streamable(&sd.accumulators) { None } else { Some(self.streamed_list(&sd.accumulators)) };
+        let accumulated = accumulators.as_ref().is_some_and(|list| !list.is_empty());
+        if fragment.is_none()
+            && !ctx.dc.resources.documents.contains_key(&absolute)
+            && ctx.dc.resources.resolver.is_some()
+            && (self.stylesheet.accumulators.is_empty() || accumulators.is_some())
+            && self.plan_streams(&sd.plan, ctx, accumulated)
+        {
             return self.read_stream(&sd.base_uri, &absolute, ctx, |s, cursor, ctx, unreadable| {
-                match cursor.next_step().map_err(|e| unreadable(e.describe()))? {
-                    Some(StreamStep::StartDocument) => s.run_plan(&sd.plan, cursor, ctx, out, unreadable),
-                    _ => Err(unreadable("the stream does not start with a document".to_owned())),
+                let stream = cursor.stream_number();
+                if let Some(list) = accumulators.as_ref().filter(|list| !list.is_empty()) {
+                    stream_applicable(&ctx.state, stream, list);
                 }
+                let result = match s.stream_step(cursor, ctx, unreadable) {
+                    Ok(Some(StreamStep::StartDocument)) => s.run_plan(&sd.plan, cursor, ctx, out, unreadable),
+                    Ok(_) => Err(unreadable("the stream does not start with a document".to_owned())),
+                    Err(e) => Err(e),
+                };
+                if accumulated {
+                    end_stream(&ctx.state, stream);
+                }
+                result
             });
         }
         let doc = self.read_source(ctx, &absolute, &sd.base_uri, &sd.accumulators, sd.streamable, sd.instance)?;
@@ -298,8 +316,12 @@ impl Transformer {
 
 impl Transformer {
     /// Whether plan is run on its document read as a stream (run_plan), here: a shape it has that may be streamed
-    /// in the modes it applies (known when it runs, as a mode may be #current).
-    pub(super) fn plan_streams(&self, plan: &StreamPlan, ctx: &Ctx<'_>) -> bool {
+    /// in the modes it applies (known when it runs, as a mode may be #current). With accumulated (accumulators are
+    /// applicable to the stream), only the shapes that give the accumulators every event.
+    pub(super) fn plan_streams(&self, plan: &StreamPlan, ctx: &Ctx<'_>, accumulated: bool) -> bool {
+        if accumulated {
+            return plan.stream_apply.is_some() && self.applies_streamable(&plan.body, ctx);
+        }
         plan.burst.is_some()
             || (plan.stream_apply.is_some() && self.applies_streamable(&plan.body, ctx))
             || plan.each.as_ref().is_some_and(|each| self.each_streams(each) && hole_where(&plan.body, true, is_for_each).is_some())
@@ -331,7 +353,8 @@ impl Transformer {
     /// Output is written as the stream is read, so an error late in the document comes after output for what is
     /// before it.
     pub(super) fn run_plan(&self, plan: &StreamPlan, cursor: &mut StreamCursor<'_>, ctx: &mut Ctx<'_>, out: &mut dyn Out, unreadable: Unreadable<'_>) -> Result<(), XPathError> {
-        if let Some(burst) = &plan.burst {
+        let accumulated = self.streamed_accumulators(cursor.stream_number(), ctx).is_some();
+        if let Some(burst) = plan.burst.as_ref().filter(|_| !accumulated) {
             let Instr::ForEach { select, body, .. } = &plan.body[burst.for_each] else {
                 return Err(XPathError::new("XPST0003", "the content of a streamed xsl:source-document changed after it was compiled"));
             };

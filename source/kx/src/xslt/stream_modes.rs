@@ -1153,11 +1153,10 @@ impl Transformer {
                 // A plan reads the document as it needs it, not each node as the accumulators' traversal needs.
                 if document
                     && let Some(plan) = template.document_plan.as_deref()
-                    && self.streamed_accumulators(cursor.stream_number(), ctx).is_none()
                 {
                     let saved = (ctx.mode, ctx.rule);
                     (ctx.mode, ctx.rule) = (mode, Some((mode, place)));
-                    if self.plan_streams(plan, ctx) {
+                    if self.plan_streams(plan, ctx, self.streamed_accumulators(cursor.stream_number(), ctx).is_some()) {
                         // The rule has no parameters: what is passed to the node is set aside.
                         let passing = std::mem::take(&mut ctx.passing);
                         let result = self.run_rule_plan(template, plan, tunnel, cursor, ctx, out, unreadable);

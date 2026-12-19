@@ -595,3 +595,27 @@ fn generate_id_in_a_pattern_and_on_ancestors_streams() {
     assert!(streamed);
     assert_eq!(out, "<n same=\"true\"/><n same=\"true\"/>");
 }
+
+#[test]
+fn a_source_document_with_streamable_accumulators_streams() {
+    let both = |declarations: &str, attrs: &str, apply: &str| {
+        let (streamed, applies) = run(declarations, &format!("<xsl:source-document href='{D}' streamable='yes' {attrs}>{apply}</xsl:source-document>"), DOC);
+        let (whole, _) = run(declarations, &format!("<xsl:source-document href='{D}' {attrs}>{apply}</xsl:source-document>"), DOC);
+        assert_eq!(streamed, whole, "streamed and whole differ for {declarations}");
+        (streamed, applies == 1)
+    };
+    let count = "<xsl:accumulator name='n' initial-value='0' streamable='yes'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator>";
+    let depth = "<xsl:accumulator name='d' initial-value='0' streamable='yes'><xsl:accumulator-rule match='*' select='$value + 1'/><xsl:accumulator-rule match='*' phase='end' select='$value - 1'/></xsl:accumulator>";
+    let rules = "<xsl:mode on-no-match='shallow-skip'/>
+        <xsl:template match='item'><i id='{@id}' n='{accumulator-before(\"n\")}' d='{accumulator-before(\"d\")}'/></xsl:template>";
+    let expected = "<i id=\"i1\" n=\"1\" d=\"3\"/><i id=\"i2\" n=\"2\" d=\"3\"/><i id=\"i3\" n=\"3\" d=\"3\"/>";
+    assert_eq!(both(&format!("{count}{depth}{rules}"), "use-accumulators='n d'", AT), (expected.to_owned(), true));
+    assert_eq!(both(&format!("{count}{depth}{rules}"), "use-accumulators='#all'", AT), (expected.to_owned(), true));
+    // accumulator-after once the element's content has been read.
+    let after = format!("{count}<xsl:mode on-no-match='shallow-skip' streamable='yes'/><xsl:template match='sec'><s b='{{accumulator-before(\"n\")}}'><xsl:apply-templates/><xsl:value-of select='accumulator-after(\"n\")'/></s></xsl:template><xsl:template match='item'>i</xsl:template>");
+    assert_eq!(both(&after, "use-accumulators='n'", AT), ("<s b=\"0\">ii2</s><s b=\"2\">i3</s>".to_owned(), true));
+    // An accumulator that does not stream is not applicable to a streamed document (as before): it is read whole.
+    let unstreamed = "<xsl:accumulator name='n' initial-value='0'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator>";
+    let only_n = format!("{unstreamed}<xsl:mode on-no-match='shallow-skip'/><xsl:template match='item'><i n='{{accumulator-before(\"n\")}}'/></xsl:template>");
+    assert_eq!(run(&only_n, &format!("<xsl:source-document href='{D}' streamable='yes' use-accumulators='n'>{AT}</xsl:source-document>"), DOC), ("XTDE3362".to_owned(), 0));
+}
