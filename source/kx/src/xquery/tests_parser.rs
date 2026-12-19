@@ -208,3 +208,43 @@ fn xpath_reads_no_xquery_syntax() {
     assert_eq!(dump_ast(&parse_xpath("'&amp;'").unwrap()), "(string \"&amp;\")");
     assert_eq!(body("'&amp;'"), "(string \"&\")");
 }
+
+#[test]
+fn xquery_reads_the_update_facility_expressions() {
+    assert_eq!(body("insert node <a/> into /r"), "(insert into (element <a>) (path (root) (step child::r)))");
+    assert_eq!(body("insert nodes (1, 2) as first into $r"), "(insert first (sequence (integer 1) (integer 2)) (var r))");
+    assert_eq!(body("insert node 1 as last into $r"), "(insert last (integer 1) (var r))");
+    assert_eq!(body("insert node 1 before $r, insert node 2 after $r"), "(sequence (insert before (integer 1) (var r)) (insert after (integer 2) (var r)))");
+    assert_eq!(body("delete nodes $r/a"), "(delete (path (var r) (step child::a)))");
+    assert_eq!(body("replace node $r with 1"), "(replace (var r) (integer 1))");
+    assert_eq!(body("replace value of node $r with 1"), "(replace-value (var r) (integer 1))");
+    assert_eq!(body("rename node $r as 'b'"), "(rename (var r) (string \"b\"))");
+    assert_eq!(
+        body("copy $c := $r, $d := 1 modify delete node $c/a return ($c, $d)"),
+        "(copy-modify (let c (var r)) (let d (integer 1)) (delete (path (var c) (step child::a))) (sequence (var c) (var d)))"
+    );
+    assert_eq!(body("invoke updating $f(1, 2)"), "(invoke-updating (var f) (integer 1) (integer 2))");
+    // transform with: between cast and the arrow (the 3.1 grammar source).
+    assert_eq!(body("$r transform with { delete node a }"), "(transform-with (var r) (delete (step child::a)))");
+    assert_eq!(body("$r transform with { }"), "(transform-with (var r))");
+    assert_eq!(body("$r => f() transform with { } cast as xs:string"), "(cast-as (transform-with (arrow (var r) (call f))) xs:string)");
+    assert_eq!(body("-$r transform with { }"), "(transform-with (minus (var r)))");
+    // The words are names where no update expression starts.
+    assert_eq!(body("insert/node"), "(path (step child::insert) (step child::node))");
+    assert_eq!(body("delete, copy, rename, replace, invoke, transform"), "(sequence (step child::delete) (step child::copy) (step child::rename) (step child::replace) (step child::invoke) (step child::transform))");
+    assert_eq!(error("insert node 1 in $r"), "XPST0003 1:15");
+    assert_eq!(error("replace value of $r with 1"), "XPST0003 1:18");
+}
+
+#[test]
+fn xquery_reads_updating_declarations() {
+    let m = module("declare revalidation skip; declare updating function local:f() { () }; declare %updating function local:g() { () }; 1");
+    assert!(matches!(&m.prolog[0].kind, DeclKind::Revalidation(mode) if mode == "skip"));
+    for decl in &m.prolog[1..] {
+        let DeclKind::Function { annotations, .. } = &decl.kind else { panic!("a function") };
+        assert_eq!(annotations.iter().map(|a| dump_ast(a)).collect::<Vec<_>>(), ["(%updating)"]);
+    }
+    // XPath reads none of it.
+    assert!(parse_xpath("insert node 1 into 2").is_err());
+    assert!(parse_xpath("$r transform with { }").is_err());
+}

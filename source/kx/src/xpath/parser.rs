@@ -543,10 +543,8 @@ impl<'a> Parser<'a> {
     /// ArrowExpr: UnaryExpr ("=>" ArrowFunctionSpecifier ArgumentList)*
     fn arrow(&mut self) -> R<Box<Ast>> {
         let operand = self.unary()?;
-        if !self.at_symbol("=>", 0) {
-            return Ok(operand);
-        }
-        self.arrow_chain(operand)
+        let arrow = if self.at_symbol("=>", 0) { self.arrow_chain(operand)? } else { operand };
+        if self.lexer.is_some() { self.transform_with(arrow) } else { Ok(arrow) }
     }
 
     /// The "=>" calls after an arrow expression's operand.

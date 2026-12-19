@@ -51,6 +51,8 @@ pub enum DeclKind {
     /// function: an InlineFunction node (its Param children, then the body unless it is external)
     Function { annotations: Vec<Box<Ast>>, name: QName, function: Box<Ast>, external: bool },
     DeclareOption { name: QName, value: String },
+    /// declare revalidation strict / lax / skip (XQuery Update Facility 3.0 section 4.1)
+    Revalidation(String),
 }
 
 /// The syntax of an XQuery 3.1 main or library module; XPST0003 when text is not one (XQST0031 for a version

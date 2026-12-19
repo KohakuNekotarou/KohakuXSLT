@@ -155,7 +155,14 @@ pub fn reads_focus(ast: &Ast) -> bool {
             | AstKind::CompText
             | AstKind::CompComment
             | AstKind::CompPi
-            | AstKind::StringConstructor => pending.extend(children),
+            | AstKind::StringConstructor
+            | AstKind::Insert
+            | AstKind::Delete
+            | AstKind::Replace
+            | AstKind::Rename
+            | AstKind::CopyModify
+            | AstKind::TransformWith
+            | AstKind::InvokeUpdating => pending.extend(children),
         }
     }
     false

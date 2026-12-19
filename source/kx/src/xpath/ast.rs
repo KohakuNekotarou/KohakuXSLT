@@ -381,6 +381,21 @@ pub enum AstKind {
     CompPi,
     /// children: String (characters) and Enclosed (interpolations)
     StringConstructor,
+    // XQuery Update Facility 3.0 (section 5)
+    /// text: "into", "first", "last", "before" or "after"; children: the source, then the target
+    Insert,
+    /// children: the target
+    Delete,
+    /// text: "value" for replace value of node; children: the target, then the replacement
+    Replace,
+    /// children: the target, then the new name
+    Rename,
+    /// children: LetBinding... (the copies), then the modify expression, then the return expression
+    CopyModify,
+    /// children: the operand, then the update, if written
+    TransformWith,
+    /// invoke updating: children: the function expression, then the arguments
+    InvokeUpdating,
 }
 
 #[derive(Debug)]
@@ -581,6 +596,13 @@ fn head(a: &Ast) -> String {
         K::CompText => "computed-text".into(),
         K::CompComment => "computed-comment".into(),
         K::StringConstructor => "string-constructor".into(),
+        K::Insert => format!("insert {}", a.text),
+        K::Delete => "delete".into(),
+        K::Replace => if a.text.is_empty() { "replace".into() } else { "replace-value".into() },
+        K::Rename => "rename".into(),
+        K::CopyModify => "copy-modify".into(),
+        K::TransformWith => "transform-with".into(),
+        K::InvokeUpdating => "invoke-updating".into(),
     }
 }
 

@@ -282,6 +282,7 @@ impl<'r> Query<'r> {
                 DeclKind::EmptyOrder { .. } => Some("XQST0069"),
                 DeclKind::CopyNamespaces { .. } => Some("XQST0055"),
                 DeclKind::ContextItem { .. } => Some("XQST0099"),
+                DeclKind::Revalidation(_) => Some("XUST0003"),
                 DeclKind::DefaultNamespace { function: true, .. } => Some("XQST0066 function"),
                 DeclKind::DefaultNamespace { function: false, .. } => Some("XQST0066 element"),
                 _ => None,
@@ -314,6 +315,10 @@ impl<'r> Query<'r> {
                         return Err(XPathError::at("XQST0038", format!("the default collation {uri} is not one this processor knows"), place));
                     }
                     sc.default_collation = uri;
+                }
+                // Only skip: this processor does not validate (XQuery Update Facility 3.0 section 4.1).
+                DeclKind::Revalidation(mode) if mode != "skip" => {
+                    return Err(XPathError::at("XUST0026", format!("revalidation mode {mode} is not supported: this processor does not validate"), place));
                 }
                 DeclKind::BaseUri(uri) => sc.base_uri = resolve_reference(uri, &sc.base_uri).unwrap_or_else(|| uri.clone()),
                 DeclKind::EmptyOrder { greatest } => settings.empty_greatest = *greatest,

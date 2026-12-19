@@ -220,7 +220,7 @@ impl<'a> Parser<'a> {
             let at = self.pos;
             let declare = self.at_keyword("declare", 0);
             let first = (self.at_keyword("import", 0) && (self.at_keyword("schema", 1) || self.at_keyword("module", 1))) || (declare && self.at_setting());
-            let second = declare && (self.at_symbol("%", 1) || ["context", "variable", "function", "option"].iter().any(|w| self.at_keyword(w, 1)));
+            let second = declare && (self.at_symbol("%", 1) || ["context", "variable", "function", "option"].iter().any(|w| self.at_keyword(w, 1)) || self.at_updating(1));
             if !first && !second {
                 return Ok(());
             }
@@ -240,7 +240,7 @@ impl<'a> Parser<'a> {
         if self.at_keyword("default", 1) {
             return ["element", "function", "collation", "order", "decimal-format"].iter().any(|w| self.at_keyword(w, 2));
         }
-        ["boundary-space", "base-uri", "construction", "ordering", "copy-namespaces", "decimal-format", "namespace"].iter().any(|w| self.at_keyword(w, 1))
+        ["boundary-space", "base-uri", "construction", "ordering", "copy-namespaces", "decimal-format", "namespace", "revalidation"].iter().any(|w| self.at_keyword(w, 1))
     }
 
     /// An import, a namespace declaration or a setting.
@@ -274,6 +274,7 @@ impl<'a> Parser<'a> {
                 DeclKind::BoundarySpace { preserve }
             }
             "base-uri" => DeclKind::BaseUri(self.uri()?),
+            "revalidation" => DeclKind::Revalidation(["strict", "lax", "skip"][self.one_of(&["strict", "lax", "skip"])?].to_owned()),
             "construction" => DeclKind::Construction { preserve: self.one_of(&["preserve", "strip"])? == 0 },
             "ordering" => DeclKind::Ordering { ordered: self.one_of(&["ordered", "unordered"])? == 0 },
             "copy-namespaces" => {
@@ -342,8 +343,8 @@ impl<'a> Parser<'a> {
     fn second_decl(&mut self) -> R<DeclKind> {
         self.take(); // "declare"
         let mut annotations = Vec::new();
-        while self.at_symbol("%", 0) {
-            annotations.push(self.annotation()?);
+        while self.at_symbol("%", 0) || self.at_updating(0) {
+            annotations.push(if self.at_symbol("%", 0) { self.annotation()? } else { self.updating_annotation() });
         }
         let at = self.pos;
         let word = if annotations.is_empty() { self.one_of(&["context", "variable", "function", "option"])? } else { 1 + self.one_of(&["variable", "function"])? };
@@ -432,6 +433,20 @@ impl<'a> Parser<'a> {
         Ok(annotation)
     }
 
+    /// Whether the token ahead is the compatibility annotation "updating" (XQuery Update Facility 3.0 section 4.2): one
+    /// before "function", "variable", an annotation or another one.
+    fn at_updating(&self, ahead: usize) -> bool {
+        self.at_keyword("updating", ahead) && (self.at_symbol("%", ahead + 1) || ["function", "variable", "updating"].iter().any(|w| self.at_keyword(w, ahead + 1)))
+    }
+
+    /// "updating", taken: the annotation %updating.
+    fn updating_annotation(&mut self) -> Box<Ast> {
+        let at = self.take();
+        let mut annotation = self.make(AstKind::Annotation, at);
+        annotation.name.local = "updating".into();
+        annotation
+    }
+
     /// TypeDeclaration: ("as" SequenceType)?
     pub(super) fn type_declaration(&mut self) -> R<Option<Box<SequenceType>>> {
         if !self.at_keyword("as", 0) {
@@ -459,11 +474,16 @@ impl<'a> Parser<'a> {
         }
         let dollar = self.at_symbol("$", 1);
         let window = (self.at_keyword("tumbling", 1) || self.at_keyword("sliding", 1)) && self.at_keyword("window", 2);
+        let node = |s: &Self| s.at_keyword("node", 1) || s.at_keyword("nodes", 1);
         let started = match t.text.as_str() {
             "for" => dollar || window,
-            "let" => dollar,
+            "let" | "copy" => dollar,
             "switch" | "typeswitch" => self.at_symbol("(", 1),
             "try" => self.at_symbol("{", 1),
+            "insert" | "delete" => node(self),
+            "replace" => self.at_keyword("node", 1) || (self.at_keyword("value", 1) && self.at_keyword("of", 2)),
+            "rename" => self.at_keyword("node", 1),
+            "invoke" => self.at_keyword("updating", 1),
             _ => false,
         };
         if !started {
@@ -473,8 +493,110 @@ impl<'a> Parser<'a> {
             "for" | "let" => self.flwor(),
             "switch" => self.switch(),
             "typeswitch" => self.typeswitch(),
-            _ => self.try_catch(),
+            "try" => self.try_catch(),
+            "copy" => self.copy_modify(),
+            "invoke" => self.invoke_updating(),
+            _ => self.update(),
         })
+    }
+
+    // ---- the expressions of the XQuery Update Facility 3.0 (section 5)
+
+    /// InsertExpr, DeleteExpr, ReplaceExpr or RenameExpr.
+    #[inline(never)]
+    fn update(&mut self) -> R<Box<Ast>> {
+        let at = self.take();
+        let word = self.tok(at).text.clone();
+        let kind = match word.as_str() {
+            "insert" => AstKind::Insert,
+            "delete" => AstKind::Delete,
+            "replace" => AstKind::Replace,
+            _ => AstKind::Rename,
+        };
+        let mut update = self.make(kind, at);
+        if kind == AstKind::Replace && self.at_keyword("value", 0) {
+            self.take();
+            self.take(); // "of"
+            update.text = "value".into();
+        }
+        if !self.at_keyword("nodes", 0) {
+            self.expect_keyword("node")?;
+        } else {
+            self.take();
+        }
+        let first = self.expr_single()?;
+        update.children.push(first);
+        match kind {
+            AstKind::Insert => {
+                let mut place = self.one_of(&["into", "as", "before", "after"])?;
+                if place == 1 {
+                    place = 4 + self.one_of(&["first", "last"])?;
+                    self.expect_keyword("into")?;
+                }
+                update.text = ["into", "", "before", "after", "first", "last"][place].into();
+            }
+            AstKind::Replace => {
+                self.expect_keyword("with")?;
+            }
+            AstKind::Rename => {
+                self.expect_keyword("as")?;
+            }
+            _ => return Ok(update),
+        }
+        update.children.push(self.expr_single()?);
+        Ok(update)
+    }
+
+    /// CopyModifyExpr: "copy" "$" VarName ":=" ExprSingle ("," "$" VarName ":=" ExprSingle)* "modify" ExprSingle
+    /// "return" ExprSingle
+    #[inline(never)]
+    fn copy_modify(&mut self) -> R<Box<Ast>> {
+        let at = self.take();
+        let mut copy = self.make(AstKind::CopyModify, at);
+        loop {
+            let at = self.expect_symbol("$")?;
+            let mut binding = self.make(AstKind::LetBinding, at);
+            self.take_eqname(&mut binding.name, "a variable name")?;
+            self.expect_symbol(":=")?;
+            binding.children.push(self.expr_single()?);
+            copy.children.push(binding);
+            if !self.at_symbol(",", 0) {
+                break;
+            }
+            self.take();
+        }
+        self.expect_keyword("modify")?;
+        copy.children.push(self.expr_single()?);
+        self.expect_keyword("return")?;
+        copy.children.push(self.expr_single()?);
+        Ok(copy)
+    }
+
+    /// "invoke" "updating" PrimaryExpr ArgumentList
+    #[inline(never)]
+    fn invoke_updating(&mut self) -> R<Box<Ast>> {
+        let at = self.take();
+        self.take(); // "updating"
+        let mut call = self.make(AstKind::InvokeUpdating, at);
+        call.children.push(self.primary()?);
+        self.arguments(&mut call)?;
+        Ok(call)
+    }
+
+    /// TransformWithExpr's "transform" "with" "{" Expr? "}" after operand, if written (XQuery Update Facility 3.0
+    /// section 5.7; between CastExpr and ArrowExpr, as the grammar source for 3.1 places it).
+    pub(super) fn transform_with(&mut self, operand: Box<Ast>) -> R<Box<Ast>> {
+        if !(self.at_keyword("transform", 0) && self.at_keyword("with", 1) && self.at_symbol("{", 2)) {
+            return Ok(operand);
+        }
+        let at = self.take();
+        self.take(); // "with"
+        let mut transform = self.make(AstKind::TransformWith, at);
+        transform.children.push(operand);
+        if let Some(update) = self.enclosed_expr()? {
+            transform.children.push(update);
+        }
+        Ok(transform)
     }
 
     /// FLWORExpr: an initial clause, intermediate clauses, then "return" ExprSingle.
